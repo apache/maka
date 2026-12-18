@@ -16,7 +16,7 @@
 # under the License.
 
 [workspace]
-exclude = ["third-party/nsh", "third-party/async-io", "third-party/gix-index", "third-party/gix-discover", "third-party/sqlx-sqlite", "third-party/image-webp", "third-party/termina", "third-party/deno-node-sqlite"]
+exclude = ["third-party/nsh", "third-party/nsh-system-controls", "third-party/async-io", "third-party/gix-index", "third-party/gix-discover", "third-party/image-webp", "third-party/termina"]
 default-members = ["products/maka/cli", "platform/python-runtime"]
 members = [
     "platform/session-state",
@@ -43,15 +43,18 @@ members = [
     "products/maka/cli",
     "plugins/settings/store",
     "products/maka/desktop-shell",
+    "products/maka/ios-shell",
     "products/maka/host-shell",
     "products/maka/client",
     "products/maka/terminal-shell",
     "products/maka/updater",
+    "products/maka/web",
     "products/maka/workbench",
     "products/maka/wsl-bridge",
     "platform/computer-use",
     "platform/event-log",
     "plugins/agent/acp-executor/engine",
+    "plugins/workspace/docx-preview",
     "plugins/workspace/workspace-files/engine",
     "plugins/agent/goal",
     "plugins/agent/insights",
@@ -68,18 +71,23 @@ members = [
     "platform/process",
     "plugins/agent/providers",
     "platform/host-runtime",
+    "platform/remote-client",
+    "platform/operation-id",
+    "platform/remote-pairing",
+    "platform/remote-transport",
     "platform/host-js",
     "platform/sandbox",
     "plugins/agent/scheduler/engine",
     "plugins/settings/native",
     "plugins/agent/session-import",
-    "plugins/agent/session-recap",
     "plugins/agent/session-title",
     "plugins/skills/core",
     "plugins/agent/tool-catalog",
     "plugins/agent/tools",
     "platform/i18n",
     "platform/ui-support",
+    "plugins/application/notes/api",
+    "plugins/application/notes/native",
     "plugins/workspace/workspace-web/native",
     "plugins/workspace/workspace-computer/native",
     "products/eval",
@@ -90,16 +98,15 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-zstd = { version = "0.14.3", default-features = false }
-asyncband = "*"
-mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "05a430bc17a3e1b3fa2131524fc52e4319e07298" }
-flatbuffers = "25.12.19"
+zstd = { version = "0.14.5", default-features = false }
+asyncband = "0.8.0"
+mxc-sdk = "1.1.0"
 maka-python-runtime = { path = "platform/python-runtime" }
 maka-mcp = { path = "plugins/agent/mcp" }
 hex = "0.4.3"
@@ -108,10 +115,11 @@ nsh-terminal = { path = "third-party/nsh/crates/nsh-terminal" }
 nsh-updater = { path = "third-party/nsh/crates/nsh-updater" }
 nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-core = { path = "third-party/nsh/crates/nsh-core" }
+nsh-system-controls = "0.2.0"
 nsh-engine = { path = "third-party/nsh/crates/nsh-engine" }
 nsh-js = { path = "third-party/nsh/crates/nsh-js" }
 nsh-platform-tui = { path = "third-party/nsh/crates/nsh-platform-tui" }
-nsh-platform-windows = { path = "third-party/nsh/crates/nsh-platform-windows", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-platform-windows = { path = "third-party/nsh/crates/nsh-platform-windows", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webview", "media"] }
 nsh-platform-macos = { path = "third-party/nsh/crates/nsh-platform-macos", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { path = "third-party/nsh/crates/nsh-bundler", default-features = false }
 nsh-base = { path = "third-party/nsh/crates/nsh-base", features = ["math", "emoji-picker", "plot"] }
@@ -136,27 +144,30 @@ maka-skills-api = { path = "plugins/skills/api" }
 maka-computer-native = { path = "plugins/workspace/workspace-computer/native" }
 maka-workspace-api = { path = "plugins/workspace/api" }
 maka-agent-authority = { path = "plugins/agent/authority" }
+maka-notes-api = { path = "plugins/application/notes/api" }
+maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-sdk = { git = "https://github.com/maka-agent/cua", rev = "f767531b26772afea29985d360d3f00d730baeb0" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "f767531b26772afea29985d360d3f00d730baeb0" }
-agent-client-protocol = { version = "5.0.0", default-features = false, features = ["unstable_protocol_v2"] }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "4eda50f247cb4757513d3ae9c3935292d1ef0581" }
+agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
-jiff = "0.2.38"
-clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+jiff = "1.0.3"
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 deno_core = "=0.413.0"
 # Deno Core fixes the shared error ABI to this exact release.
 deno_error = "=0.7.1"
 fastrand = "2.5.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
-gix = { version = "=0.90.0", default-features = false, features = ["sha1", "sha256"] }
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 imagesize = { version = "=0.15.0", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-jsonschema = { version = "0.60.1", default-features = false }
+jsonschema = { version = "0.63.1", default-features = false }
 libc = "0.2.191"
+libsqlite3-sys = "0.40.0"
 maka-acp = { path = "products/maka/acp" }
 maka-agent-engine = { path = "plugins/agent/engine" }
 maka-agent-native = { path = "plugins/agent/native" }
@@ -165,6 +176,7 @@ maka-config = { path = "plugins/settings/store" }
 maka-computer-use = { path = "platform/computer-use", default-features = false }
 maka-event-log = { path = "platform/event-log" }
 maka-external-agent = { path = "plugins/agent/acp-executor/engine" }
+maka-docx-preview = { path = "plugins/workspace/docx-preview" }
 maka-fs-tools = { path = "plugins/workspace/workspace-files/engine" }
 maka-goal = { path = "plugins/agent/goal" }
 maka-decisions-api = { path = "plugins/workspace/workspace-decisions-api/engine" }
@@ -179,12 +191,15 @@ maka-presentation = { path = "platform/presentation" }
 maka-process = { path = "platform/process" }
 maka-providers = { path = "plugins/agent/providers" }
 maka-host-runtime = { path = "platform/host-runtime" }
+maka-remote-client = { path = "platform/remote-client" }
+maka-operation-id = { path = "platform/operation-id" }
+maka-remote-pairing = { path = "platform/remote-pairing" }
+maka-remote-transport = { path = "platform/remote-transport" }
 maka-host-js = { path = "platform/host-js" }
 maka-sandbox = { path = "platform/sandbox" }
 maka-scheduler = { path = "plugins/agent/scheduler/engine" }
 maka-settings-native = { path = "plugins/settings/native" }
 maka-session-import = { path = "plugins/agent/session-import" }
-maka-session-recap = { path = "plugins/agent/session-recap" }
 maka-session-title = { path = "plugins/agent/session-title" }
 maka-skills = { path = "plugins/skills/core" }
 maka-tool-catalog = { path = "plugins/agent/tool-catalog" }
@@ -195,39 +210,45 @@ maka-i18n = { path = "platform/i18n" }
 maka-i18n-build = { path = "tools/i18n-build" }
 maka-ui-support = { path = "platform/ui-support" }
 maka-web = { path = "plugins/workspace/workspace-web/native" }
+maka-server-web = { path = "products/maka/web" }
 maka-workbench = { path = "products/maka/workbench" }
 maka-wsl-bridge = { path = "products/maka/wsl-bridge" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "socks"] }
-rusqlite = { version = "0.41.0", features = ["bundled"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "socks"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 schemars = "1.2.3"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["raw_value", "float_roundtrip"] }
-sha2 = "0.11.1"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sha2 = "0.11.2"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "io-util"] }
 tokio-tungstenite = "0.30.0"
 tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = "1.2.3"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 tracing = "0.1.44"
 unicode-segmentation = "1.13.3"
 sys-locale = "0.3.2"
 termina = { path = "third-party/termina" }
-uuid = { version = "1.29.0", features = ["v4", "v7", "serde"] }
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 
 [profile.dev]
-# Keep useful backtraces without embedding hundreds of MiB of dependency types.
+# Keep file and line backtraces for workspace crates without bloating dependency objects.
 debug = "line-tables-only"
 # Keep application code quick to rebuild and straightforward to debug.
 opt-level = 0
 
-# Share dependencies between the UI compiler, build scripts and development binaries.
+# Strip debug info from external dependencies and build scripts alike so Cargo
+# still shares their artifacts while cutting dev target disk footprint and link time.
+[profile.dev.package."*"]
+debug = 0
+
 [profile.dev.build-override]
-debug = "line-tables-only"
+debug = 0
 
 # Dependency workspaces' profiles are ignored here. Keep the VM and layout
 # engines optimized, as NSH does in its own development builds.
@@ -322,18 +343,18 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
-zbus = { git = "https://github.com/maka-agent/cua", rev = "f767531b26772afea29985d360d3f00d730baeb0" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "f767531b26772afea29985d360d3f00d730baeb0" }
+# Native Shell extension modules must share the host's vendored NSH types.
+nsh-core = { path = "third-party/nsh/crates/nsh-core" }
+nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
+nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
+nsh-system-controls = { path = "third-party/nsh-system-controls" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "4eda50f247cb4757513d3ae9c3935292d1ef0581" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "4eda50f247cb4757513d3ae9c3935292d1ef0581" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }
 image-webp = { path = "third-party/image-webp" }
-sqlx-sqlite = { path = "third-party/sqlx-sqlite" }
 async-io = { path = "third-party/async-io" }
-# Deno published this crate before its upstream rustls security update.
-deno_tls = { path = "third-party/deno-tls" }
-# Share the workspace SQLite library with Deno’s Node SQLite extension.
-deno_node_sqlite = { path = "third-party/deno-node-sqlite" }
 
 # Shared terminal image codec.
 icy_sixel = { path = "third-party/nsh/third-party/icy_sixel" }

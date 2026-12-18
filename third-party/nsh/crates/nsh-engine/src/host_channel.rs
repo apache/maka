@@ -18,16 +18,25 @@
 //! its own router. It is a typed hook of the channel rather than a named
 //! message: it takes only what passed the URL check and the `openUrl`
 //! capability, and no app's `host.call` name can reach it.
+//!
+//! A handler that answers over time (progress of a sign-in, a long
+//! request) sends its events to the app that made the call alone with the
+//! call's [`HostCall::sender`]: once that app stops or another takes the
+//! view, they go nowhere instead of to the next app, and
+//! [`HostSender::closed`] tells the handler to stop.
 
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Waker},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, SendError, Sender};
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
@@ -108,8 +117,9 @@ struct Inner {
     configured: bool,
     handlers: HashMap<String, Handler>,
     url_handler: Option<UrlHandler>,
-    /// The engine running the view's app: its attachment's id and queue.
-    engine: Option<(u64, Sender<Message>)>,
+    /// The engine running the view's app: its attachment's id, and its
+    /// queue as the calls it makes see it ([`HostCall::sender`]).
+    engine: Option<(u64, Arc<Caller>)>,
     next_engine: u64,
     /// Events sent while no app ran, for the next one.
     pending: HostInbox,
@@ -197,13 +207,16 @@ impl HostChannel {
         check_name(&name)?;
         let mut inner = self.lock();
         inner.configured = true;
-        if let Some((_, tx)) = &inner.engine
-            && tx
-                .send(Message::HostEvent(name.clone(), data.clone()))
-                .is_ok()
-        {
-            return Ok(());
-        }
+        // The event moves to the engine; a closed queue hands it back to be
+        // kept for the next app.
+        let (name, data) = match &inner.engine {
+            Some((_, engine)) => match engine.tx.send(Message::HostEvent(name, data)) {
+                Ok(()) => return Ok(()),
+                Err(SendError(Message::HostEvent(name, data))) => (name, data),
+                Err(SendError(_)) => unreachable!("send hands back the message it was given"),
+            },
+            None => (name, data),
+        };
         if let Some((dropped, _)) = inner.pending.push(name, data) {
             log::warn!(
                 "nsh/host: no app ran to take the embedding app's events; the oldest (\"{dropped}\") was dropped"
@@ -270,14 +283,56 @@ impl HostChannel {
             .insert(name.into(), Arc::new(handler));
     }
 
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
-    fn handler(&self, name: &str) -> Option<Handler> {
-        self.lock().handlers.get(name).cloned()
+    /// The handler of `name` (of the stand-ins' calls with `fake`) with the
+    /// caller its call would see from the engine whose queue is `tx`, and
+    /// whether the channel is configured: one lock for all three.
+    #[allow(clippy::type_complexity)]
+    fn lookup(
+        &self,
+        name: &str,
+        fake: bool,
+        tx: &Sender<Message>,
+    ) -> (Option<(Handler, Option<Arc<Caller>>)>, bool) {
+        let inner = self.lock();
+        let handlers = if fake {
+            &inner.fake_handlers
+        } else {
+            &inner.handlers
+        };
+        let found = handlers
+            .get(name)
+            .map(|handler| (handler.clone(), self.caller_locked(&inner, tx)));
+        (found, inner.configured)
     }
 
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
-    fn fake_handler(&self, name: &str) -> Option<Handler> {
-        self.lock().fake_handlers.get(name).cloned()
+    /// Runs `handler` with call `id` of `name`, answered back through `tx`:
+    /// to the core (`Message::CoreHostReply`) with `to_core`, else to JS.
+    fn start_call(
+        &self,
+        (handler, caller): (Handler, Option<Arc<Caller>>),
+        id: u64,
+        name: String,
+        data: JsonValue,
+        tx: &Sender<Message>,
+        to_core: bool,
+    ) {
+        self.calls.in_flight.fetch_add(1, Ordering::SeqCst);
+        let reply = HostReply {
+            id,
+            name: name.clone(),
+            tx: Some(tx.clone()),
+            calls: Some(self.calls.clone()),
+            to_core,
+        };
+        run_handler(
+            &handler,
+            HostCall {
+                name,
+                data,
+                reply: Some(reply),
+                caller,
+            },
+        );
     }
 
     /// Hands a call or post of the core (the app's Rust, or JS's without
@@ -291,20 +346,18 @@ impl HostChannel {
         request: HostRequest,
         tx: &Sender<Message>,
     ) -> Result<(), HostRefusal> {
-        let (handler, configured) = {
-            let inner = self.lock();
-            let name = match &request {
-                HostRequest::Call { name, .. } | HostRequest::Post { name, .. } => name,
-                _ => return Err(HostRefusal::Unconfigured(request)),
-            };
-            (inner.handlers.get(name).cloned(), inner.configured)
+        let (found, configured) = match &request {
+            HostRequest::Call { name, .. } | HostRequest::Post { name, .. } => {
+                self.lookup(name, false, tx)
+            }
+            _ => return Err(HostRefusal::Unconfigured(request)),
         };
         if !configured {
             return Err(HostRefusal::Unconfigured(request));
         }
         match request {
             HostRequest::Call { id, name, args } => {
-                let Some(handler) = handler else {
+                let Some(found) = found else {
                     return Err(HostRefusal::NoHandler(
                         id,
                         HostError::Failed(format!(
@@ -312,30 +365,16 @@ impl HostChannel {
                         )),
                     ));
                 };
-                self.calls.in_flight.fetch_add(1, Ordering::SeqCst);
-                let reply = HostReply {
-                    id,
-                    name: name.clone(),
-                    tx: Some(tx.clone()),
-                    calls: Some(self.calls.clone()),
-                    to_core: true,
-                };
-                run_handler(
-                    &handler,
-                    HostCall {
-                        name,
-                        data: args,
-                        reply: Some(reply),
-                    },
-                );
+                self.start_call(found, id, name, args, tx, true);
             }
-            HostRequest::Post { name, args } => match handler {
-                Some(handler) => run_handler(
+            HostRequest::Post { name, args } => match found {
+                Some((handler, caller)) => run_handler(
                     &handler,
                     HostCall {
                         name,
                         data: args,
                         reply: None,
+                        caller,
                     },
                 ),
                 None => log::debug!(
@@ -352,17 +391,46 @@ impl HostChannel {
     /// meanwhile follow the shutdown message, kept for the next app.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn request_shutdown(&self, tx: &Sender<Message>) {
-        let _inner = self.lock();
-        let _ = tx.send(Message::Shutdown);
+        let caller = {
+            let inner = self.lock();
+            let _ = tx.send(Message::Shutdown);
+            self.caller_locked(&inner, tx)
+        };
+        // The app is leaving: its calls' senders close.
+        if let Some(caller) = caller {
+            caller.close();
+        }
     }
 
     /// Events sent once JS is interrupted must follow the shutdown
     /// message, so the attachment can recover them for the next app.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shutdown(&self, tx: &Sender<Message>, stop: &std::sync::atomic::AtomicBool) {
-        let _inner = self.lock();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = tx.send(Message::Shutdown);
+        let caller = {
+            let inner = self.lock();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send(Message::Shutdown);
+            self.caller_locked(&inner, tx)
+        };
+        if let Some(caller) = caller {
+            caller.close();
+        }
+    }
+
+    /// The attached engine as the calls of the engine whose queue is `tx`
+    /// see it: `None` (their senders closed) when another engine runs the
+    /// view, or none does.
+    #[cfg(test)]
+    fn caller(&self, tx: &Sender<Message>) -> Option<Arc<Caller>> {
+        self.caller_locked(&self.lock(), tx)
+    }
+
+    fn caller_locked(&self, inner: &Inner, tx: &Sender<Message>) -> Option<Arc<Caller>> {
+        inner
+            .engine
+            .as_ref()
+            .filter(|(_, engine)| engine.tx.same_channel(tx) && !engine.is_closed())
+            .map(|(_, engine)| engine.clone())
     }
 
     /// Takes the URLs the app opens (`openUrl` of `nsh/device`, a
@@ -407,17 +475,25 @@ impl HostChannel {
     /// on, those waiting first. Detached when the attachment drops (unless
     /// another engine attached since).
     pub(crate) fn attach(&self, tx: Sender<Message>, rx: Receiver<Message>) -> HostAttachment {
-        let mut inner = self.lock();
-        inner.next_engine += 1;
-        let id = inner.next_engine;
-        for (name, data) in inner.pending.take_all() {
-            let _ = tx.send(Message::HostEvent(name, data));
+        let (id, replaced) = {
+            let mut inner = self.lock();
+            inner.next_engine += 1;
+            let id = inner.next_engine;
+            for (name, data) in inner.pending.take_all() {
+                let _ = tx.send(Message::HostEvent(name, data));
+            }
+            let replaced = inner.engine.replace((id, Arc::new(Caller::new(tx))));
+            (id, replaced)
+        };
+        // The engine this one replaces no longer gets its calls' events.
+        if let Some((_, engine)) = replaced {
+            engine.close();
         }
-        inner.engine = Some((id, tx));
         HostAttachment {
             channel: self.clone(),
             id,
             rx,
+            kept: Vec::new(),
         }
     }
 
@@ -442,19 +518,35 @@ pub(crate) struct HostAttachment {
     id: u64,
     /// Events behind a shutdown message still belong to this channel.
     rx: Receiver<Message>,
+    /// Events the engine took off `rx` while it quit ([`HostAttachment::keep`]):
+    /// older than everything still on it.
+    kept: Vec<Message>,
+}
+
+impl HostAttachment {
+    /// Keeps `event`, which the engine read from its queue while the app
+    /// quit, for the next app: it came before whatever is still queued.
+    /// Keeping it as soon as it is read also covers events a nested flush or
+    /// clock move drains, whatever makes the quit loop leave.
+    pub(crate) fn keep(&mut self, event: Message) {
+        self.kept.push(event);
+    }
 }
 
 impl Drop for HostAttachment {
     fn drop(&mut self) {
-        let discarded = {
+        let (discarded, engine) = {
             let mut inner = self.channel.lock();
             if !inner.engine.as_ref().is_some_and(|(id, _)| *id == self.id) {
                 return;
             }
-            inner.engine = None;
+            let engine = inner.engine.take();
             // Detach and drain under the same lock as `send`: every event
-            // either waits here or is kept by `send` for the next app.
-            let mut messages: Vec<_> = self.rx.try_iter().collect();
+            // either waits here or is kept by `send` for the next app. The
+            // events of its calls' senders (`Message::CallerEvent`) were for
+            // this app alone: they go with the rest.
+            let mut messages = std::mem::take(&mut self.kept);
+            messages.extend(self.rx.try_iter());
             for message in &mut messages {
                 if let Message::HostEvent(name, data) = message
                     && let Some((dropped, _)) = inner
@@ -466,8 +558,11 @@ impl Drop for HostAttachment {
                     );
                 }
             }
-            messages
+            (messages, engine)
         };
+        if let Some((_, engine)) = engine {
+            engine.close();
+        }
         // Other messages can own closures whose destructors reach the
         // channel. Release them without its lock held.
         drop(discarded);
@@ -487,23 +582,15 @@ pub(crate) struct EngineBridge {
 
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 impl EngineBridge {
-    /// Runs `handler` with call `id` of `name`, answered back to this
-    /// engine.
-    fn start(&self, handler: &Handler, id: u64, name: &str, data: JsonValue) {
-        let calls = self.channel.calls.clone();
-        calls.in_flight.fetch_add(1, Ordering::SeqCst);
-        let call = HostCall {
-            name: name.to_owned(),
-            data,
-            reply: Some(HostReply {
-                id,
-                name: name.to_owned(),
-                tx: Some(self.tx.clone()),
-                calls: Some(calls),
-                to_core: false,
-            }),
+    /// Runs the handler of call `id` of `name` (of the stand-ins' calls
+    /// with `fake`), answered back to this engine; `false` without one.
+    fn start(&self, fake: bool, id: u64, name: &str, data: JsonValue) -> bool {
+        let (Some(found), _) = self.channel.lookup(name, fake, &self.tx) else {
+            return false;
         };
-        run_handler(handler, call);
+        self.channel
+            .start_call(found, id, name.to_owned(), data, &self.tx, false);
+        true
     }
 }
 
@@ -518,12 +605,11 @@ impl HostBridge for EngineBridge {
     }
 
     fn call(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String> {
-        let Some(handler) = self.channel.handler(name) else {
+        if !self.start(false, id, name, data) {
             return Err(format!(
                 "host.call(\"{name}\"): the embedding app handles no \"{name}\""
             ));
-        };
-        self.start(&handler, id, name, data);
+        }
         Ok(())
     }
 
@@ -536,21 +622,21 @@ impl HostBridge for EngineBridge {
     }
 
     fn call_module_fake(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String> {
-        let Some(handler) = self.channel.fake_handler(name) else {
+        if !self.start(true, id, name, data) {
             return Err(format!("no stand-in answers \"{name}\""));
-        };
-        self.start(&handler, id, name, data);
+        }
         Ok(())
     }
 
     fn post(&self, name: &str, data: JsonValue) {
-        match self.channel.handler(name) {
-            Some(handler) => run_handler(
+        match self.channel.lookup(name, false, &self.tx).0 {
+            Some((handler, caller)) => run_handler(
                 &handler,
                 HostCall {
                     name: name.to_owned(),
                     data,
                     reply: None,
+                    caller,
                 },
             ),
             None => log::debug!(
@@ -569,6 +655,8 @@ pub struct HostCall {
     name: String,
     data: JsonValue,
     reply: Option<HostReply>,
+    /// The engine that made it, while it ran the view when it did.
+    caller: Option<Arc<Caller>>,
 }
 
 impl std::fmt::Debug for HostCall {
@@ -624,6 +712,157 @@ impl HostCall {
     /// The reply alone, to answer from elsewhere (`None` for a post).
     pub fn into_reply(mut self) -> Option<HostReply> {
         self.reply.take()
+    }
+
+    /// Sends events to the app that made this call or post alone, as
+    /// [`HostChannel::send`] does to the running app: for progress while a
+    /// handler answers over time. Once that app stops, or another app
+    /// takes the view (a reload), the sender closes: its events go nowhere
+    /// rather than to the next app, and [`HostSender::closed`] resolves so
+    /// the handler can stop its work. Take it before
+    /// [`HostCall::into_reply`]; it outlives the call.
+    pub fn sender(&self) -> HostSender {
+        HostSender {
+            caller: self.caller.clone(),
+        }
+    }
+}
+
+/// An engine's queue as the calls it makes see it: open while it runs the
+/// view ([`HostCall::sender`]).
+struct Caller {
+    tx: Sender<Message>,
+    closed: AtomicBool,
+    /// The [`HostSenderClosed`] futures waiting, by id, and the next id.
+    waiting: Mutex<(u64, HashMap<u64, Waker>)>,
+}
+
+impl Caller {
+    fn new(tx: Sender<Message>) -> Self {
+        Self {
+            tx,
+            closed: AtomicBool::new(false),
+            waiting: Mutex::default(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, (u64, HashMap<u64, Waker>)> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Closes the senders of its calls and wakes those waiting on it, once.
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let wakers = std::mem::take(&mut self.waiting().1);
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+    }
+}
+
+/// Sends events to the app that made one call or post
+/// ([`HostCall::sender`]). Cheap to clone; usable from any thread.
+#[derive(Clone, Default)]
+pub struct HostSender {
+    /// `None` when the app had already stopped or been replaced when it
+    /// made the call (and for a [`HostCall`] made by hand).
+    caller: Option<Arc<Caller>>,
+}
+
+impl std::fmt::Debug for HostSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSender")
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl HostSender {
+    /// Sends event `name` with `data` to the app that made the call
+    /// (`host.on(name, listener)`, as [`HostChannel::send`]). `Ok(false)`
+    /// once that app stopped or another took the view: the event is
+    /// dropped, never kept for the next app. `Ok(true)` puts it on the
+    /// app's queue; an app that stops before it reads the event drops it.
+    /// `Err` for a name that is empty or longer than
+    /// [`nsh_core::host_channel::MAX_NAME_LEN`] bytes.
+    pub fn send(&self, name: impl Into<String>, data: JsonValue) -> Result<bool, String> {
+        let name = name.into();
+        check_name(&name)?;
+        let Some(caller) = self.caller.as_ref().filter(|c| !c.is_closed()) else {
+            return Ok(false);
+        };
+        Ok(caller.tx.send(Message::CallerEvent(name, data)).is_ok())
+    }
+
+    /// Whether the app that made the call stopped or was replaced: its
+    /// events go nowhere from now on.
+    pub fn is_closed(&self) -> bool {
+        self.caller.as_ref().is_none_or(|c| c.is_closed())
+    }
+
+    /// Resolves once the app that made the call stops or another app takes
+    /// the view (at once if it already has). Any executor.
+    pub fn closed(&self) -> HostSenderClosed {
+        HostSenderClosed {
+            caller: self.caller.clone(),
+            id: None,
+        }
+    }
+}
+
+/// The future of [`HostSender::closed`].
+#[must_use = "futures do nothing unless polled"]
+pub struct HostSenderClosed {
+    caller: Option<Arc<Caller>>,
+    /// Its place among the caller's wakers, once it waited.
+    id: Option<u64>,
+}
+
+impl std::fmt::Debug for HostSenderClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSenderClosed").finish_non_exhaustive()
+    }
+}
+
+impl Future for HostSenderClosed {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let Some(caller) = &this.caller else {
+            return Poll::Ready(());
+        };
+        if caller.is_closed() {
+            return Poll::Ready(());
+        }
+        {
+            let mut waiting = caller.waiting();
+            let id = *this.id.get_or_insert_with(|| {
+                waiting.0 += 1;
+                waiting.0
+            });
+            waiting.1.insert(id, cx.waker().clone());
+        }
+        // `close` sets the flag before it takes the wakers: one that ran
+        // meanwhile is seen here.
+        if caller.is_closed() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for HostSenderClosed {
+    fn drop(&mut self) {
+        if let (Some(caller), Some(id)) = (&self.caller, self.id) {
+            caller.waiting().1.remove(&id);
+        }
     }
 }
 
@@ -918,6 +1157,159 @@ mod tests {
         assert_eq!(kept.len(), limit);
         assert_eq!(kept[0], json!(2));
         assert_eq!(kept[limit - 1], json!(limit + 1));
+    }
+
+    /// A call or post made by the engine whose queue is `tx`.
+    fn call_from(channel: &HostChannel, tx: &Sender<Message>) -> HostCall {
+        HostCall {
+            name: "progress".into(),
+            caller: channel.caller(tx),
+            ..HostCall::default()
+        }
+    }
+
+    #[test]
+    fn a_caller_s_events_reach_it_alone() {
+        let channel = HostChannel::new();
+        let (old_tx, old_rx) = crossbeam_channel::unbounded();
+        let old = channel.attach(old_tx.clone(), old_rx.clone());
+        let sender = call_from(&channel, &old_tx).sender();
+        assert!(!sender.is_closed());
+        assert_eq!(sender.send("progress", json!(1)), Ok(true));
+        assert!(matches!(
+            old_rx.try_recv().unwrap(),
+            Message::CallerEvent(name, data) if name == "progress" && data == json!(1)
+        ));
+        assert!(sender.send("", json!(1)).is_err());
+
+        // A reload: another engine takes the view before the old one drops.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let current = channel.attach(tx.clone(), rx.clone());
+        assert!(sender.is_closed());
+        assert_eq!(sender.send("progress", json!(2)), Ok(false));
+        assert!(old_rx.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        // The replaced engine's later calls are closed from the start.
+        assert!(call_from(&channel, &old_tx).sender().is_closed());
+        drop(old);
+        assert!(!call_from(&channel, &tx).sender().is_closed());
+        drop(current);
+    }
+
+    #[test]
+    fn a_caller_s_events_are_not_kept_for_the_next_app() {
+        let channel = HostChannel::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let attachment = channel.attach(tx.clone(), rx);
+        let sender = call_from(&channel, &tx).sender();
+        assert_eq!(sender.send("progress", json!(1)), Ok(true));
+        channel.send("open", json!(1)).unwrap();
+        // The engine stops before it reads them.
+        drop(attachment);
+        assert!(sender.is_closed());
+        assert_eq!(sender.send("progress", json!(2)), Ok(false));
+        let mut inner = channel.lock();
+        assert!(inner.pending.take("progress").is_empty());
+        assert_eq!(inner.pending.take("open"), vec![json!(1)]);
+    }
+
+    #[test]
+    fn a_call_made_while_detached_has_a_closed_sender() {
+        let channel = HostChannel::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sender = call_from(&channel, &tx).sender();
+        assert!(sender.is_closed());
+        assert_eq!(sender.send("progress", json!(1)), Ok(false));
+        assert!(HostCall::default().sender().is_closed());
+        block_on(HostCall::default().sender().closed());
+    }
+
+    /// Runs `future` to completion on this thread.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            std::thread::park_timeout(Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn closed_resolves_when_the_caller_detaches() {
+        let channel = HostChannel::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let attachment = channel.attach(tx.clone(), rx);
+        let sender = call_from(&channel, &tx).sender();
+        // A future dropped while it waits leaves no waker behind.
+        {
+            let mut closed = std::pin::pin!(sender.closed());
+            let waker = Waker::noop();
+            assert!(
+                closed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(waker))
+                    .is_pending()
+            );
+        }
+        assert!(sender.caller.as_ref().unwrap().waiting().1.is_empty());
+        let waiting = std::thread::spawn({
+            let sender = sender.clone();
+            move || block_on(sender.closed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished());
+        drop(attachment);
+        waiting.join().unwrap();
+        block_on(sender.closed());
+    }
+
+    #[test]
+    fn a_stopped_app_s_handler_sees_its_sender_closed() {
+        let channel = HostChannel::new();
+        let (sender_tx, sender_rx) = crossbeam_channel::unbounded();
+        channel.handle("progress", move |call| {
+            sender_tx.send(call.sender()).unwrap();
+            call.resolve(JsonValue::Null);
+        });
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded();
+        channel.handle("seen", move |mut call| {
+            seen_tx.send(call.take_data()).unwrap();
+        });
+        let engine = start(
+            &channel,
+            "import { host } from 'nsh'; host.on('progress', data => host.post('seen', data)); host.call('progress');",
+        );
+        let sender = sender_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sender.send("progress", json!(1)), Ok(true));
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            json!(1)
+        );
+        drop(engine);
+        assert!(sender.is_closed());
+        assert_eq!(sender.send("progress", json!(2)), Ok(false));
+
+        // The next app gets nothing of the old app's call.
+        let engine = start(
+            &channel,
+            "import { host } from 'nsh'; host.on('progress', data => host.post('seen', data));",
+        );
+        channel.send("progress", json!("next")).unwrap();
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            json!("next")
+        );
+        assert!(seen_rx.try_recv().is_err());
+        drop(engine);
     }
 
     #[test]

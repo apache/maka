@@ -52,10 +52,6 @@ impl Recall {
             owner: self.owner.clone(),
             session: input.session_id.clone(),
         };
-        artifacts
-            .check_memory_access(source_scope.clone(), input.artifact_id.clone())
-            .await
-            .map_err(|error| preparation(error.to_string()))?;
         let source = artifacts
             .copy_source(source_scope, input.artifact_id.clone())
             .await
@@ -86,12 +82,13 @@ impl Recall {
             u64::try_from(created_at).map_err(|error| preparation(error.to_string()))?,
         );
         let copy = copy.for_recall();
-        let path = StorageRef::SessionFile {
+        let copied_ref = StorageRef::SessionFile {
             session_id: context.execution.session_id.clone(),
             relative_path: copy.artifact().id.clone(),
-        }
-        .resource_ref()
-        .ok_or_else(|| preparation("Attachment address unavailable".into()))?;
+        };
+        let path = copied_ref
+            .resource_ref()
+            .ok_or_else(|| preparation("Attachment address unavailable".into()))?;
         let page = ReadInput {
             path,
             offset: input.offset,
@@ -99,6 +96,15 @@ impl Recall {
         }
         .resolve()
         .map_err(|error| preparation(error.to_string()))?;
+        if matches!(
+            expected.artifact.kind,
+            ArtifactKind::Audio | ArtifactKind::Video
+        ) && page.has_explicit_line_range()
+        {
+            return Err(preparation(
+                "Read does not support line offset or limit on audio or video files".into(),
+            ));
+        }
         if cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err(ToolRejection::Cancelled);
         }
@@ -125,7 +131,7 @@ impl Recall {
                     )
                     .map_err(failed)?;
                 let result = recall
-                    .material(request.scope().clone(), input, expected, page)
+                    .material(request.scope().clone(), input, expected, copied_ref, page)
                     .await;
                 request
                     .finish()
@@ -151,6 +157,7 @@ impl Recall {
         call: Scope,
         input: search::Material,
         expected: maka_agent_facts::artifact::PublishedArtifact,
+        copied_ref: StorageRef,
         request: maka_agent_facts::read::ReadRequest,
     ) -> Result<ToolSuccess, ToolError> {
         self.check(&call).await?;
@@ -162,11 +169,27 @@ impl Recall {
         self.worker(&call, async move {
             recall.check(&scope).await?;
             let source_scope = SessionScope { owner: recall.owner.clone(), session: input.session_id };
-            let guard=maka_agent_state::memory::recall::MaterialAccess {scope:source_scope.clone(),artifact:input.artifact_id.clone()};
-            recall.data(&scope)?.query(guard.clone()).await.map_err(failed)?;
             let output = artifacts.with_content(source_scope, input.artifact_id,
                 move |record, source| -> Result<ToolSuccess, ToolError> {
                     if record != &expected.artifact { return Err(failed("Original attachment changed")); }
+                    if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
+                        let mime = record
+                            .mime_type
+                            .as_deref()
+                            .ok_or_else(|| failed("Attachment media type unavailable"))?;
+                        let normalized = maka_agent_facts::attachment::normalize_media_mime(mime);
+                        return Ok(ToolSuccess::from(if record.kind == ArtifactKind::Audio {
+                            ToolOutput::Audio(maka_agent_facts::tool_output::AudioOutput {
+                                mime_type: normalized,
+                                reference: copied_ref,
+                            })
+                        } else {
+                            ToolOutput::Video(maka_agent_facts::tool_output::VideoOutput {
+                                mime_type: normalized,
+                                reference: copied_ref,
+                            })
+                        }));
+                    }
                     let mut bytes = Vec::new();
                     let mut chunk = [0u8; 64 * 1024];
                     loop {
@@ -193,7 +216,6 @@ impl Recall {
                 },
             ).await.map_err(failed)?.ok_or_else(|| failed("Original attachment unavailable"))??;
             recall.check(&scope).await?;
-            recall.data(&scope)?.query(guard).await.map_err(failed)?;
             Ok(output)
         }).await
     }

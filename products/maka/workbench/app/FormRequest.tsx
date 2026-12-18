@@ -19,22 +19,25 @@
 
 import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import type { FormField } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { FormDraft, FormRequest as Request } from './interaction-form';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { tr } from './locale';
 import { renderText, type UiText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   compact,
   controlDisabledStyle,
-  cardFocusStyle,
   controlStyle,
   inputBorderRadius,
   inputTextStyle,
+  layered,
+  lineWidth,
+  fontWeights,
+  quietFocusStyle,
 } from './ui';
 
 type Change = Partial<FormDraft>;
@@ -53,16 +56,17 @@ function Choice(props: {
       accessibilityLabel={props.label}
       onPress={props.onPress}
       style={{
-        ...controlStyle,
+        ...controlStyle(),
         minWidth: 0,
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'flex-start',
         gap: 8,
-        backgroundColor: props.selected ? C.cardRaised : C.card,
+        backgroundColor: props.selected ? layered(C.card, 'selected') : C.card,
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
-      focusStyle={cardFocusStyle()}
+      hoverStyle={{ backgroundColor: layered(C.card, props.selected ? 'selected' : 'hover') }}
+      activeStyle={{ backgroundColor: layered(C.card, 'press') }}
+      focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <If when={props.kind}>
@@ -90,7 +94,7 @@ export function FormRequest(props: {
       <View style={{ gap: 4 }}>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.secondary, fontWeight: '500' },
+            { ...bodyTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
             { userSelect: 'text' },
           ]}
         >
@@ -124,10 +128,10 @@ export function FormRequest(props: {
               : [];
           };
           return (
-            <View style={{ gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: C.line }}>
+            <View style={{ gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+                  <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
                     {field().label}
                   </Text>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -171,8 +175,8 @@ export function FormRequest(props: {
                       paddingVertical: compact() ? 4 : 8,
                       color: C.text,
                       backgroundColor: C.panel,
-                      borderRadius: inputBorderRadius,
-                      borderWidth: 1,
+                      borderRadius: inputBorderRadius(),
+                      borderWidth: lineWidth(),
                       borderColor: C.line,
                       placeholderColor: C.muted,
                     }}

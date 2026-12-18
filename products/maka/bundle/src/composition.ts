@@ -40,6 +40,16 @@ export const packageNames = [
   'calculator',
   'applications',
   'quick-library',
+  'quick-chat',
+  'quick-notes',
+  'quick-qa',
+  'notes',
+  'channel-discord',
+  'channel-wechat',
+  'channel-telegram',
+  'channel-feishu',
+  'channel-slack',
+  'channel-dingtalk',
   'screenshot',
   'symbols',
   'dictation',
@@ -76,6 +86,16 @@ export const instanceNames = [
   'calculator-ui',
   'applications-ui',
   'quick-library-ui',
+  'quick-chat-ui',
+  'quick-notes-ui',
+  'quick-qa-ui',
+  'notes-ui',
+  'channel-discord-ui',
+  'channel-wechat-ui',
+  'channel-telegram-ui',
+  'channel-feishu-ui',
+  'channel-slack-ui',
+  'channel-dingtalk-ui',
   'screenshot-ui',
   'symbols-ui',
   'dictation-ui',
@@ -120,19 +140,10 @@ interface Endpoint {
   import: string;
   grant: { methods: string[]; recovery: boolean };
 }
-interface NativeGrant {
-  origin: string[];
-  consumer: string[];
-  provider: string[];
-  export: string;
-  methods: string[];
-  recovery: boolean;
-}
 interface ApplicationSources {
   host: CompositionInput;
   deployment: string;
   endpoints: Record<string, Endpoint>;
-  native: NativeGrant[];
 }
 
 const defaultUi = {
@@ -158,6 +169,16 @@ const defaultUi = {
   'calculator-ui': { package: 'calculator', views: {} },
   'applications-ui': { package: 'applications', views: {} },
   'quick-library-ui': { package: 'quick-library', views: {} },
+  'quick-chat-ui': { package: 'quick-chat', views: {} },
+  'quick-notes-ui': { package: 'quick-notes', views: {} },
+  'quick-qa-ui': { package: 'quick-qa', views: {} },
+  'notes-ui': { package: 'notes', views: {} },
+  'channel-discord-ui': { package: 'channel-discord', views: {} },
+  'channel-wechat-ui': { package: 'channel-wechat', views: {} },
+  'channel-telegram-ui': { package: 'channel-telegram', views: {} },
+  'channel-feishu-ui': { package: 'channel-feishu', views: {} },
+  'channel-slack-ui': { package: 'channel-slack', views: {} },
+  'channel-dingtalk-ui': { package: 'channel-dingtalk', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
   'symbols-ui': { package: 'symbols', views: {} },
   'dictation-ui': { package: 'dictation', views: {} },
@@ -182,6 +203,7 @@ const settingsUiImports = [
   'receipts',
   'skills',
   'web',
+  'decisions_api',
 ];
 const workspaceUiImports = ['agent', 'terminal'];
 
@@ -257,12 +279,49 @@ function settingsComposition(configuration: CompositionConfiguration) {
       ),
       settings: node('settings', {
         locale: configuration.locale,
-        workspaceLocations: {
-          agent: 'agent',
-          skills: configuration.skills ? 'skills' : null,
-          processes: configuration.processes ? 'workspace-processes' : null,
-        },
       }),
+      'channel-discord': node(
+        'channel-discord',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-wechat': node(
+        'channel-wechat',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-telegram': node(
+        'channel-telegram',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-feishu': node(
+        'channel-feishu',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-slack': node(
+        'channel-slack',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-dingtalk': node(
+        'channel-dingtalk',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
       'settings-authentication': node('settings-authentication'),
       'settings-setup': node('settings-setup'),
       receipts: node('receipts'),
@@ -350,6 +409,34 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     bindings,
     workspaceUiImports,
   );
+  source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
+  source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['quick-notes-ui']!.bindings = selectUiBindings(bindings, ['notes']);
+  source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['channel-discord-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    discord: [{ kind: 'instance' as const, path: ['channel-discord'], export: 'discord' }],
+  };
+  source.host.instances['channel-wechat-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    wechat: [{ kind: 'instance' as const, path: ['channel-wechat'], export: 'wechat' }],
+  };
+  source.host.instances['channel-telegram-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    telegram: [{ kind: 'instance' as const, path: ['channel-telegram'], export: 'telegram' }],
+  };
+  source.host.instances['channel-feishu-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    feishu: [{ kind: 'instance' as const, path: ['channel-feishu'], export: 'feishu' }],
+  };
+  source.host.instances['channel-slack-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    slack: [{ kind: 'instance' as const, path: ['channel-slack'], export: 'slack' }],
+  };
+  source.host.instances['channel-dingtalk-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    dingtalk: [{ kind: 'instance' as const, path: ['channel-dingtalk'], export: 'dingtalk' }],
+  };
   return source;
 }
 
@@ -376,8 +463,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   ];
   if (computerMethods.length && !configuration.computer)
     throw new Error('Computer tools require an explicit native installation');
-  if (computerMethods.some((method) => !['evaluate', 'reset'].includes(method)))
-    throw new Error('Model Computer tools select only evaluate and reset');
+  if (computerMethods.some((method) => !['desktop', 'browser'].includes(method)))
+    throw new Error('Model Computer tools select only desktop and browser');
   if (computerMethods.length)
     host.instances['workspace-computer'] = node('workspace-computer', {
       ...configuration.computer,
@@ -424,6 +511,13 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
     ...new Set(
       configuration.agent.tools
         .filter((tool) => tool.target.kind === 'import' && tool.target.name === 'skills')
+        .map((tool) => tool.method),
+    ),
+  ];
+  const noteMethods = [
+    ...new Set(
+      configuration.agent.tools
+        .filter((tool) => tool.target.kind === 'import' && tool.target.name === 'notes')
         .map((tool) => tool.method),
     ),
   ];
@@ -515,7 +609,11 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         : {}),
       ...(computerMethods.length ? { computer: [local('workspace-computer', 'computer')] } : {}),
       ...(webMethods.length ? { web: [local('workspace-web', 'web')] } : {}),
+      ...(configuration.decisions_api
+        ? { decisions_api: [local('workspace-decisions-api', 'decisions_api')] }
+        : {}),
       ...(skillCalls.length ? { skills: [local('skills', 'skills')] } : {}),
+      ...(noteMethods.length ? { notes: [local('notes', 'notes')] } : {}),
       ...(uiMethods.length ? { ui: [local('host-deployment-manager', 'Management')] } : {}),
       ...(asksForms ? { forms: [local('forms', 'forms')] } : {}),
       ...(asksQuestions ? { questions: [local('questions', 'questions')] } : {}),
@@ -558,6 +656,11 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         ? { web: [local('workspace-web', 'web')] }
         : {},
     );
+  host.instances.notes = node('notes', {});
+  host.instances.gateway!.bindings!.notes = [local('notes', 'notes')];
+  Object.assign(endpoints, {
+    notes: expose('gateway', 'notes', Object.keys(contracts.notes.interface.methods), true),
+  });
   host.instances.gateway!.bindings!.agent = [local('agent', 'agent')];
   if (computerMethods.length) {
     host.instances.gateway!.bindings!.computer = [local('workspace-computer', 'computer')];
@@ -588,7 +691,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       decisions_api: expose(
         'gateway',
         'decisions_api',
-        ['snapshot', 'save', 'credential', 'evaluate'],
+        Object.keys(contracts.workspaceDecisionsApi.interface.methods),
         true,
       ),
     });
@@ -624,96 +727,5 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       ),
     });
   }
-  const native: NativeGrant[] = [
-    ...executors.flatMap((executor) => [
-      ...(configuration.executorProcesses?.setupDirectory
-        ? [
-            {
-              origin: [keys.agent],
-              consumer: [keys.agent],
-              provider: [keys[executorPath(executor.name)]!],
-              export: 'setup',
-              methods: ['setup'],
-              recovery: true,
-            },
-          ]
-        : []),
-      {
-        origin: [keys.agent],
-        consumer: [keys.agent],
-        provider: [keys[executorPath(executor.name)]!],
-        export: 'executor',
-        methods: ['execute'],
-        recovery: true,
-      },
-      ...[
-        {
-          provider: keys['protocol-processes'],
-          export: 'protocol',
-          methods: [
-            'run',
-            'input',
-            ...(configuration.executorProcesses?.setupDirectory ? ['launch'] : []),
-          ],
-        },
-        { provider: keys['workspace-files'], export: 'files', methods: ['read', 'write'] },
-        { provider: keys.forms, export: 'forms', methods: ['ask'] },
-      ].map((grant) => ({
-        ...grant,
-        origin: [keys[executorPath(executor.name)]!],
-        consumer: [keys[executorPath(executor.name)]!],
-        provider: [grant.provider],
-        recovery: true,
-      })),
-    ]),
-    ...(computerMethods.length
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys['workspace-computer']],
-            export: 'computer',
-            methods: ['state'],
-            recovery: true,
-          },
-        ]
-      : []),
-    ...(webMethods.length
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys['workspace-web']],
-            export: 'web',
-            methods: ['capture'],
-            recovery: true,
-          },
-        ]
-      : []),
-    ...(configuration.agent.skillLibrary
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys.skills],
-            export: 'skills',
-            methods: ['prepare', 'search', 'candidates'],
-            recovery: false,
-          },
-        ]
-      : []),
-    ...(processMethods.includes('health') && configuration.web
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys['workspace-processes']],
-            provider: [keys['workspace-web']],
-            export: 'web',
-            methods: ['probe'],
-            recovery: true,
-          },
-        ]
-      : []),
-  ];
-  return { host, deployment: configuration.hostDeployment, endpoints, native };
+  return { host, deployment: configuration.hostDeployment, endpoints };
 }

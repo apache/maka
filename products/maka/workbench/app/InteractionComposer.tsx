@@ -19,7 +19,15 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { textTooltip } from './ui';
+import {
+  actionFocusStyle,
+  Button,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  radius,
+  textTooltip,
+} from './ui';
 import {
   createText,
   UiError,
@@ -28,21 +36,22 @@ import {
   type UiText,
   message as uiMessage,
 } from './text';
+import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
-import { cleanup, effect, inputAction, signal, Scroll, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
+import { hasOpenModalSurface } from './ModalDialog';
+import type { RootClient } from './rootClient';
 import { keymap } from 'nsh';
-import { windowSize } from 'nsh';
-import { Button } from 'nsh/base';
+
 import type {
   InteractionAnswer,
   AgentInteractionRespond,
   AgentInteractionResult,
   HistoryRowAddress,
   InteractionOutcome,
-  InteractionQuestion,
   InteractionRecord,
   InteractionRequest,
   PermissionScope,
@@ -52,22 +61,33 @@ import {
   C,
   captionTextStyle,
   codeTextStyle,
-  compact,
   controlDisabledStyle,
   cardFocusStyle,
   controlStyle,
-  inputBorderRadius,
   inputTextStyle,
+  layered,
+  sheetStyle,
   shortcut,
 } from './ui';
+import {
+  clampQuestionStep,
+  findUnansweredQuestionStep,
+  isQuestionAnswerReady,
+  nextQuestionStep,
+  type QuestionAnswerDraft,
+} from './interactionQuestion';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { CapabilityRequest, computerCapability } from './CapabilityRequest';
 import { SessionApprovalRequest, interactionPermissions } from './SessionApprovalRequest';
 import { FormRequest } from './FormRequest';
-import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
-import { computerAppOptions } from './interaction-computer-app';
+import {
+  parseQuickToolsApprovalRows,
+  parseQuickToolsBindingClientId,
+  parseSettingsApprovalChanges,
+} from './settingsApprovalDiff';
+import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
   initialForm,
@@ -93,9 +113,10 @@ export function InteractionAction(props: {
   primary?: boolean;
   kind?: 'radio';
   icon?: 'refresh';
-  iconOnly?: boolean;
   tooltip?: string;
 }) {
+  const primaryFill = () => Boolean(props.primary && !props.disabled);
+  const terminalDisabled = () => platform.idiom === 'terminal' && Boolean(props.disabled);
   return (
     <Button
       accessibilityLabel={props.accessibilityLabel ?? props.label}
@@ -104,17 +125,21 @@ export function InteractionAction(props: {
       onPress={props.onPress}
       tooltip={textTooltip(() => props.tooltip)}
       style={{
-        ...controlStyle,
+        ...controlStyle(),
         minWidth: 32,
-        paddingHorizontal: props.iconOnly ? 8 : 12,
+        paddingHorizontal: 12,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        backgroundColor: props.primary ? C.accent : props.selected ? C.cardRaised : C.card,
+        backgroundColor: primaryFill()
+          ? C.action
+          : props.selected
+            ? layered(C.card, 'selected')
+            : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.cardRaised }}
-      focusStyle={props.primary ? { backgroundColor: C.accentHover } : cardFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.card}
+      focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
@@ -122,21 +147,19 @@ export function InteractionAction(props: {
       <If when={props.icon}>
         <Icon
           name={props.icon!}
-          color={props.disabled ? C.muted : props.primary ? C.background : C.secondary}
+          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
         />
       </If>
-      <If when={!props.iconOnly}>
-        <Text
-          style={{
-            ...bodyTextStyle,
-            flexShrink: 1,
-            color: props.disabled ? C.muted : props.primary ? C.background : C.text,
-            fontWeight: props.primary ? '600' : '400',
-          }}
-        >
-          {props.label}
-        </Text>
-      </If>
+      <Text
+        style={{
+          ...bodyTextStyle,
+          flexShrink: 1,
+          color: primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.text,
+          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
+        }}
+      >
+        {props.label}
+      </Text>
     </Button>
   );
 }
@@ -174,18 +197,7 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
-  if (outcome.kind === 'computer_app_decision')
-    return outcome.decision === 'deny'
-      ? uiMessage('Application access denied')
-      : uiMessage('Application access allowed · {scope}', {
-          scope: uiMessage(
-            outcome.decision === 'once'
-              ? 'This call'
-              : outcome.decision === 'session'
-                ? 'This session'
-                : 'Always',
-          ),
-        });
+  if (outcome.kind === 'historical_decision') return outcome.decision;
   return uiMessage('Request closed · {reason}', { reason: outcome.reason.replaceAll('_', ' ') });
 }
 
@@ -196,6 +208,7 @@ export function InteractionComposer({
   focusComposer,
   confirming,
   openBeside,
+  root,
 }: {
   sessionId: string;
   requestId: string;
@@ -203,8 +216,10 @@ export function InteractionComposer({
   focusComposer(): void;
   confirming(): boolean;
   openBeside?: (sessionId: string) => void;
+  root?: RootClient;
 }) {
   const host = useHost();
+  const query = root?.query ?? host.query;
   const record = signal<InteractionRecord | null>(null);
   const child = signal<InteractionRecord | null>(null);
   const childTitle = signal('');
@@ -215,7 +230,8 @@ export function InteractionComposer({
   const pending = signal(false),
     error = createText();
   const scope = signal<PermissionScope>('once');
-  const answers = signal<Array<{ other: boolean; value: string | null | undefined }>>([]);
+  const answers = signal<QuestionAnswerDraft[]>([]);
+  const activeQuestion = signal(0);
   const formDrafts = signal<FormDraft[]>([]);
   let originalForm: string | null = null;
   const argumentsText = signal(''),
@@ -247,6 +263,12 @@ export function InteractionComposer({
     const current = detailRequest();
     return current?.kind === 'service_approval' ? current : null;
   };
+  const settingsChanges = computed(() => {
+    const current = approvalRequest();
+    if (!current || current.service !== 'settings' || current.toolName !== 'SettingsUpdate')
+      return null;
+    return parseSettingsApprovalChanges(current.method);
+  });
   const permissionsRequest = () => {
     const current = detailRequest();
     return current?.kind === 'permissions' ? current : null;
@@ -263,18 +285,42 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'client_capability' ? current : null;
   };
-  const computerAppRequest = () => {
-    const current = request();
-    return current?.kind === 'computer_app' ? current : null;
-  };
   const systemPermissionRequest = () => {
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
   };
+  const quickToolsBridge = signal(getQuickToolsAgentBridge());
+  cleanup(subscribeQuickToolsAgentBridge((next) => quickToolsBridge.set(next)));
+  const quickToolsApproval = () => {
+    const current = approvalRequest();
+    return current &&
+      current.service === 'quick_tools' &&
+      current.toolName === 'QuickToolsSettingsUpdate'
+      ? current
+      : null;
+  };
+  const quickToolsTargetState = (): 'ready' | 'reconnecting' | 'other_desktop' | 'other_client' => {
+    const current = quickToolsApproval();
+    if (!current) return 'other_client';
+    const targetClientId = parseQuickToolsBindingClientId(current.binding);
+    const bridge = quickToolsBridge();
+    if (!bridge) return 'other_client';
+    if (!targetClientId || bridge.clientId !== targetClientId) return 'other_desktop';
+    return bridge.connected ? 'ready' : 'reconnecting';
+  };
+  const quickToolsChanges = computed(() => {
+    const current = quickToolsApproval();
+    if (!current) return null;
+    const bridge = quickToolsBridge();
+    return parseQuickToolsApprovalRows(current.method, {
+      translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
+      formatShortcut: (value) => keymap.label(value),
+      resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
+    });
+  });
   // A cancel answer has a kind of its own; it applies to its request kind.
   const cancels = (answer: InteractionAnswer) =>
-    (answer.kind === 'computer_app_cancel' && !!computerAppRequest()) ||
-    (answer.kind === 'system_permission_cancel' && !!systemPermissionRequest());
+    answer.kind === 'system_permission_cancel' && !!systemPermissionRequest();
   const sameRecord = (value: InteractionRecord | null | undefined) =>
     value?.execution.sessionId === sessionId && value?.requestId === requestId;
   const ownsAction = (owner: InteractionOwner) =>
@@ -285,9 +331,9 @@ export function InteractionComposer({
   };
   const responseIdentity = () =>
     sessionApprovalRequest() ||
+    approvalRequest() ||
     formRequest() ||
     capabilityRequest() ||
-    computerAppRequest() ||
     systemPermissionRequest()
       ? JSON.stringify(request())
       : null;
@@ -336,6 +382,7 @@ export function InteractionComposer({
         })
       : null;
   const originalPending = async () => {
+    if (root) return false;
     const matches = (original: any) =>
       original.method === 'respond' &&
       original.sessionId === sessionId &&
@@ -358,17 +405,43 @@ export function InteractionComposer({
     !!record()?.outcome;
   const completeArguments = () =>
     argumentTotal() !== null && interactionBytes(argumentsText()) === argumentTotal();
+  const questionCount = () => questionRequest()?.questions.length ?? 0;
+  const questionStep = () => clampQuestionStep(activeQuestion(), questionCount());
+  const currentQuestion = () => questionRequest()?.questions[questionStep()] ?? null;
+  const currentAnswer = () => answers()[questionStep()];
+  const otherSelected = () =>
+    Boolean(currentAnswer()?.other && isQuestionAnswerReady(currentAnswer()));
+  const answeredCount = () => answers().filter(isQuestionAnswerReady).length;
   const questionReady = () =>
     questionRequest() !== null &&
-    answers().length === questionRequest()!.questions.length &&
-    answers().every(
-      (part) => part.value === null || (typeof part.value === 'string' && !!part.value.trim()),
+    answers().length === questionCount() &&
+    answeredCount() === questionCount();
+  const findNextQuestionStep = (from: number, list: readonly QuestionAnswerDraft[]) =>
+    nextQuestionStep(from, questionCount(), list);
+  const needsRefresh = () => Boolean(record() && !record()!.outcome && !pending() && !loading());
+  const hasFooterActions = () =>
+    !record()?.outcome &&
+    !compactQuestion() &&
+    Boolean(
+      formRequest() ||
+        sessionApprovalRequest() ||
+        approvalRequest() ||
+        permissionsRequest() ||
+        (capabilityRequest() && computerCapability(capabilityRequest()!)),
     );
-  const choose = (index: number, value: string | null | undefined, other = false) => {
-    if (!blocked())
-      answers.update((current) =>
-        current.map((part, i) => (i === index ? { other, value } : part)),
-      );
+  const choose = (
+    index: number,
+    value: string | null | undefined,
+    other = false,
+    autoAdvance = false,
+  ) => {
+    if (blocked()) return;
+    const next = answers().map((part, i) => (i === index ? { other, value } : part));
+    answers.set(next);
+    if (autoAdvance && questionCount() > 1) {
+      const target = findNextQuestionStep(index, next);
+      if (target !== index) activeQuestion.set(target);
+    }
   };
   const chooseRendered = (
     choice: InteractionOwner & {
@@ -376,6 +449,7 @@ export function InteractionComposer({
       questionJSON: string;
       value: string | null;
       other: boolean;
+      autoAdvance?: boolean;
     },
   ) => {
     if (
@@ -384,7 +458,7 @@ export function InteractionComposer({
       JSON.stringify(questionRequest()!.questions[choice.index]) !== choice.questionJSON
     )
       return;
-    choose(choice.index, choice.value, choice.other);
+    choose(choice.index, choice.value, choice.other, Boolean(choice.autoAdvance));
   };
   const chooseScope = (choice: InteractionOwner & { value: PermissionScope }) => {
     if (
@@ -409,7 +483,7 @@ export function InteractionComposer({
     argumentError.set('');
     const offset = interactionBytes(argumentsText());
     try {
-      const page = await host.query('agent', 'source', {
+      const page = await query('agent', 'source', {
         sessionId: detailSessionId(),
         through: original.through,
         source: { kind: 'tool_use', toolUseId: original.toolUseId },
@@ -468,8 +542,8 @@ export function InteractionComposer({
     try {
       const unresolved = await originalPending();
       const [canonical, list] = await Promise.all([
-        host.query('agent', 'interaction', { sessionId, requestId }),
-        host.query('agent', 'pendingInteractions', { sessionId }),
+        query('agent', 'interaction', { sessionId, requestId }),
+        query('agent', 'pendingInteractions', { sessionId }),
       ]);
       if (!alive) return;
       if (!sameRecord(canonical)) throw new UiError('The Host returned a different request.');
@@ -478,11 +552,11 @@ export function InteractionComposer({
       if (canonical.request.kind === 'session_approval' && !canonical.outcome) {
         const target = canonical.request;
         const [original, observed] = await Promise.all([
-          host.query('agent', 'interaction', {
+          query('agent', 'interaction', {
             sessionId: target.sessionId,
             requestId: target.requestId,
           }),
-          host.query('agent', 'observe', { sessionId: target.sessionId }),
+          query('agent', 'observe', { sessionId: target.sessionId }),
         ]);
         if (!alive) return;
         if (
@@ -531,8 +605,9 @@ export function InteractionComposer({
     blocked: () => phase() !== 'idle' || confirming(),
     recover: refresh,
   });
-  const refreshRendered = (owner: InteractionOwner) => {
-    if (ownsAction(owner)) void refresh();
+  const skipQuestionStep = (owner: InteractionOwner & { questionsJSON: string | null }) => {
+    if (!ownsAction(owner) || blocked() || owner.questionsJSON !== questionIdentity()) return;
+    choose(questionStep(), null, false, true);
   };
   const respond = async (answer: InteractionAnswer) => {
     if (blocked() || (answer.kind !== request()?.kind && !cancels(answer))) return;
@@ -557,6 +632,13 @@ export function InteractionComposer({
         uncertain.set(true);
       }
     } catch (reason) {
+      if (root) {
+        if (alive) {
+          uncertain.set(true);
+          error.set(errorText(reason, 'Could not submit the answer.'));
+        }
+        return;
+      }
       let unresolved = true;
       try {
         unresolved = await originalPending();
@@ -592,8 +674,6 @@ export function InteractionComposer({
       return form().answer;
     } else if (current.kind === 'client_capability' && computerCapability(current)) {
       return { kind: 'client_capability', decision: 'allow' };
-    } else if (current.kind === 'computer_app') {
-      return { kind: 'computer_app', decision: 'session' };
     }
     return null;
   };
@@ -618,7 +698,6 @@ export function InteractionComposer({
     if (kind === 'form') return { kind, action: 'decline' };
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
-    if (kind === 'computer_app') return { kind, decision: 'deny' };
     return null;
   };
   const deny = () => {
@@ -641,20 +720,12 @@ export function InteractionComposer({
     if (
       [
         'session_approval',
+        'service_approval',
         'form',
         'client_capability',
-        'computer_app',
-        'computer_app_cancel',
         'system_permission_cancel',
       ].includes(answer.kind) &&
       rendered.requestJSON !== responseIdentity()
-    )
-      return;
-    if (
-      answer.kind === 'computer_app' &&
-      !computerAppOptions(computerAppRequest()!).some(
-        (option) => JSON.stringify(option.answer) === rendered.answerJSON,
-      )
     )
       return;
     if (
@@ -679,24 +750,22 @@ export function InteractionComposer({
       sourceJSON: sourceIdentity(),
       requestJSON: responseIdentity(),
     });
-  let unbindKeys = () => {};
-  cleanup(() => unbindKeys());
-  const attach = (node: ViewRef) => {
-    unbindKeys();
-    const bindings = [
-      keymap.bind('mod+enter', submit, { when: 'always', within: node }),
-      keymap.bind('mod+r', () => void refresh(), { when: 'always', within: node }),
-      keymap.bind('d', deny, { when: 'notEditing', within: node }),
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('mod+enter', submit, { when: 'always' }));
+    cleanup(keymap.bind('mod+r', () => void refresh(), { when: 'always' }));
+    cleanup(keymap.bind('d', deny, { when: 'notEditing' }));
+    cleanup(
       keymap.bind(
         'escape',
         () => {
           if (alive) focusComposer();
         },
-        { when: 'always', within: node },
+        { when: 'always' },
       ),
-    ];
-    unbindKeys = () => bindings.forEach((remove) => remove());
-  };
+    );
+  });
   // Start once after construction, without tracking refresh's loading guards
   // as effect dependencies (which would create a request loop).
   effect(() => {
@@ -709,66 +778,235 @@ export function InteractionComposer({
     return current
       ? {
           session_approval: tr('Review child decision'),
-          service_approval: tr('Review tool call'),
+          service_approval: settingsChanges()
+            ? tr('Review settings changes')
+            : quickToolsChanges()
+              ? tr('Review quick tools changes')
+              : tr('Review tool call'),
           permissions: tr('Review additional access'),
-          question: 'A question for you',
+          question: tr('A question for you'),
           form: tr('Form request'),
           client_capability: tr('Capability request'),
-          computer_app: tr('Application access request'),
+          historical: tr('Review request'),
           system_permission: tr('System permission request'),
         }[current.kind]
       : tr('Review request');
   };
+  const enter = createRiseMotion({ distance: 16, durationMs: 320, initialVisible: false });
+  enter.play();
+  const compactQuestion = () =>
+    request()?.kind === 'question' && !record()?.outcome && currentQuestion() !== null;
+  const questionPrimaryAction = () => {
+    const busyLabel = tr('Recording answer…');
+    if (questionReady()) {
+      return {
+        disabled: blocked(),
+        label: busy() ? busyLabel : tr('Submit answers'),
+        accessibilityLabel: tr('Submit answers'),
+        tooltip: shortcut(tr('Submit answers'), 'mod+enter'),
+        run: () => {
+          if (!blocked()) submit();
+        },
+      };
+    }
+    const nextStep = findUnansweredQuestionStep(questionStep(), questionCount(), answers());
+    if (nextStep !== null) {
+      const canAdvance = !blocked() && isQuestionAnswerReady(currentAnswer());
+      return {
+        disabled: !canAdvance,
+        label: tr('Next'),
+        accessibilityLabel: tr('Next'),
+        tooltip: undefined as string | undefined,
+        run: () => {
+          if (!blocked() && isQuestionAnswerReady(currentAnswer())) {
+            activeQuestion.set(nextStep);
+          }
+        },
+      };
+    }
+    return {
+      disabled: true,
+      label: busy() ? busyLabel : tr('Submit answers'),
+      accessibilityLabel: tr('Submit answers'),
+      tooltip: shortcut(tr('Submit answers'), 'mod+enter'),
+      run: () => {},
+    };
+  };
+  effect(() => {
+    questionIdentity();
+    activeQuestion.set(0);
+  });
   return (
     <View
-      ref={attach}
+      focusable
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       accessibilityLabel={tr('Pending request')}
       style={{
         minHeight: 0,
         flexShrink: 1,
-        paddingBottom: 8,
+        paddingBottom: compactQuestion() ? 6 : 8,
+        opacity: enter.opacity,
+        transform: [{ translateY: enter.translateY }],
       }}
     >
       <View
         style={{
           minHeight: 0,
           flexShrink: 1,
-          backgroundColor: C.card,
-          borderRadius: 16,
-          borderWidth: 1,
-          borderColor: C.line,
+          ...sheetStyle(compactQuestion() ? 24 : 16),
         }}
       >
         <View
           style={{
             flexDirection: 'row',
-            alignItems: 'center',
-            gap: 12,
-            paddingHorizontal: 16,
-            paddingVertical: 12,
-            borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            alignItems: compactQuestion() ? 'flex-start' : 'center',
+            gap: compactQuestion() ? 10 : 8,
+            paddingLeft: 16,
+            paddingRight: compactQuestion() ? 14 : 16,
+            paddingTop: 12,
+            paddingBottom: compactQuestion() ? 4 : 12,
+            borderBottomWidth: compactQuestion() ? 0 : 1,
+            borderBottomColor: C.lineSoft,
             flexShrink: 0,
           }}
         >
           <If
-            when={
-              sessionApprovalRequest() ||
-              approvalRequest() ||
-              permissionsRequest() ||
-              capabilityRequest()
+            when={compactQuestion()}
+            else={
+              <AgentLoader state={() => 'waiting'} size={18} surface={() => C.card} nudgeY={0} />
             }
           >
-            <Icon name="shield" color={C.secondary} />
+            <View
+              style={{
+                width: 20,
+                height: 20,
+                marginTop: 2,
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="ask" size={16} color={C.muted} />
+            </View>
           </If>
-          <Text style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: '600' }}>
-            {title()}
-          </Text>
+          <If
+            when={compactQuestion()}
+            else={
+              <Text
+                style={[
+                  {
+                    ...bodyTextStyle,
+                    flex: 1,
+                    minWidth: 0,
+                    color: C.text,
+                    fontWeight: fontWeights.semibold,
+                  },
+                  { userSelect: 'text' },
+                ]}
+              >
+                {title()}
+              </Text>
+            }
+          >
+            <Scroll style={{ flex: 1, minWidth: 0, maxHeight: 96 }}>
+              <Text
+                style={[
+                  {
+                    ...bodyTextStyle,
+                    color: C.text,
+                    fontWeight: fontWeights.medium,
+                  },
+                  { userSelect: 'text' },
+                ]}
+              >
+                {currentQuestion()!.question}
+              </Text>
+            </Scroll>
+          </If>
+          <If when={compactQuestion() && questionCount() > 1}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                marginTop: 1,
+                flexShrink: 0,
+              }}
+            >
+              <Button
+                accessibilityLabel={tr('Previous')}
+                disabled={blocked() || questionStep() <= 0}
+                onPress={() => activeQuestion.set(Math.max(0, questionStep() - 1))}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: 'transparent',
+                }}
+                surface="subtle"
+                focusVisibleStyle={cardFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name="back" size={14} color={questionStep() <= 0 ? C.muted : C.secondary} />
+              </Button>
+              <View
+                style={{
+                  height: 22,
+                  paddingHorizontal: 2,
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    color: C.muted,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {`${questionStep() + 1}/${questionCount()}`}
+                </Text>
+              </View>
+              <Button
+                accessibilityLabel={tr('Next')}
+                disabled={blocked() || questionStep() >= questionCount() - 1}
+                onPress={() =>
+                  activeQuestion.set(Math.min(questionCount() - 1, questionStep() + 1))
+                }
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: 'transparent',
+                }}
+                surface="subtle"
+                focusVisibleStyle={cardFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon
+                  name="right"
+                  size={14}
+                  color={questionStep() >= questionCount() - 1 ? C.muted : C.secondary}
+                />
+              </Button>
+            </View>
+          </If>
         </View>
         <Scroll
           accessibilityLabel={tr('Request content')}
-          style={{ flexShrink: 1, minHeight: 0, maxHeight: 336 }}
-          contentStyle={{ padding: 16, gap: 16 }}
+          style={{ flexShrink: 1, minHeight: 0, maxHeight: compactQuestion() ? 240 : 336 }}
+          contentStyle={{
+            paddingHorizontal: compactQuestion() ? 8 : 16,
+            paddingTop: compactQuestion() ? 2 : 16,
+            paddingBottom: compactQuestion() ? 4 : 16,
+            gap: compactQuestion() ? 4 : 16,
+          }}
         >
           <If when={!record()}>
             <Text style={{ ...bodyTextStyle, color: C.muted }}>
@@ -805,22 +1043,218 @@ export function InteractionComposer({
                   <View style={{ gap: 4 }}>
                     <Text
                       style={[
-                        { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                        { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                         { userSelect: 'text' },
                       ]}
                     >
                       {approvalRequest()?.toolName}
                     </Text>
-                    <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
-                      {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
-                    </Text>
+                    <If when={!settingsChanges() && !quickToolsChanges()}>
+                      <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+                        {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
+                      </Text>
+                    </If>
                   </View>
+                  <If when={settingsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 8 }}>
+                        <Each of={settingsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 2, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...codeTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().field}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  </If>
+                  <If when={quickToolsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 10 }}>
+                        <Each of={quickToolsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 3, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...bodyTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().label}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <If when={item().swatchBefore}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchBefore,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <If when={item().swatchAfter}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchAfter,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                    <If when={!record()?.outcome && quickToolsTargetState() !== 'ready'}>
+                      <Text
+                        style={{
+                          ...bodyTextStyle,
+                          color:
+                            quickToolsTargetState() === 'reconnecting' ? C.warning : C.secondary,
+                        }}
+                      >
+                        {quickToolsTargetState() === 'reconnecting'
+                          ? tr('Waiting for the desktop app to reconnect…')
+                          : quickToolsTargetState() === 'other_desktop'
+                            ? tr('This request targets another desktop device.')
+                            : tr('This request targets a connected Maka desktop device.')}
+                      </Text>
+                    </If>
+                  </If>
                   <Text style={{ ...bodyTextStyle, color: C.secondary }}>
                     {tr(
                       'Approve this original call only. This does not grant access to future calls.',
                     )}
                   </Text>
-                  <View style={{ gap: 8, padding: 12, backgroundColor: C.panel, borderRadius: 8 }}>
+                  <View
+                    style={{
+                      gap: 8,
+                      padding: 12,
+                      backgroundColor: C.panel,
+                      borderRadius: radius(8),
+                    }}
+                  >
                     <Text style={{ ...captionTextStyle, color: C.muted }}>
                       {tr('Original arguments')}
                     </Text>
@@ -860,7 +1294,7 @@ export function InteractionComposer({
                         gap: 8,
                         padding: 12,
                         backgroundColor: C.panel,
-                        borderRadius: 8,
+                        borderRadius: radius(8),
                       }}
                     >
                       <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
@@ -922,137 +1356,99 @@ export function InteractionComposer({
                     </View>
                   </If>
                 </If>
-                <If when={request()?.kind === 'question'}>
-                  <Each<InteractionQuestion> of={questionRequest()?.questions ?? []} key="index">
-                    {(question, index) => (
-                      <View style={{ gap: 8 }}>
-                        <Text
-                          style={[
-                            { ...bodyTextStyle, color: C.text, fontWeight: '600' },
-                            { userSelect: 'text' },
-                          ]}
-                        >{`${index() + 1}. ${question().question}`}</Text>
-                        <Each of={question().options} key="index">
-                          {(option) => (
-                            <Button
-                              accessibilityLabel={`${option().label} · ${index() + 1}. ${question().question}`}
-                              disabled={blocked()}
-                              selected={answers()[index()]?.value === option().label}
-                              onPress={inputAction(chooseRendered, {
-                                sessionId,
-                                requestId,
-                                index: index(),
-                                questionJSON: JSON.stringify(question()),
-                                value: option().label,
-                                other: false,
-                              })}
+                <If when={request()?.kind === 'question' && currentQuestion() !== null}>
+                  <View style={{ gap: 2 }}>
+                    <Each of={currentQuestion()!.options} key="index">
+                      {(option, optionIndex) => {
+                        const selected = () =>
+                          !currentAnswer()?.other && currentAnswer()?.value === option().label;
+                        return (
+                          <Button
+                            accessibilityLabel={`${option().label} · ${questionStep() + 1}. ${currentQuestion()!.question}`}
+                            disabled={blocked()}
+                            selected={selected()}
+                            onPress={inputAction(chooseRendered, {
+                              sessionId,
+                              requestId,
+                              index: questionStep(),
+                              questionJSON: JSON.stringify(currentQuestion()!),
+                              value: option().label,
+                              other: false,
+                              autoAdvance: true,
+                            })}
+                            style={{
+                              alignSelf: 'stretch',
+                              flexDirection: 'row',
+                              alignItems: 'flex-start',
+                              justifyContent: 'flex-start',
+                              gap: 10,
+                              paddingHorizontal: 8,
+                              paddingVertical: 6,
+                              borderRadius: radius(10),
+                              backgroundColor: selected()
+                                ? layered(C.card, 'selected')
+                                : 'transparent',
+                            }}
+                            surface="subtle"
+                            focusVisibleStyle={cardFocusStyle()}
+                            disabledStyle={controlDisabledStyle}
+                          >
+                            <View
                               style={{
-                                ...controlStyle,
-                                flexDirection: 'row',
-                                alignItems: 'flex-start',
-                                justifyContent: 'flex-start',
-                                gap: 12,
-                                backgroundColor:
-                                  answers()[index()]?.value === option().label
-                                    ? C.cardRaised
-                                    : C.card,
+                                width: 20,
+                                height: 20,
+                                marginTop: 2,
+                                borderRadius: radius(6),
+                                backgroundColor: selected() ? C.accent : C.raised,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
                               }}
-                              hoverStyle={{ backgroundColor: C.cardRaised }}
-                              focusStyle={cardFocusStyle()}
-                              disabledStyle={controlDisabledStyle}
                             >
-                              {/* As tall as the label's line, so the mark centres on it. */}
-                              <View
+                              <Text
                                 style={{
-                                  height: bodyTextStyle.lineHeight,
-                                  justifyContent: 'center',
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
+                                  fontWeight: fontWeights.medium,
+                                  color: selected() ? C.onAccent : C.muted,
                                 }}
                               >
-                                <ChoiceIndicator
-                                  kind="radio"
-                                  checked={answers()[index()]?.value === option().label}
-                                  disabled={blocked()}
-                                />
-                              </View>
-                              <View
-                                style={[
-                                  { flex: 1, minWidth: 0, gap: 4 },
-                                  { pointerEvents: 'none' },
-                                ]}
+                                {String(optionIndex() + 1)}
+                              </Text>
+                            </View>
+                            <View
+                              style={[
+                                { flex: 1, minWidth: 0, gap: 2, marginTop: -1 },
+                                { pointerEvents: 'none' },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: bodyTextStyle.fontSize,
+                                  lineHeight: 20,
+                                  fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                                  color: blocked() ? C.muted : C.text,
+                                }}
                               >
+                                {option().label}
+                              </Text>
+                              <If when={option().description}>
                                 <Text
-                                  style={{ ...bodyTextStyle, color: blocked() ? C.muted : C.text }}
+                                  style={{
+                                    fontSize: captionTextStyle.fontSize,
+                                    lineHeight: 16,
+                                    color: C.muted,
+                                  }}
                                 >
-                                  {option().label}
+                                  {option().description}
                                 </Text>
-                                <If when={option().description}>
-                                  <Text style={{ ...bodyTextStyle, color: C.muted }}>
-                                    {option().description}
-                                  </Text>
-                                </If>
-                              </View>
-                            </Button>
-                          )}
-                        </Each>
-                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                          <InteractionAction
-                            label={tr('Other answer')}
-                            accessibilityLabel={`${tr('Other answer {number}', { number: index() + 1 })} · ${question().question}`}
-                            kind="radio"
-                            disabled={blocked()}
-                            selected={answers()[index()]?.other}
-                            onPress={inputAction(chooseRendered, {
-                              sessionId,
-                              requestId,
-                              index: index(),
-                              questionJSON: JSON.stringify(question()),
-                              value: '',
-                              other: true,
-                            })}
-                          />
-                          <InteractionAction
-                            label={tr('Skip')}
-                            accessibilityLabel={`${tr('Skip')} · ${index() + 1}. ${question().question}`}
-                            kind="radio"
-                            disabled={blocked()}
-                            selected={answers()[index()]?.value === null}
-                            onPress={inputAction(chooseRendered, {
-                              sessionId,
-                              requestId,
-                              index: index(),
-                              questionJSON: JSON.stringify(question()),
-                              value: null,
-                              other: false,
-                            })}
-                          />
-                        </View>
-                        <If when={answers()[index()]?.other}>
-                          <Input
-                            accessibilityLabel={tr('Other answer {number}', {
-                              number: index() + 1,
-                            })}
-                            value={String(answers()[index()]?.value ?? '')}
-                            readonly={blocked()}
-                            placeholder={tr('Your answer')}
-                            onChange={({ value }) => choose(index(), value, true)}
-                            style={{
-                              ...inputTextStyle,
-                              placeholderColor: C.muted,
-                              height: compact() ? 32 : 40,
-                              paddingHorizontal: 12,
-                              paddingVertical: compact() ? 4 : 8,
-                              color: C.text,
-                              backgroundColor: C.panel,
-                              borderRadius: inputBorderRadius,
-                              borderWidth: 1,
-                              borderColor: C.line,
-                            }}
-                            focusStyle={{ borderColor: C.accent }}
-                          />
-                        </If>
-                      </View>
-                    )}
-                  </Each>
+                              </If>
+                            </View>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
                 </If>
                 <If when={request()?.kind === 'form'}>
                   <FormRequest
@@ -1066,9 +1462,6 @@ export function InteractionComposer({
                 </If>
                 <If when={request()?.kind === 'client_capability'}>
                   <CapabilityRequest request={capabilityRequest()!} sessionId={sessionId} />
-                </If>
-                <If when={computerAppRequest()}>
-                  <ComputerAppRequest request={computerAppRequest()!} />
                 </If>
                 <If when={systemPermissionRequest()}>
                   <SystemPermissionRequest
@@ -1091,7 +1484,7 @@ export function InteractionComposer({
           >
             <View style={{ gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Icon name="check" color={C.accent} />
+                <Icon name="check" color={C.accentText} />
                 <Text
                   style={[
                     {
@@ -1099,7 +1492,7 @@ export function InteractionComposer({
                       flex: 1,
                       minWidth: 0,
                       color: C.text,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                     },
                     { userSelect: 'text' },
                   ]}
@@ -1121,143 +1514,272 @@ export function InteractionComposer({
               {tr('Checking whether your answer was received…')}
             </Text>
           </If>
-          <If when={request()?.kind === 'question' && !record()?.outcome && !questionReady()}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
-              {tr('Choose an option, write another answer, or skip each question.')}
-            </Text>
-          </If>
-          <If when={record() && !record()!.outcome && !pending() && !loading()}>
+          <If when={needsRefresh()}>
             <Text style={{ ...bodyTextStyle, color: C.warning }}>
               {tr(
                 'This request is no longer listed as pending. Refresh to read its canonical outcome.',
               )}
             </Text>
+            <View style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
+              <InteractionAction
+                label={tr('Refresh status')}
+                icon="refresh"
+                disabled={phase() !== 'idle' || confirming()}
+                tooltip={shortcut(tr('Refresh status'), 'mod+r')}
+                onPress={() => void refresh()}
+              />
+            </View>
           </If>
         </Scroll>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            padding: 12,
-            borderTopWidth: 1,
-            borderTopColor: C.line,
-            flexShrink: 0,
-          }}
-        >
-          <InteractionAction
-            label={tr('Refresh status')}
-            icon="refresh"
-            iconOnly={windowSize().width < 720}
-            tooltip={shortcut(tr('Refresh status'), 'mod+r')}
-            disabled={loading() || busy()}
-            onPress={inputAction(refreshRendered, { sessionId, requestId })}
-          />
+        <If when={compactQuestion()}>
           <View
             style={{
-              flex: 1,
               flexDirection: 'row',
               flexWrap: 'wrap',
-              justifyContent: 'flex-end',
-              gap: 8,
+              alignItems: 'center',
+              rowGap: 8,
+              columnGap: 10,
+              paddingLeft: 16,
+              paddingRight: 12,
+              paddingTop: 2,
+              paddingBottom: 12,
+              flexShrink: 0,
             }}
           >
-            <If when={computerAppRequest() && !record()?.outcome}>
-              <InteractionAction
-                label={tr('Cancel request')}
-                disabled={blocked()}
-                onPress={answerBinding({ kind: 'computer_app_cancel' })}
-              />
-              <Each of={computerAppOptions(computerAppRequest()!)}>
-                {(option) => (
-                  <InteractionAction
-                    label={renderText(option().label)}
-                    primary={option().answer.decision === 'session'}
-                    disabled={blocked()}
-                    onPress={answerBinding(option().answer)}
-                  />
-                )}
-              </Each>
-            </If>
-            <If when={request()?.kind === 'form' && !record()?.outcome}>
-              <InteractionAction
-                label={tr('Cancel request')}
-                disabled={blocked()}
-                onPress={answerBinding({ kind: 'form', action: 'cancel' })}
-              />
-              <InteractionAction
-                label={tr('Decline')}
-                tooltip={tr('Decline · D')}
-                disabled={blocked()}
-                onPress={answerBinding(denialAnswer())}
-              />
-            </If>
-            <If
-              when={
-                !record()?.outcome &&
-                (sessionApprovalRequest() ||
-                  approvalRequest() ||
-                  permissionsRequest() ||
-                  (capabilityRequest() && computerCapability(capabilityRequest()!)))
-              }
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 10,
+                flexGrow: 1,
+                flexShrink: 1,
+                minWidth: 140,
+              }}
             >
-              <InteractionAction
-                label={sessionApprovalRequest() ? tr('Deny child decision') : tr('Deny')}
-                tooltip={
-                  sessionApprovalRequest()
-                    ? shortcut(tr('Deny child decision'), 'd')
-                    : tr('Deny · D')
+              <View
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: radius(6),
+                  backgroundColor: otherSelected() ? C.accent : C.raised,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                    color: otherSelected() ? C.onAccent : C.muted,
+                  }}
+                >
+                  {String((currentQuestion()?.options.length ?? 0) + 1)}
+                </Text>
+              </View>
+              <Input
+                accessibilityLabel={tr('Other answer {number}', {
+                  number: questionStep() + 1,
+                })}
+                value={currentAnswer()?.other ? String(currentAnswer()?.value ?? '') : ''}
+                readonly={blocked()}
+                placeholder={tr('Other answer')}
+                onChange={({ value }) =>
+                  value.length > 0
+                    ? choose(questionStep(), value, true)
+                    : choose(questionStep(), undefined, false)
                 }
-                disabled={blocked()}
-                onPress={answerBinding(denialAnswer())}
+                onSubmit={() => {
+                  const action = questionPrimaryAction();
+                  if (action.disabled || !otherSelected()) return;
+                  action.run();
+                }}
+                style={{
+                  ...inputTextStyle,
+                  placeholderColor: C.muted,
+                  flex: 1,
+                  minWidth: 80,
+                  height: 28,
+                  paddingHorizontal: 0,
+                  paddingVertical: 2,
+                  color: C.text,
+                  backgroundColor: 'transparent',
+                }}
               />
-            </If>
-            <If
-              when={
-                !record()?.outcome &&
-                (sessionApprovalRequest() ||
-                  approvalRequest() ||
-                  permissionsRequest() ||
-                  questionRequest() ||
-                  formRequest() ||
-                  (capabilityRequest() && computerCapability(capabilityRequest()!)))
-              }
+            </View>
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: 6,
+                marginLeft: 'auto',
+                flexShrink: 0,
+              }}
             >
-              <InteractionAction
-                primary
-                tooltip={
-                  sessionApprovalRequest()
-                    ? shortcut(tr('Approve child decision'), 'mod+enter')
-                    : request()?.kind === 'form'
-                      ? shortcut(tr('Submit form'), 'mod+enter')
-                      : request()?.kind === 'question'
-                        ? shortcut(tr('Submit answers'), 'mod+enter')
-                        : shortcut(tr('Allow'), 'mod+enter')
-                }
-                label={
-                  busy()
-                    ? tr('Recording answer…')
-                    : sessionApprovalRequest()
-                      ? tr('Approve child decision')
-                      : request()?.kind === 'form'
-                        ? tr('Submit form')
-                        : request()?.kind === 'question'
-                          ? tr('Submit answers')
-                          : tr('Allow')
-                }
-                disabled={
-                  blocked() ||
-                  (request()?.kind === 'session_approval' && !sessionApprovalReady()) ||
-                  (request()?.kind === 'question' && !questionReady()) ||
-                  (request()?.kind === 'form' && !form().answer) ||
-                  (request()?.kind === 'service_approval' &&
-                    (!completeArguments() || argumentBusy() || !!argumentError()))
-                }
-                onPress={answerBinding(submissionAnswer())}
-              />
-            </If>
+              <Button
+                accessibilityLabel={`${tr('Skip')} · ${questionStep() + 1}. ${currentQuestion()!.question}`}
+                disabled={blocked()}
+                selected={currentAnswer()?.value === null}
+                onPress={inputAction(skipQuestionStep, {
+                  sessionId,
+                  requestId,
+                  questionsJSON: questionIdentity(),
+                })}
+                style={{
+                  minHeight: 28,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: radius(14),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor:
+                    currentAnswer()?.value === null ? layered(C.card, 'selected') : 'transparent',
+                }}
+                surface="subtle"
+                focusVisibleStyle={cardFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color: currentAnswer()?.value === null ? C.accentText : C.muted,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Skip')}
+                </Text>
+              </Button>
+              <Button
+                testID="question-primary-action"
+                accessibilityLabel={questionPrimaryAction().accessibilityLabel}
+                tooltip={textTooltip(() => questionPrimaryAction().tooltip)}
+                disabled={questionPrimaryAction().disabled}
+                onPress={() => questionPrimaryAction().run()}
+                style={{
+                  minHeight: 28,
+                  paddingHorizontal: 12,
+                  paddingVertical: 4,
+                  borderRadius: radius(14),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: !questionPrimaryAction().disabled ? C.action : C.raised,
+                }}
+                surface="action"
+                focusVisibleStyle={actionFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: !questionPrimaryAction().disabled ? C.onAction : C.muted,
+                  }}
+                >
+                  {questionPrimaryAction().label}
+                </Text>
+              </Button>
+            </View>
           </View>
-        </View>
+        </If>
+        <If when={hasFooterActions()}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+              borderTopWidth: 1,
+              borderTopColor: C.lineSoft,
+              flexShrink: 0,
+            }}
+          >
+            <View
+              style={{
+                flex: 1,
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                justifyContent: 'flex-end',
+                gap: 8,
+              }}
+            >
+              <If when={request()?.kind === 'form' && !record()?.outcome}>
+                <InteractionAction
+                  label={tr('Cancel request')}
+                  disabled={blocked()}
+                  onPress={answerBinding({ kind: 'form', action: 'cancel' })}
+                />
+                <InteractionAction
+                  label={tr('Decline')}
+                  tooltip={tr('Decline · D')}
+                  disabled={blocked()}
+                  onPress={answerBinding(denialAnswer())}
+                />
+              </If>
+              <If
+                when={
+                  !record()?.outcome &&
+                  (sessionApprovalRequest() ||
+                    approvalRequest() ||
+                    permissionsRequest() ||
+                    (capabilityRequest() && computerCapability(capabilityRequest()!)))
+                }
+              >
+                <InteractionAction
+                  label={sessionApprovalRequest() ? tr('Deny child decision') : tr('Deny')}
+                  tooltip={
+                    sessionApprovalRequest()
+                      ? shortcut(tr('Deny child decision'), 'd')
+                      : tr('Deny · D')
+                  }
+                  disabled={blocked()}
+                  onPress={answerBinding(denialAnswer())}
+                />
+              </If>
+              <If
+                when={
+                  !record()?.outcome &&
+                  (sessionApprovalRequest() ||
+                    approvalRequest() ||
+                    permissionsRequest() ||
+                    formRequest() ||
+                    (capabilityRequest() && computerCapability(capabilityRequest()!)))
+                }
+              >
+                <InteractionAction
+                  primary
+                  tooltip={
+                    sessionApprovalRequest()
+                      ? shortcut(tr('Approve child decision'), 'mod+enter')
+                      : request()?.kind === 'form'
+                        ? shortcut(tr('Submit form'), 'mod+enter')
+                        : shortcut(tr('Allow'), 'mod+enter')
+                  }
+                  label={
+                    busy()
+                      ? tr('Recording answer…')
+                      : sessionApprovalRequest()
+                        ? tr('Approve child decision')
+                        : request()?.kind === 'form'
+                          ? tr('Submit form')
+                          : tr('Allow')
+                  }
+                  disabled={
+                    blocked() ||
+                    (request()?.kind === 'session_approval' && !sessionApprovalReady()) ||
+                    (request()?.kind === 'form' && !form().answer) ||
+                    (request()?.kind === 'service_approval' &&
+                      (!completeArguments() || argumentBusy() || !!argumentError()))
+                  }
+                  onPress={answerBinding(submissionAnswer())}
+                />
+              </If>
+            </View>
+          </View>
+        </If>
       </View>
     </View>
   );

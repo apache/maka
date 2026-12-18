@@ -1,11 +1,9 @@
 import { type AnimatedValue, cleanup, computed, createAnimatedValue, createMotion, effect, type JSX, LayoutAnimation, Scroll, signal, Text, token, View } from "nsh";
 import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher, DatePicker, type DateRangePreset, NumberInput, OtpInput, type OtpInputRef, Progress, Radio, RadioGroup, Select, Slider, Switch, Tab, Tabs } from "nsh/base";
 import { reduceMotion } from "nsh";
-import { isAvailable as mobile, Switch as SystemSwitch } from "nsh/mobile";
 import { keymap, platform, windowSize } from "nsh";
-import { DateTimePicker, isAvailable } from "nsh/mobile";
 import { Icon, type IconName } from "../icons";
-import { alpha, backdrop, Badge, plural, Button, CalendarItem, Kbd, calendarLook, Chevron, Caption, Card, chart, checkboxLook, DateTrigger, CheckboxMark, density, type CheckboxMarkKind, ChoiceLight, choiceTileLook, choiceWell, clearButtonLook, colors, comboboxLook, ComboToggle, controlSize, DemoPage, finish, focusRing, follow, hovered, IconTile, insetSurface, labelColumn, ListboxEmpty, ListboxHeader, listboxPopup, listboxPopupStarting, listboxSearch, listRow, MARK_WEIGHT, mono, motion, numberInputClasses, numberInputSteps, numberInputText, optionClass, OptionRow, otpCellLook, otpCells, Picker, plainRow, RadioRing, radius, RowDivider, RowLabel, Segmented, sliderFill, solidTint, sliderLook, switchLook, TAB_ICON_ROOM, tabsLook, TabTitle, terminal, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, timeFieldClass, TimeSegment, tints, type Tone, toneColor, toneTint, underlineTabsLook, DisclosureChevron, disclosureTriggerLook, progressLook, progressSweep, LastEvent } from "../ui";
+import { alpha, backdrop, Badge, plural, Button, CalendarItem, Kbd, calendarLook, Chevron, Caption, Card, chart, checkboxLook, DateTrigger, CheckboxMark, density, type CheckboxMarkKind, ChoiceLight, choiceTileLook, choiceWell, clearButtonLook, colors, comboboxLook, ComboToggle, controlSize, DemoPage, finish, focusRing, follow, hovered, IconTile, insetSurface, labelColumn, ListboxEmpty, listboxFooter, ListboxHeader, listboxPopup, listboxPopupStarting, listboxSearch, listRow, MARK_WEIGHT, mono, motion, numberInputClasses, numberInputSteps, numberInputText, optionClass, OptionRow, otpCellLook, otpCells, Picker, plainRow, RadioRing, radius, RowDivider, RowLabel, Segmented, sliderBubbleClass, sliderBubbleText, sliderFill, solidTint, sliderLook, switchLook, TAB_ICON_ROOM, tabsLook, TabTitle, terminal, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, timeFieldClass, TimeSegment, tints, type Tone, toneColor, toneTint, underlineTabsLook, DisclosureChevron, disclosureTriggerLook, progressLook, progressSweep, LastEvent } from "../ui";
 import { play as sound } from "../../nsh-gallery-ui/sound";
 
 // `nsh/base`'s controls own presses, keys, the disabled state and what
@@ -466,19 +464,19 @@ const DOWNLOAD_SORTS: { value: DownloadSort; title: string; down: boolean }[] = 
 const fileSize = (mb: number) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : mb >= 1 ? `${Math.round(mb)} MB` : `${Math.round(mb * 1000)} KB`);
 const ago = (days: number) => (days === 0 ? "Today" : days === 1 ? "Yesterday" : `${days} days ago`);
 
-const COUNTRIES: { value: string; title: string; flag: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
-  { value: "hk", title: "Hong Kong", flag: "🇭🇰", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
-  { value: "jp", title: "Japan", flag: "🇯🇵", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
-  { value: "sg", title: "Singapore", flag: "🇸🇬", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
-  { value: "kr", title: "South Korea", flag: "🇰🇷", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
-  { value: "fr", title: "France", flag: "🇫🇷", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "de", title: "Germany", flag: "🇩🇪", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "pt", title: "Portugal", flag: "🇵🇹", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
-  { value: "gb", title: "United Kingdom", flag: "🇬🇧", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
-  { value: "br", title: "Brazil", flag: "🇧🇷", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
-  { value: "ca", title: "Canada", flag: "🇨🇦", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
-  { value: "mx", title: "Mexico", flag: "🇲🇽", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
-  { value: "us", title: "United States", flag: "🇺🇸", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
+const COUNTRIES: { value: string; title: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
+  { value: "hk", title: "Hong Kong", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
+  { value: "jp", title: "Japan", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
+  { value: "sg", title: "Singapore", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
+  { value: "kr", title: "South Korea", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
+  { value: "fr", title: "France", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "de", title: "Germany", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "pt", title: "Portugal", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
+  { value: "gb", title: "United Kingdom", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
+  { value: "br", title: "Brazil", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
+  { value: "ca", title: "Canada", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
+  { value: "mx", title: "Mexico", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
+  { value: "us", title: "United States", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
 ];
 const COUNTRY_ITEMS = COUNTRIES.map(({ value, title, group, disabled }) => ({ value, title, group, disabled }));
 
@@ -673,57 +671,6 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           <Setting first label="Haptics" icon="gestures" detail="A tap under the finger as values change" on={haptics()} set={(on) => haptics.set(on)} />
           <Setting label="Low data mode" icon="storage" detail={lowData() ? "Images load at a lower quality" : "Images load in full"} on={lowData()} set={(on) => lowData.set(on)} />
         </View>
-      </Card>
-    );
-  }
-
-  /**
-   * `nsh/mobile`'s `Switch`, the system's own: a `UISwitch` on iOS and
-   * Material 3's switch on Android, on in the theme's `primary`, beside the
-   * row's label. The desktops and the web have no such control: the
-   * gallery's drawn switch stands in there.
-   */
-  function SystemSettings() {
-    const wifi = signal(true);
-    const ask = signal(true);
-    const bluetooth = signal(false);
-    function Row(props: { label: string; detail: string; on: boolean; set: (on: boolean) => void; disabled?: boolean; first?: boolean }) {
-      const flip = (on: boolean) => {
-        props.set(on);
-        last.set(`${props.label}: ${on ? "on" : "off"}`);
-      };
-      if (!mobile) {
-        const look = switchLook(() => props.on, size.switch);
-        return (
-          <Switch
-            checked={props.on}
-            disabled={props.disabled}
-            onChange={({ checked }) => flip(checked)}
-            {...listRow({ first: props.first, disabled: () => props.disabled, style: { flexDirection: "row-reverse" } })}
-            trackClass={look.trackClass}
-            trackStyle={look.trackStyle}
-            thumbStyle={look.thumbStyle}
-          >
-            <RowDivider show={!props.first} />
-            <RowLabel label={props.label} detail={props.detail} />
-          </Switch>
-        );
-      }
-      return (
-        <View style={row(!!props.first)}>
-          <RowLabel label={props.label} detail={props.detail} />
-          <SystemSwitch testID={`system-switch-${props.label}`} accessibilityLabel={props.label} checked={props.on} disabled={props.disabled} onChange={({ checked }) => flip(checked)} />
-        </View>
-      );
-    }
-    return (
-      <Card icon="system" title="The system's switch" subtitle={mobile ? "UIKit's and Material's switch, in the theme's color" : "Desktops draw the switch: nsh/base's Switch"}>
-        <View>
-          <Row first label="Wi-Fi" detail={wifi() ? "Connected" : "Off"} on={wifi()} set={(on) => wifi.set(on)} />
-          <Row label="Ask to join networks" detail={wifi() ? "Known networks join on their own" : "Turn on Wi-Fi first"} on={ask()} disabled={!wifi()} set={(on) => ask.set(on)} />
-          <Row label="Bluetooth" detail={bluetooth() ? "On" : "Off"} on={bluetooth()} set={(on) => bluetooth.set(on)} />
-        </View>
-        <Caption label={`Wi-Fi ${wifi() ? "on" : "off"} · Bluetooth ${bluetooth() ? "on" : "off"}`} />
       </Card>
     );
   }
@@ -1482,8 +1429,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     const of = (value: string) => COUNTRIES.find((c) => c.value === value)!;
     // The facts settle in again for each country.
     const t = settleOn(country);
+    // The country code in a fixed, muted column: flag emoji fall back to bare letters without a colour emoji font
+    // (Windows, most Linux desktops), in the default text colour and each its own width, so the names would not line up.
     function Flag(props: { value: string }) {
-      return <Text style={{ fontSize: pointer ? 15 : 18 }}>{of(props.value).flag}</Text>;
+      return (
+        <Text style={{ width: pointer ? 20 : 24, fontSize: 11, fontWeight: "500", letterSpacing: 0.4, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+          {props.value.toUpperCase()}
+        </Text>
+      );
     }
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
@@ -1495,7 +1448,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       );
     }
     return (
-      <Card title="Shipping" subtitle="Countries by region with flags; search narrows">
+      <Card title="Shipping" subtitle="Countries by region with codes; search narrows">
         <View style={row(true)}>
           <RowLabel label="Country" detail="Where your order goes" />
           <Select
@@ -1647,7 +1600,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               cleanable
               clearButtonAccessibilityLabel="Clear the topics"
               {...clearButtonLook()}
-              footerStyle={{ marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border }}
+              footerStyle={listboxFooter.style}
               footer={<Text style={{ fontSize: 12, color: colors.muted }}>{`${topics().length} selected`}</Text>}
               renderItem={(item) => <OptionRow item={item} note={item.disabled ? "Archived" : undefined} />}
               renderGroup={(group) => <ListboxHeader group={group} />}
@@ -1724,7 +1677,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             }
             empty={<ListboxEmpty label="Nobody by that name" />}
             {...listProps()}
-            footerStyle={{ marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border }}
+            footerStyle={listboxFooter.style}
             footer={<Text style={{ fontSize: 12, color: colors.muted }}>{full() ? "Four assigned: take one off to add another" : `${MAX_PEOPLE - people().length} more can be added`}</Text>}
             renderItem={(item) => (
               <OptionRow
@@ -1891,6 +1844,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 </View>
               }
               note={item.disabled ? "At 100%" : pointer ? command(item.value).keys : undefined}
+              check={false}
             />
           )}
           renderGroup={(group) => <ListboxHeader group={group} />}
@@ -1920,10 +1874,12 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     // The presets from today: the coming weekend, the next week and month.
     const today = new Date();
     const saturday = addDays(today, (6 - today.getDay() + 7) % 7);
+    // Each with the dates it stands for under its label.
+    const span = (label: string, start: Date, end: Date): DateRangePreset => ({ label, value: [iso(start), iso(end)], description: `${monthDay(iso(start))} – ${monthDay(iso(end))}` });
     const trips: DateRangePreset[] = [
-      { label: "Weekend", value: [iso(saturday), iso(addDays(saturday, 1))] },
-      { label: "Next 7 days", value: [iso(today), iso(addDays(today, 6))] },
-      { label: "Next 30 days", value: [iso(today), iso(addDays(today, 29))] },
+      span("Weekend", saturday, addDays(saturday, 1)),
+      span("Next 7 days", today, addDays(today, 6)),
+      span("Next 30 days", today, addDays(today, 29)),
     ];
     const tripTitle = () => {
       const r = trip();
@@ -1983,6 +1939,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               contentStyle={content}
               presetsStyle={calendarLook.presets}
               presetStyle={calendarLook.preset}
+              presetDescriptionStyle={calendarLook.presetDescription}
               presetClass={calendarLook.presetClass}
               calendarStyle={calendar}
               headerStyle={header}
@@ -2167,70 +2124,6 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               last.set(`Reserved: ${c[0]} → ${c[1]}, ${money(total())}`);
             }}
           />
-        </View>
-      </Card>
-    );
-  }
-
-  /**
-   * A reminder set with the system's own picker (`nsh/mobile`'s
-   * `DateTimePicker`, on phones): its first day and time, the time it
-   * repeats at and the day it ends, each in the system's look; the summary
-   * follows them.
-   */
-  function Reminder() {
-    const today = new Date();
-    const starts = signal(`${iso(addDays(today, 1))}T08:00`);
-    const at = signal("09:30");
-    const until = signal(iso(addDays(today, 30)));
-    const t = settleOn(() => `${starts()} ${at()} ${until()}`);
-    const days = () => daysBetween(starts().slice(0, 10), until()) + 1;
-    return (
-      <Card title="Reminder" subtitle="The system's picker: a day, a time, or both" right={<View style={settle(t)}><Badge label={days() > 0 ? `${days()} days` : "Ends before it starts"} tone={days() > 0 ? "neutral" : "warn"} /></View>}>
-        <View>
-          <View style={row(true)}>
-            <RowLabel label="Starts" detail="The first reminder" />
-            <DateTimePicker
-              testID="reminder-starts"
-              accessibilityLabel="Starts"
-              mode="dateTime"
-              value={starts()}
-              min={`${iso(today)}T00:00`}
-              minuteInterval={15}
-              onChange={({ value }) => {
-                starts.set(value);
-                last.set(`Starts: ${value}`);
-              }}
-            />
-          </View>
-          <View style={row(false)}>
-            <RowLabel label="Every day at" detail="Five-minute steps" />
-            <DateTimePicker
-              testID="reminder-at"
-              accessibilityLabel="Every day at"
-              mode="time"
-              value={at()}
-              minuteInterval={5}
-              onChange={({ value }) => {
-                at.set(value);
-                last.set(`Every day at: ${value}`);
-              }}
-            />
-          </View>
-          <View style={row(false)}>
-            <RowLabel label="Until" detail="No later than a year" />
-            <DateTimePicker
-              testID="reminder-until"
-              accessibilityLabel="Until"
-              value={until()}
-              min={starts().slice(0, 10)}
-              max={iso(addDays(today, 365))}
-              onChange={({ value }) => {
-                until.set(value);
-                last.set(`Until: ${value}`);
-              }}
-            />
-          </View>
         </View>
       </Card>
     );
@@ -2837,7 +2730,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             </View>
           </Level>
           <Level label="Price" detail={`${listings(price())} listings between the two`} value={`$${price()[0]} – $${price()[1]}`}>
-            {/* How many listings each price has: the bars in the range light up as the thumbs move.
+            {/* How many listings each price has: the bars in the range light up as the thumbs move, and the
+                thumb under the pointer, dragged or focused shows its price in a bubble over the bars.
                 A terminal's two rows would draw them as blank Cells: the count in the label says it. */}
             <If when={!terminal}>
               <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 2, height: 36, paddingHorizontal: pointer ? 7 : 10, marginBottom: -4 }}>
@@ -2868,6 +2762,11 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               onChange={({ value }) => price.set(value as [number, number])}
               onChangeEnd={({ value }) => last.set(`Price: ${(value as [number, number]).join(" to ")}`)}
               rangeStyle={sliderFill(price()[0] / 500, price()[1] / 500)}
+              renderThumb={({ start }) => (
+                <View class={sliderBubbleClass()}>
+                  <Text class={sliderBubbleText}>{`$${price()[start ? 0 : 1]}`}</Text>
+                </View>
+              )}
               {...sliderLook()}
             />
           </Level>
@@ -3569,6 +3468,42 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
+  function EmailCode() {
+    const CODE = "AB12CD34";
+    const code = signal("");
+    const verdict = signal("");
+    const tone = (): Tone | undefined => (verdict() === "Verified" ? "up" : verdict() ? "danger" : undefined);
+    // Eight cells fit a phone's width a size down from the six-digit ones.
+    const eightCells = pointer ? "w-8 h-10 text-base" : "w-9 h-11 text-lg";
+    return (
+      <Card title="Email code" subtitle="Eight letters and digits, typed in any case and shown in capitals">
+        <View style={{ alignItems: "center", gap: size.gap, paddingVertical: size.padding }}>
+          <OtpInput
+            length={8}
+            groups={2}
+            validationType="alphanumeric"
+            value={code()}
+            onChange={({ value: next }) => {
+              code.set(next);
+              verdict.set("");
+              last.set(`Email code: ${next || "empty"}`);
+            }}
+            onComplete={({ value }) => {
+              verdict.set(value === CODE ? "Verified" : "That code is not right");
+              last.set(`Email code complete: ${value}`);
+            }}
+            accessibilityLabel="Email code, 8 letters and digits"
+            class={codeClass}
+            groupClass={groupClass}
+            {...otpCellLook({ cells: eightCells, tone: () => tone() })}
+          />
+          <CodeSpace />
+          <Message label={verdict() || `The code is ${CODE}`} tone={tone()} />
+        </View>
+      </Card>
+    );
+  }
+
   function Last() {
     return (
       <Card icon="system" title="Last event">
@@ -3578,19 +3513,18 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
   }
 
   const cards: Record<Control, (() => JSX.Element)[]> = {
-    Switch: [Settings, SystemSettings, Quick],
+    Switch: [Settings, Quick],
     Checkbox: [Filter, Checklist, Consent, Channels, BoxStates],
     Radio: [Plans, Delivery, Reading],
     Tabs: [Sections, Project],
     Select: [Choices, Downloads, Shipping, Issue],
     Combobox: [Tags, People, Labels, Commands],
-    // The system's picker is on phones only: elsewhere the drawn ones stand alone.
-    DatePicker: [Dates, ...(isAvailable ? [Reminder] : []), Booking, Deadline, Slots],
+    DatePicker: [Dates, Booking, Deadline, Slots],
     Collapsible: [Disclosure, Faq],
     Progress: [Transfers, Uploads, Steps, Meters],
     Slider: [Levels, Equalizer],
     NumberInput: [Quantities, Cart, Units],
-    OtpInput: [Verify, SignIn, Pin],
+    OtpInput: [Verify, SignIn, Pin, EmailCode],
   };
   // `firsts`: the first card of each named control on one page, above one last event (the TUI host's acceptance tests).
   const shown = props.firsts ? props.firsts.map((control) => cards[control][0]) : cards[props.show];

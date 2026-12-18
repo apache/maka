@@ -5,9 +5,13 @@
 //! `codesign` must accept it. Its id and executable name may differ from the
 //! installed app's (an app renamed, or moved to a new id): the manifest's
 //! signature, checked before, is what binds the update to this app. Then, on
-//! Linux and macOS, the whole directory or `.app` is swapped by two renames,
-//! under the path the user knows (on macOS, a renamed `.app` takes its new
-//! name beside the old one's place when that name is free). Windows refuses to rename a directory holding the running
+//! Linux, the whole directory is swapped by two renames, under the path the
+//! user knows. On macOS the `.app` directory itself stays and its `Contents`
+//! is swapped, so the bundle remains the same file for the Dock and Launch
+//! Services (a new directory at the same path left a pinned Dock tile on the
+//! old one, and the restarted app showed as a second icon); a renamed `.app`
+//! takes its new name beside the old one's place, by two renames, when that
+//! name is free. Windows refuses to rename a directory holding the running
 //! executable but renames the executable itself, so there each entry of the
 //! directory is swapped (inside the directories holding the executable, their
 //! entries), undone if one fails, and what is still in use is removed by the
@@ -19,7 +23,7 @@
 //! and quitting only renames.
 //!
 //! The same machinery replaces a plain directory holding an executable
-//! ([`Installation::directory`]): the `nsh` distribution, which `nsh update`
+//! ([`Installation::directory`]): the `nsh` distribution, which `nsh upgrade`
 //! replaces with a release's archive.
 //!
 //! An app installed where the user cannot write (a system package) has no
@@ -30,6 +34,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::Error;
@@ -38,8 +43,76 @@ use crate::Error;
 pub(crate) const STAGING: &str = ".nsh-updater-";
 const OLD: &str = ".nsh-updater-old-";
 /// An update unpacked and checked, waiting to replace the app
-/// (`<STAGED><pid>-<app's directory name>`, [`Installation::stage`]).
+/// (`<STAGED><pid>.<seq>-<app's directory name>`, [`Installation::stage`]).
 const STAGED: &str = ".nsh-updater-staged-";
+
+static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Parses the owner token before the first `-` in a staging directory name:
+/// either `<pid>` (legacy) or `<pid>.<seq>`.
+fn parse_staged_owner(owner: &str) -> Option<u32> {
+    match owner.split_once('.') {
+        Some((pid, seq)) => {
+            seq.parse::<u64>().ok()?;
+            pid.parse::<u32>().ok()
+        }
+        None => owner.parse::<u32>().ok(),
+    }
+}
+
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `EPERM` / `ERROR_ACCESS_DENIED`) return `false` so cleanup never
+/// removes a stage owned by a live process it cannot inspect.
+#[cfg(unix)]
+fn is_process_confirmed_exited(pid: u32) -> bool {
+    const ESRCH: i32 = 3;
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: kill(pid, 0) sends no signal and only probes whether `pid` exists.
+    let rc = unsafe { kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+}
+
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `ERROR_ACCESS_DENIED`) return `false` so cleanup never removes a
+/// stage owned by a live process it cannot inspect.
+#[cfg(windows)]
+fn is_process_confirmed_exited(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check for a null handle
+    // and close any opened handle before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // For a nonzero PID, ERROR_INVALID_PARAMETER means no such process;
+            // ERROR_ACCESS_DENIED and any other failure preserve the stage.
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code != STILL_ACTIVE
+    }
+}
 
 /// The app on disk.
 #[derive(Debug, Clone)]
@@ -117,21 +190,23 @@ impl Installation {
     /// that other processes staged and never finished (one that crashed
     /// before it quit).
     pub fn remove_leftovers(&self) {
-        if let (Ok(own), Some(name), Ok(entries)) = (
-            self.staged_dir(),
-            self.root.file_name(),
-            fs::read_dir(self.scratch_parent()),
-        ) {
+        let my_pid = std::process::id();
+        if let (Some(name), Ok(entries)) =
+            (self.root.file_name(), fs::read_dir(self.scratch_parent()))
+        {
+            let app_name = name.to_string_lossy();
             for entry in entries.flatten() {
                 let path = entry.path();
                 let file_name = entry.file_name();
                 let file_name = file_name.to_string_lossy();
                 let theirs = file_name.strip_prefix(STAGED).is_some_and(|rest| {
-                    rest.split_once('-').is_some_and(|(pid, app)| {
-                        pid.parse::<u32>().is_ok() && *app == *name.to_string_lossy()
+                    rest.split_once('-').is_some_and(|(owner, app)| {
+                        parse_staged_owner(owner)
+                            .is_some_and(|pid| pid != my_pid && is_process_confirmed_exited(pid))
+                            && app == app_name
                     })
                 });
-                if theirs && path != own {
+                if theirs {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -167,10 +242,10 @@ impl Installation {
     /// to the app and checks the new app as `install` does, without
     /// touching the installed one. [`Staged::finish`] then swaps it in, for
     /// instance as the app quits; dropping the [`Staged`] removes what was
-    /// unpacked. A process stages one update per installation at a time: a
-    /// second stage replaces the first's directory. What a process that
-    /// ended without finishing or dropping left is removed by the next
-    /// [`Installation::remove_leftovers`].
+    /// unpacked. Each call uses a distinct scratch directory for this process
+    /// so a failed or concurrent stage never disturbs an already-staged
+    /// update. What a process that ended without finishing or dropping left is
+    /// removed by the next [`Installation::remove_leftovers`].
     pub fn stage(&self, archive: &Path) -> Result<Staged, Error> {
         let scratch = self.staged_dir()?;
         let _ = fs::remove_dir_all(&scratch);
@@ -198,7 +273,8 @@ impl Installation {
             .root
             .file_name()
             .ok_or_else(|| Error::Install("the app has no directory name".into()))?;
-        let mut staged = OsString::from(format!("{STAGED}{}-", std::process::id()));
+        let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut staged = OsString::from(format!("{STAGED}{}.{seq}-", std::process::id()));
         staged.push(name);
         Ok(self.scratch_parent().join(staged))
     }
@@ -210,6 +286,8 @@ impl Installation {
     /// Linux keeps the directory the user's launchers name.
     fn target(&self, new: &Path) -> PathBuf {
         if cfg!(target_os = "macos")
+            && is_app_bundle(new)
+            && is_app_bundle(&self.root)
             && let (Some(name), Some(parent)) = (new.file_name(), self.root.parent())
             && Some(name) != self.root.file_name()
             && !parent.join(name).exists()
@@ -259,11 +337,17 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// The scratch directory holding this staged update beside the installation.
+    pub fn scratch_dir(&self) -> &Path {
+        &self.scratch
+    }
+
     /// Swaps the staged app in for the installed one, as
-    /// [`Installation::install`] does: on Linux and macOS two renames, on
-    /// Windows the entries of the directory. Fails, leaving the installed
-    /// app as it was, when either moved meanwhile (another update, the user
-    /// moving the app). Returns the new app's executable, the one to
+    /// [`Installation::install`] does: on Linux two renames, on macOS the
+    /// `.app`'s `Contents` (two renames of the bundle when it takes a new
+    /// name), on Windows the entries of the directory. Fails, leaving the
+    /// installed app as it was, when either moved meanwhile (another
+    /// update, the user moving the app). Returns the new app's executable, the one to
     /// restart. The running app is left as it is.
     pub fn finish(self) -> Result<PathBuf, Error> {
         let Installation { root, executable } = &self.installation;
@@ -273,6 +357,13 @@ impl Staged {
         }
         if cfg!(windows) {
             swap_entries(root, &self.new, executable)?;
+        } else if cfg!(target_os = "macos") && self.target == *root && is_app_bundle(root) {
+            // The `.app` directory itself stays and only what it holds
+            // (`Contents`) is swapped: the bundle keeps its file identity,
+            // which the Dock's pinned tile and Launch Services follow. A new
+            // directory at the same path left the Dock with the old app's
+            // tile beside the restarted one's.
+            swap_entries(root, &self.new, Path::new(""))?;
         } else {
             swap_directory(root, &self.new, &self.target)?;
         }
@@ -369,6 +460,12 @@ fn dunce_like(path: &Path) -> PathBuf {
         Some(path) => PathBuf::from(path),
         None => path.to_owned(),
     }
+}
+
+/// Whether `path` is a macOS application bundle (`*.app`): only a bundle takes
+/// a new name from an update; a plain directory (`~/.nsh`) keeps its own.
+fn is_app_bundle(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "app")
 }
 
 /// A fresh directory in `parent`.
@@ -484,7 +581,9 @@ fn swap_directory(root: &Path, new: &Path, target: &Path) -> Result<(), Error> {
 /// Swaps the entries of `root` for those of `new`, the old ones renamed in
 /// place, since what runs can be renamed but not removed. A directory
 /// holding `executable` (relative to `root`) cannot be renamed either, so
-/// its entries are swapped instead. Undone if any step fails.
+/// its entries are swapped instead. Entries the installer that put the app
+/// there owns, and the new app does not ship, stay ([`installer_owned`]).
+/// Undone if any step fails.
 fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error> {
     let mut renames = Vec::new();
     if let Err(e) = swap_into(root, new, executable, &mut renames) {
@@ -519,6 +618,8 @@ fn swap_into(
     let descend = first.filter(|first| {
         !rest.as_os_str().is_empty() && root.join(first).is_dir() && new.join(first).is_dir()
     });
+    // The app's own directory, not one inside it holding the executable.
+    let top = renames.is_empty();
     let mut rename = |from: PathBuf, to: PathBuf| -> Result<(), Error> {
         fs::rename(&from, &to)?;
         renames.push((from, to));
@@ -527,6 +628,9 @@ fn swap_into(
     for entry in fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()? {
         let name = entry.file_name();
         if name.to_string_lossy().contains(OLD) || Some(&name) == descend.as_ref() {
+            continue;
+        }
+        if top && installer_owned(&name) && !new.join(&name).exists() {
             continue;
         }
         let mut old = OsString::from(format!("{OLD}{pid}-"));
@@ -544,6 +648,21 @@ fn swap_into(
         Some(dir) => swap_into(&root.join(&dir), &new.join(&dir), rest, renames),
         None => Ok(()),
     }
+}
+
+/// An Inno Setup uninstaller's own files (`unins000.exe`, `.dat`, `.msg`),
+/// which `nsh package --target windows`'s installer writes into the app's
+/// directory: an update that removed them would leave the app installed
+/// with no way to uninstall it, and its entry in Settings › Apps broken.
+fn installer_owned(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(extension, "exe" | "dat" | "msg")
+        && stem.len() == 8
+        && stem.starts_with("unins")
+        && stem[5..].bytes().all(|b| b.is_ascii_digit())
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
@@ -725,6 +844,44 @@ mod tests {
         assert_eq!(left, Vec::<String>::new());
     }
 
+    /// On macOS the `.app` directory stays the same file and only its
+    /// `Contents` is swapped: the Dock's pinned tile follows that file, and
+    /// a new directory at the same path showed the restarted app as a
+    /// second Dock icon. Nothing else is left inside the bundle, which
+    /// `codesign` would refuse.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_bundle_keeps_its_directory() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let inode = fs::metadata(&root).unwrap().ino();
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&new);
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let installed = installation.install(&archive).unwrap();
+
+        assert_eq!(installed, exe);
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(fs::metadata(&root).unwrap().ino(), inode);
+        let inside: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(inside, ["Contents"]);
+        assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     /// `tar -czf` on a Mac, as the guide has a developer archive an app they
     /// signed themselves.
     #[test]
@@ -805,6 +962,19 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
     }
 
+    /// A directory installation (`nsh upgrade` replacing `~/.nsh` with an
+    /// archive whose top entry is `nsh/`) stays where it is on every
+    /// platform: only an `.app` takes the name of the new one.
+    #[test]
+    fn a_directory_keeps_its_place_whatever_the_new_entry_is_named() {
+        let dir = TempDir::new();
+        let root = dir.path().join(".nsh");
+        let installation = Installation::directory(&root, &root.join("bin/nsh")).unwrap();
+        let staged = dir.path().join(format!("{STAGED}1-.nsh"));
+        assert_eq!(installation.target(&staged.join("nsh")), root);
+        assert_eq!(installation.target(&staged.join("nsh.app")), root);
+    }
+
     /// `Pal` (`com.example.pal`) becomes `Endless` (`com.example.endless`):
     /// a new id and executable name install, the restart starts the new
     /// executable, and nothing is left beside the app.
@@ -824,7 +994,9 @@ mod tests {
 
         let installation = Installation::of(&exe, "com.example.pal", CONFIG).unwrap();
         // A stage an earlier run of Pal left when it crashed.
-        let crashed = dir.path().join(format!("{STAGED}1-{old_name}"));
+        let crashed = dir
+            .path()
+            .join(format!("{STAGED}{}-{old_name}", exited_pid()));
         fs::create_dir_all(&crashed).unwrap();
         let installed = installation.install(&archive).unwrap();
 
@@ -953,11 +1125,13 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
 
-        // Staged again (replacing an earlier stage), then finished.
+        // Staging a replacement uses a distinct scratch directory; dropping the
+        // superseded handle cleans up only its own directory before finishing.
         let first = installation.stage(&archive).unwrap();
-        std::mem::forget(first);
         let staged = installation.stage(&archive).unwrap();
         assert_eq!(version(&root), "1.0.0");
+        assert_eq!(left_beside(dir.path()).len(), 2);
+        drop(first);
         assert_eq!(left_beside(dir.path()).len(), 1);
         staged.finish().unwrap();
         assert_eq!(version(&root), "2.0.0");
@@ -996,23 +1170,98 @@ mod tests {
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
     }
 
+    fn exited_pid() -> u32 {
+        #[cfg(unix)]
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
     #[test]
     fn leftovers_are_stages_of_this_app_by_other_processes() {
         let dir = TempDir::new();
         let (_, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
         let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
         let own = installation.staged_dir().unwrap();
-        let crashed = dir.path().join(format!("{STAGED}1-{}", name()));
-        let other_app = dir.path().join(format!("{STAGED}1-Other{}", name()));
-        let other_app_dashed = dir.path().join(format!("{STAGED}1-x-{}", name()));
-        for path in [&own, &crashed, &other_app, &other_app_dashed] {
+        let own_second = installation.staged_dir().unwrap();
+        assert_ne!(own, own_second);
+
+        let dead = exited_pid();
+        // Hold a piped stdin open so the child stays alive reliably without
+        // relying on wall-clock timers or interactive console handles.
+        #[cfg(unix)]
+        let mut live_child = Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut live_child = Command::new("cmd")
+            .args(["/C", "set /p _="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = live_child.id();
+
+        let crashed = dir.path().join(format!("{STAGED}{dead}-{}", name()));
+        let crashed_seq = dir.path().join(format!("{STAGED}{dead}.7-{}", name()));
+        let live_legacy = dir.path().join(format!("{STAGED}{live}-{}", name()));
+        let live_seq = dir.path().join(format!("{STAGED}{live}.2-{}", name()));
+        let other_app = dir.path().join(format!("{STAGED}{dead}-Other{}", name()));
+        let other_app_dashed = dir.path().join(format!("{STAGED}{dead}-x-{}", name()));
+        for path in [
+            &own,
+            &own_second,
+            &crashed,
+            &crashed_seq,
+            &live_legacy,
+            &live_seq,
+            &other_app,
+            &other_app_dashed,
+        ] {
             fs::create_dir_all(path).unwrap();
         }
         installation.remove_leftovers();
+        drop(live_child.stdin.take());
+        let _ = live_child.wait();
+
         assert!(own.exists());
+        assert!(own_second.exists());
         assert!(!crashed.exists());
+        assert!(!crashed_seq.exists());
+        assert!(live_legacy.exists());
+        assert!(live_seq.exists());
         assert!(other_app.exists());
         assert!(other_app_dashed.exists());
+    }
+
+    #[test]
+    fn failed_second_stage_leaves_earlier_staged_update_installable() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let build = dir.path().join("build");
+        let (v2, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&v2);
+        let archive_v2 = tar_gz(&build, &v2, "v2.tar.gz");
+        let bad_archive = build.join("v3-bad.tar.gz");
+        fs::write(&bad_archive, b"not an archive").unwrap();
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let staged_v2 = installation.stage(&archive_v2).unwrap();
+        assert!(installation.stage(&bad_archive).is_err());
+
+        staged_v2.finish().unwrap();
+        assert_eq!(version(&root), "2.0.0");
     }
 
     #[test]
@@ -1059,6 +1308,36 @@ mod tests {
         assert!(!root.join("bin/gone.exe").exists());
         assert!(root.join("runtime/new").exists());
         assert!(!root.join("runtime/old").exists());
+    }
+
+    /// The installer's uninstaller is not the app's: an update keeps it.
+    #[test]
+    fn an_installers_uninstaller_outlives_an_update() {
+        let dir = TempDir::new();
+        let root = dir.path().join("root");
+        let new = dir.path().join("new");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(root.join("App.exe"), "old").unwrap();
+        fs::write(root.join("unins000.exe"), "uninstaller").unwrap();
+        fs::write(root.join("unins000.dat"), "log").unwrap();
+        fs::write(root.join("uninstall-notes.txt"), "old").unwrap();
+        fs::write(new.join("App.exe"), "new").unwrap();
+        swap_entries(&root, &new, Path::new("App.exe")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("App.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(root.join("unins000.exe")).unwrap(),
+            "uninstaller"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("unins000.dat")).unwrap(),
+            "log"
+        );
+        // Only the uninstaller's own names: anything else the app no longer ships goes.
+        assert!(!root.join("uninstall-notes.txt").exists());
+        assert!(installer_owned(std::ffi::OsStr::new("UNINS001.MSG")));
+        assert!(!installer_owned(std::ffi::OsStr::new("unins.exe")));
+        assert!(!installer_owned(std::ffi::OsStr::new("uninstall.exe")));
     }
 
     #[test]

@@ -16,7 +16,7 @@ The web view and the video player embed the platform's own web engine and media 
 
 The frameworks behind them (WebKit, AVFoundation) are loaded the first time an app uses one, so apps that never show a web page or a video do not pay for them at launch.
 
-A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it.
+A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does.
 
 On [macOS](./macos.md) the web view has no scroll view of its own: with `scrollable={false}` the mouse wheel and the
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
@@ -34,7 +34,7 @@ its parents and rounded corners, but NSH content drawn over it (a dialog, a shee
 WebView2 Runtime (part of Windows 11; installed with Edge on Windows 10), else it shows a placeholder;
 `baseUrl` for HTML, `scrollable` and `allowsBackForwardNavigationGestures` are not supported. Videos are
 ordinary content (clipped, transformed and covered like any view) and play the formats the installed Media Foundation
-codecs decode; `rate` works, there is no poster, and the control bar always shows while `controls` is on.
+codecs decode; `rate` works, and the control bar always shows while `controls` is on.
 
 ## WebView
 
@@ -84,10 +84,11 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
+| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
-| `scrollable` | `boolean` | `true` | The user can scroll the page. |
+| `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. |
 | `userAgent` | `string` | | The browser's user agent string. |
 | `incognito` | `boolean` | `false` | The pages' website data lives only as long as the web view, as each platform keeps it ([below](#website-data)). Read when the web view is made. |
 | `zoomable` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
@@ -311,7 +312,7 @@ web_view("https://example.com")
 
 A page can load bytes the app holds (images it has in memory or on disk, a message's attachments) from a URL scheme
 of the app's own. `url_scheme` names the scheme and the Rust function that answers its requests; the page refers to
-its URLs as to any other (`<img src="app-image:42">`, `fetch("app-image:42")`), and the web engine loads them as it
+its URLs as to any other (`<img src="app-image://img/42">`, `fetch("app-image://img/42")`), and the web engine loads them as it
 loads any subresource, bytes as they are, beside the page's scripts. Images of tens of megabytes load at the speed
 of a file.
 
@@ -341,8 +342,21 @@ scripts can `fetch` them whatever the page's origin, and a Content-Security-Poli
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of the web's or the system's (`http`,
 `https`, `file`, `data`, `blob`, `about`, ...). Several schemes are several calls. Like `incognito`, the schemes are
-read when the web view is made. iOS, macOS and Linux serve them (WebKit's `WKURLSchemeHandler` and
-`webkit_web_context_register_uri_scheme`).
+read when the web view is made. iOS, macOS, Linux and Windows serve them (WebKit's `WKURLSchemeHandler`,
+`webkit_web_context_register_uri_scheme` and WebView2's custom scheme registrations).
+
+Write the URLs as `scheme://host/path` (`app-image://img/42`): every platform hands them to the handler as the page
+wrote them. Windows reads a scheme's URLs as it reads `https` ones, so that pages can `fetch` them, and there
+`app-image:42` reaches the handler as `app-image://42/`, its first segment a host in lower case.
+
+On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's web
+views register theirs together, and a scheme that a web view made later brings is not registered, with a warning in
+the log: pages still load its URLs as images, but cannot `fetch` them or read them with `XMLHttpRequest`. An app that
+serves several schemes gives them to the web views it shows first. A failed request answers HTTP 404 there (the
+image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML without a base
+URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpRequest`, since WebView2 lets no
+request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
+read the scheme.
 
 ### Signed-in pages: request headers
 
@@ -403,7 +417,7 @@ In Rust these are `WebInput::Click { x, y }`, `WebInput::Text(text)` and `WebInp
 
 Trusted input carries user activation (it may open windows, write the clipboard, open the system's file panel or press a page's confirm button), so it is a capability of its own: the app needs `"webview": { "input": true }` in `nsh.json`'s `capabilities` ([`webview`](./sandbox-and-capabilities.md#webview)), also when it declares none, and the core drops the call otherwise.
 
-Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS delivers the input; the other platforms ignore it for now.
+Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS and Windows deliver the input. On Windows a click goes through WebView2's own mouse input, and text and keys through the browser's key path, with `KeyboardEvent.code` naming the US layout's key (empty for characters no US key types). Linux (WebKitGTK has no way to hand a page trusted input without moving the system's pointer), iOS and Android ignore it for now.
 
 Before offering anything that depends on it, ask whether it works here: `web_input_available()` (`WebView.inputAvailable()`) resolves `true` only where the platform delivers the input and the app holds `webview.input`, so it is `false` on platforms that ignore the call and in apps without the grant.
 
@@ -620,6 +634,7 @@ In Rust, `video(url)` makes the player (the URL a value, a signal or a closure) 
 | Prop | Type | Default | Description |
 |---|---|---|---|
 | `src` | `string` | | The video's URL. |
+| `poster` | `string` | | An image shown while the video loads, until its first frame is ready. |
 | `paused` | `boolean` | `false` | Playback is paused. |
 | `muted` | `boolean` | `false` | No sound. |
 | `volume` | `number` | `1` | 0..1. |

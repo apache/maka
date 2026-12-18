@@ -26,7 +26,7 @@ use crate::run::{Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// What `nsh` asks of a runner: the test files to run and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +48,9 @@ pub struct TestRequest {
     pub verbose: bool,
     /// The web page's host module ([`TestRun::page_host`]).
     pub page_host: Option<PathBuf>,
+    /// Collect coverage of sources relative to this app directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_root: Option<PathBuf>,
 }
 
 /// A line a runner writes on its standard error for `nsh`.
@@ -77,6 +80,11 @@ pub enum RunnerMessage {
         file: PathBuf,
         /// How the test ended.
         result: TestResult,
+    },
+    /// A test or app VM stopped and handed back its coverage.
+    Coverage {
+        /// Sources and counters inside the VM.
+        snapshot: nsh_engine::CoverageSnapshot,
     },
     /// The test file `file` could not run (it does not build, it throws as
     /// it loads).
@@ -207,6 +215,9 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
     });
     // One build at a time: a request and its reply are a pair.
     let input = Mutex::new(std::io::BufReader::new(std::io::stdin()));
+    let coverage = request.coverage_root.is_some().then(|| {
+        nsh_engine::CoverageSink::new(|snapshot| send(&RunnerMessage::Coverage { snapshot }))
+    });
     let compile = move |entry: &Path, kind: Entry| -> Result<Built, String> {
         let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
         send(&RunnerMessage::Build {
@@ -242,7 +253,8 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                     .with_capabilities_json(capabilities.as_deref())?
                     .with_links(links)
                     .with_main_window(main_window.as_deref())
-                    .with_application(application.as_deref());
+                    .with_application(application.as_deref())
+                    .with_coverage_sink(coverage.clone());
                 // An app's entry may be its directory.
                 let asset_root = asset_root.unwrap_or_else(|| {
                     if entry.is_dir() {
@@ -354,5 +366,119 @@ mod tests {
             serde_json::from_str::<Reply>(older),
             Ok(Reply::Js { links, .. }) if links.is_empty()
         ));
+    }
+
+    fn snapshot_ok(modules: serde_json::Value) -> nsh_engine::CoverageSnapshot {
+        serde_json::from_value(serde_json::json!({ "Ok": modules })).unwrap()
+    }
+
+    #[test]
+    fn p5_coverage_messages_survive_line_roundtrip() {
+        let cases = [
+            RunnerMessage::Coverage {
+                snapshot: Ok(Vec::new()),
+            },
+            RunnerMessage::Coverage {
+                snapshot: snapshot_ok(serde_json::json!([
+                    {
+                        "path": "src/App.tsx",
+                        "points": [[1, null], [3, "App"], [7, "(anonymous:7:20)"]],
+                        "hits": [0, 1, u64::MAX],
+                    },
+                    {
+                        "path": "dir/sub \"quoted\"\\中文.ts",
+                        "points": [[2, "line1\nline2"], [5, null]],
+                        "hits": [2, 0],
+                    },
+                ])),
+            },
+            RunnerMessage::Coverage {
+                snapshot: Err("coverage counters do not match\n\"detail\"".into()),
+            },
+        ];
+        for message in cases {
+            let line = message.to_line();
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert_eq!(RunnerMessage::parse(&line), Some(message));
+        }
+
+        let req = TestRequest {
+            protocol: PROTOCOL,
+            bytecode_version: "test".into(),
+            files: vec![PathBuf::from("App.test.tsx")],
+            work_dir: PathBuf::from(".nsh/test"),
+            filter: None,
+            trace: false,
+            verbose: false,
+            page_host: None,
+            coverage_root: Some(PathBuf::from("/app")),
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<TestRequest>(&req_json).unwrap(), req);
+    }
+
+    #[test]
+    fn p5_coverage_messages_parse_when_mixed_with_stderr_noise() {
+        let cov_empty = RunnerMessage::Coverage {
+            snapshot: Ok(Vec::new()),
+        };
+        let cov_data = RunnerMessage::Coverage {
+            snapshot: snapshot_ok(serde_json::json!([{
+                "path": "App.tsx",
+                "points": [[1, null], [2, "main"]],
+                "hits": [1, 3],
+            }])),
+        };
+        let cov_err = RunnerMessage::Coverage {
+            snapshot: Err("bad coverage map".into()),
+        };
+        let log_msg = RunnerMessage::Log {
+            level: "INFO".into(),
+            target: "js".into(),
+            message: r#"{"nsh_test":"coverage","snapshot":{"Ok":[]}}"#.into(),
+        };
+        let result_msg = RunnerMessage::Result {
+            file: PathBuf::from("App.test.tsx"),
+            result: TestResult {
+                name: "renders".into(),
+                elapsed: Duration::from_millis(12),
+                status: crate::TestStatus::Passed,
+                failure: None,
+            },
+        };
+
+        let expected = vec![
+            cov_empty.clone(),
+            log_msg.clone(),
+            cov_data.clone(),
+            result_msg.clone(),
+            cov_err.clone(),
+        ];
+
+        let stream = [
+            "",
+            "thread 'main' panicked at src/main.rs:1:1",
+            &cov_empty.to_line(),
+            "{}",
+            r#"{"other": 1}"#,
+            r#"{"nsh_test":"unknown"}"#,
+            r#"{"nsh_test":"coverage"}"#,
+            r#"{"nsh_test":"coverage","snapshot":123}"#,
+            r#"{"nsh_test":"coverage","snapshot":{"Ok":[{"path":"a.ts","points":[[1,null]],"hits":[-1]}]}}"#,
+            "{not valid json",
+            &format!("  {}", cov_empty.to_line()),
+            &format!("stderr prefix {}", cov_data.to_line()),
+            &log_msg.to_line(),
+            &cov_data.to_line(),
+            &result_msg.to_line(),
+            &cov_err.to_line(),
+            "warning: trailing stderr line",
+        ];
+
+        let parsed: Vec<RunnerMessage> = stream
+            .iter()
+            .filter_map(|line| RunnerMessage::parse(line))
+            .collect();
+        assert_eq!(parsed, expected);
     }
 }

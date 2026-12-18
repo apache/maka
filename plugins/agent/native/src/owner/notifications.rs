@@ -19,7 +19,7 @@
 
 //! Background follow-ups use the original Agent admission gate and durable queue.
 use super::*;
-use maka_agent_facts::durable::{ExecutionIdentity, FactId, UnixMillis};
+use maka_agent_facts::durable::{ExecutionIdentity, FactId, RunId, UnixMillis};
 use maka_agent_facts::message::MessageOrigin;
 use maka_agent_state::{
     ContentBlob,
@@ -63,6 +63,31 @@ impl NotificationBackend {
             Self::Executor { selection } => BackendPreference::Executor {
                 selection: selection.clone(),
             },
+        }
+    }
+    pub(super) fn from_preference(preference: &BackendPreference) -> Result<Self, String> {
+        match preference {
+            BackendPreference::Model {
+                host_root_id,
+                connection_id,
+                model_id,
+                service_tier,
+                thinking_level,
+            } => Ok(Self::Model {
+                model: ModelSelection {
+                    host_root_id: host_root_id.clone(),
+                    connection_id: connection_id.clone(),
+                    model_id: model_id.clone(),
+                    service_tier: service_tier.clone(),
+                },
+                thinking_level: *thinking_level,
+            }),
+            BackendPreference::Executor { selection } if selection.executor == "external" => {
+                Ok(Self::Executor {
+                    selection: selection.clone(),
+                })
+            }
+            BackendPreference::Executor { .. } => Err("notification_backend_unavailable".into()),
         }
     }
 }
@@ -113,38 +138,63 @@ impl Owner {
             .session_run(&source.session_id, source.run_id)
             .await?
             .ok_or("notification_source_inactive")?;
-        let session = self.session(&source.session_id).await?;
-        if view.spec.turn_id != source.turn_id
-            || view.stopped
-            || view.terminal.is_some()
-            || session.configuration.permission_basis() != view.spec.permission_basis
-        {
+        if view.spec.turn_id != source.turn_id || view.stopped || view.terminal.is_some() {
             return Err("notification_source_changed".into());
         }
-        use maka_agent_facts::durable::BackendSpec;
+        self.route_for_run(&view).await
+    }
+
+    pub(super) async fn route_for_run(
+        &self,
+        view: &maka_agent_state::fold::RunView,
+    ) -> Result<ReturnRoute, String> {
+        let session = self.session(&view.spec.session_id).await?;
+        let permission = session.configuration.permission_basis();
+        if permission != view.spec.permission_basis {
+            return Err("notification_source_changed".into());
+        }
         let workspace = session.configuration.workspace;
-        let binding = view.spec.permission_basis.binding;
-        match &view.spec.backend {
+        let binding = permission.binding;
+        let (backend, model) = self
+            .notification_target(view.run, &view.spec.backend)
+            .await?;
+        Ok(ReturnRoute {
+            backend,
+            model,
+            workspace,
+            binding,
+        })
+    }
+
+    pub(super) async fn notification_target(
+        &self,
+        run: RunId,
+        backend: &maka_agent_facts::durable::BackendSpec,
+    ) -> Result<(NotificationBackend, Option<crate::model::AcceptedModel>), String> {
+        use maka_agent_facts::durable::BackendSpec;
+        match backend {
             BackendSpec::Model { descriptor, .. } => {
                 let bytes = self
                     .durable
-                    .content(source.run_id, descriptor.clone())
+                    .content(run, descriptor.clone())
                     .await
                     .map_err(|error| error.to_string())?;
-                let model = crate::model::AcceptedModel::from_backend(&view.spec.backend, &bytes)
+                let model = crate::model::AcceptedModel::from_backend(backend, &bytes)
                     .map_err(public_error)?;
-                Ok(ReturnRoute::new(model, workspace, binding))
-            }
-            BackendSpec::Executor { selection, .. } if selection.executor == "external" => {
-                Ok(ReturnRoute {
-                    backend: NotificationBackend::Executor {
-                        selection: selection.clone(),
+                Ok((
+                    NotificationBackend::Model {
+                        model: model.selection(),
+                        thinking_level: model.thinking_level,
                     },
-                    model: None,
-                    workspace,
-                    binding,
-                })
+                    Some(model),
+                ))
             }
+            BackendSpec::Executor { selection, .. } if selection.executor == "external" => Ok((
+                NotificationBackend::Executor {
+                    selection: selection.clone(),
+                },
+                None,
+            )),
             _ => Err("notification_backend_unavailable".into()),
         }
     }
@@ -211,7 +261,7 @@ impl Owner {
         at: UnixMillis,
     ) -> Result<Option<PreparedRequest>, String> {
         let placement = if matches!(origin, MessageOrigin::SessionCompletion { .. })
-            || matches!(&origin, MessageOrigin::Session { execution } if execution == source && identity == super::external_recovery::recovery_request_id(source.run_id))
+            || matches!(&origin, MessageOrigin::Session { execution, .. } if execution == source && identity == super::external_recovery::recovery_request_id(source.run_id))
         {
             QueuePlacement::Completion {
                 caller: source.run_id,
@@ -277,6 +327,7 @@ impl Owner {
                 session_id,
                 Some(route.backend.preference()),
                 identity.to_owned(),
+                crate::owner::send::PinCapture::Excluded,
                 native.scope(),
             )
             .await;
@@ -304,6 +355,7 @@ impl Owner {
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::TurnStarted,
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background_checked(
             session_id,

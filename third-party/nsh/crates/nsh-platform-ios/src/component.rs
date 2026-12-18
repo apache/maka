@@ -16,13 +16,14 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     EventKind, EventPayload, JsonValue, NodeId, Points, Size,
     platform::{
-        CONTEXT_MENU_COMPONENT, DATE_TIME_PICKER_COMPONENT, MENU_BUTTON_COMPONENT,
-        SEGMENTED_CONTROL_COMPONENT, SWITCH_COMPONENT, TAB_BAR_COMPONENT, is_reserved_component,
+        CONTEXT_MENU_COMPONENT, MENU_BUTTON_COMPONENT, TAB_BAR_COMPONENT, is_reserved_component,
     },
 };
 use nsh_engine::EngineControl;
 use objc2_ui_kit::UIView;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+type FileDrops = FxHashMap<Arc<str>, Arc<nsh_core::picker::FilePickRequest>>;
 
 /// A native component made by a registered factory.
 pub trait NativeComponent {
@@ -70,6 +71,13 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    pub(crate) fn new(id: NodeId, control: &EngineControl) -> Self {
+        Self {
+            id,
+            control: control.clone(),
+        }
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(
@@ -105,6 +113,7 @@ pub type ComponentFactory = Rc<dyn Fn(ComponentContext) -> Box<dyn NativeCompone
 #[derive(Clone)]
 pub struct Components {
     factories: Rc<RefCell<FxHashMap<Arc<str>, ComponentFactory>>>,
+    file_drops: Rc<RefCell<FileDrops>>,
     /// Names already reported as unknown.
     missing: Rc<RefCell<FxHashSet<Arc<str>>>>,
 }
@@ -121,19 +130,11 @@ impl Default for Components {
     fn default() -> Self {
         let components = Components {
             factories: Rc::default(),
+            file_drops: Rc::default(),
             missing: Rc::default(),
         };
         // NSH's own: what `nsh/base`'s exports render.
         components.insert(TAB_BAR_COMPONENT, crate::system_tab_bar::factory());
-        components.insert(
-            SEGMENTED_CONTROL_COMPONENT,
-            crate::system_segmented_control::factory(),
-        );
-        components.insert(SWITCH_COMPONENT, crate::system_switch::factory());
-        components.insert(
-            DATE_TIME_PICKER_COMPONENT,
-            crate::system_date_time_picker::factory(),
-        );
         components.insert(MENU_BUTTON_COMPONENT, crate::system_menu_button::factory());
         components.insert(
             CONTEXT_MENU_COMPONENT,
@@ -144,6 +145,33 @@ impl Default for Components {
 }
 
 impl Components {
+    /// Deliver drops on views with this `nativeID` as `onFileDrop.files` instead
+    /// of temporary URLs. Register before mounting the view. Reject the whole
+    /// drag above `limit` items; files over `max_size` deliver only metadata
+    /// (`tooLarge`). Both limits are capped as for the file picker, but zero
+    /// slots rejects all files. External drags report one unknown MIME per
+    /// offered item on entry (capped at limit + 1 for a forbidden proposal).
+    /// A failed or timed-out read delivers empty files, never a partial batch.
+    pub fn register_file_drop_contents(
+        &self,
+        native_id: &str,
+        limit: u32,
+        max_size: nsh_core::ByteSize,
+    ) {
+        let mut request = nsh_core::picker::FilePickRequest::default().max_size(max_size.bytes());
+        request.limit = limit.min(nsh_core::picker::MAX_PICKED);
+        self.file_drops
+            .borrow_mut()
+            .insert(native_id.into(), Arc::new(request));
+    }
+
+    pub(crate) fn file_drop_limits(
+        &self,
+        native_id: &str,
+    ) -> Option<Arc<nsh_core::picker::FilePickRequest>> {
+        self.file_drops.borrow().get(native_id).cloned()
+    }
+
     /// Registers `factory` under `name` (replacing an earlier one). Names
     /// under `nsh/` are NSH's own: registering one logs a warning and
     /// changes nothing.
@@ -170,10 +198,7 @@ impl Components {
     ) -> Option<Box<dyn NativeComponent>> {
         let factory = self.factories.borrow().get(name).cloned();
         match factory {
-            Some(factory) => Some(factory(ComponentContext {
-                id,
-                control: control.clone(),
-            })),
+            Some(factory) => Some(factory(ComponentContext::new(id, control))),
             None => {
                 if self.missing.borrow_mut().insert(name.clone()) {
                     log::warn!(
@@ -191,10 +216,8 @@ impl Components {
 pub(crate) struct ComponentHost {
     pub(crate) container: objc2::rc::Retained<crate::native_view::NshView>,
     pub(crate) component: Option<Box<dyn NativeComponent>>,
-    /// The names of its animated prop slots (`MountItem::ComponentPropSlots`).
-    pub(crate) slots: Vec<std::sync::Arc<str>>,
-    /// Slot -> the value last handed to the component.
-    handed: Vec<(u16, nsh_core::animation::AnimatedPropValue)>,
+    /// Its animated props.
+    pub(crate) bound: BoundProps,
 }
 
 impl ComponentHost {
@@ -202,8 +225,7 @@ impl ComponentHost {
         ComponentHost {
             container,
             component: None,
-            slots: Vec::new(),
-            handed: Vec::new(),
+            bound: BoundProps::default(),
         }
     }
 
@@ -217,10 +239,61 @@ impl ComponentHost {
         )],
         animator: &crate::animation::Animator,
     ) {
-        use nsh_core::animation::{AnimatedPropValue, AnimationProp};
+        use nsh_core::animation::AnimatedPropValue;
         let Some(component) = self.component.as_mut() else {
             return;
         };
+        self.bound
+            .moved(bindings, animator, |name, value| match value {
+                AnimatedPropValue::Color(argb) => component.set_animated_color(name, argb),
+                AnimatedPropValue::Number(n) => component.set_animated_number(name, n),
+                _ => {}
+            });
+    }
+
+    /// Its bindings changed or its component is new: what is bound is
+    /// handed over again.
+    pub(crate) fn forget(&mut self) {
+        self.bound.forget();
+    }
+
+    /// Puts `component` in the container, filling it.
+    pub(crate) fn attach(&mut self, component: Box<dyn NativeComponent>) {
+        let view = component.view();
+        view.setFrame(self.container.bounds());
+        view.setAutoresizingMask(
+            objc2_ui_kit::UIViewAutoresizing::FlexibleWidth
+                | objc2_ui_kit::UIViewAutoresizing::FlexibleHeight,
+        );
+        self.container.addSubview(view);
+        self.component = Some(component);
+    }
+}
+
+/// The animated props of a native component or of a GPU view's renderer
+/// ([`crate::gpu`]): the names of its slots and the values last handed
+/// over.
+#[derive(Default)]
+pub(crate) struct BoundProps {
+    /// The names of its animated prop slots (`MountItem::ComponentPropSlots`).
+    pub(crate) slots: Vec<Arc<str>>,
+    /// Slot -> the value last handed over.
+    handed: Vec<(u16, nsh_core::animation::AnimatedPropValue)>,
+}
+
+impl BoundProps {
+    /// Calls `f` with the name and value of each bound prop whose value
+    /// changed since it was last handed over.
+    pub(crate) fn moved(
+        &mut self,
+        bindings: &[(
+            nsh_core::animation::AnimationProp,
+            nsh_core::animation::NodeId,
+        )],
+        animator: &crate::animation::Animator,
+        mut f: impl FnMut(&str, nsh_core::animation::AnimatedPropValue),
+    ) {
+        use nsh_core::animation::{AnimatedPropValue, AnimationProp};
         for &(prop, node) in bindings {
             let AnimationProp::ComponentSlot(slot) = prop else {
                 continue;
@@ -234,29 +307,13 @@ impl ComponentHost {
                 Some((_, v)) => *v = value,
                 None => self.handed.push((slot, value)),
             }
-            match value {
-                AnimatedPropValue::Color(argb) => component.set_animated_color(name, argb),
-                AnimatedPropValue::Number(n) => component.set_animated_number(name, n),
-                _ => {}
-            }
+            f(name, value);
         }
     }
 
-    /// Its bindings changed or its component is new: what is bound is
+    /// The bindings changed, or what they go to is new: what is bound is
     /// handed over again.
     pub(crate) fn forget(&mut self) {
         self.handed.clear();
-    }
-
-    /// Puts `component` in the container, filling it.
-    pub(crate) fn attach(&mut self, component: Box<dyn NativeComponent>) {
-        let view = component.view();
-        view.setFrame(self.container.bounds());
-        view.setAutoresizingMask(
-            objc2_ui_kit::UIViewAutoresizing::FlexibleWidth
-                | objc2_ui_kit::UIViewAutoresizing::FlexibleHeight,
-        );
-        self.container.addSubview(view);
-        self.component = Some(component);
     }
 }

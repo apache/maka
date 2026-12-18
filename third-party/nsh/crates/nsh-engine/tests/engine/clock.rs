@@ -3,7 +3,10 @@
 //! order, each at its time; `Date` and `performance.now()` follow it.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -329,6 +332,111 @@ fn a_clock_that_moves_with_frames_runs_them_at_the_display_pace() {
     assert_eq!(shown(&rx, &mut last), "60 frames, the last at 1000");
 }
 
+/// The test's [`Sink`], counting the frames the engine asks the platform
+/// for ([`nsh_engine::MountSink::request_frame`]).
+struct Asking {
+    batches: crossbeam_channel::Sender<MountBatch>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl nsh_engine::MountSink for Asking {
+    fn submit(&self, batch: MountBatch) {
+        let _ = self.batches.send(batch);
+    }
+    fn request_frame(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+    }
+    fn report_error(&self, message: &str) {
+        panic!("the app failed: {message}");
+    }
+    fn report(&self, error: &nsh_engine::AppError) {
+        panic!("the app failed: {error:?}");
+    }
+}
+
+/// Holds `engine`'s clock, or lets it move again, and waits until it took it.
+fn hold(engine: &Engine, held: bool) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine.control().hold_clock(held, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// Waits until the engine handled what was sent to it so far.
+fn flushed(engine: &Engine) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine.control().flush(move |_| {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// Waits until the engine asked the platform for `frames` frames.
+fn asked(asked: &AtomicUsize, frames: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while asked.load(Ordering::SeqCst) < frames {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine asked for {} frames",
+            asked.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_held_clock_keeps_the_frames_the_app_asks_for_until_a_move_runs_them() {
+    let dir = crate::temporary_root().join(format!("nsh-clock-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(&entry, FRAMES).unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ui_sets: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()).with_frames(),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        Asking {
+            batches: tx,
+            asked: asks.clone(),
+        },
+    )
+    .unwrap();
+    let mut last = String::new();
+    // The app asked for its first frame: the platform was asked for it.
+    asked(&asks, 1);
+    hold(&engine, true);
+    // The platform's frame came, and waits for the test: nothing ran.
+    engine.control().frame();
+    flushed(&engine);
+    assert_eq!(shown(&rx, &mut last), "0 frames, the last at 0");
+    // A move runs it, and those after it a display frame apart.
+    advance(&engine, 120);
+    assert_eq!(shown(&rx, &mut last), "7 frames, the last at 117");
+    // Let go: the frame the app asked for since is asked for again (the
+    // platform gave the one it was asked for, and asks no more until it is).
+    hold(&engine, false);
+    asked(&asks, 2);
+    // The platform's frames move the clock again.
+    engine.control().frame();
+    advance(&engine, 0);
+    assert_eq!(shown(&rx, &mut last), "8 frames, the last at 133");
+}
+
 /// A Rust root with nothing to wake the engine after its first frame.
 #[component]
 fn Still() -> impl IntoElement {
@@ -387,4 +495,97 @@ fn a_resize_sent_before_the_first_frame_is_reported_with_it() {
         "the first frame is laid out at the new size"
     );
     assert!(matches!(next(), Sent::Resized(s) if s == size));
+}
+
+/// A Rust root whose task waits on the clock, then on an answer the core
+/// gives in the commit, then on the clock again.
+#[component]
+fn Answered() -> impl IntoElement {
+    let done = signal("waiting");
+    let node = element_ref();
+    spawn(async move {
+        timer(Duration::from_millis(100)).await;
+        let _ = node.transition_time().await;
+        timer(Duration::from_millis(150)).await;
+        done.set("done");
+    });
+    view()
+        .element_ref(&node)
+        .child(text(move || done.get().to_string()))
+}
+
+#[test]
+fn a_task_woken_on_the_way_runs_at_the_time_it_was_woken() {
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()),
+        ..EngineConfig::new(App::Rust(Root::new::<Answered>(|| ())))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let mut last = String::new();
+    advance(&engine, 0);
+    assert_eq!(shown(&rx, &mut last), "waiting");
+    // The answer comes at 100 ms, in the commit after the first timer: the
+    // second timer runs from there, not from where the move ends.
+    advance(&engine, 300);
+    assert_eq!(shown(&rx, &mut last), "done");
+}
+
+/// A Rust root whose view's layout listener changes its height, which
+/// changes the layout it hears, for good (a measured size fed back into a
+/// position that snaps it to the other pixel), beside a task that waits on
+/// the clock.
+#[component]
+fn Unsettled() -> impl IntoElement {
+    let height = signal(10.0f32);
+    let done = signal("waiting");
+    spawn(async move {
+        timer(Duration::from_millis(500)).await;
+        done.set("done");
+    });
+    view()
+        .child(
+            view()
+                .h(move || px(height.get()))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    height.set(if bounds.size.height.0 < 10.5 {
+                        11.0
+                    } else {
+                        10.0
+                    });
+                }),
+        )
+        .child(text(move || done.get().to_string()))
+}
+
+#[test]
+fn layout_that_never_settles_goes_on_once_a_frame_and_lets_the_clock_move() {
+    // Each commit runs out of rounds with the next layout event left over.
+    // It goes on in a turn at once a few times, then once a display frame:
+    // turn after turn at the same time would hold a manual clock where it
+    // is (a headless run's `advance` never returned) and keep a real
+    // display's engine from ever idling.
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()).with_frames(),
+        ..EngineConfig::new(App::Rust(Root::new::<Unsettled>(|| ())))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    advance(&engine, 1000);
+    let batches: Vec<MountBatch> = rx.try_iter().collect();
+    let mut last = String::new();
+    for batch in &batches {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item {
+                last.clone_from(&text.text);
+            }
+        }
+    }
+    assert_eq!(last, "done", "the task's timer came due on the way");
+    // About a turn a frame for the second, after the turns at once.
+    assert!(
+        batches.len() < 200,
+        "{} batches in a second of the app's time",
+        batches.len()
+    );
 }

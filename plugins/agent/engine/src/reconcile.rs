@@ -35,7 +35,7 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod invariants;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WorkKey {
@@ -48,6 +48,7 @@ pub(crate) enum WorkKey {
     Model(ModelAttemptId),
     Assess(ModelAttemptId),
     Tool(ToolKey),
+    Dispatch(ToolKey),
 }
 pub(crate) struct ModelLevel {
     pub handoff: Option<maka_agent_facts::configuration::ModelSelection>,
@@ -78,10 +79,22 @@ pub(crate) fn cleanup_next(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProactiveDeferral {
+    DeterministicFailure,
+    RetryBackoff { not_before: UnixMillis },
+    RetryExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionLevel {
     None,
     Fresh {
         prepare: bool,
+        adopt: bool,
+    },
+    Deferred {
+        reason: ProactiveDeferral,
+        origin: SummaryOrigin,
         adopt: bool,
     },
     Pending {
@@ -125,10 +138,13 @@ pub(crate) fn output_limit_exhausted(view: &RunView) -> bool {
     view.output_limit_continuations > MAX_OUTPUT_LIMIT_CONTINUATIONS
 }
 
-pub(crate) fn tool_incomplete(view: &RunView, key: &ToolKey) -> Result<bool, Box<BlockerKind>> {
+pub(crate) fn tool_incomplete(
+    view: &RunView,
+    attempt: ModelAttemptId,
+) -> Result<bool, Box<BlockerKind>> {
     let closed = view
         .attempts
-        .get(&key.attempt)
+        .get(&attempt)
         .and_then(|attempt| attempt.closed.as_ref())
         .filter(|closed| {
             closed.diagnostic.is_none()
@@ -195,6 +211,7 @@ fn summary_effects_for(view: &RunView, id: ModelAttemptId) -> Option<Action> {
 pub(crate) struct Live {
     pub work: BTreeSet<WorkKey>,
     pub preparation_failure: Option<String>,
+    pub prepared_prompt: Option<PreparedStepPrompt>,
     pub proactive_preparation_failed: bool,
     pub rejected_summaries: Vec<SummaryOrigin>,
     /// At most one read per physical activation. Further observations are due waits.
@@ -210,6 +227,11 @@ pub(crate) struct Live {
     pub publication_observed: BTreeSet<ExternalPublicationKey>,
     /// Local calls whose dispatch recorded an unknown return in this activation.
     pub ended_unknown: BTreeSet<ToolKey>,
+}
+pub(crate) struct PreparedStepPrompt {
+    pub step: StepId,
+    pub request: ContentRef,
+    pub prompt: Box<crate::prepared_prompt::PreparedPrompt>,
 }
 pub(crate) enum Action {
     Prepare(Preparation),
@@ -300,7 +322,8 @@ fn recovered_cell(view: &RunView, tool: &maka_agent_state::fold::Tool) -> Option
         return None;
     }
     let cell = view.original_cell(tool)?;
-    (!cell.has_unsettled_effects()).then_some(cell.id)
+    (!cell.has_unsettled_effects() || (view.stopped && cell.settled_for_cancellation()))
+        .then_some(cell.id)
 }
 
 pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
@@ -323,8 +346,10 @@ pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
                     AcceptedResult::CellRecovered { cell },
                 ))
             } else if let Some(cell) = view.original_cell(parent) {
-                (cell.has_unsettled_effects() && !live.cells_observed.contains(&cell.id))
-                    .then_some(Action::ObserveCell(cell.id))
+                (cell.has_unsettled_effects()
+                    && !cell.settled_for_cancellation()
+                    && !live.cells_observed.contains(&cell.id))
+                .then_some(Action::ObserveCell(cell.id))
             } else {
                 (!live.looked_up.contains(tool)).then(|| Action::Lookup(tool.clone()))
             }
@@ -345,8 +370,10 @@ pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
             .and_then(|tool| observe_tool(&tool.key)),
         BlockerKind::CodeCellRecoveryUnavailable { cell } => {
             let cell = view.recovery_cell(cell)?;
-            (cell.has_unsettled_effects() && !live.cells_observed.contains(&cell.id))
-                .then_some(Action::ObserveCell(cell.id))
+            (cell.has_unsettled_effects()
+                && !cell.settled_for_cancellation()
+                && !live.cells_observed.contains(&cell.id))
+            .then_some(Action::ObserveCell(cell.id))
         }
         BlockerKind::ExternalPublicationItem { key, .. } => {
             let publication = view.external.as_ref()?.publication.as_ref()?;
@@ -384,7 +411,7 @@ fn unknown_outcome(
     if view.cancelled_by_risk
         || tool.accepted.is_some()
         || tool.call.provider_executed
-        || live.work.contains(&WorkKey::Tool(tool.key.clone()))
+        || live.tool_busy(&tool.key)
     {
         return None;
     }
@@ -471,6 +498,31 @@ fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     }
 }
 impl Live {
+    fn cell_unobserved(&self, id: CellId) -> bool {
+        !self.cells_observed.contains(&id) && !self.work.contains(&WorkKey::Cell(id))
+    }
+
+    pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
+        self.work.contains(&WorkKey::Tool(key.clone()))
+            || self.work.contains(&WorkKey::Dispatch(key.clone()))
+    }
+
+    pub(crate) fn recovering_tools(&self, view: &RunView) -> bool {
+        view.tools.values().any(|tool| {
+            tool.admitted
+                && !tool.outcome_unknown_accepted()
+                && !cell_context_recovered(tool)
+                && (if tool.original.is_some() {
+                    !known(&tool.receipt)
+                } else {
+                    outcome(tool).is_none()
+                })
+                && (tool.receipt.is_some()
+                    || tool.local_returned.is_some()
+                    || !self.work.contains(&WorkKey::Dispatch(tool.key.clone())))
+        })
+    }
+
     pub(crate) fn only_cleanup(&self, view: &RunView) -> bool {
         self.work.iter().all(|key| match key {
             WorkKey::Model(id) => view.attempts.get(id).is_some_and(|a| a.closed.is_some()),
@@ -478,7 +530,7 @@ impl Live {
                 .external
                 .as_ref()
                 .is_some_and(|task| task.closed.is_some()),
-            WorkKey::Tool(key) => view
+            WorkKey::Tool(key) | WorkKey::Dispatch(key) => view
                 .tools
                 .get(&maka_agent_state::fold::tool_key(key))
                 .is_some_and(|tool| tool.accepted.is_some() && outcome(tool).is_some()),
@@ -503,24 +555,57 @@ impl Live {
         })
     }
 }
+fn cell_acknowledged(view: &RunView, reason: &BlockerKind) -> bool {
+    view.cancelled_by_risk
+        || view.blockers.values().any(|b| {
+            b.decision
+                .as_ref()
+                .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
+                || (&b.reason == reason && b.decision.is_some())
+        })
+}
+
+pub(crate) fn after_recovery_failure(view: &RunView, live: &Live, fenced: bool) -> Action {
+    for cell in view.cells.values() {
+        if !matches!(cell.owner, CellOwner::External { run, .. } if run == view.run) {
+            continue;
+        }
+        if !fenced
+            && matches!(
+                cell.status,
+                CellStatus::Completed {
+                    accepted: false,
+                    ..
+                }
+            )
+            && !cell.has_unsettled_effects()
+        {
+            return Action::AcceptCellFinal(cell.id);
+        }
+        if matches!(cell.status, CellStatus::Running)
+            && live.cell_unobserved(cell.id)
+            && !(fenced
+                && cell_acknowledged(
+                    view,
+                    &BlockerKind::CodeCellRecoveryUnavailable {
+                        cell: cell.id.to_string(),
+                    },
+                ))
+        {
+            return Action::ObserveCell(cell.id);
+        }
+    }
+    Action::Terminate(Terminal::Failed)
+}
+
 fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
     for cell in view.cells.values() {
         let running = matches!(cell.status, CellStatus::Running);
         let reason = BlockerKind::CodeCellRecoveryUnavailable {
             cell: cell.id.as_uuid().to_string(),
         };
-        let acknowledged = view.cancelled_by_risk
-            || view.blockers.values().any(|b| {
-                b.decision
-                    .as_ref()
-                    .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
-                    || (b.reason == reason && b.decision.is_some())
-            });
-        if running
-            && !(fenced && acknowledged)
-            && !live.cells_observed.contains(&cell.id)
-            && !live.work.contains(&WorkKey::Cell(cell.id))
-        {
+        let acknowledged = cell_acknowledged(view, &reason);
+        if running && !(fenced && acknowledged) && live.cell_unobserved(cell.id) {
             return Some(Action::ObserveCell(cell.id));
         }
         if running && live.work.contains(&WorkKey::Cell(cell.id)) {
@@ -547,11 +632,10 @@ fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
                 )
             })
             || (interrupted && cell.children.values().any(|child| !child.known()));
-        let blocked = if fenced {
-            unknown || cell.children.values().any(|child| !child.known())
-        } else {
-            cell.blocks_effect_admission() || unknown
-        };
+        let blocked = (cell.blocks_effect_admission()
+            || unknown
+            || (fenced && cell.children.values().any(|child| !child.known())))
+            && !(view.stopped && cell.settled_for_cancellation());
         if blocked && !acknowledged {
             return Some(
                 if view
@@ -568,7 +652,7 @@ fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
         let synchronous_pending = match &cell.owner {
             CellOwner::Agent { link, .. } => view.tools.values().any(|tool| {
                 tool.key.attempt == link.attempt
-                    && (live.work.contains(&WorkKey::Tool(tool.key.clone()))
+                    && (live.tool_busy(&tool.key)
                         || (tool.accepted.is_none() && tool.local_returned.is_some()))
             }),
             CellOwner::Standalone { .. } | CellOwner::External { .. } => false,
@@ -830,9 +914,7 @@ pub(crate) fn next(
                 })
             )
     }) {
-        if !live.observed.contains(&tool.key)
-            && !live.work.contains(&WorkKey::Tool(tool.key.clone()))
-        {
+        if !live.observed.contains(&tool.key) && !live.tool_busy(&tool.key) {
             return Action::Observe(tool.key.clone());
         }
         return wait(
@@ -847,6 +929,79 @@ pub(crate) fn next(
     action
 }
 
+fn fence_state(view: &RunView, now: UnixMillis, complete_at_budget: bool) -> (bool, bool, bool) {
+    let deadline = view.spec.budget.deadline.is_some_and(|at| now >= at);
+    let exhausted = budget_exhausted(view);
+    let finish = view.finish_requested() || complete_at_budget;
+    let interrupted_fence =
+        view.stopped || view.cancelled_by_risk || deadline || (exhausted && !complete_at_budget);
+    let fenced = interrupted_fence || finish;
+    (finish, interrupted_fence, fenced)
+}
+
+pub(crate) fn interruption_fenced(view: &RunView, at: UnixMillis) -> bool {
+    let (_, interrupted, _) = fence_state(view, at, false);
+    interrupted
+}
+
+/// Additional plain tool acceptances eligible to batch behind `first` in the
+/// same `Action::Accept` publish. Restricted to the normal non-recovery,
+/// non-fenced path, and stops (`break`) at the first following unaccepted tool
+/// in `view.tools` order that is unsettled or needs a different action so
+/// acceptances never reorder past `Observe`, `Block`, `CellRecovered`, or
+/// other pending work.
+pub(crate) fn batch_accept_siblings(
+    view: &RunView,
+    live: &Live,
+    now: UnixMillis,
+    complete_at_budget: bool,
+    first: &ToolKey,
+    first_outcome: &AcceptedResult,
+) -> Vec<(ToolKey, AcceptedResult)> {
+    if !matches!(
+        first_outcome,
+        AcceptedResult::Succeeded | AcceptedResult::Failed | AcceptedResult::Rejected
+    ) || view.recovery_failure().is_some()
+        || view.terminal.is_some()
+        || matches!(view.spec.backend, BackendSpec::Historical {})
+    {
+        return Vec::new();
+    }
+    let (_, _, fenced) = fence_state(view, now, complete_at_budget);
+    if fenced {
+        return Vec::new();
+    }
+    let first_id = maka_agent_state::fold::tool_key(first);
+    let mut after_first = false;
+    let mut siblings = Vec::new();
+    for (k, tool) in &view.tools {
+        if !after_first {
+            if k == &first_id {
+                after_first = true;
+            }
+            continue;
+        }
+        if tool.accepted.is_some() {
+            continue;
+        }
+        if live.tool_busy(&tool.key)
+            || tool.outcome_unknown_accepted()
+            || view.provider_outcome_unknown(tool)
+            || recovered_cell(view, tool).is_some()
+        {
+            break;
+        }
+        let Some(next_outcome) = outcome(tool) else {
+            break;
+        };
+        if matches!(next_outcome, AcceptedResult::CellRecovered { .. }) {
+            break;
+        }
+        siblings.push((tool.key.clone(), next_outcome));
+    }
+    siblings
+}
+
 fn next_action(
     view: &RunView,
     live: &Live,
@@ -859,10 +1014,7 @@ fn next_action(
     }
     let deadline = view.spec.budget.deadline.is_some_and(|at| now >= at);
     let exhausted = budget_exhausted(view);
-    let finish = view.finish_requested() || complete_at_budget;
-    let interrupted_fence =
-        view.stopped || view.cancelled_by_risk || deadline || (exhausted && !complete_at_budget);
-    let fenced = interrupted_fence || finish;
+    let (finish, interrupted_fence, fenced) = fence_state(view, now, complete_at_budget);
     for (id, pending) in &view.waits {
         if pending.satisfied.is_some() || pending.cancelled.is_some() {
             continue;
@@ -932,7 +1084,7 @@ fn next_action(
         }
         // A live callback owns the result, even after its Cell finishes.
         if let Some(cell) = recovered_cell(view, tool)
-            && !live.work.contains(&WorkKey::Tool(tool.key.clone()))
+            && !live.tool_busy(&tool.key)
         {
             return Action::Accept(tool.key.clone(), AcceptedResult::CellRecovered { cell });
         }
@@ -994,9 +1146,7 @@ fn next_action(
             }
         }
         for tool in view.tools.values() {
-            if live.work.contains(&WorkKey::Tool(tool.key.clone()))
-                || tool.outcome_unknown_accepted()
-            {
+            if live.tool_busy(&tool.key) || tool.outcome_unknown_accepted() {
                 continue;
             }
             if tool.original.is_some()
@@ -1089,7 +1239,23 @@ fn next_action(
             if view.stopped
                 && task.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
             {
-                if unresolved(view) {
+                // Missing ports prevent new work, but cancellation needs only
+                // canonical evidence once every original obligation is settled.
+                if view.blockers.values().any(|blocker| {
+                    active(blocker)
+                        && !matches!(
+                            blocker.reason,
+                            BlockerKind::CurrentAuthorityUnavailable { .. }
+                        )
+                        && !matches!(
+                            &blocker.reason,
+                            BlockerKind::CodeCellRecoveryUnavailable { cell }
+                                if view
+                                    .recovery_cell(cell)
+                                    .is_some_and(|cell| cell.settled_for_cancellation())
+                        )
+                        && !view.is_unadmitted_external_effect_blocker(&blocker.reason)
+                }) {
                     return Action::Idle;
                 }
                 if let Some((&operation, _)) =
@@ -1165,9 +1331,9 @@ fn next_action(
     if let Some(action) = cell_action(view, live, false) {
         return action;
     }
-    let mut pending_effect = false;
+    let recovering_tools = live.recovering_tools(view);
     for tool in view.tools.values() {
-        if live.work.contains(&WorkKey::Tool(tool.key.clone())) || tool.outcome_unknown_accepted() {
+        if live.tool_busy(&tool.key) || tool.outcome_unknown_accepted() {
             continue;
         }
         if tool.accepted.is_none()
@@ -1178,7 +1344,6 @@ fn next_action(
         if let Some(reference) = &tool.original
             && !known(&tool.receipt)
         {
-            pending_effect = true;
             let reason = BlockerKind::OperationUnknown {
                 tool: tool.key.clone(),
                 reference: reference.clone(),
@@ -1275,7 +1440,7 @@ fn next_action(
                 continue;
             }
         }
-        if unresolved(view) {
+        if recovering_tools || unresolved(view) {
             continue;
         }
         if model.is_some_and(|model| {
@@ -1287,7 +1452,7 @@ fn next_action(
                         .is_some_and(|attempt| attempt.step == request.step)
             })
         }) {
-            match tool_incomplete(view, &tool.key) {
+            match tool_incomplete(view, tool.key.attempt) {
                 Ok(true) => {
                     return Action::Reject(
                         tool.key.clone(),
@@ -1341,7 +1506,7 @@ fn next_action(
             Some(ToolDecision::Rejected { .. }) => unreachable!(),
         }
     }
-    if pending_effect {
+    if recovering_tools {
         return Action::Idle;
     }
     if let Some(action) = summary_effects(view) {
@@ -1391,18 +1556,32 @@ fn next_action(
             return wait(view, WaitReason::Model { attempt }, None, now);
         }
         match model.map(|model| model.compaction) {
-            Some(CompactionLevel::Fresh { adopt: true, .. })
-                if live.work.contains(&WorkKey::PrepareProactiveSummary) =>
-            {
+            Some(
+                CompactionLevel::Fresh { adopt: true, .. }
+                | CompactionLevel::Deferred { adopt: true, .. },
+            ) if live.work.contains(&WorkKey::PrepareProactiveSummary) => {
                 return Action::Idle;
             }
-            Some(CompactionLevel::Fresh { adopt: true, .. }) => {
+            Some(
+                CompactionLevel::Fresh { adopt: true, .. }
+                | CompactionLevel::Deferred { adopt: true, .. },
+            ) => {
                 return Action::Prepare(Preparation::Summary);
             }
             Some(CompactionLevel::Fresh {
                 prepare: true,
                 adopt: false,
             }) if !live.proactive_preparation_failed
+                && !live.work.contains(&WorkKey::PrepareProactiveSummary) =>
+            {
+                return Action::PrepareProactiveSummary;
+            }
+            Some(CompactionLevel::Deferred {
+                reason: ProactiveDeferral::RetryBackoff { not_before },
+                adopt: false,
+                ..
+            }) if now >= not_before
+                && !live.proactive_preparation_failed
                 && !live.work.contains(&WorkKey::PrepareProactiveSummary) =>
             {
                 return Action::PrepareProactiveSummary;
@@ -1640,7 +1819,10 @@ fn next_action(
                 && model.is_some_and(|model| {
                     model.request.as_ref().is_some_and(|request| {
                         request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
-                            && matches!(model.compaction, CompactionLevel::Fresh { .. })
+                            && matches!(
+                                model.compaction,
+                                CompactionLevel::Fresh { .. } | CompactionLevel::Deferred { .. }
+                            )
                     })
                 })
             {
@@ -1771,4 +1953,509 @@ fn external(view: &RunView, live: &Live, _now: UnixMillis, _fenced: bool) -> Act
         return Action::ObserveExternal(task.task, descriptor);
     }
     Action::Block(BlockerKind::ExternalTaskUnobservable { descriptor })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DriverExit, Engine, RunError,
+        ports::{
+            AdmittedModelInput, CellPorts, DispatchOutcome, DriverPorts, ExternalPorts,
+            ExternalPublicationPorts, ModelConnection, OriginalLookup, PreparedDecision,
+            PreparedStep, RecoveryEvidence, ToolValidation,
+        },
+    };
+    use futures_util::future::BoxFuture;
+    use maka_agent_facts::{
+        durable::{
+            ExecutionIdentity, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StopRequester,
+            Trigger,
+        },
+        external_effects::{
+            ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+            StoredExternalEffectDescriptor,
+        },
+        input::{DeliveredMessage, MessageInput, RunInput},
+        message::{MessageDisposition, Placement, RootSourceMessage},
+        tool_call::ToolOrigin,
+        tools::ToolDefinition,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store, fold::Tool};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_plugin_core::operation::{OperationCleanup, OperationReply, RecoveryRef};
+    use serde_json::json;
+    use std::{collections::BTreeMap, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    struct NoopPorts;
+
+    impl DriverPorts for NoopPorts {
+        fn handoff_checkpoint<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _baseline: ContentBlob,
+            _target: maka_agent_facts::configuration::ModelSelection,
+            _candidate: Option<maka_agent_facts::context::SummaryOrigin>,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no handoff expected")
+        }
+        fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
+            None
+        }
+        fn cells(&self) -> Option<Arc<dyn CellPorts>> {
+            None
+        }
+        fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>> {
+            None
+        }
+        fn now(&self) -> UnixMillis {
+            UnixMillis(2_000)
+        }
+        fn prepare_step(
+            self: Arc<Self>,
+            _view: RunView,
+            _preparation: Preparation,
+        ) -> BoxFuture<'static, Result<PreparedStep, RunError>> {
+            unreachable!("no step preparation expected")
+        }
+        fn assess_recovery<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _request: RequestSpec,
+        ) -> BoxFuture<'a, Result<RecoveryEvidence, RunError>> {
+            unreachable!("no model recovery expected")
+        }
+        fn validate_transport_selection<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no transport validation expected")
+        }
+        fn start_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _input: AdmittedModelInput,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model start expected")
+        }
+        fn observe_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _descriptor: ContentRef,
+            _after_index: u64,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model observation expected")
+        }
+        fn decide_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<PreparedDecision, RunError>> {
+            unreachable!("no tool decision expected")
+        }
+        fn validate_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<ToolValidation, RunError>> {
+            unreachable!("no tool validation expected")
+        }
+        fn lookup_original(
+            &self,
+            _run: RunId,
+            _key: ToolKey,
+        ) -> BoxFuture<'_, Result<OriginalLookup, RunError>> {
+            unreachable!("no original lookup expected")
+        }
+        fn dispatch_tool(
+            &self,
+            _run: RunId,
+            _tool: Tool,
+        ) -> BoxFuture<'_, Result<DispatchOutcome, RunError>> {
+            unreachable!("no tool dispatch expected")
+        }
+        fn observe_operation(
+            &self,
+            _reference: RecoveryRef,
+        ) -> BoxFuture<'_, Result<OperationReply, RunError>> {
+            unreachable!("no operation observation expected")
+        }
+        fn cancel_live(&self, _run: RunId) {}
+        fn cancel_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+        ) -> BoxFuture<'_, Result<(), RunError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn seed_stopped_external_run(
+        root: &RootStore,
+        store: &Store,
+        owner: &RunOwner,
+        session: &str,
+        admitted: bool,
+        with_missing_return_call: bool,
+    ) -> (RunId, ExternalTaskId, Option<(Uuid, CellId)>) {
+        root.create_session(
+            session,
+            &format!("fp-{session}"),
+            &json!({"title": session, "labels": [], "pinned": false}),
+            1_000,
+        )
+        .await
+        .expect("create session");
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let text = MessageInput::from("stopped external turn".to_owned());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: text.content_digest().expect("digest"),
+                content: text.clone(),
+                origin: None,
+            },
+            unprepared_content: text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .expect("input blob");
+        let turn_id = Uuid::new_v4().to_string();
+        let spec: RunSpec = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": session,
+            "owner": owner,
+            "turnId": turn_id,
+            "origin": RunOrigin::Local,
+            "trigger": Trigger::Message { message_id: format!("m-{}", Uuid::new_v4()) },
+            "workspace": "/tmp",
+            "permissionBasis": {
+                "boundaryRevision": 1,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 1 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "descriptor": empty.reference()
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": empty.reference(),
+            "toolSelection": empty.reference(),
+            "input": input.reference(),
+            "budget": { "retries": 0 }
+        }))
+        .expect("spec");
+
+        let run = RunId::new();
+        let head = store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(1_000),
+                vec![input, empty.clone()],
+            ))
+            .await
+            .expect("admit run")
+            .head;
+        let claim = store.claim(run).await.expect("claim");
+        let task = ExternalTaskId::new();
+        let activation = Uuid::new_v4().to_string();
+        let task_desc = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let head = store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_desc.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis(1_010),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(1_020)),
+                ],
+                vec![task_desc],
+            )
+            .await
+            .expect("admit task")
+            .head;
+
+        let tool_def = ToolDefinition {
+            name: "Shell".into(),
+            description: "shell".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+        let make_desc = |op: Uuid| {
+            let key = ExternalEffectKey {
+                task,
+                operation: op,
+            };
+            let descriptor = ExternalEffectDescriptor {
+                schema_version: SCHEMA_VERSION,
+                protocol: "maka.external-host-effect".into(),
+                execution: ExecutionIdentity {
+                    session_id: session.into(),
+                    turn_id: turn_id.clone(),
+                    run_id: run,
+                },
+                key,
+                origin: ToolOrigin::External {
+                    task,
+                    operation: op,
+                    package_id: "maka.agent.agent".into(),
+                    entry_id: "external".into(),
+                    activation: activation.clone(),
+                },
+                operation_id: format!("external:{task}:{op}"),
+                name: tool_def.name.clone(),
+                input: json!({}),
+                definition: tool_def.clone(),
+                catalog_digest: empty.reference().digest.clone(),
+                resources: vec![],
+            };
+            let stored = StoredExternalEffectDescriptor::with_definition_ref(
+                &descriptor,
+                def_blob.reference().clone(),
+            );
+            (key, ContentBlob::json(&stored).expect("desc blob"))
+        };
+
+        let (key, desc_blob) = make_desc(Uuid::new_v4());
+        let mut blobs = vec![def_blob.clone(), desc_blob.clone()];
+        let mut changes = vec![Change::new(
+            Fact::ExternalEffect {
+                event: ExternalEffectEvent::Prepared {
+                    key,
+                    descriptor: desc_blob.reference().clone(),
+                },
+            },
+            UnixMillis(1_030),
+        )];
+        if admitted {
+            changes.push(Change::new(
+                Fact::ExternalEffect {
+                    event: ExternalEffectEvent::Admitted {
+                        key,
+                        approval: None,
+                    },
+                },
+                UnixMillis(1_035),
+            ));
+        }
+        let missing = if with_missing_return_call {
+            let (call_key, call_desc) = make_desc(Uuid::new_v4());
+            let cell = CellId::for_external(run, call_key);
+            blobs.push(call_desc.clone());
+            changes.extend([
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Prepared {
+                            key: call_key,
+                            descriptor: call_desc.reference().clone(),
+                        },
+                    },
+                    UnixMillis(1_036),
+                ),
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Admitted {
+                            key: call_key,
+                            approval: None,
+                        },
+                    },
+                    UnixMillis(1_037),
+                ),
+            ]);
+            Some((call_key.operation, cell))
+        } else {
+            None
+        };
+        changes.push(Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::ExternalEffectUnknown {
+                    task,
+                    operation: key.operation,
+                },
+            },
+            UnixMillis(1_040),
+        ));
+
+        changes.extend([
+            Change::new(
+                Fact::StopRequested {
+                    diagnostic: "native_interrupted".into(),
+                    requester: StopRequester::User,
+                },
+                UnixMillis(1_050),
+            ),
+            Change::new(
+                Fact::ExternalTaskCleanupObserved {
+                    task,
+                    cleanup: OperationCleanup::Confirmed,
+                },
+                UnixMillis(1_060),
+            ),
+        ]);
+        store
+            .append(&claim, head, changes, blobs)
+            .await
+            .expect("seed stopped external run");
+        (run, task, missing)
+    }
+
+    #[tokio::test]
+    async fn engine_drive_converges_stopped_external_run_past_unadmitted_blocker_and_blocks_admitted()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(root_owner, &migrations)
+            .await
+            .expect("open root");
+        let data = root.data_writer().expect("data writer");
+        let store = Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("store");
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .expect("owner");
+        let ports: Arc<dyn DriverPorts> = Arc::new(NoopPorts);
+        let engine = Engine::new(store.clone());
+
+        let (unadmitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_unadmitted", false, false)
+                .await;
+        let unadmitted_before = store.frontier(unadmitted_run).await.expect("frontier");
+        assert!(unadmitted_before.recovery_failure().is_none());
+        let unadmitted_claim = store.claim(unadmitted_run).await.expect("claim");
+        let exit = engine
+            .drive(unadmitted_claim, ports.clone(), CancellationToken::new())
+            .await
+            .expect("drive must terminate unadmitted historical blocker as Cancelled");
+        assert!(matches!(
+            exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Cancelled,
+            } if run == unadmitted_run
+        ));
+        assert_eq!(
+            store
+                .frontier(unadmitted_run)
+                .await
+                .expect("persisted frontier")
+                .terminal,
+            Some(Terminal::Cancelled)
+        );
+
+        let (admitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_admitted", true, false).await;
+        let admitted_before = store.frontier(admitted_run).await.expect("frontier");
+        assert!(admitted_before.recovery_failure().is_some());
+        assert!(matches!(
+            next(
+                &admitted_before,
+                &Live::default(),
+                UnixMillis(2_000),
+                None,
+                false,
+            ),
+            Action::Idle
+        ));
+        let admitted_claim = store.claim(admitted_run).await.expect("claim");
+        let admitted_exit = engine
+            .drive(admitted_claim, ports, CancellationToken::new())
+            .await
+            .expect("admitted recovery failure terminates as Failed, never Cancelled");
+        assert!(matches!(
+            admitted_exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Failed,
+            } if run == admitted_run
+        ));
+        let admitted_after = store
+            .frontier(admitted_run)
+            .await
+            .expect("admitted frontier");
+        assert_eq!(admitted_after.terminal, Some(Terminal::Failed));
+        assert!(admitted_after.blocks_followup());
+        assert!(admitted_after.blocks_continuation());
+
+        let (interrupt_ok_run, _, missing_ok) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_ok", false, true).await;
+        let view_ok = store.frontier(interrupt_ok_run).await.expect("frontier");
+        let missing_ok: BTreeMap<_, _> = missing_ok.into_iter().collect();
+        assert!(view_ok.can_interrupt_host_calls(&missing_ok));
+
+        let (interrupt_blocked_run, _, missing_blocked) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_blocked", true, true)
+                .await;
+        let view_blocked = store
+            .frontier(interrupt_blocked_run)
+            .await
+            .expect("frontier");
+        let missing_blocked: BTreeMap<_, _> = missing_blocked.into_iter().collect();
+        assert!(!view_blocked.can_interrupt_host_calls(&missing_blocked));
+    }
 }

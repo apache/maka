@@ -5,7 +5,8 @@
 //! their TypeScript declarations are generated from these types into
 //! `.nsh/types/rust-exports/native.d.ts`. On the desktops and Android the
 //! crate also registers a native component (`meter.rs`), which `App.tsx`
-//! declares with `nativeComponent`.
+//! declares with `nativeComponent`, and the set a GPU renderer (`pulse.rs`),
+//! which it draws with `gpuView`.
 
 mod account;
 mod gauge;
@@ -17,8 +18,10 @@ mod ledger;
     target_os = "android"
 ))]
 mod meter;
+mod pulse;
 
 use nsh_core::prelude::*;
+use nsh_gpu::GpuRegistry;
 
 pub use crate::{
     account::Account,
@@ -26,13 +29,28 @@ pub use crate::{
     ledger::Ledger,
 };
 
+/// Renders a string passed as the JSX children.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct TextChildProps {
+    /// The text supplied between the JSX tags.
+    pub children: Prop<SharedString>,
+}
+
+/// Render the supplied text, following changes to the JSX child.
+#[component]
+pub fn TextChild(props: TextChildProps) -> impl IntoElement {
+    text(move || props.children.get())
+}
+
 /// The crate's UI set: what `App.tsx` imports from `rust-exports/native`.
 #[native_module("rust-exports/native")]
 fn native(registry: &mut Registry) {
     registry
         .register::<Gauge>()
+        .register::<TextChild>()
         .module::<Ledger>()
-        .class::<Account>();
+        .class::<Account>()
+        .gpu_renderer("rust-exports.pulse", pulse::Pulse::default);
 }
 
 /// The crate's native components on Windows, which the hosts nsh builds for

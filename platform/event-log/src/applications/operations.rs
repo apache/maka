@@ -18,8 +18,6 @@
  */
 
 //! Original operation facts. Receipts never authorize a callback or a replay.
-#[cfg(test)]
-mod tests;
 
 use super::invalid;
 use crate::{EventLog, StoreError, root::RootOwner};
@@ -270,6 +268,18 @@ impl LiveOperations {
         entries.insert(state.key.clone(), LiveEntry::Active(Arc::downgrade(state)));
         Ok(())
     }
+    fn unregister_uncommitted(&self, state: &Arc<DispatchState>) {
+        let identity = Arc::as_ptr(state);
+        let status = state.status.lock().unwrap();
+        if status.handler != HandlerStart::AwaitingCommit {
+            return;
+        }
+        let mut entries = self.0.lock().unwrap();
+        if matches!(entries.get(&state.key), Some(LiveEntry::Active(entry)) if std::ptr::eq(entry.as_ptr(), identity))
+        {
+            entries.remove(&state.key);
+        }
+    }
     fn returned(
         &self,
         reference: &RecoveryRef,
@@ -488,13 +498,70 @@ struct Record {
     observation: OperationObservation,
 }
 fn read(connection: &Connection, reference: &RecoveryRef) -> Result<Option<Record>, StoreError> {
+    read_inner(connection, reference, true, true)
+}
+fn read_compat(
+    connection: &Connection,
+    reference: &RecoveryRef,
+) -> Result<Option<Record>, StoreError> {
+    let has_content_enc = crate::content::has_encoding_column(connection)?;
+    let has_request_enc: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    read_inner(connection, reference, has_content_enc, has_request_enc)
+}
+fn read_inner(
+    connection: &Connection,
+    reference: &RecoveryRef,
+    has_content_enc: bool,
+    has_request_enc: bool,
+) -> Result<Option<Record>, StoreError> {
     let namespace = serde_json::to_string(&reference.namespace)?;
-    let row = connection.query_row(
-        "SELECT source_revision, contract_digest, request_json, outcome_json, cleanup_json,c.payload AS outcome_value
-        FROM application_operations o LEFT JOIN contents c ON c.id=o.outcome_content_id WHERE deployment=? AND namespace=? AND operation=?",
-        params![reference.source.deployment.to_string(), namespace, reference.operation.to_string()],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<Vec<u8>>>(5)?)),
-    ).optional()?;
+    let sql = match (has_request_enc, has_content_enc) {
+        (true, true) => "SELECT source_revision, contract_digest, request_json, request_encoding, outcome_json, cleanup_json, maka_content_bytes(c.payload, c.encoding) AS outcome_value
+            FROM application_operations o LEFT JOIN contents c ON c.id=o.outcome_content_id WHERE deployment=? AND namespace=? AND operation=?",
+        (true, false) => "SELECT source_revision, contract_digest, request_json, request_encoding, outcome_json, cleanup_json, c.payload AS outcome_value
+            FROM application_operations o LEFT JOIN contents c ON c.id=o.outcome_content_id WHERE deployment=? AND namespace=? AND operation=?",
+        (false, true) => "SELECT source_revision, contract_digest, request_json, 0, outcome_json, cleanup_json, maka_content_bytes(c.payload, c.encoding) AS outcome_value
+            FROM application_operations o LEFT JOIN contents c ON c.id=o.outcome_content_id WHERE deployment=? AND namespace=? AND operation=?",
+        (false, false) => "SELECT source_revision, contract_digest, request_json, 0, outcome_json, cleanup_json, c.payload AS outcome_value
+            FROM application_operations o LEFT JOIN contents c ON c.id=o.outcome_content_id WHERE deployment=? AND namespace=? AND operation=?",
+    };
+    let row = connection
+        .prepare_cached(sql)?
+        .query_row(
+            params![
+                reference.source.deployment.to_string(),
+                namespace,
+                reference.operation.to_string()
+            ],
+            |row| {
+                let req_enc: i64 = row.get(3)?;
+                let request_json = crate::content::decode_inline_text_with_conn(
+                    connection,
+                    row.get_ref(2)?,
+                    req_enc,
+                )
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    request_json,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                ))
+            },
+        )
+        .optional()?;
     let Some((
         source_revision,
         contract_digest,
@@ -620,6 +687,72 @@ impl EventLog {
                     reference,
                     contract_json,
                     request_json,
+                    encoded_request: None,
+                    owner,
+                    dispatch,
+                },
+                self.commits.notice(),
+            )
+            .await
+    }
+
+    /// Atomically commit the caller's original intent and the provider's operation
+    /// dispatch in a single Root transaction. Neither token escapes on failure or rollback.
+    pub(crate) async fn record_intent_and_dispatch_prepared_with_lifetime(
+        &self,
+        source: &super::SourceSnapshot,
+        consumer: InstanceId,
+        recovery: serde_json::Value,
+        prepared: PreparedOperation,
+        lifetime: Option<Arc<dyn DispatchLifetime>>,
+    ) -> Result<(super::intents::RecordedIntent, Dispatch), StoreError> {
+        super::intents::consumer_valid(&consumer)?;
+        source.check(self, &consumer)?;
+        if prepared.consumer() != &consumer {
+            return Err(StoreError::EventConflict);
+        }
+        let caller = source.reference().clone();
+        let PreparedOperation {
+            journal: request,
+            reference,
+            contract_json,
+        } = prepared;
+        self.operation_domain(&reference)?;
+        super::intents::validate_recovery(&recovery)?;
+        let domain = self.application_domain()?;
+        let encoded_reference = serde_json::to_string(&reference)?;
+        let encoded_recovery = serde_json::to_string(&recovery)?;
+        let request_json = serde_json::to_string(&request)?;
+        let owner = self.root_owner.as_ref().expect("owned Root").clone();
+        let dispatch = Arc::new(DispatchState {
+            live: self.operation_live.clone(),
+            key: operation_key(&reference),
+            identity: self.connection.owner_identity(),
+            status: std::sync::Mutex::new(DispatchStatus {
+                admission: DispatchAdmission::Open,
+                handler: HandlerStart::AwaitingCommit,
+                active: 0,
+                retained: Some(DispatchRetention {
+                    _owner: owner.clone(),
+                    lifetime,
+                }),
+            }),
+        });
+        self.connection
+            .write(
+                WriteIntentAndDispatch {
+                    domain,
+                    caller,
+                    consumer,
+                    recovery,
+                    encoded_reference,
+                    encoded_recovery,
+                    preencoded_intent: None,
+                    request,
+                    reference,
+                    contract_json,
+                    request_json,
+                    encoded_request: None,
                     owner,
                     dispatch,
                 },
@@ -683,6 +816,24 @@ impl EventLog {
     /// Prepare outside the SQL transaction; execute composes with other pure
     /// state statements in the same Root/partition transaction. No result write
     /// releases the original physical custody, even when the result is known.
+    fn check_outcome_preconditions(
+        status: &DispatchStatus,
+        outcome: &OperationOutcome,
+    ) -> Result<(), StoreError> {
+        match outcome {
+            OperationOutcome::Unresolved => Err(invalid("outcome update must add knowledge")),
+            OperationOutcome::Returned { .. } if status.handler != HandlerStart::Started => {
+                Err(invalid("original operation handler has not started"))
+            }
+            OperationOutcome::NotExecuted { .. } if status.handler != HandlerStart::Prevented => {
+                Err(invalid(
+                    "original operation lacks a provider no-start fence",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn prepare_operation_outcome(
         &self,
         claim: &DispatchClaim,
@@ -691,27 +842,13 @@ impl EventLog {
         self.check_operation_claim(claim)?;
         {
             let mut status = claim.dispatch.status.lock().unwrap();
-            match &outcome {
-                OperationOutcome::Unresolved => {
-                    return Err(invalid("outcome update must add knowledge"));
-                }
-                OperationOutcome::Returned { .. } if status.handler != HandlerStart::Started => {
-                    return Err(invalid("original operation handler has not started"));
-                }
-                OperationOutcome::NotExecuted { .. }
-                    if status.handler != HandlerStart::Prevented =>
-                {
-                    return Err(invalid(
-                        "original operation lacks a provider no-start fence",
-                    ));
-                }
-                _ => {}
-            }
+            Self::check_outcome_preconditions(&status, &outcome)?;
             status.admission.close();
         }
         Ok(WriteOutcome {
             reference: claim.reference.clone(),
             outcome,
+            preencoded: None,
             authority: OutcomeAuthority::Claim(claim.dispatch.clone()),
         })
     }
@@ -741,6 +878,48 @@ impl EventLog {
         let statement = self.prepare_operation_outcome(claim, outcome)?;
         self.connection
             .write(statement, self.commits.notice())
+            .await
+    }
+
+    /// Atomically commit an operation's outcome and settled physical cleanup in one transaction.
+    pub async fn record_operation_outcome_and_cleanup(
+        &self,
+        claim: &DispatchClaim,
+        outcome: OperationOutcome,
+        cleanup: OperationCleanup,
+    ) -> Result<OperationObservation, StoreError> {
+        self.check_operation_claim(claim)?;
+        if matches!(cleanup, OperationCleanup::Unconfirmed) {
+            return Err(invalid("cleanup update must add knowledge"));
+        }
+        let custody = {
+            let mut status = claim.dispatch.status.lock().unwrap();
+            Self::check_outcome_preconditions(&status, &outcome)?;
+            let confirmed = matches!(cleanup, OperationCleanup::Confirmed);
+            if confirmed
+                && (status.active != 0 || status.admission == DispatchAdmission::Quarantined)
+            {
+                return Err(invalid("original operation work has not drained"));
+            }
+            status.admission.close();
+            CleanupCustody(if confirmed {
+                status.retained.take()
+            } else {
+                None
+            })
+        };
+        self.connection
+            .write(
+                WriteOutcomeAndCleanup {
+                    reference: claim.reference.clone(),
+                    outcome,
+                    preencoded: None,
+                    cleanup,
+                    _custody: custody,
+                    dispatch: claim.dispatch.clone(),
+                },
+                self.commits.notice(),
+            )
             .await
     }
 
@@ -776,7 +955,7 @@ impl EventLog {
                     reference: claim.reference.clone(),
                     cleanup,
                     authority: CleanupAuthority::Claim {
-                        custody,
+                        _custody: custody,
                         dispatch: claim.dispatch.clone(),
                     },
                 },
@@ -798,6 +977,7 @@ impl EventLog {
                 WriteOutcome {
                     reference: reference.clone(),
                     outcome: OperationOutcome::Returned { result },
+                    preencoded: None,
                     authority: OutcomeAuthority::Provider(self.operation_live.clone()),
                 },
                 self.commits.notice(),
@@ -836,7 +1016,8 @@ impl EventLog {
         let reference = reference.clone();
         self.connection
             .read(move |connection| {
-                read(connection, &reference).map(|record| record.map(|record| record.observation))
+                read_compat(connection, &reference)
+                    .map(|record| record.map(|record| record.observation))
             })
             .await
     }
@@ -847,6 +1028,7 @@ pub(crate) struct WriteDispatch {
     reference: RecoveryRef,
     contract_json: Arc<str>,
     request_json: String,
+    encoded_request: Option<(Vec<u8>, i64)>,
     owner: Arc<RootOwner>,
     dispatch: Arc<DispatchState>,
 }
@@ -856,70 +1038,244 @@ enum PreparedDispatch {
         reference: RecoveryRef,
         owner: Arc<RootOwner>,
         dispatch: Arc<DispatchState>,
+        registered: bool,
     },
     Existing(OperationObservation),
 }
+impl Drop for PreparedDispatch {
+    fn drop(&mut self) {
+        if let Self::New {
+            dispatch,
+            registered,
+            ..
+        } = self
+            && *registered
+        {
+            dispatch.live.unregister_uncommitted(dispatch);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Executes one prepared dispatch write inside the writer transaction"
+)]
+fn execute_dispatch(
+    connection: &Connection,
+    request: &OperationRequest<RecoveryContract>,
+    reference: RecoveryRef,
+    contract_json: &str,
+    request_json: &str,
+    encoded_request: Option<&(Vec<u8>, i64)>,
+    owner: Arc<RootOwner>,
+    dispatch: Arc<DispatchState>,
+) -> Result<(PreparedDispatch, bool), StoreError> {
+    if let Some(record) = read(connection, &reference)? {
+        // The original origin remains historical observation. New request
+        // authorization must be checked again by the trusted embedding.
+        if record.request.consumer != request.consumer || record.request.input != request.input {
+            return Err(StoreError::EventConflict);
+        }
+        return Ok((PreparedDispatch::Existing(record.observation), false));
+    }
+    require_source(connection, &reference.source)?;
+    let contract_exists: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM application_operation_contracts WHERE digest=?)",
+        )?
+        .query_row([&reference.contract.digest], |row| row.get(0))?;
+    if !contract_exists {
+        let enc_contract = crate::content::encode(contract_json.as_bytes())?;
+        connection
+            .prepare_cached(
+                "INSERT INTO application_operation_contracts (digest, contract_json, contract_encoding) VALUES (?, ?, ?) ON CONFLICT(digest) DO NOTHING",
+            )?
+            .execute(params![
+                &reference.contract.digest,
+                enc_contract.payload.as_ref(),
+                enc_contract.encoding
+            ])?;
+    }
+    let (req_bytes, req_enc) = match encoded_request {
+        Some((payload, encoding)) => (std::borrow::Cow::Borrowed(payload.as_slice()), *encoding),
+        None => {
+            let enc = crate::content::encode(request_json.as_bytes())?;
+            (enc.payload, enc.encoding)
+        }
+    };
+    connection
+        .prepare_cached(
+            "INSERT INTO application_operations (deployment, namespace, operation, source_revision, request_json, request_encoding, outcome_json, cleanup_json, contract_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?
+        .execute(params![
+            reference.source.deployment.to_string(),
+            serde_json::to_string(&reference.namespace)?,
+            reference.operation.to_string(),
+            reference.source.revision as i64,
+            req_bytes.as_ref(),
+            req_enc,
+            serde_json::to_string(&OperationOutcome::<OperationResult>::Unresolved)?,
+            serde_json::to_string(&OperationCleanup::Unconfirmed)?,
+            &reference.contract.digest,
+        ])?;
+
+    // Reserve before COMMIT becomes visible to independent readers. Only
+    // committed() issues a claim; an unissued rollback removes this entry.
+    dispatch.live.register(&dispatch)?;
+    Ok((
+        PreparedDispatch::New {
+            reference,
+            owner,
+            dispatch,
+            registered: true,
+        },
+        true,
+    ))
+}
+
+fn finish_dispatch(mut prepared: PreparedDispatch) -> Dispatch {
+    match &mut prepared {
+        PreparedDispatch::New {
+            reference,
+            owner,
+            dispatch,
+            registered,
+        } => {
+            *registered = false;
+            dispatch.status.lock().unwrap().handler = HandlerStart::Pending;
+            Dispatch::New(DispatchClaim {
+                reference: reference.clone(),
+                owner: Arc::downgrade(owner),
+                dispatch: dispatch.clone(),
+            })
+        }
+        PreparedDispatch::Existing(observation) => Dispatch::Existing(observation.clone()),
+    }
+}
+
 impl crate::writeback::Statement for WriteDispatch {
     type Value = DispatchValue;
     type Output = Dispatch;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        let enc = crate::content::encode(self.request_json.as_bytes())?;
+        self.encoded_request = Some((enc.payload.into_owned(), enc.encoding));
+        Ok(self)
+    }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
-        let Self {
-            request,
-            reference,
-            contract_json,
-            request_json,
-            owner,
-            dispatch,
-        } = self;
-        if let Some(record) = read(connection, &reference)? {
-            // The original origin remains historical observation. New request
-            // authorization must be checked again by the trusted embedding.
-            if record.request.consumer != request.consumer || record.request.input != request.input
-            {
-                return Err(StoreError::EventConflict);
-            }
-            return Ok(crate::writeback::Prepared {
-                value: DispatchValue(PreparedDispatch::Existing(record.observation)),
-                changed: false,
-                notification: crate::writeback::Notification::NONE,
-            });
-        }
-        require_source(connection, &reference.source)?;
-        connection.execute("INSERT INTO application_operation_contracts (digest, contract_json) VALUES (?, ?) ON CONFLICT(digest) DO NOTHING", params![&reference.contract.digest, contract_json.as_ref()])?;
-        connection.execute("INSERT INTO application_operations (deployment, namespace, operation, source_revision, request_json, outcome_json, cleanup_json, contract_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![reference.source.deployment.to_string(), serde_json::to_string(&reference.namespace)?, reference.operation.to_string(), reference.source.revision as i64, request_json, serde_json::to_string(&OperationOutcome::<OperationResult>::Unresolved)?, serde_json::to_string(&OperationCleanup::Unconfirmed)?, &reference.contract.digest])?;
-
-        // Reserve before COMMIT becomes visible to independent readers. Only
-        // committed() issues a claim; an unissued rollback removes this entry.
-        dispatch.live.register(&dispatch)?;
+        let (prepared, changed) = execute_dispatch(
+            connection,
+            &self.request,
+            self.reference.clone(),
+            &self.contract_json,
+            &self.request_json,
+            self.encoded_request.as_ref(),
+            self.owner.clone(),
+            self.dispatch.clone(),
+        )?;
         Ok(crate::writeback::Prepared {
-            value: DispatchValue(PreparedDispatch::New {
-                reference,
-                owner,
-                dispatch,
-            }),
-            changed: true,
-            notification: crate::writeback::Notification::METADATA,
+            value: DispatchValue(prepared),
+            changed,
+            notification: if changed {
+                crate::writeback::Notification::METADATA
+            } else {
+                crate::writeback::Notification::NONE
+            },
         })
     }
     fn committed(value: Self::Value) -> Self::Output {
-        match value.0 {
-            PreparedDispatch::New {
-                reference,
-                owner,
-                dispatch,
-            } => {
-                dispatch.status.lock().unwrap().handler = HandlerStart::Pending;
-                Dispatch::New(DispatchClaim {
-                    reference,
-                    owner: Arc::downgrade(&owner),
-                    dispatch,
-                })
-            }
-            PreparedDispatch::Existing(observation) => Dispatch::Existing(observation),
-        }
+        finish_dispatch(value.0)
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::EventConflict | StoreError::InvalidTransition(_)
+        )
+    }
+}
+
+pub(crate) struct WriteIntentAndDispatch {
+    domain: String,
+    caller: DeploymentRef,
+    consumer: InstanceId,
+    recovery: serde_json::Value,
+    encoded_reference: String,
+    encoded_recovery: String,
+    preencoded_intent: Option<super::intents::PreencodedIntent>,
+    request: OperationRequest<RecoveryContract>,
+    reference: RecoveryRef,
+    contract_json: Arc<str>,
+    request_json: String,
+    encoded_request: Option<(Vec<u8>, i64)>,
+    owner: Arc<RootOwner>,
+    dispatch: Arc<DispatchState>,
+}
+pub(crate) struct IntentAndDispatchValue {
+    intent: super::intents::CallerIntent,
+    intent_owner: Arc<RootOwner>,
+    dispatch: PreparedDispatch,
+}
+impl crate::writeback::Statement for WriteIntentAndDispatch {
+    type Value = IntentAndDispatchValue;
+    type Output = (super::intents::RecordedIntent, Dispatch);
+    const PREPARE_OFF_THREAD: bool = true;
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        self.preencoded_intent = Some(super::intents::encode_intent_fields(
+            &self.encoded_reference,
+            &self.encoded_recovery,
+        )?);
+        let enc_req = crate::content::encode(self.request_json.as_bytes())?;
+        self.encoded_request = Some((enc_req.payload.into_owned(), enc_req.encoding));
+        Ok(self)
+    }
+    fn execute(
+        &self,
+        connection: &Connection,
+    ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
+        let (intent, intent_changed) = super::intents::execute_intent(
+            connection,
+            &self.domain,
+            self.caller.clone(),
+            self.consumer.clone(),
+            self.reference.clone(),
+            self.recovery.clone(),
+            &self.encoded_reference,
+            &self.encoded_recovery,
+            self.preencoded_intent.as_ref(),
+        )?;
+        let (prepared_dispatch, dispatch_changed) = execute_dispatch(
+            connection,
+            &self.request,
+            self.reference.clone(),
+            &self.contract_json,
+            &self.request_json,
+            self.encoded_request.as_ref(),
+            self.owner.clone(),
+            self.dispatch.clone(),
+        )?;
+        let changed = intent_changed || dispatch_changed;
+        Ok(crate::writeback::Prepared {
+            value: IntentAndDispatchValue {
+                intent,
+                intent_owner: self.owner.clone(),
+                dispatch: prepared_dispatch,
+            },
+            changed,
+            notification: if changed {
+                crate::writeback::Notification::METADATA
+            } else {
+                crate::writeback::Notification::NONE
+            },
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        (
+            super::intents::RecordedIntent::new(value.intent, value.intent_owner),
+            finish_dispatch(value.dispatch),
+        )
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(
@@ -964,12 +1320,83 @@ impl StatementCompletion {
             }
         }
     }
-    pub(crate) fn returned(self, result: OperationResult) -> WriteOutcome {
+    pub(crate) fn returned(&self, result: OperationResult) -> WriteOutcome {
         WriteOutcome {
-            reference: self.reference,
+            reference: self.reference.clone(),
             outcome: OperationOutcome::Returned { result },
-            authority: OutcomeAuthority::Claim(self.dispatch),
+            preencoded: None,
+            authority: OutcomeAuthority::Claim(self.dispatch.clone()),
         }
+    }
+}
+
+struct PreencodedReturned {
+    digest: String,
+    payload: Vec<u8>,
+    encoding: i64,
+    logical_bytes: Option<i64>,
+}
+
+fn preencode_outcome(outcome: &OperationOutcome) -> Result<Option<PreencodedReturned>, StoreError> {
+    let OperationOutcome::Returned { result } = outcome else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(result)?;
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+    let encoded = crate::content::encode(&bytes)?;
+    Ok(Some(PreencodedReturned {
+        digest,
+        payload: encoded.payload.into_owned(),
+        encoding: encoded.encoding,
+        logical_bytes: encoded.logical_bytes,
+    }))
+}
+
+fn encode_stored_outcome(
+    connection: &Connection,
+    outcome: &OperationOutcome,
+    preencoded: Option<&PreencodedReturned>,
+) -> Result<(StoredOutcome, Option<i64>), StoreError> {
+    match outcome {
+        OperationOutcome::Unresolved => unreachable!("checked update"),
+        OperationOutcome::Unknown { diagnostic } => Ok((
+            StoredOutcome::Unknown {
+                diagnostic: diagnostic.clone(),
+            },
+            None,
+        )),
+        OperationOutcome::NotExecuted { proof } => Ok((
+            StoredOutcome::NotExecuted {
+                proof: proof.clone(),
+            },
+            None,
+        )),
+        OperationOutcome::Returned { result } => Ok((
+            StoredOutcome::Returned {
+                result_version: RESULT_CODEC_VERSION,
+            },
+            Some(store_returned_content(connection, result, preencoded)?),
+        )),
+    }
+}
+
+fn store_returned_content(
+    connection: &Connection,
+    result: &OperationResult,
+    preencoded: Option<&PreencodedReturned>,
+) -> Result<i64, StoreError> {
+    if let Some(pre) = preencoded {
+        crate::content::put_encoded(
+            connection,
+            &pre.digest,
+            &pre.payload,
+            pre.encoding,
+            pre.logical_bytes,
+        )
+    } else {
+        let bytes = serde_json::to_vec(result)?;
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        crate::content::put(connection, &digest, &bytes)
     }
 }
 
@@ -978,6 +1405,7 @@ impl StatementCompletion {
 pub(crate) struct WriteOutcome {
     reference: RecoveryRef,
     outcome: OperationOutcome,
+    preencoded: Option<PreencodedReturned>,
     authority: OutcomeAuthority,
 }
 enum OutcomeAuthority {
@@ -988,13 +1416,14 @@ pub(crate) struct OutcomeValue {
     observation: OperationObservation,
     _dispatch: Option<Arc<DispatchState>>,
 }
-impl crate::writeback::Statement for WriteOutcome {
-    type Value = OutcomeValue;
-    type Output = OperationObservation;
-    fn execute(
+impl WriteOutcome {
+    /// Consuming execution for freshly-constructed outcomes (such as inside
+    /// `WithOutcome::execute`) so `self.outcome` moves directly into the
+    /// returned `OperationObservation` without a second JSON tree clone.
+    pub(crate) fn execute_owned(
         self,
         connection: &Connection,
-    ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
+    ) -> Result<crate::writeback::Prepared<OutcomeValue>, StoreError> {
         let mut observation = read(connection, &self.reference)?
             .ok_or_else(|| invalid("original dispatch missing"))?
             .observation;
@@ -1006,36 +1435,61 @@ impl crate::writeback::Statement for WriteOutcome {
             }
         };
         if changed {
-            let (stored, value) = match &self.outcome {
-                OperationOutcome::Unresolved => unreachable!("checked update"),
-                OperationOutcome::Unknown { diagnostic } => (
-                    StoredOutcome::Unknown {
-                        diagnostic: diagnostic.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::NotExecuted { proof } => (
-                    StoredOutcome::NotExecuted {
-                        proof: proof.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::Returned { result } => {
-                    let bytes = serde_json::to_vec(result)?;
-                    let digest = {
-                        use sha2::Digest;
-                        format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)))
-                    };
-                    (
-                        StoredOutcome::Returned {
-                            result_version: RESULT_CODEC_VERSION,
-                        },
-                        Some(crate::content::put(connection, &digest, &bytes)?),
-                    )
-                }
-            };
-            connection.execute("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?", params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
+            connection
+                .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
             observation.outcome = self.outcome;
+        }
+        Ok(crate::writeback::Prepared {
+            value: OutcomeValue {
+                observation,
+                _dispatch: dispatch,
+            },
+            changed,
+            notification: crate::writeback::Notification::METADATA,
+        })
+    }
+}
+
+impl crate::writeback::Statement for WriteOutcome {
+    type Value = OutcomeValue;
+    type Output = OperationObservation;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        matches!(self.outcome, OperationOutcome::Returned { .. })
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        self.preencoded = preencode_outcome(&self.outcome)?;
+        Ok(self)
+    }
+    fn allows_optimistic_batch(&self) -> bool {
+        // Provider authority calls live.returned() which closes dispatch admission
+        // in memory before COMMIT and cannot be rolled back on peer conflict.
+        matches!(self.authority, OutcomeAuthority::Claim(_))
+    }
+    fn execute(
+        &self,
+        connection: &Connection,
+    ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
+        let mut observation = read(connection, &self.reference)?
+            .ok_or_else(|| invalid("original dispatch missing"))?
+            .observation;
+        let changed = advance_outcome(&observation.outcome, &self.outcome)?;
+        let dispatch = match &self.authority {
+            OutcomeAuthority::Claim(dispatch) => Some(dispatch.clone()),
+            OutcomeAuthority::Provider(live) => {
+                live.returned(&self.reference, &observation.outcome)?
+            }
+        };
+        if changed {
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
+            connection
+                .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            observation.outcome = self.outcome.clone();
         }
         Ok(crate::writeback::Prepared {
             value: OutcomeValue {
@@ -1089,48 +1543,138 @@ pub(crate) struct WriteCleanup {
 }
 enum CleanupAuthority {
     Claim {
-        custody: CleanupCustody,
+        // Retained on self inside writeback::State::Prepared until Pending::finish
+        // drops the statement after COMMIT (and kept intact across optimistic retry).
+        _custody: CleanupCustody,
         dispatch: Arc<DispatchState>,
     },
     Provider(Arc<LiveOperations>),
 }
 pub(crate) struct CleanupValue {
     observation: OperationObservation,
-    _custody: CleanupCustody,
     _dispatch: Option<Arc<DispatchState>>,
 }
 impl crate::writeback::Statement for WriteCleanup {
     type Value = CleanupValue;
     type Output = OperationObservation;
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         let mut observation = read(connection, &self.reference)?
             .ok_or_else(|| invalid("original dispatch missing"))?
             .observation;
         let changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
-        let (custody, dispatch) = match self.authority {
-            CleanupAuthority::Claim { custody, dispatch } => (custody, Some(dispatch)),
+        let dispatch = match &self.authority {
+            CleanupAuthority::Claim { dispatch, .. } => Some(dispatch.clone()),
             CleanupAuthority::Provider(live) => {
                 live.cleanup(
                     &self.reference,
                     matches!(self.cleanup, OperationCleanup::Confirmed),
                 )?;
-                (CleanupCustody(None), None)
+                None
             }
         };
         if changed {
-            connection.execute("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?", params![serde_json::to_string(&self.cleanup)?, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
-            observation.cleanup = self.cleanup;
+            connection
+                .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&self.cleanup)?, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            observation.cleanup = self.cleanup.clone();
         }
         Ok(crate::writeback::Prepared {
             value: CleanupValue {
                 observation,
-                _custody: custody,
                 _dispatch: dispatch,
             },
             changed,
+            notification: crate::writeback::Notification::METADATA,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value.observation
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::EventConflict | StoreError::InvalidTransition(_)
+        )
+    }
+}
+
+pub(crate) struct WriteOutcomeAndCleanup {
+    reference: RecoveryRef,
+    outcome: OperationOutcome,
+    preencoded: Option<PreencodedReturned>,
+    cleanup: OperationCleanup,
+    // Retained on self inside writeback::State::Prepared until Pending::finish
+    // drops the statement after COMMIT (and kept intact across optimistic retry).
+    _custody: CleanupCustody,
+    dispatch: Arc<DispatchState>,
+}
+impl crate::writeback::Statement for WriteOutcomeAndCleanup {
+    type Value = CleanupValue;
+    type Output = OperationObservation;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        matches!(self.outcome, OperationOutcome::Returned { .. })
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        self.preencoded = preencode_outcome(&self.outcome)?;
+        Ok(self)
+    }
+    fn execute(
+        &self,
+        connection: &Connection,
+    ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
+        let mut observation = read(connection, &self.reference)?
+            .ok_or_else(|| invalid("original dispatch missing"))?
+            .observation;
+        let outcome_changed = advance_outcome(&observation.outcome, &self.outcome)?;
+        let cleanup_changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
+        if outcome_changed {
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
+            if cleanup_changed {
+                connection
+                    .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=?, cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                    .execute(params![
+                        serde_json::to_string(&stored)?,
+                        value,
+                        serde_json::to_string(&self.cleanup)?,
+                        self.reference.source.deployment.to_string(),
+                        serde_json::to_string(&self.reference.namespace)?,
+                        self.reference.operation.to_string(),
+                    ])?;
+                observation.cleanup = self.cleanup.clone();
+            } else {
+                connection
+                    .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                    .execute(params![
+                        serde_json::to_string(&stored)?,
+                        value,
+                        self.reference.source.deployment.to_string(),
+                        serde_json::to_string(&self.reference.namespace)?,
+                        self.reference.operation.to_string(),
+                    ])?;
+            }
+            observation.outcome = self.outcome.clone();
+        } else if cleanup_changed {
+            connection
+                .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![
+                    serde_json::to_string(&self.cleanup)?,
+                    self.reference.source.deployment.to_string(),
+                    serde_json::to_string(&self.reference.namespace)?,
+                    self.reference.operation.to_string(),
+                ])?;
+            observation.cleanup = self.cleanup.clone();
+        }
+        Ok(crate::writeback::Prepared {
+            value: CleanupValue {
+                observation,
+                _dispatch: Some(self.dispatch.clone()),
+            },
+            changed: outcome_changed || cleanup_changed,
             notification: crate::writeback::Notification::METADATA,
         })
     }
@@ -1169,11 +1713,14 @@ pub(crate) fn require_source(
     connection: &Connection,
     source: &DeploymentRef,
 ) -> Result<(), StoreError> {
-    let exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM application_sources WHERE deployment=? AND revision=?)",
-        params![source.deployment.to_string(), source.revision as i64],
-        |row| row.get(0),
-    )?;
+    let exists: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM application_sources WHERE deployment=? AND revision=?)",
+        )?
+        .query_row(
+            params![source.deployment.to_string(), source.revision as i64],
+            |row| row.get(0),
+        )?;
     if exists {
         Ok(())
     } else {

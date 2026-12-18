@@ -38,24 +38,31 @@ const label = title ?? (lang === 'zh-CN' ? '本页内容' : 'On this page');
       const next = id ? links.get(id) ?? null : null;
       if (next === current) return;
       current?.classList.remove('is-current');
+      current?.removeAttribute('aria-current');
       next?.classList.add('is-current');
+      next?.setAttribute('aria-current', 'true');
       current = next;
     };
     const seen = new Set<string>();
+    const update = () => {
+      const first = targets.find((el) => seen.has(el.id));
+      let passed: string | undefined;
+      for (const el of targets) if (el.getBoundingClientRect().top <= 88) passed = el.id;
+      setCurrent(first?.id ?? passed);
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) seen.add(entry.target.id);
           else seen.delete(entry.target.id);
         }
-        const first = targets.find((el) => seen.has(el.id));
-        if (first) return setCurrent(first.id);
-        let passed: string | undefined;
-        for (const el of targets) if (el.getBoundingClientRect().top <= 88) passed = el.id;
-        if (passed) setCurrent(passed);
+        update();
       },
       { rootMargin: '-88px 0px -55% 0px', threshold: 0 },
     );
     targets.forEach((el) => observer.observe(el));
+    // A jump can pass the band without a change in it: a heading that passes the line above it is seen too.
+    const lineObserver = new IntersectionObserver(update, { rootMargin: '-88px 0px 1000000px 0px', threshold: 0 });
+    targets.forEach((el) => lineObserver.observe(el));
   }
 </script>

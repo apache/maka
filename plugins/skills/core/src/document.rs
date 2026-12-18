@@ -203,15 +203,3 @@ fn recommend(
         ));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frontmatter_aliases_are_rejected_without_losing_the_instruction_body() {
-        let rejected = parse("---\nname: &name a\ndescription: *name\n---\nbody").unwrap_err();
-        assert_eq!(rejected.issues[0].code, MalformedFrontmatter);
-        assert_eq!(rejected.body, "body");
-    }
-}

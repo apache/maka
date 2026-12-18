@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.screenshot',
   displayName: 'Screenshot',
+  icon: 'camera',
   description: 'Capture a screen region from the quick launcher on macOS and Windows.',
   application: {
     ui: {

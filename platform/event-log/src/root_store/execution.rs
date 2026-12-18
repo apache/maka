@@ -246,6 +246,11 @@ pub struct WorkEffects {
     lifetime: Arc<WorkLifetime>,
 }
 impl WorkEffects {
+    pub fn settlement_observer(&self) -> WorkSettlementObserver {
+        WorkSettlementObserver {
+            signal: self.lifetime.settlement.clone(),
+        }
+    }
     pub fn is_idle(&self) -> bool {
         self.lifetime.effects.is_idle()
     }
@@ -530,8 +535,7 @@ impl SessionStore {
                     .map(|reference| gates::Key::Binding(reference.id)),
             )
             .await?;
-        let authority = owner.owned_root()?;
-        let workspace = self.workspace_work_pin(workspace).await?;
+        let (workspace, authority) = self.workspace_work_pin(workspace).await?;
         self.gates.start_work()?;
         let guards = Arc::new(Guards {
             physical: Some(PhysicalGuards {

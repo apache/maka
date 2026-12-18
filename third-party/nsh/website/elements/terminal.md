@@ -74,6 +74,7 @@ default).
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
 | `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | The cursor: a box one cell wide over the cell it is at; its color and shape are the app's. |
+| `sendComposing` | `boolean` | `false` | Send what a keyboard composes as it changes, not only what it commits: each letter of a word a phone's keyboard is still composing reaches the program at once (another screen on the same session shows it), and a change to letters sent already (autocorrect, a suggestion) sends backspaces and the new text. The composition is then not drawn at the cursor; the program echoes it. An input method that composes characters from letters (pinyin, kana) would send those letters and erase them. |
 | `class`, `style` | `string`, `StyleProp<ViewStyle>` | none | The terminal itself: its background, padding, border. |
 
 ## Events
@@ -92,6 +93,7 @@ default).
 | `write(data)` | Shows the program's output. |
 | `write_bytes(data)` | *(Rust)* Feeds raw output bytes (`&[u8]`) directly to the emulator without requiring valid UTF-8 chunk boundaries. |
 | `reset()` | Clears the screen and the scrollback. |
+| `clear_input()` | Forgets what was typed into the hidden input, as Enter does: for an app that sends Enter to the program itself (a key bar), so a phone's keyboard composes only what is typed next. |
 | `text()` | The text of every line, as a promise. |
 | `focus()` | Takes the keyboard focus, showing the software keyboard on phones. |
 

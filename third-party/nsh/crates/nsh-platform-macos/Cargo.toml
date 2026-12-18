@@ -21,7 +21,7 @@ harness = false
 [features]
 default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg"]
 # Hidden native RGBA surface and terminal transport contracts.
-terminal = ["dep:nsh-terminal"]
+terminal = ["dep:nsh-terminal", "dep:objc2-metal"]
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
@@ -54,7 +54,7 @@ crypto = ["js", "nsh-engine/crypto"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["nsh-core/websocket"]
+websocket = ["nsh-engine/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
 updater = ["nsh-core/updater"]
 
@@ -68,6 +68,7 @@ log.workspace = true
 # Empty off macOS (like the other platform crates off their targets).
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-terminal = { workspace = true, optional = true }
+objc2-metal = { workspace = true, optional = true }
 nsh-core.workspace = true
 nsh-engine.workspace = true
 nsh-platform-apple.workspace = true
@@ -76,7 +77,7 @@ block2.workspace = true
 crossbeam-channel.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSGestureRecognizer", "NSPanel", "NSSpellChecker"] }
+objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSGestureRecognizer", "NSPanel", "NSScroller", "NSSpellChecker"] }
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true
@@ -106,6 +107,8 @@ required-features = ["terminal", "js"]
 [dev-dependencies]
 # Exercise standalone engine replacement through a real development session.
 nsh-dev = { workspace = true, features = ["server"] }
+# A GPU view's renderer (`tests/native/gpu_view.rs`).
+nsh-gpu.workspace = true
 
 [[test]]
 name = "accessibility"
@@ -117,4 +120,16 @@ harness = false
 
 [[test]]
 name = "draw_on_show"
+harness = false
+
+[[test]]
+name = "hidden_animation"
+harness = false
+
+[[test]]
+name = "live_resize_text"
+harness = false
+
+[[test]]
+name = "layout_marks"
 harness = false

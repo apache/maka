@@ -157,11 +157,9 @@ fn detect_default_base(
     const CANDIDATES: &[&str] = &[
         "origin/main",
         "origin/master",
-        "origin/rust-preview",
         "origin/develop",
         "main",
         "master",
-        "rust-preview",
         "develop",
     ];
     for candidate in CANDIDATES {
@@ -705,8 +703,7 @@ pub(super) fn same_common_git_dir(first: &std::path::Path, second: &std::path::P
             .strict_config(true)
             .filter_config_section(|_| false)
             .open(&canonical)
-            .ok()?
-            .to_thread_local();
+            .ok()?;
         let workdir = repo.workdir().and_then(|w| dunce::canonicalize(w).ok())?;
         if workdir != canonical {
             return None;

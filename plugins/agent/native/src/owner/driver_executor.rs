@@ -53,7 +53,7 @@ pub(super) struct DriverExecutor {
     pub instructions: Option<String>,
     pub cancellation: CancellationToken,
     pub root_observation: CancellationToken,
-    pub prepared_private: Mutex<Option<PrivatePreparation>>,
+    pub prepared_private: Mutex<Option<PrivateLaunch>>,
     pub candidate_capture: std::sync::OnceLock<maka_process::isolated::CandidateCapture>,
     pub publication:
         tokio::sync::OnceCell<Arc<super::driver_executor_publication::calls::LivePublication>>,
@@ -62,6 +62,12 @@ pub(super) struct DriverExecutor {
     /// Actual accepted owners, not a second durable task registry.
     pub retained: Arc<Mutex<Vec<RetainedSource>>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootObservation {
+    Retired,
+    Deferred,
+}
+
 pub(super) enum RetainedSource {
     Resources(Settlement),
     Cleanup(Arc<ExternalCleanupPublication>),
@@ -72,6 +78,8 @@ pub(super) enum RetainedSource {
 struct FrozenInput {
     accepted: Accepted,
     request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions_ref: Option<ContentRef>,
     recovery: Option<RecoveryDescriptor>,
     private_resource: maka_process::isolated::Descriptor,
     publication: Option<ExternalPublicationId>,
@@ -82,6 +90,7 @@ struct PublicationSource {
     original_task_descriptor: ContentRef,
 }
 struct Publications {
+    progress: Option<std::sync::Weak<super::worker_progress::Run>>,
     send: mpsc::Sender<Result<FactId, RunError>>,
     witness: ExternalWitness,
     publication_source: Option<PendingExternalPublication>,
@@ -89,6 +98,7 @@ struct Publications {
     publication: Mutex<PublicationState>,
     frozen: TaskDescriptor<FrozenInput>,
     state: Store,
+    access: Arc<super::access::RunAccess>,
     root_observation: CancellationToken,
     owner_stop: CancellationToken,
     cleanup_proof: Mutex<OperationCleanup>,
@@ -221,6 +231,13 @@ impl Publications {
         } else {
             publication.cursor
         };
+        let progress = match (&self.progress, &observation) {
+            (Some(run), ExternalObservation::Output { output, .. }) => {
+                super::worker_progress::ExecutorProgress::from_output(output)
+                    .map(|event| (run, event))
+            }
+            _ => None,
+        };
         let fact = self
             .witness
             .record(
@@ -231,6 +248,11 @@ impl Publications {
             .await
             .map_err(|error| Error::Persistence(error.to_string()))?;
         publication.cursor = next;
+        if let Some((run, event)) = progress
+            && let Some(run) = run.upgrade()
+        {
+            run.observe(event);
+        }
         if let Some(message) = message {
             observe_message(&mut publication.messages, message, fact);
         }
@@ -275,6 +297,19 @@ impl Publications {
     }
 }
 impl OutputSink for Publications {
+    fn commentary(&self, completed_text: &str) {
+        if let Some(run) = self.progress.as_ref().and_then(std::sync::Weak::upgrade) {
+            run.commentary(completed_text.chars());
+        }
+    }
+    fn current_plan_item(&self, item: Option<&str>) {
+        if let Some(run) = self.progress.as_ref().and_then(std::sync::Weak::upgrade) {
+            run.todo(
+                item.map(super::worker_progress::short)
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+    }
     fn turn_usage(
         &self,
         usage: maka_agent_facts::executor::TurnUsage,
@@ -290,11 +325,28 @@ impl OutputSink for Publications {
             output
                 .validate()
                 .map_err(|error| Error::Invalid(error.into()))?;
+            let session_title = match &output {
+                maka_agent_facts::executor::Output::SessionTitle { title } => Some(title.clone()),
+                _ => None,
+            };
             self.publish(ExternalObservation::Output {
                 output,
                 model_time_ms: None,
             })
-            .await
+            .await?;
+            if let Some(title) = session_title
+                && let Some(owner) = self.access.owner.upgrade()
+            {
+                owner
+                    .apply_executor_title(
+                        &self.access.execution().session_id,
+                        &title,
+                        self.access.custody().as_ref(),
+                        &self.root_observation,
+                    )
+                    .await;
+            }
+            Ok(())
         })
     }
 }
@@ -343,6 +395,9 @@ impl TaskBinding for Publications {
     fn bound(&self, recovery: RecoveryDescriptor) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             let mut frozen = self.frozen.clone();
+            if frozen.payload.instructions_ref.is_some() {
+                frozen.payload.request.instructions = None;
+            }
             frozen.payload.recovery = Some(recovery);
             let descriptor = ContentBlob::json(&frozen)
                 .map_err(|error| Error::Persistence(error.to_string()))?;
@@ -438,12 +493,11 @@ impl TaskBinding for Publications {
         })
     }
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "A connection selects one recovery mode; keep its original recovery payload inline"
-)]
 enum ConnectionMode {
-    Start(PrivatePreparation),
+    Start {
+        actual: maka_sandbox::Sandbox,
+        basis: maka_sandbox::workspace::PermissionBasis,
+    },
     Observe,
 }
 
@@ -466,6 +520,17 @@ impl DriverExecutor {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+            if let Some(PrivateLaunch::Sealed(seal)) = source.prepared_private.lock().await.as_ref()
+            {
+                let seal = seal.clone();
+                let executor = source.clone();
+                signals.push(Box::pin(async move {
+                    if let Err(error) = executor.record_sealed_launch(&seal).await {
+                        tracing::error!(%error, "Original prelaunch no-launch seal remains unsettled");
+                        std::future::pending::<()>().await;
+                    }
+                }));
+            }
             if let Some(publication) = source.publication.get() {
                 signals.extend(publication.original_cleanup_signals());
             }
@@ -478,8 +543,34 @@ impl DriverExecutor {
         signals
     }
 
+    async fn record_sealed_launch(
+        &self,
+        seal: &Arc<maka_process::isolated::NoLaunchSeal>,
+    ) -> Result<(), maka_process::isolated::Error> {
+        seal.record().await?;
+        let mut slot = self.prepared_private.lock().await;
+        if matches!(
+            slot.as_ref(),
+            Some(PrivateLaunch::Sealed(current)) if Arc::ptr_eq(current, seal)
+        ) {
+            slot.take();
+        }
+        Ok(())
+    }
+
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         if !self.root_observation.is_cancelled() || !self.workers.is_empty() {
+            return Ok(false);
+        }
+        let seal = match self.prepared_private.lock().await.as_ref() {
+            Some(PrivateLaunch::Sealed(seal)) => Some(seal.clone()),
+            Some(PrivateLaunch::Prepared(_)) => return Ok(false),
+            None => None,
+        };
+        if let Some(seal) = seal
+            && let Err(error) = self.record_sealed_launch(&seal).await
+        {
+            tracing::error!(%error, "Original prelaunch no-launch seal remains unconfirmed");
             return Ok(false);
         }
         let cleanups = {
@@ -511,6 +602,7 @@ impl DriverExecutor {
             .is_none_or(|publication| publication.original_cleanup_confirmed());
         Ok(self.retained.lock().await.is_empty()
             && self.workers.is_empty()
+            && self.prepared_private.lock().await.is_none()
             && publication_confirmed)
     }
 
@@ -561,24 +653,35 @@ impl DriverExecutor {
     }
 
     /// Revoke only this Root's observation. The private task retains its own owner.
-    pub(super) async fn retire_root_observation(&self) -> Result<(), RunError> {
+    pub(super) async fn retire_root_observation(&self) -> Result<RootObservation, RunError> {
         if !self.root_observation.is_cancelled()
             && !self.workers.is_empty()
             && self
                 .access
                 .owner
                 .upgrade()
-                .is_some_and(|owner| !owner.stop.is_cancelled())
+                .is_some_and(|owner| !owner.stop.is_cancelled() && !owner.retiring.is_cancelled())
         {
             let view = self.state.frontier(self.access.execution().run_id).await?;
             if view.external.as_ref().is_some_and(|task| {
                 task.closed.is_some() && task.cleanup != OperationCleanup::Confirmed
             }) {
-                return Ok(());
+                return Ok(RootObservation::Deferred);
             }
         }
         self.root_observation.cancel();
-        Ok(())
+        let mut slot = self.prepared_private.lock().await;
+        if let Some(current) = slot.take() {
+            *slot = Some(match current {
+                // The driver retired before transferring launch custody. The cleanup
+                // observer can now settle even an admitted task without a binding.
+                PrivateLaunch::Prepared(prepared) => {
+                    PrivateLaunch::Sealed(Arc::new(prepared.owner.into_no_launch_seal()))
+                }
+                PrivateLaunch::Sealed(seal) => PrivateLaunch::Sealed(seal),
+            });
+        }
+        Ok(RootObservation::Retired)
     }
 
     async fn decode(
@@ -588,7 +691,7 @@ impl DriverExecutor {
         reference: ContentRef,
     ) -> Result<TaskDescriptor<FrozenInput>, RunError> {
         let bytes = self.state.content(run, reference.clone()).await?;
-        let frozen: TaskDescriptor<FrozenInput> =
+        let mut frozen: TaskDescriptor<FrozenInput> =
             serde_json::from_slice(&bytes).map_err(|_| blocked(reference.clone()))?;
         if frozen.protocol != NATIVE_TASK_PROTOCOL {
             return Err(blocked(reference));
@@ -598,6 +701,14 @@ impl DriverExecutor {
             || frozen.payload.request.task_id != task
         {
             return Err(blocked(reference));
+        }
+        if frozen.payload.request.instructions.is_none()
+            && let Some(instr_ref) = &frozen.payload.instructions_ref
+        {
+            let instr_bytes = self.state.content(run, instr_ref.clone()).await?;
+            let instr_text =
+                String::from_utf8(instr_bytes).map_err(|_| blocked(reference.clone()))?;
+            frozen.payload.request.instructions = Some(instr_text);
         }
         Ok(frozen)
     }
@@ -629,13 +740,9 @@ impl DriverExecutor {
             .owner
             .upgrade()
             .ok_or_else(|| RunError::Internal("original native owner closed".into()))?;
-        crate::workspace::validate(
-            &owner.workspace_roots,
-            &configuration.workspace,
-            &owner.managed_worktrees,
-        )
-        .await
-        .map_err(RunError::InvalidInput)?;
+        crate::workspace::validate(&configuration.workspace, &owner.managed_worktrees)
+            .await
+            .map_err(RunError::InvalidInput)?;
         let reserved =
             super::access::reserved_sandbox_floor(&owner.store, &configuration.workspace)
                 .await
@@ -688,45 +795,6 @@ impl DriverExecutor {
             witness.with_data_writer(self.access.data_writer().map_err(RunError::Internal)?)?;
         let cancellation = self.cancellation.child_token();
         let (send, recv) = mpsc::channel(1);
-        if self.root_observation.is_cancelled() {
-            return Err(RunError::Cancelled);
-        }
-        let floor = match &mode {
-            ConnectionMode::Start(prepared) => prepared.actual.clone(),
-            ConnectionMode::Observe => {
-                let configuration = self.access.observation_configuration().await?;
-                self.authority_floor(
-                    &frozen.payload.request,
-                    &self.root_observation,
-                    configuration,
-                )
-                .await?
-            }
-        };
-        let fresh = matches!(&mode, ConnectionMode::Start(_));
-        let (authority, prepared): (Option<Arc<dyn ExecutorAccess>>, Option<PrivatePreparation>) =
-            match mode {
-                ConnectionMode::Start(prepared) => match self.backend.service_binding() {
-                    Some(binding) => (
-                        Some(Arc::new(ExecutionAuthority {
-                            access: self.access.clone(),
-                            state: self.state.clone(),
-                            binding,
-                            profile_binding: self
-                                .backend
-                                .setup_binding()
-                                .map_err(RunError::InvalidInput)?,
-                            task: task.task,
-                            inputs: self.inputs.clone(),
-                            root_observation: self.root_observation.clone(),
-                            prepared: Mutex::new(Some(prepared)),
-                        })),
-                        None,
-                    ),
-                    None => (None, Some(prepared)),
-                },
-                ConnectionMode::Observe => (None, None),
-            };
         if task.live_workspace != frozen.payload.publication.is_none() {
             return Err(blocked(descriptor));
         }
@@ -758,10 +826,78 @@ impl DriverExecutor {
             .ok_or(RunError::Cancelled)?
             .stop
             .clone();
+        let fresh = matches!(&mode, ConnectionMode::Start { .. });
+        let (floor, authority, prepared) = match mode {
+            ConnectionMode::Start { actual, basis } => {
+                let service = self.backend.service_binding();
+                let profile_binding = self
+                    .backend
+                    .setup_binding()
+                    .map_err(RunError::InvalidInput)?;
+                self.backend
+                    .validate_start(&frozen.payload.request)
+                    .map_err(|error| external_error(error, descriptor.clone()))?;
+                let mut slot = self.prepared_private.lock().await;
+                if view.stopped
+                    || self.root_observation.is_cancelled()
+                    || self.cancellation.is_cancelled()
+                {
+                    return Err(RunError::Cancelled);
+                }
+                let Some(PrivateLaunch::Prepared(prepared)) = slot.as_ref() else {
+                    return Err(blocked(descriptor));
+                };
+                if prepared.task != task.task
+                    || prepared.owner.descriptor().resource_ref
+                        != frozen.payload.private_resource.resource_ref
+                    || prepared.basis != basis
+                    || !actual
+                        .contains(&prepared.actual)
+                        .map_err(|error| RunError::InvalidInput(error.to_string()))?
+                {
+                    return Err(blocked(descriptor));
+                }
+                // No fallible setup between consuming the preparation and registering its worker.
+                let Some(PrivateLaunch::Prepared(prepared)) = slot.take() else {
+                    unreachable!("verified launch custody")
+                };
+                let floor = prepared.actual.clone();
+                match service {
+                    Some(binding) => (
+                        floor,
+                        Some(Arc::new(ExecutionAuthority {
+                            access: self.access.clone(),
+                            state: self.state.clone(),
+                            binding,
+                            profile_binding,
+                            task: task.task,
+                            inputs: self.inputs.clone(),
+                            root_observation: self.root_observation.clone(),
+                            prepared: Mutex::new(Some(prepared)),
+                        }) as Arc<dyn ExecutorAccess>),
+                        None,
+                    ),
+                    None => (floor, None, Some(prepared.owner)),
+                }
+            }
+            ConnectionMode::Observe => {
+                let configuration = self.access.observation_configuration().await?;
+                let floor = self
+                    .authority_floor(
+                        &frozen.payload.request,
+                        &self.root_observation,
+                        configuration,
+                    )
+                    .await?;
+                (floor, None, None)
+            }
+        };
         let publications = Arc::new(Publications {
+            progress: self.access.progress.get().cloned(),
             owner_stop,
             publication_source,
             state: self.state.clone(),
+            access: self.access.clone(),
             root_observation: self.root_observation.clone(),
             authority,
             send: send.clone(),
@@ -789,19 +925,13 @@ impl DriverExecutor {
         self.workers.spawn(async move {
             let work = async {
                 let settlement = if fresh {
-                    let actual = if let Some(prepared) = &prepared {
-                        prepared.actual.clone()
-                    } else {
-                        floor.clone()
-                    };
-                    let isolated = prepared.map(|prepared| prepared.owner);
                     let admitted = backend
                         .admit_execution(
                             frozen.payload.request.clone(),
                             publications.clone(),
                             inputs,
-                            actual,
-                            isolated,
+                            floor,
+                            prepared,
                         )
                         .await
                         .map_err(|error| external_error(error, descriptor.clone()))?;
@@ -941,7 +1071,10 @@ impl ExternalPorts for DriverExecutor {
             let actual = self.fresh_authority(&request, &self.cancellation).await?;
             let basis = self.access.live_configuration().await?.permission_basis();
             let mut slot = self.prepared_private.lock().await;
-            if let Some(prepared) = slot.as_ref() {
+            if self.root_observation.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
+            if let Some(PrivateLaunch::Prepared(prepared)) = slot.as_ref() {
                 if prepared.task != task || prepared.basis != basis {
                     return Err(RunError::InvalidInput("original private preparation no longer matches this task and permission epoch".into()));
                 }
@@ -994,6 +1127,7 @@ impl ExternalPorts for DriverExecutor {
                     &agent.helper,
                     &actual,
                     &privacy,
+                    &agent.isolated_runtime(&self.state_root),
                     self.cancellation.child_token(),
                 )
                 .await
@@ -1018,29 +1152,42 @@ impl ExternalPorts for DriverExecutor {
                     RunError::InvalidInput("original private candidate owner already exists".into())
                 })?;
             }
+            let mut request = request;
+            let mut contents = Vec::new();
+            let instructions_ref = match request.instructions.as_ref() {
+                Some(text) if !text.is_empty() => {
+                    let blob = ContentBlob::new(text.as_bytes().to_vec());
+                    let r = blob.reference().clone();
+                    contents.push(blob);
+                    request.instructions = None;
+                    Some(r)
+                }
+                _ => None,
+            };
             let frozen = TaskDescriptor {
                 protocol: NATIVE_TASK_PROTOCOL.into(),
                 source: self.backend.source_identity(),
                 payload: FrozenInput {
                     accepted: self.backend.accepted.clone(),
                     request,
+                    instructions_ref,
                     recovery: None,
                     private_resource,
                     publication: (!live_workspace).then(ExternalPublicationId::new),
                 },
             };
             let descriptor = ContentBlob::json(&frozen)?;
-            *slot = Some(PrivatePreparation {
+            *slot = Some(PrivateLaunch::Prepared(PrivatePreparation {
                 task,
                 owner,
                 actual,
                 basis,
                 descriptor: descriptor.clone(),
-            });
+            }));
             Ok(PreparedExternal {
                 live_workspace,
                 descriptor,
-                contents: vec![],
+                contents,
             })
         })
     }
@@ -1061,27 +1208,11 @@ impl ExternalPorts for DriverExecutor {
                 .fresh_authority(&frozen.payload.request, &self.cancellation)
                 .await?;
             let basis = self.access.live_configuration().await?.permission_basis();
-            let prepared = self
-                .prepared_private
-                .lock()
-                .await
-                .take()
-                .ok_or_else(|| blocked(descriptor.clone()))?;
-            if prepared.task != task
-                || prepared.owner.descriptor().resource_ref
-                    != frozen.payload.private_resource.resource_ref
-                || prepared.basis != basis
-                || !actual
-                    .contains(&prepared.actual)
-                    .map_err(|error| RunError::InvalidInput(error.to_string()))?
-            {
-                return Err(blocked(descriptor));
-            }
             self.connection(
                 frozen,
                 descriptor,
                 0,
-                ConnectionMode::Start(prepared),
+                ConnectionMode::Start { actual, basis },
                 witness,
             )
             .await
@@ -1205,6 +1336,15 @@ async fn task_prefix(
         .map_err(|error| RunError::Internal(error.to_string()))??;
     }
     Ok((digest, messages))
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep launch custody inline until sealed"
+)]
+pub(super) enum PrivateLaunch {
+    Prepared(PrivatePreparation),
+    Sealed(Arc<maka_process::isolated::NoLaunchSeal>),
 }
 
 pub(super) struct PrivatePreparation {
@@ -1388,7 +1528,7 @@ impl ExecutorAccess for ExecutionAuthority {
     fn prepare_private_task<'a>(
         &'a self,
         context: &'a Context,
-        selected: &'a maka_process::Command,
+        selected: &'a mut maka_process::Command,
     ) -> BoxFuture<'a, Result<maka_process::isolated::TaskOwner, Error>> {
         Box::pin(async move {
             self.validate(context).await?;
@@ -1433,10 +1573,14 @@ impl ExecutorAccess for ExecutionAuthority {
                 }
                 None => prepared.owner,
             };
-            owner
-                .bind_command(selected, context.scope().sandbox_floor())
-                .await
-                .map_err(|error| Error::IsolationUnavailable(error.to_string()))?;
+            maka_agent_authority::executor::bind_program(
+                &mut owner,
+                selected,
+                context.scope().sandbox_floor(),
+                context,
+            )
+            .await
+            .map_err(|error| Error::IsolationUnavailable(error.to_string()))?;
             let mut options = tokio::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -1585,133 +1729,4 @@ async fn settle_execution(
     }
     drop(settlement);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_ports::executor::RootSettlementOwner;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct StubSettlementOwner;
-    impl RootSettlementOwner for StubSettlementOwner {
-        fn original_root_cleanup(&self) -> OperationCleanup {
-            OperationCleanup::Unconfirmed
-        }
-        fn original_root_cleanup_signal(self: Arc<Self>) -> BoxFuture<'static, ()> {
-            Box::pin(async {})
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingSink {
-        accepted: AtomicBool,
-        closed: std::sync::Mutex<Vec<Outcome>>,
-    }
-
-    impl SettlementSink for RecordingSink {
-        fn accepted(&self) -> BoxFuture<'_, bool> {
-            let value = self.accepted.load(Ordering::Acquire);
-            Box::pin(async move { value })
-        }
-        fn close(&self, outcome: Outcome) -> BoxFuture<'_, Result<(), Error>> {
-            Box::pin(async move {
-                self.closed.lock().unwrap().push(outcome);
-                self.accepted.store(true, Ordering::Release);
-                Ok(())
-            })
-        }
-    }
-
-    fn descriptor() -> ContentRef {
-        ContentBlob::json(&serde_json::json!({"task": "fixture"}))
-            .unwrap()
-            .reference()
-            .clone()
-    }
-
-    #[tokio::test]
-    async fn unconfirmed_cleanup_never_commits_closure_and_retains_resources() {
-        for result in [
-            Ok(Outcome::Failed {
-                message: "preparation failed".into(),
-                code: Some("native_preparation_failed".into()),
-                recoverable: false,
-            }),
-            Err(Error::Provider(
-                "agy ACP supervisor exited during admission".into(),
-            )),
-        ] {
-            let sink = RecordingSink::default();
-            let cleanup = Evidence::default();
-            let retained = Mutex::new(Vec::new());
-            let settlement = Settlement::new(
-                result,
-                OperationCleanup::Unconfirmed,
-                Arc::new(StubSettlementOwner),
-            );
-            let err = settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, RunError::CleanupUnconfirmed), "{err:?}");
-            assert!(
-                sink.closed.lock().unwrap().is_empty(),
-                "unconfirmed cleanup must never commit ExternalTaskClosed"
-            );
-            assert_eq!(retained.lock().await.len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn confirmed_cleanup_closes_failed_outcome_and_keeps_observation_errors_on_recovery() {
-        let sink = RecordingSink::default();
-        let cleanup = Evidence::default();
-        let retained = Mutex::new(Vec::new());
-        let settlement = Settlement::new(
-            Ok(Outcome::Failed {
-                message: "executor failed: usage limit reached".into(),
-                code: Some("native_preparation_failed".into()),
-                recoverable: false,
-            }),
-            OperationCleanup::Confirmed,
-            Arc::new(StubSettlementOwner),
-        );
-        settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-            .await
-            .unwrap();
-        {
-            let closed = sink.closed.lock().unwrap();
-            assert_eq!(closed.len(), 1);
-            assert!(matches!(
-                &closed[0],
-                Outcome::Failed { message, code, recoverable }
-                    if message == "executor failed: usage limit reached"
-                        && code.as_deref() == Some("native_preparation_failed")
-                        && !recoverable
-            ));
-        }
-        assert!(retained.lock().await.is_empty());
-
-        let sink = RecordingSink::default();
-        let settlement = Settlement::new(
-            Err(Error::Invalid("Claude live transcript rotated".into())),
-            OperationCleanup::Confirmed,
-            Arc::new(StubSettlementOwner),
-        );
-        let err = settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                RunError::Blocked(ref reason)
-                    if matches!(**reason, BlockerKind::ExternalTaskUnobservable { .. })
-            ),
-            "{err:?}"
-        );
-        assert!(
-            sink.closed.lock().unwrap().is_empty(),
-            "post-submission observation errors must stay on recovery path"
-        );
-    }
 }

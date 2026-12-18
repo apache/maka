@@ -36,6 +36,11 @@ run *args: setup
 build *args: setup
     node scripts/rust/build-cli.mjs "$@"
 
+# Create a local macOS code-signing certificate so rebuilds keep privacy grants.
+[group('Development')]
+setup-dev-signing:
+    node scripts/rust/setup-dev-signing.mjs
+
 # Export the selected plugins using the lightweight NSH compiler.
 [group('Development')]
 product *args: setup
@@ -43,13 +48,23 @@ product *args: setup
 
 # Check the root workspace, product, tooling and terminal; setup runs once.
 [group('Checks')]
-check: setup fmt-check typecheck test-js test test-termina licenses migrations i18n
+check: setup fmt-check typecheck test-js test test-termina licenses migrations i18n oracles comments
 
 # Format Rust, JavaScript, TypeScript and project metadata.
 [group('Checks')]
 fmt: setup
     cargo fmt --all
     node node_modules/@biomejs/biome/bin/biome format --write .
+
+# Verify protected oracle manifest and diff rules.
+[group('Checks')]
+oracles:
+    node scripts/ci/oracle-guard.mjs check
+
+# Verify comment hygiene across tracked source files.
+[group('Checks')]
+comments:
+    node scripts/ci/comment-hygiene.mjs check
 
 # Verify formatting without rewriting files.
 [group('Checks')]
@@ -98,26 +113,15 @@ migrations:
 i18n:
     node scripts/ci.mjs check i18n
 
-# Build a source-bound native npm package without publishing.
-[group('Release')]
-package source target build_id output="native-preview": setup
-    node scripts/rust/release-cli.mjs --source "$1" --target "$2" --build-id "$3" --output "$4"
+# Run zero-compile fast PR governance checks (format, headers, migrations, i18n, oracles, comments).
+[group('Checks')]
+pr-check:
+    node scripts/ci.mjs check pr
 
-# Assemble and verify the launcher after all native packages have been built.
-[group('Release')]
-release-prepare directory="native-preview": setup
-    node scripts/rust/pack-launcher.mjs "$1"
-    node scripts/rust/publish-cli.mjs "$1"
-
-# Install and exercise the prepared release on this platform, offline.
-[group('Release')]
-release-check directory="native-preview": setup
-    node scripts/rust/verify-release.mjs "$1"
-
-# Publish the verified platform set and launcher.
-[group('Release')]
-publish directory="native-preview" *args: setup
-    node scripts/rust/publish-cli.mjs "$@" --publish
+# Run fast, zero-V8 Layer-1 pure-core proptest invariant suites locally.
+[group('Checks')]
+invariants:
+    node scripts/ci.mjs check invariants
 
 # Create a reviewed ASF source archive.
 [group('Release')]

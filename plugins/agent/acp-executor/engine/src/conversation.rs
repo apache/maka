@@ -232,17 +232,35 @@ impl Provider {
         .await;
         let business_kind = result.as_ref().err().map_or("Ok", failure_kind);
         eprintln!("acp engine: stage=engine_business_return error_kind={business_kind}");
+        let mut can_reclaim_attachments = true;
         if result.is_err() {
             // A lost connection can leave the remote prompt uncertain. The journal
             // remains Running, so another activation cannot silently duplicate it.
             if let Some(cleanup) = cleanup
                 && let Err(error) = cleanup.close().await
             {
+                can_reclaim_attachments = false;
                 // The process port retains the original custody on failed close.
                 eprintln!(
                     "acp engine: stage=engine_cleanup_return error_kind={} business_preserved=true",
                     failure_kind(&error)
                 );
+            }
+        }
+        if can_reclaim_attachments {
+            let staged = driver.take_staged_attachments();
+            if !staged.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for dir in staged {
+                        if let Err(error) = crate::remove_materialized_dir(&dir) {
+                            eprintln!(
+                                "acp engine: stage=attachment_cleanup_failed path={} error={error}",
+                                dir.display()
+                            );
+                        }
+                    }
+                })
+                .await;
             }
         }
         result
@@ -265,6 +283,8 @@ fn failure_kind(error: &Error) -> &'static str {
         Error::Timeout => "Timeout",
         Error::Cancelled => "Cancelled",
         Error::Invalid(_) => "Invalid",
+        Error::AttachmentIo(_) => "AttachmentIo",
+        Error::AttachmentRead(_) => "AttachmentRead",
         Error::RejectedBeforePrompt(_) => "RejectedBeforePrompt",
     }
 }

@@ -61,6 +61,7 @@ async fn powershell_preserves_unicode_script_boundaries_exit_codes_and_bounded_t
     let result = invoke(&executor, command).await;
     assert_eq!(result["status"], "failed");
     assert_eq!(result["exitCode"], 7, "{result}");
+    assert!(result["durationMs"].as_u64().is_some(), "{result}");
     assert_eq!(result["output"]["stdout"], "你好 😀 \"quote\"");
     assert_eq!(result["output"]["stderr"], "error");
     assert_eq!(result["output"]["stdoutTruncated"], false);

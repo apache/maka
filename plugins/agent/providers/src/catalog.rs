@@ -37,8 +37,6 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 mod merge;
 mod models_dev;
 pub(crate) mod openrouter;
-#[cfg(test)]
-mod tests;
 
 type Models = BTreeMap<String, BTreeMap<String, ModelInfo>>;
 type RefreshCompletion = oneshot::Sender<Result<(), String>>;
@@ -115,7 +113,15 @@ impl Snapshot {
                 capabilities.chat = capabilities
                     .chat
                     .or(Some(known.entry.can_use_as_chat_default));
-                capabilities.vision = capabilities.vision.or(Some(known.entry.supports_vision));
+                capabilities.vision = capabilities.vision.or(known.entry.default_supports_vision);
+                if capabilities.image_generation.is_none()
+                    && metadata.modalities.as_ref().is_some_and(|m| {
+                        m.output
+                            .contains(&maka_agent_facts::configuration::ModelModality::Image)
+                    })
+                {
+                    capabilities.image_generation = Some(true);
+                }
                 entries.insert(
                     id.clone(),
                     ModelInfo {

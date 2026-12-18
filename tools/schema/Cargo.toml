@@ -39,6 +39,7 @@ maka-plugin-core.workspace = true
 maka-host-runtime.workspace = true
 maka-settings-native.workspace = true
 maka-skills-api.workspace = true
+maka-notes-api.workspace = true
 maka-web-api.workspace = true
 maka-workspace-api.workspace = true
 serde_json.workspace = true

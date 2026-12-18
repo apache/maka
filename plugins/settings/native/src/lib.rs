@@ -19,6 +19,7 @@
 
 //! Root-owned settings as an ordinary compiled capability, activated only by composition.
 mod catalog_models;
+pub(crate) mod channels;
 mod connections;
 pub mod contract;
 mod credential;
@@ -26,8 +27,9 @@ pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
+pub mod storage;
 pub mod usage;
-pub mod workspace_locations;
+mod usage_cache;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::language::LanguagePreference;
 use maka_host_runtime::application::{NativeActivation, NativeOwner, NativeRegistry};
@@ -39,8 +41,6 @@ use std::sync::Arc;
 struct Configuration {
     #[serde(default)]
     locale: String,
-    #[serde(default)]
-    workspace_locations: Option<workspace_locations::Configuration>,
 }
 
 fn configuration_schema() -> serde_json::Value {
@@ -50,9 +50,20 @@ fn configuration_schema() -> serde_json::Value {
 
 pub const IMPLEMENTATION: &str = "maka.settings";
 pub const EXPORT: &str = "Settings";
+pub const CHANNEL_RUNTIME_EXPORT: &str = "ChannelRuntime";
 pub fn provide(
     registry: &mut NativeRegistry,
     catalog: Arc<maka_providers::catalog::Catalog>,
+) -> Result<(), String> {
+    provide_with_configuration_root(registry, catalog, None)
+}
+
+/// Select a separate trusted configuration Root without copying credentials into
+/// the worker State Root. The embedding retains its owner through Host shutdown.
+pub fn provide_with_configuration_root(
+    registry: &mut NativeRegistry,
+    catalog: Arc<maka_providers::catalog::Catalog>,
+    configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
 ) -> Result<(), String> {
     for (implementation, export, contract) in [
         (IMPLEMENTATION, EXPORT, contract::contract()),
@@ -64,11 +75,13 @@ pub fn provide(
         ),
     ] {
         let catalog = catalog.clone();
+        let injected = configuration_root.clone();
         registry.insert(
             implementation.into(),
             Arc::new(move |context, input| {
                 let contract = contract.clone();
                 let catalog = catalog.clone();
+                let injected = injected.clone();
                 Box::pin(async move {
                     let opened = async {
                         let configuration: Configuration = serde_json::from_value(input)
@@ -81,15 +94,23 @@ pub fn provide(
                             .store()
                             .owned_root()
                             .map_err(|_| "settings_root_unavailable")?;
-                        let store = maka_config::ConfigurationStore::for_root(root)
-                            .await
-                            .map_err(|_| "settings_store_unavailable")?;
+                        let storage_tracker_root_id =
+                            (implementation == IMPLEMENTATION).then(|| root.root_id().to_owned());
+                        let store = Arc::new(
+                            maka_config::ConfigurationStore::for_root(injected.unwrap_or(root))
+                                .await
+                                .map_err(|_| "settings_store_unavailable")?,
+                        );
                         Ok::<_, String>(Arc::new(service::Settings {
                             source: persistence.source().clone(),
-                            workspace_locations: configuration.workspace_locations,
                             catalog,
-                            configuration: Arc::new(store),
+                            configuration: store,
                             log: persistence.store().clone(),
+                            storage_tracker_root_id,
+                            channel_deployment: Arc::new(channels::DeploymentIndex::new(
+                                persistence.plan(),
+                            )),
+                            usage_limits_cache: Arc::new(usage_cache::UsageLimitsCache::new()),
                             configured_locale: LanguagePreference::from_locale(
                                 &configuration.locale,
                             ),
@@ -98,17 +119,30 @@ pub fn provide(
                     }
                     .await;
                     match opened {
-                        Ok(owner) => NativeActivation {
-                            exports: Ok(std::collections::BTreeMap::from([(
+                        Ok(owner) => {
+                            let mut exports = std::collections::BTreeMap::from([(
                                 export.into(),
                                 maka_plugin_core::runtime::Published {
                                     contract,
                                     value: owner.clone()
                                         as Arc<dyn maka_host_runtime::application::Handler>,
                                 },
-                            )])),
-                            owner,
-                        },
+                            )]);
+                            if implementation == IMPLEMENTATION {
+                                exports.insert(
+                                    CHANNEL_RUNTIME_EXPORT.into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: contract::channel_runtime_contract(),
+                                        value: Arc::new(service::ChannelRuntime(owner.clone()))
+                                            as Arc<dyn maka_host_runtime::application::Handler>,
+                                    },
+                                );
+                            }
+                            NativeActivation {
+                                exports: Ok(exports),
+                                owner,
+                            }
+                        }
                         Err(error) => NativeActivation {
                             exports: Err(error),
                             owner: Arc::new(Uninitialized),
@@ -136,7 +170,10 @@ pub fn native() -> maka_plugin_core::package::NativeDefinition {
     maka_plugin_core::package::NativeDefinition::new(
         IMPLEMENTATION,
         configuration_schema(),
-        [(EXPORT, contract::contract())],
+        [
+            (EXPORT, contract::contract()),
+            (CHANNEL_RUNTIME_EXPORT, contract::channel_runtime_contract()),
+        ],
     )
 }
 

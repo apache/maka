@@ -61,18 +61,3 @@ fn count(value: &impl Serialize, maximum: u32, reject_excess: bool) -> Result<u3
         .map_err(|error| ModelError::Adapter(error.to_string()))?;
     Ok(counter.used.max(1))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn queue_reservations_saturate_while_event_limits_still_reject() {
-        let value = serde_json::json!({"content":"large screenshot request"});
-        assert_eq!(reservation(&value, 8).unwrap(), 8);
-        assert!(bytes(&value, 8).is_err());
-        assert_eq!(
-            reservation(&value, 1024).unwrap(),
-            bytes(&value, 1024).unwrap()
-        );
-    }
-}

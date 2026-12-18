@@ -39,6 +39,11 @@ impl Zones {
     pub(crate) fn get(&self, index: u16) -> &NamedZone {
         &self.zones[usize::from(index)]
     }
+
+    /// The zones' names, as the database writes them.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.zones.iter().map(|zone| zone.name.as_str())
+    }
 }
 
 #[derive(Deserialize)]

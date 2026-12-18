@@ -18,7 +18,6 @@
  */
 //! Indexed coordinates and bounded verification over derived UTF-8 chunks.
 use super::*;
-use crate::session_history::evidence::IndexedBody;
 use regex::{Regex, RegexBuilder};
 const POSITION_JSON: &str = "CASE WHEN p.kind='canonical' THEN json_object('kind','canonical','run',p.run,'sequence',p.major,'admission_sequence',p.admission_sequence,'fact',p.fact,'item_index',p.minor,'internal',json(CASE p.internal WHEN 1 THEN 'true' ELSE 'false' END)) ELSE json_object('kind','imported','message_ordinal',p.major,'part_ordinal',p.minor,'internal',json(CASE p.internal WHEN 1 THEN 'true' ELSE 'false' END)) END";
 #[derive(Clone)]
@@ -29,7 +28,6 @@ pub(in crate::session_history) struct FindInput {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub include_internal: bool,
-    pub mask_evidence: bool,
     pub work: crate::recall::FindWork,
 }
 pub(in crate::session_history) struct LocalFound {
@@ -57,15 +55,21 @@ impl Snapshot {
         input: FindInput,
         stop: CancellationToken,
     ) -> Result<LocalFindPage, StoreError> {
-        self.data.query(FindQuery(self.clone(), input, stop)).await
+        run_with_snapshot_rebuild(Some(&stop), || {
+            self.data
+                .query(FindQuery(self.clone(), input.clone(), stop.clone()))
+        })
+        .await
     }
     pub(in crate::session_history) async fn navigation_landmark_count(
         &self,
         min_admission: u64,
+        stop: CancellationToken,
     ) -> Result<u64, StoreError> {
-        self.data
-            .query(LandmarkCount(self.clone(), min_admission))
-            .await
+        run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(LandmarkCount(self.clone(), min_admission))
+        })
+        .await
     }
     pub(in crate::session_history) async fn navigation_landmarks(
         &self,
@@ -73,18 +77,30 @@ impl Snapshot {
         ranks: Vec<u64>,
         stop: CancellationToken,
     ) -> Result<Vec<LocalLandmark>, StoreError> {
-        self.data
-            .query(LandmarkQuery(self.clone(), min_admission, ranks, stop))
-            .await
+        run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(LandmarkQuery(
+                self.clone(),
+                min_admission,
+                ranks.clone(),
+                stop.clone(),
+            ))
+        })
+        .await
     }
 }
 struct FindQuery(Snapshot, FindInput, CancellationToken);
 impl Query for FindQuery {
-    type Output = LocalFindPage;
-    fn execute(self, c: &Connection) -> Result<LocalFindPage, StoreError> {
+    type Output = IndexedRead<LocalFindPage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Self(snapshot, input, stop) = self;
         check(&stop)?;
-        require_ready(c, &snapshot)?;
+        match require_ready(c, &snapshot, Index::Navigation) {
+            Ok(_) => {}
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        }
         if input.query.is_empty() {
             return Err(invalid("invalid history search"));
         }
@@ -170,32 +186,12 @@ impl Query for FindQuery {
                 Ok((id, serde_json::from_str::<SnapshotPosition>(&raw)?, bytes))
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
-        let restrictions = if input.mask_evidence {
-            let mut canonical = Vec::new();
-            let mut imported = Vec::new();
-            for (index, (_, row, _)) in rows.iter().enumerate() {
-                match row {
-                    SnapshotPosition::Canonical {
-                        fact, item_index, ..
-                    } => canonical.push((index, *fact, *item_index)),
-                    SnapshotPosition::Imported {
-                        message_ordinal,
-                        part_ordinal,
-                        ..
-                    } => imported.push((index, snapshot.id, *message_ordinal, *part_ordinal)),
-                }
-            }
-            crate::memory::recall::indexed_spans(c, snapshot.owner(), &canonical, &imported)?
-        } else {
-            Default::default()
-        };
         let mut matches = Vec::new();
         let mut processed = 0;
         let mut work = input.work;
         let mut last = None;
-        for (index, (id, row, bytes)) in rows.iter().enumerate() {
+        for (id, row, bytes) in &rows {
             check(&stop)?;
-            let spans = restrictions.get(&index);
             let bytes =
                 u64::try_from(*bytes).map_err(|_| invalid("negative derived field bytes"))?;
             if !work.admit(bytes) {
@@ -203,69 +199,21 @@ impl Query for FindQuery {
             }
             processed += 1;
             last = Some(row.clone());
-            let spans = spans.map(Vec::as_slice).unwrap_or_default();
-            if spans.contains(&(0, i64::MAX as u64)) {
-                continue;
-            }
-            let original = match row {
-                SnapshotPosition::Canonical {
-                    fact, item_index, ..
-                } if !spans.is_empty() => {
-                    IndexedBody::load(c, snapshot.owner(), *fact, *item_index)?
-                }
-                _ => None,
-            };
-            let canonical_sequence = match row {
-                SnapshotPosition::Canonical { sequence, .. } if !spans.is_empty() => {
-                    Some(bind_u64(*sequence)?)
-                }
-                _ => None,
-            };
-            // External tool progress and results store the original text as their sole Result field.
             let mut stmt = c.prepare_cached(&format!(
-                "SELECT f.ordinal, f.field, f.bytes, f.internal, CASE WHEN ?2 IS NOT NULL AND f.field='\"result\"' THEN EXISTS (
-                   SELECT 1 FROM agent_history_snapshot_entries e WHERE e.snapshot=?3 AND e.kind='fact'
-                   AND e.sequence=?2 AND e.fact_kind='external_task_observed') ELSE 0 END
+                "SELECT f.ordinal, f.field, f.bytes
                  FROM agent_history_snapshot_nav_fields f WHERE f.document=?1{fields_visible} ORDER BY f.ordinal"
             ))?;
-            let mut fields =
-                stmt.query(params![id, canonical_sequence, snapshot.id.to_string()])?;
+            let mut fields = stmt.query(params![id])?;
             while let Some(row_field) = fields.next()? {
                 let ordinal: i64 = row_field.get(0)?;
                 let field = serde_json::from_str(&row_field.get::<_, String>(1)?)?;
                 let bytes = read_u64(row_field, 2)?;
-                let internal: bool = row_field.get(3)?;
-                let external_result: bool = row_field.get(4)?;
                 let chunks = FieldChunks {
                     document: *id,
                     ordinal,
                     bytes,
                 };
-                let original_text = ordinal == 0
-                    && (matches!(field, Field::Body | Field::Thinking | Field::FailureMessage)
-                        || (field == Field::ToolName && canonical_sequence.is_some())
-                        || external_result);
-                let proof = if spans.is_empty() || original_text {
-                    None
-                } else {
-                    let Some(body) = &original else { continue };
-                    let Some(start) = body.field_start(&chunks, field, internal) else {
-                        continue;
-                    };
-                    Some((body, start))
-                };
-                let start = proof.map_or(0, |(_, start)| start);
-                if spans.iter().any(|&(a, b)| a <= start && b >= start + bytes) {
-                    continue;
-                }
-                if let Some(preview) =
-                    search_field(c, &chunks, &matcher, &input.query, start, spans, &stop)?
-                {
-                    if let Some((body, start)) = proof
-                        && !body.matches(c, &chunks, start, &stop)?
-                    {
-                        continue;
-                    }
+                if let Some(preview) = search_field(c, &chunks, &matcher, &input.query, &stop)? {
                     matches.push(LocalFound {
                         row: row.clone(),
                         field,
@@ -283,57 +231,17 @@ impl Query for FindQuery {
         } else {
             None
         };
-        Ok(LocalFindPage {
+        Ok(IndexedRead::Ready(LocalFindPage {
             matches,
             next_after,
             last_processed: last,
             work,
-        })
+        }))
     }
 }
 fn header(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, i64)> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
-impl IndexedBody<'_> {
-    fn field_start(&self, chunks: &FieldChunks, field: Field, internal: bool) -> Option<u64> {
-        let span = self.fields.get(usize::try_from(chunks.ordinal).ok()?)?;
-        (span.field == field
-            && span.internal == internal
-            && span.end.checked_sub(span.start)? as u64 == chunks.bytes
-            && span.end <= self.body.len())
-        .then_some(span.start as u64)
-    }
-
-    // Only verify a matching field. Different serializers can preserve its size while moving text.
-    fn matches(
-        &self,
-        c: &Connection,
-        chunks: &FieldChunks,
-        start: u64,
-        stop: &CancellationToken,
-    ) -> Result<bool, StoreError> {
-        let mut stmt = c.prepare_cached("SELECT body FROM agent_history_snapshot_nav_chunks WHERE document=? AND field_ordinal=? ORDER BY ordinal")?;
-        let mut rows = stmt.query(params![chunks.document, chunks.ordinal])?;
-        let mut offset = start as usize;
-        let end = offset + chunks.bytes as usize;
-        let mut buffer = Vec::new();
-        while let Some(row) = rows.next()? {
-            check(stop)?;
-            let text: String = row.get(0)?;
-            if text.len() > end - offset {
-                return Ok(false);
-            }
-            buffer.resize(text.len(), 0);
-            self.body.read_at_exact(&mut buffer, offset)?;
-            if buffer != text.as_bytes() {
-                return Ok(false);
-            }
-            offset += text.len();
-        }
-        Ok(offset == end)
-    }
-}
-
 struct FieldChunks {
     document: i64,
     ordinal: i64,
@@ -344,8 +252,6 @@ fn search_field(
     chunks: &FieldChunks,
     matcher: &Regex,
     query: &str,
-    start_byte: u64,
-    spans: &[(u64, u64)],
     stop: &CancellationToken,
 ) -> Result<Option<String>, StoreError> {
     let FieldChunks {
@@ -365,16 +271,7 @@ fn search_field(
     loop {
         check(stop)?;
         let chunk=c.query_row("SELECT body FROM agent_history_snapshot_nav_chunks WHERE document=? AND field_ordinal=? AND ordinal=?",params![document,field,ordinal],|r|r.get::<_,String>(0)).optional()?;
-        if let Some(mut chunk) = chunk {
-            let chunk_bytes = chunk.len();
-            crate::memory::recall::mask(
-                &mut chunk,
-                start_byte + offset + window.len() as u64,
-                spans,
-            );
-            if chunk.len() != chunk_bytes {
-                return Ok(None);
-            }
+        if let Some(chunk) = chunk {
             window.push_str(&chunk);
         } else if offset + window.len() as u64 != expected {
             return Err(invalid(
@@ -425,11 +322,17 @@ fn search_field(
 }
 struct LandmarkQuery(Snapshot, u64, Vec<u64>, CancellationToken);
 impl Query for LandmarkQuery {
-    type Output = Vec<LocalLandmark>;
-    fn execute(self, c: &Connection) -> Result<Vec<LocalLandmark>, StoreError> {
+    type Output = IndexedRead<Vec<LocalLandmark>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Self(snapshot, min_admission, ranks, stop) = self;
         check(&stop)?;
-        require_ready(c, &snapshot)?;
+        match require_ready(c, &snapshot, Index::Navigation) {
+            Ok(_) => {}
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        }
         if ranks.is_empty() || ranks.len() > 64 {
             return Err(invalid("invalid landmarks limit"));
         }
@@ -474,60 +377,25 @@ impl Query for LandmarkQuery {
                     origin: origin.map(|v| serde_json::from_str(&v)).transpose()?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(IndexedRead::Ready)
     }
 }
 
 struct LandmarkCount(Snapshot, u64);
 impl Query for LandmarkCount {
-    type Output = u64;
-    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
-        require_ready(c, &self.0)?;
+    type Output = IndexedRead<u64>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        match require_ready(c, &self.0, Index::Navigation) {
+            Ok(_) => {}
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        }
         let count:i64=c.query_row("SELECT COUNT(*) FROM(SELECT d.kind,CASE WHEN d.kind='canonical' THEN d.turn ELSE NULL END,d.turn_ordinal FROM agent_history_snapshot_nav_documents d JOIN agent_history_snapshot_positions p ON p.snapshot=d.snapshot AND p.kind=d.kind AND p.major=d.major AND p.minor=d.minor WHERE d.snapshot=? AND p.internal=0 AND d.role='\"user\"' AND d.origin_json IS NULL AND (p.kind='imported' OR p.admission_sequence>?) GROUP BY d.kind,CASE WHEN d.kind='canonical' THEN d.turn ELSE NULL END,d.turn_ordinal)",params![self.0.id.to_string(),bind_u64(self.1)?],|r|r.get(0))?;
-        u64::try_from(count).map_err(|_| invalid("negative source turn count"))
+        u64::try_from(count)
+            .map(IndexedRead::Ready)
+            .map_err(|_| invalid("negative source turn count"))
     }
-}
-
-#[cfg(test)]
-#[test]
-fn matching_preview_requires_the_entire_original_field() -> Result<(), StoreError> {
-    let c = Connection::open_in_memory()?;
-    c.execute_batch(
-        "CREATE TABLE original(body TEXT);
-         INSERT INTO original VALUES ('prefix:route west');
-         CREATE TABLE agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,body);
-         INSERT INTO agent_history_snapshot_nav_chunks VALUES (1,1,0,'route '),(1,1,1,'east');",
-    )?;
-    let span = crate::recall::FieldSpan {
-        field: Field::Arguments,
-        start: 7,
-        end: 17,
-        internal: false,
-    };
-    let body = IndexedBody {
-        body: c.blob_open("main", "original", "body", 1, true)?,
-        fields: vec![
-            crate::recall::FieldSpan {
-                field: Field::ToolName,
-                start: 0,
-                end: 6,
-                internal: false,
-            },
-            span,
-        ],
-    };
-    let chunks = FieldChunks {
-        document: 1,
-        ordinal: 1,
-        bytes: 10,
-    };
-    let start = body.field_start(&chunks, Field::Arguments, false).unwrap();
-    let stop = CancellationToken::new();
-    assert!(!body.matches(&c, &chunks, start, &stop)?);
-    c.execute(
-        "UPDATE agent_history_snapshot_nav_chunks SET body='west' WHERE ordinal=1",
-        [],
-    )?;
-    assert!(body.matches(&c, &chunks, start, &stop)?);
-    Ok(())
 }

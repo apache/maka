@@ -84,6 +84,23 @@ fn total(sizes: impl IntoIterator<Item = Points>) -> Points {
     sizes.into_iter().fold(Points::ZERO, |sum, size| sum + size)
 }
 
+/// Normalizes a panel size range so both bounds are finite, non-negative, and
+/// ordered (`start <= end`). When `start > end`, `start` shrinks to `end` so
+/// `maxSize` wins consistently with layout clamping.
+pub(super) fn normalize_range(range: Range<Points>) -> Range<Points> {
+    let end = if range.end.is_finite() {
+        range.end.max(Points::ZERO)
+    } else {
+        PANEL_MAX_SIZE
+    };
+    let start = if range.start.is_finite() {
+        range.start.max(Points::ZERO)
+    } else {
+        PANEL_MIN_SIZE
+    };
+    start.min(end)..end
+}
+
 impl ResizableState {
     /// A state for panels along `axis`.
     pub fn new(axis: Axis) -> Self {
@@ -131,7 +148,7 @@ impl ResizableState {
     /// its size from the one before it. An index out of range does
     /// nothing. Whether anything changed.
     pub fn resize_panel(&mut self, ix: usize, size: Points) -> bool {
-        if ix >= self.sizes.len() {
+        if ix >= self.sizes.len() || !size.is_finite() {
             return false;
         }
         self.sync_real_panel_sizes();
@@ -224,9 +241,8 @@ impl ResizableState {
     /// it out (it was never measured and has no size of its own).
     pub fn panel_size(&self, ix: usize) -> Option<Points> {
         let panel = self.panels.get(ix)?;
-        panel
-            .size
-            .map(|size| size.min(panel.size_range.end).max(panel.size_range.start))
+        let range = self.panel_size_range(ix);
+        panel.size.map(|size| size.max(range.start).min(range.end))
     }
 
     /// Whether the container and every panel have been measured: sizes
@@ -273,7 +289,7 @@ impl ResizableState {
         };
         let before = panel.clone();
         panel.fixed = fixed;
-        panel.size_range = size_range;
+        panel.size_range = normalize_range(size_range);
         if let Some(measured) = measured {
             // The first measurement is the size the panel starts at; later
             // ones are read when a drag starts.
@@ -326,7 +342,9 @@ impl ResizableState {
     fn panel_size_range(&self, ix: usize) -> Range<Points> {
         self.panels
             .get(ix)
-            .map_or(PANEL_MIN_SIZE..PANEL_MAX_SIZE, |p| p.size_range.clone())
+            .map_or(PANEL_MIN_SIZE..PANEL_MAX_SIZE, |p| {
+                normalize_range(p.size_range.clone())
+            })
     }
 
     /// Resizes the panel at `ix` by treating `ix` as the handle's position
@@ -344,6 +362,9 @@ impl ResizableState {
     /// those arrive a frame later here, so a drag reads them once, as it
     /// starts ([`Self::start_resizing`]).
     pub(crate) fn resize_panel_at_handle(&mut self, ix: usize, size: Points) {
+        if !size.is_finite() {
+            return;
+        }
         let old_sizes = self.sizes.clone();
         let mut ix = ix;
         if old_sizes.is_empty() || ix >= old_sizes.len() - 1 {
@@ -720,5 +741,91 @@ mod tests {
         assert_eq!(sizes(&state), [200.0, 200.0]);
         state.start_resizing(0);
         assert_eq!(sizes(&state), [250.0, 150.0]);
+    }
+
+    #[test]
+    fn inverted_range_shrinks_start_to_max_without_panicking() {
+        // Default min (100) with max (80): normalized to 80..80 so drags
+        // neither panic nor jump to 100.
+        let mut state = measured(&[80.0, 320.0]);
+        state.update_panel(0, Some(px(80.0)), PANEL_MIN_SIZE..px(80.0), false);
+        assert_eq!(state.panel_size(0), Some(px(80.0)));
+        state.start_resizing(0);
+        state.resize_panel_at_handle(0, px(140.0));
+        assert_eq!(sizes(&state), [80.0, 320.0]);
+        assert_eq!(state.panel_size(0), Some(px(80.0)));
+        state.resize_panel_at_handle(0, px(40.0));
+        assert_eq!(sizes(&state), [80.0, 320.0]);
+        assert_eq!(state.panel_size(0), Some(px(80.0)));
+
+        // Even when the panel started larger than max (e.g. maxSize shrunk
+        // below minSize dynamically), both expand and shrink clamp to max.
+        let mut expand = measured(&[150.0, 250.0]);
+        expand.update_panel(0, Some(px(150.0)), PANEL_MIN_SIZE..px(80.0), false);
+        assert_eq!(expand.panel_size(0), Some(px(80.0)));
+        expand.resize_panel_at_handle(0, px(200.0));
+        assert_eq!(expand.sizes()[0], px(80.0));
+        assert_eq!(expand.panel_size(0), Some(px(80.0)));
+
+        let mut shrink = measured(&[150.0, 250.0]);
+        shrink.update_panel(0, Some(px(150.0)), PANEL_MIN_SIZE..px(80.0), false);
+        shrink.resize_panel_at_handle(0, px(120.0));
+        assert_eq!(sizes(&shrink), [80.0, 320.0]);
+        assert_eq!(shrink.panel_size(0), Some(px(80.0)));
+    }
+
+    #[test]
+    fn non_finite_and_negative_ranges_and_targets_are_normalized() {
+        // NaN start falls back to PANEL_MIN_SIZE, then shrinks to end (80).
+        let mut state = measured(&[150.0, 250.0]);
+        state.update_panel(0, Some(px(150.0)), px(f32::NAN)..px(80.0), false);
+        assert_eq!(state.panel_size(0), Some(px(80.0)));
+        state.resize_panel_at_handle(0, px(120.0));
+        assert_eq!(sizes(&state), [80.0, 320.0]);
+        assert_eq!(state.panel_size(0), Some(px(80.0)));
+
+        // NaN end falls back to PANEL_MAX_SIZE (unbounded).
+        let mut state = measured(&[150.0, 250.0]);
+        state.update_panel(0, Some(px(150.0)), PANEL_MIN_SIZE..px(f32::NAN), false);
+        state.resize_panel_at_handle(0, px(220.0));
+        assert_eq!(sizes(&state), [220.0, 180.0]);
+        state.resize_panel_at_handle(0, px(50.0));
+        assert_eq!(sizes(&state), [100.0, 300.0]);
+
+        // Infinite bounds fall back to the default range.
+        let mut state = measured(&[150.0, 250.0]);
+        state.update_panel(
+            0,
+            Some(px(150.0)),
+            px(f32::INFINITY)..px(f32::NEG_INFINITY),
+            false,
+        );
+        state.resize_panel_at_handle(0, px(200.0));
+        assert_eq!(sizes(&state), [200.0, 200.0]);
+
+        // Negative bounds clamp to zero; negative max forces 0..0.
+        let mut state = measured(&[80.0, 320.0]);
+        state.update_panel(0, Some(px(80.0)), px(-20.0)..px(80.0), false);
+        state.resize_panel_at_handle(0, px(150.0));
+        assert_eq!(sizes(&state), [80.0, 320.0]);
+        state.resize_panel_at_handle(0, px(-50.0));
+        assert_eq!(sizes(&state), [0.0, 400.0]);
+        assert_eq!(state.panel_size(0), Some(Points::ZERO));
+
+        let mut state = measured(&[80.0, 320.0]);
+        state.update_panel(0, Some(px(80.0)), px(-20.0)..px(-5.0), false);
+        assert_eq!(state.panel_size(0), Some(Points::ZERO));
+        state.resize_panel_at_handle(0, px(50.0));
+        assert_eq!(sizes(&state), [0.0, 400.0]);
+        assert_eq!(state.panel_size(0), Some(Points::ZERO));
+
+        // Non-finite target sizes are ignored without mutating panel sizes.
+        let mut state = measured(&[150.0, 250.0]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            state.resize_panel_at_handle(0, px(bad));
+            assert_eq!(sizes(&state), [150.0, 250.0]);
+            assert!(!state.resize_panel(0, px(bad)));
+            assert_eq!(sizes(&state), [150.0, 250.0]);
+        }
     }
 }

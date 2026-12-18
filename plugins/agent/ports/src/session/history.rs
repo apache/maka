@@ -156,6 +156,24 @@ pub struct Cursor {
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
 }
+impl Cursor {
+    pub fn validate(
+        &self,
+        through: Option<u64>,
+        include_thinking: bool,
+    ) -> Result<(), CommandError> {
+        const MAX: u64 = 9_007_199_254_740_991;
+        if through.is_none()
+            || self.position.validate().is_err()
+            || matches!(&self.position, HistoryRowAddress::Live { sequence, .. } if through.is_some_and(|cut| *sequence > cut))
+            || self.offset > MAX
+            || (!include_thinking && self.field == HistoryField::Thinking)
+        {
+            return Err(CommandError::Invalid("invalid history read".into()));
+        }
+        Ok(())
+    }
+}
 
 /// Row reveals an exact field; Before/After continue at byte boundaries and
 /// Event addresses the raw event log. Returned chunks retain ascending presentation
@@ -208,6 +226,12 @@ pub enum Position {
         #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
         sequence: u64,
     },
+    /// Start a live Text or Conversation window strictly after a raw-event fence.
+    /// The fence need not identify an event in this session.
+    AfterEvent {
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        sequence: u64,
+    },
 }
 
 /// A stable raw-event fence prevents a window from chasing appended messages.
@@ -246,14 +270,7 @@ impl Read {
                 }
             }
             Position::Before { cursor } | Position::After { cursor } => {
-                if self.through.is_none()
-                    || cursor.position.validate().is_err()
-                    || matches!(&cursor.position, HistoryRowAddress::Live { sequence, .. } if self.through.is_some_and(|through| *sequence > through))
-                    || cursor.offset > MAX
-                    || (!self.include_thinking && cursor.field == HistoryField::Thinking)
-                {
-                    return Err(invalid());
-                }
+                cursor.validate(self.through, self.include_thinking)?;
             }
             Position::Event { sequence }
                 if *sequence == 0
@@ -262,6 +279,7 @@ impl Read {
             {
                 return Err(invalid());
             }
+            Position::AfterEvent { sequence } if *sequence > MAX => return Err(invalid()),
             _ => {}
         }
         Ok(())
@@ -505,6 +523,15 @@ pub enum HistoryCitation {
     },
 }
 
+/// Bounded display preview of a user comment attached to a quote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryNote {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
 /// Display preview only; the original input retains complete text and provenance.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -512,6 +539,26 @@ pub struct HistoryQuote {
     pub text: String,
     pub label: Option<String>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<HistoryNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryRecommendedSkill")]
+pub struct HistoryRecommendedSkill {
+    pub reference: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryTurnRecommendations")]
+pub struct HistoryTurnRecommendations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<HistoryRecommendedSkill>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -538,6 +585,9 @@ pub struct Chunk {
     /// Bounded quote display, present only on the first message fragment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<HistoryQuote>,
+    /// Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendations: Option<HistoryTurnRecommendations>,
     /// This body belongs to the final output of a successfully completed native
     /// Turn at the page's fence. Includes body text and source citations;
     /// absence does not establish liveness or identify an imported final answer.
@@ -599,14 +649,33 @@ pub struct WorkGroup {
     pub last: WorkKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_call: Option<Box<ToolCall>>,
+    /// Tail of the group's latest non-empty thought while its Turn is unfinished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thought: Option<Box<WorkThought>>,
     /// The first step's tool, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_tool_use_id: Option<String>,
+    /// The latest shown step's tool, when it is one (matches `last_call`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_use_id: Option<String>,
+    /// Presentation key of the group's latest shown tool call, when that tool has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_presentation: Option<Box<str>>,
     pub thoughts: u64,
     pub tools: u64,
     pub messages: u64,
     pub image_count: u64,
     pub images: Vec<WorkImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryWorkThought")]
+pub struct WorkThought {
+    pub position: HistoryRowAddress,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub offset: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -687,6 +756,16 @@ pub enum Page {
         chunks: Vec<Chunk>,
         before: Option<Cursor>,
         after: Option<Cursor>,
+        /// Updated bounded thought tail when a `Chat` `After` follow hits only
+        /// continuation deltas on the active group's tracked unfinished thinking row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_thought: Option<Box<WorkThought>>,
+        /// Canonical visible transcript row resolved for an exact `Position::Row`
+        /// lookup when the source row is coalesced onto an earlier row (e.g. an
+        /// external executor `OutputDelta` continuation) or carries a projected
+        /// `message_id` distinct from its raw fact ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_anchor: Option<HistoryRowAddress>,
     },
 }
 

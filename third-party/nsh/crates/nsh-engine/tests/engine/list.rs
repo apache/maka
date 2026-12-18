@@ -176,12 +176,13 @@ fn scrolls_with_recycled_cells(app: &str) {
             _ => None,
         })
         .unwrap();
-    // 500 pt viewport + 500 pt overscan at 50 pt per row = 21 rows.
+    // 500 pt viewport, 500 pt overscan below it and the 500 pt the start
+    // leaves empty above it, at 50 pt per row = 31 rows.
     let mut window = first_texts;
     while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
         window.extend(texts(&batch));
     }
-    assert_eq!(window.len(), 21, "{window:?}");
+    assert_eq!(window.len(), 31, "{window:?}");
 
     // Scroll to row 40: rows 30..=60 are needed; cells are recycled, so the
     // update re-renders text in existing views instead of creating them.
@@ -410,6 +411,18 @@ struct Paced {
 impl Paced {
     fn start(app: &str) -> Self {
         let (config, dir) = config(app);
+        Self::start_with(config, dir)
+    }
+
+    /// As the platforms run it: scroll views make their content as it
+    /// comes near, and what a turn makes past its budget waits.
+    fn start_culling(app: &str) -> Self {
+        let (mut config, dir) = config(app);
+        config.content_culling = true;
+        Self::start_with(config, dir)
+    }
+
+    fn start_with(config: EngineConfig, dir: std::path::PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         let seen = std::sync::Arc::new(Seen::default());
         let engine =
@@ -1296,16 +1309,19 @@ mount(App);
 /// The overscan waiting to bind is bound once a display frame, on the
 /// frame's turn: the turns between two frames (a timer, a message from
 /// the main thread) bind none of it, so a frame gets one paced slice
-/// (#2472). It all comes in the end.
+/// (#2472). It all comes in the end. The rows arrive on the first display
+/// frame: the initial mount, before any frame, binds its overscan at once.
 #[test]
 fn paced_overscan_binds_only_on_display_frames() {
     // Rows of 12 views each: the overscan takes several slices.
     let app = r#"
-import { List, mount, Text, View } from "nsh";
-const rows = Array.from({ length: 100 }, (_, i) => i);
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal<number[]>([]);
+// On the first display frame, once the platform sends them.
+requestAnimationFrame(() => rows.set(Array.from({ length: 100 }, (_, i) => i)));
 function App() {
   return (
-    <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}>
+    <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
       {(row) => (
         <View style={{ height: 50, flexDirection: "row" }}>
           {Array.from({ length: 12 }, (_, c) => <View><Text>{`row ${row()}.${c}`}</Text></View>)}
@@ -1343,4 +1359,444 @@ mount(App);
         paced.texts
     );
     assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
+#[test]
+fn on_scroll_reports_consistent_offset_and_user_delta_across_reflows() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const stage = signal(0);
+const latest = signal("none");
+const rows = Array.from({ length: 40 }, (_, i) => i);
+function rowHeight(i: number, s: number) {
+  if (i === 5 && s === 1) return 950;          // +900 above viewport
+  if (i === 24 && s === 3) return 90;          // +40 above viewport
+  if (i === 39 && s === 3) return 20;          // -30 at tail
+  if (i === 24 && s === 4) return 95;          // baseline before -45 shrink
+  return 50;
+}
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => stage.set(stage() + 1)} style={{ height: 0 }} />
+      <Text style={{ height: 0 }}>{latest()}</Text>
+      <List
+        each={rows}
+        estimatedItemSize={50}
+        style={{ flex: 1 }}
+        scrollEventThrottle={0}
+        onScroll={(e) => {
+          const end = Math.max(0, e.contentSize.height - e.size.height);
+          latest.set(`off=${Math.round(e.offset.y)} dy=${Math.round(e.delta.y)} end=${Math.round(end)} clen=${Math.round(e.contentSize.height)}`);
+        }}
+      >
+        {(row) => <View style={{ height: rowHeight(row(), stage()) }} />}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    let list = paced.list.expect("list id");
+    let trigger = paced.pressable.expect("pressable id");
+    let report = |paced: &Paced| {
+        paced
+            .texts
+            .values()
+            .find(|t| t.starts_with("off="))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut applied = 0u32;
+    let step_stage = |paced: &mut Paced, applied: &mut u32| -> f32 {
+        let seen = paced.items.len();
+        paced.engine.control().dispatch_event(
+            trigger,
+            nsh_core::EventKind::Press,
+            nsh_core::EventPayload::None,
+        );
+        paced.settle(|_, _| {});
+        let mut dy_total = 0.0f32;
+        for item in &paced.items[seen..] {
+            if let MountItem::ScrollBy { id, dy, .. } = item
+                && *id == list
+            {
+                *applied += 1;
+                dy_total += dy.0;
+            }
+        }
+        dy_total
+    };
+
+    // 1. Stale report from a grow/shrink ScrollBy pair replays to the shrunk
+    // coordinate space and carries only the real -4pt upward user movement.
+    paced
+        .engine
+        .control()
+        .scroll(list, nsh_core::geometry::point(px(0.0), px(600.0)), 0);
+    paced.settle(|_, _| {});
+    let grow = step_stage(&mut paced, &mut applied);
+    assert_eq!(grow, 900.0);
+    let applied_after_grow = applied;
+    let shrink = step_stage(&mut paced, &mut applied);
+    assert_eq!(shrink, -900.0);
+    paced.engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(600.0 + grow - 4.0)),
+        applied_after_grow,
+    );
+    paced.settle(|_, _| {});
+    assert_eq!(report(&paced), "off=596 dy=-4 end=1500 clen=2000");
+
+    // 2. Mixed reflow near bottom: above-viewport row grows +40pt while tail
+    // row shrinks -30pt and the user scrolls UP 4pt. Even though offset rises
+    // (+36pt) and distance to end shrinks (36 -> 10), delta.y stays negative.
+    paced.engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1464.0)),
+        applied,
+    );
+    paced.settle(|_, _| {});
+    assert_eq!(step_stage(&mut paced, &mut applied), 40.0);
+    paced.engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1500.0)),
+        applied,
+    );
+    paced.settle(|_, _| {});
+    assert_eq!(report(&paced), "off=1500 dy=-4 end=1510 clen=2010");
+
+    // 3. Above-viewport row shrinks -45pt while the user scrolls DOWN 32pt to
+    // the bottom. Even though offset drops (-13pt), delta.y is +32 at end.
+    let _ = step_stage(&mut paced, &mut applied); // stage 4: row 24 = 95, row 39 = 50
+    paced.engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1513.0)),
+        applied,
+    );
+    paced.settle(|_, _| {});
+    assert_eq!(step_stage(&mut paced, &mut applied), -45.0); // stage 5: row 24 -> 50
+    paced.engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1500.0)),
+        applied,
+    );
+    paced.settle(|_, _| {});
+    assert_eq!(report(&paced), "off=1500 dy=32 end=1500 clen=2000");
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
+/// A tab bar (a horizontal `Scroll`) with 45 tabs gets 60 more in one
+/// turn: the views out of sight wait, and come over the display frames
+/// that follow, each frame asking for the next, until every tab shows its
+/// label (NsVim's `nsvim *.rs`, #3505). The tabs are narrow enough for all
+/// of them to be in content culling's window, so pacing alone holds them.
+#[test]
+fn tabs_added_in_one_turn_are_all_made_over_frames() {
+    let app = r#"
+import { mount, Scroll, signal, Text, View } from "nsh";
+const tabs = signal(Array.from({ length: 45 }, (_, i) => i));
+// On the first display frame, once the platform sends them.
+requestAnimationFrame(() => tabs.set(Array.from({ length: 105 }, (_, i) => i)));
+function App() {
+  return (
+    <Scroll horizontal style={{ height: 30 }}>
+      <View style={{ flexDirection: "row" }}>
+        <Each of={tabs()}>
+          {(tab) => (
+            <View style={{ width: 5, height: 30, flexDirection: "row" }}>
+              <View style={{ width: 1 }} />
+              <Text style={{ width: 3 }}>{`tab ${tab()}`}</Text>
+              <View style={{ width: 1 }}><Text>x</Text></View>
+            </View>
+          )}
+        </Each>
+      </View>
+    </Scroll>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start_culling(app);
+    paced.frame().expect("the app asks for a frame");
+    let mut frames = 1;
+    loop {
+        // A turn between two frames (the timer's, the main thread's), then
+        // the frame the engine asked for.
+        let between = paced.turn();
+        assert!(
+            between.iter().all(Vec::is_empty),
+            "a turn between frames made waiting views: {between:?}"
+        );
+        if paced.frame().is_none() {
+            break;
+        }
+        frames += 1;
+        assert!(frames < 100, "views still wait after {frames} frames");
+    }
+    assert_eq!(paced.errors(), Vec::<String>::new());
+    let missing: Vec<u32> = (0..105)
+        .filter(|i| !paced.texts.values().any(|t| *t == format!("tab {i}")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "tabs never made: {missing:?} ({frames} frames)"
+    );
+    assert!(frames > 2, "the tabs were paced over frames ({frames})");
+}
+
+/// `onPrefetch` tells the app which rows come next, past the rendered
+/// ones, as a list opens and as it scrolls, each once.
+#[test]
+fn list_prefetch_reports_the_rows_ahead() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = Array.from({ length: 200 }, (_, i) => i);
+const seen = signal("none");
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`prefetch ${seen()}`}</Text>
+      <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}
+            onPrefetch={(e) => seen.set(`${e.first}-${e.last}`)}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let label = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with("prefetch "))
+    };
+    let batches = drain(500);
+    let shown: Vec<String> = batches.iter().flat_map(texts).collect();
+    let rendered = (0..200)
+        .filter(|i| shown.contains(&format!("row {i}")))
+        .max()
+        .expect("rows rendered");
+    // The six rows past the last rendered one, before they render.
+    let opened = label(&batches).expect("onPrefetch ran as the list opened");
+    assert_eq!(
+        opened,
+        format!("prefetch {}-{}", rendered + 1, rendered + 6)
+    );
+    assert!(!shown.contains(&format!("row {}", rendered + 1)));
+    let list = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    // Scrolled down: rows further on, past the first lookahead.
+    engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1000.0)),
+        u32::MAX,
+    );
+    let next = label(&drain(500)).expect("onPrefetch ran as the list scrolled");
+    let first: u32 = next["prefetch ".len()..]
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(first > rendered + 6, "{next}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scroll_deltas_do_not_cross_observed_phase_boundaries() {
+    use nsh_core::{EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const note = (value: string) => log.update(s => s + value + " ");
+const rows = Array.from({ length: 50 }, (_, i) => i);
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <List testID="reader" each={rows} estimatedItemSize={40} style={{ height: 180 }}
+          scrollEventThrottle={60000}
+          onScroll={e => note(e.delta.y + "@" + e.offset.y)}
+          onScrollDragStart={() => note("start")} onScrollDragEnd={() => note("release")}
+          onMomentumStart={() => note("glide")} onMomentumEnd={() => note("stop")}
+          onScrollEnd={() => note("rest")}>
+      {() => <View style={{ height: 40 }} />}
+    </List>
+    <Scroll testID="peer" style={{ height: 100 }} onScroll={e => note("peer:" + e.delta.y)}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let reader = id("reader");
+    let peer = id("peer");
+    let control = app.engine.control();
+    let at = |y| point(px(0.0), px(y));
+    let phase = |event, y| control.dispatch_event(reader, event, EventPayload::Scroll(at(y)));
+    control.scroll(peer, at(5.0), u32::MAX);
+    control.scroll(reader, at(60.0), u32::MAX);
+    phase(EventKind::ScrollDragStart, 60.0);
+    control.scroll(reader, at(100.0), u32::MAX);
+    control.scroll(reader, at(108.0), u32::MAX);
+    phase(EventKind::ScrollDragEnd, 108.0);
+    phase(EventKind::MomentumStart, 108.0);
+    control.scroll(peer, at(12.0), u32::MAX);
+    control.scroll(reader, at(128.0), u32::MAX);
+    app.settle(|_, _| {});
+    let first = "60@60 start 48@108 release glide peer:12";
+    assert!(
+        app.texts.values().any(|s| s.trim() == first),
+        "{:?}",
+        app.texts
+    );
+
+    phase(EventKind::MomentumEnd, 128.0);
+    phase(EventKind::ScrollEnd, 128.0);
+    control.scroll(reader, at(110.0), u32::MAX);
+    phase(EventKind::ScrollEnd, 110.0);
+    app.settle(|_, _| {});
+    let expected = format!("{first} 20@128 stop rest -18@110 rest");
+    assert!(
+        app.texts.values().any(|s| s.trim() == expected),
+        "{:?}",
+        app.texts
+    );
+}
+
+/// A `<List>` growing in small increments reports committed measured content
+/// sizes through `onContentSizeChange({ size })` without scrolling, skips
+/// transient `estimatedItemSize` values while new visible rows bind, and
+/// suppresses duplicate callbacks when the content size does not change.
+#[test]
+fn list_reports_on_content_size_change_in_small_steps() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const tailHeight = signal(36);
+const rows = signal<number[]>([]);
+const log = signal<string[]>([]);
+const bumps = signal(0);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`sizes:${log().join(",")}`}</Text>
+      <Text>{`bumps:${bumps()}`}</Text>
+      <View testID="append" onPress={() => rows.set([1])}>
+        <Text>append</Text>
+      </View>
+      <View testID="grow" onPress={() => tailHeight.update((h) => h + 20)}>
+        <Text>grow</Text>
+      </View>
+      <View testID="noop" onPress={() => bumps.update((n) => n + 1)}>
+        <Text>noop</Text>
+      </View>
+      <List
+        each={rows()}
+        estimatedItemSize={80}
+        style={{ width: 300, height: 200 }}
+        onContentSizeChange={({ size }) =>
+          log.update((items) => [...items, `${Math.round(size.width)}x${Math.round(size.height)}`])
+        }
+      >
+        {() => <View style={{ height: tailHeight() }}><Text>tail</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let last_text = |batches: &[MountBatch], prefix: &str| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with(prefix))
+    };
+    let batches = drain(400);
+    let mut ids = rustc_hash::FxHashMap::default();
+    for item in batches.iter().flat_map(|b| &b.items) {
+        if let MountItem::ViewProps { id, props } = item
+            && let Some(test_id) = props.test_id.as_deref()
+        {
+            ids.insert(test_id.to_owned(), *id);
+        }
+    }
+    assert_eq!(
+        last_text(&batches, "sizes:").as_deref(),
+        Some("sizes:300x0"),
+        "initial empty list size"
+    );
+
+    // Append a 36 pt row with estimatedItemSize=80: must report 300x36 directly,
+    // never a transient 300x80 estimate.
+    engine.control().dispatch_event(
+        ids["append"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_append = drain(400);
+    assert_eq!(
+        last_text(&after_append, "sizes:").as_deref(),
+        Some("sizes:300x0,300x36")
+    );
+
+    // Grow the tail row in small 20 pt steps (36 -> 56 -> 76 -> 96) without scrolling.
+    for expected in [
+        "sizes:300x0,300x36,300x56",
+        "sizes:300x0,300x36,300x56,300x76",
+        "sizes:300x0,300x36,300x56,300x76,300x96",
+    ] {
+        engine.control().dispatch_event(
+            ids["grow"],
+            nsh_core::EventKind::Press,
+            nsh_core::EventPayload::None,
+        );
+        let step = drain(300);
+        assert_eq!(last_text(&step, "sizes:").as_deref(), Some(expected));
+    }
+
+    // Unrelated update must not emit a duplicate `onContentSizeChange`.
+    engine.control().dispatch_event(
+        ids["noop"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_noop = drain(300);
+    assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
+    assert_eq!(last_text(&after_noop, "sizes:"), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

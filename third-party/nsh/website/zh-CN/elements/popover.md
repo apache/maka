@@ -76,7 +76,7 @@ const open = signal(false);
 </Popover>
 ```
 
-`closeOnEscape={false}` 让它在 Escape 和返回键时保持打开（`onCancel` 仍会收到它们，可以先询问用户）；`closeOnPressOutside={false}` 让它在外部按压时保持打开。
+`closeOnEscape={false}` 让它在 Escape 和返回键时保持打开（`onCancel` 仍会收到它们，可以先询问用户）；`closeOnPressOutside={false}` 让它在外部按压时保持打开（`onCancel` 仍会收到它们），这时在桌面平台上于它外面右键会打开这次单击要的菜单，而不是只把弹层收起。
 
 <a id="keyboard-focus"></a>
 
@@ -133,6 +133,26 @@ popover()
 
 `onPosition({ placement, bounds, available })` 说明弹出层放在了哪里：它位于触发元素的哪一侧（`placement` 那一侧空间不够时是另一侧）、它的框以及那一侧的空间，方便箭头或出现动画指向触发元素。
 
+### 内容较长时
+
+内容可能比触发元素旁边的空间更高时，把弹出层高度限制在 `available.height`，并让内容在里面滚动，和 [Menu](./menu.md) 的做法一样：
+
+```tsx
+const maxHeight = signal<number | undefined>(undefined);
+
+<Popover
+  popupStyle={{ maxHeight: maxHeight() }}
+  onPosition={(e) => maxHeight.set(e.available.height)}
+  trigger={<Text>Filters</Text>}
+>
+  <Scroll>
+    <FilterList />
+  </Scroll>
+</Popover>
+```
+
+Popover 仍按完整尺寸选择方向：完整内容能放进上方时会放到上方，`available` 报告新的空间。
+
 <a id="props"></a>
 
 ## 属性
@@ -150,7 +170,8 @@ popover()
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（装着内容的盒子）的外观。 |
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
-| `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 打开它的元素；它相对这个元素放置。弹出层打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
+| `anchor` | `.anchor(..)` | `ViewRef` | 无 | 同一个根视图中的外部锚点元素，用于替代 `trigger` 作为弹出层的定位参考。仅控制定位；触发元素既有的焦点恢复与外部点击规则保持不变。 |
+| `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 打开它的元素；未设 `anchor` 时相对这个元素放置。弹出层打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容。 |
 
 <a id="events"></a>

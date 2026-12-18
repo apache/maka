@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { LoadingIndicator } from './Loading';
+import { SettingsAnchor } from './SettingsAnchor';
+import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { platform, Text, View } from 'nsh';
 import type { SkillSettingsOwner } from './skillSettingsState';
 import { ConfigurationScope, LocationChoices } from './ConfigurationScope';
@@ -36,12 +37,12 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { C } from './ui';
+import { C, fontSizes, captionTextStyle } from './ui';
 
 export function SkillSettings(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If when={!owner.deleting()} else={<Removal owner={owner} />}>
+    <>
       <If when={owner.screen() === 'library'}>
         <Library owner={owner} />
       </If>
@@ -51,7 +52,10 @@ export function SkillSettings(props: { owner: SkillSettingsOwner }) {
       <If when={owner.screen() === 'detail'}>
         <Detail owner={owner} />
       </If>
-    </If>
+      <If when={owner.deleting()}>
+        <Removal owner={owner} />
+      </If>
+    </>
   );
 }
 
@@ -71,46 +75,48 @@ function Library(props: { owner: SkillSettingsOwner }) {
         />
       </If>
       <If when={owner.page()}>
-        <SettingsSection title={tr('Skills')}>
-          <Each of={owner.entries()} key={(entry) => entry.reference}>
-            {(entry) => (
+        <SettingsAnchor id="skills">
+          <SettingsSection title={tr('Skills')}>
+            <Each of={owner.entries()} key={(entry) => entry.reference}>
+              {(entry) => (
+                <SettingsRow
+                  label={entry().name}
+                  description={entry().description}
+                  status={!entry().valid ? tr('Invalid skill') : undefined}
+                  tone={entry().shadowedBy || !entry().preference.enabled ? 'muted' : undefined}
+                  trailing={
+                    <If when={entry().shadowedBy || !entry().preference.enabled}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {entry().shadowedBy ? tr('Overridden') : tr('Disabled')}
+                      </Text>
+                    </If>
+                  }
+                  accessibilityLabel={tr('Details for skill {name} at {path}', {
+                    name: entry().name,
+                    path: entry().path,
+                  })}
+                  opens
+                  disabled={disabled()}
+                  onPress={() => void owner.open(entry())}
+                />
+              )}
+            </Each>
+            <If when={!owner.loading() && !owner.entries().length}>
+              <SettingsRow label={tr('No skills found.')} tone="muted" />
+            </If>
+            <If when={owner.page()?.after}>
               <SettingsRow
-                label={entry().name}
-                description={entry().description}
-                status={!entry().valid ? tr('Invalid skill') : undefined}
-                tone={entry().shadowedBy || !entry().preference.enabled ? 'muted' : undefined}
-                trailing={
-                  <If when={entry().shadowedBy || !entry().preference.enabled}>
-                    <Text style={{ fontSize: 13, lineHeight: 16, color: C.muted }}>
-                      {entry().shadowedBy ? tr('Overridden') : tr('Disabled')}
-                    </Text>
-                  </If>
-                }
-                accessibilityLabel={tr('Details for skill {name} at {path}', {
-                  name: entry().name,
-                  path: entry().path,
-                })}
-                opens
+                label={tr('Load more')}
+                tone="muted"
                 disabled={disabled()}
-                onPress={() => void owner.open(entry())}
+                onPress={owner.more}
               />
-            )}
-          </Each>
-          <If when={!owner.loading() && !owner.entries().length}>
-            <SettingsRow label={tr('No skills found.')} tone="muted" />
-          </If>
-          <If when={owner.page()?.after}>
-            <SettingsRow
-              label={tr('Load more')}
-              tone="muted"
-              disabled={disabled()}
-              onPress={owner.more}
-            />
-          </If>
-        </SettingsSection>
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
       </If>
-      <If when={owner.loading()}>
-        <LoadingIndicator />
+      <If when={owner.loading() && !owner.page()}>
+        <SettingsSkeleton padded={false} rows={3} />
       </If>
       <If when={!owner.loading() && !owner.page()}>
         <SettingsProblem retry={owner.refresh} />
@@ -127,7 +133,7 @@ function Detail(props: { owner: SkillSettingsOwner }) {
       when={owner.document()}
       else={
         <SettingsBody>
-          <LoadingIndicator />
+          <SettingsSkeleton padded={false} rows={3} />
         </SettingsBody>
       }
     >
@@ -141,7 +147,13 @@ function Detail(props: { owner: SkillSettingsOwner }) {
               <SettingsSection>
                 <SettingsRow
                   label={tr('Location')}
-                  description={entry.bundled ? tr('Built-in') : entry.path}
+                  description={
+                    entry.bundled
+                      ? tr('Built-in')
+                      : entry.reference.startsWith('plugin:')
+                        ? entry.source
+                        : entry.path
+                  }
                 />
                 <If when={entry.installation}>
                   <SettingsRow
@@ -210,7 +222,7 @@ function Detail(props: { owner: SkillSettingsOwner }) {
                     style={[
                       {
                         fontFamily: 'monospace',
-                        fontSize: 13,
+                        fontSize: fontSizes.secondary,
                         lineHeight: platform.idiom === 'terminal' ? 16 : 20,
                         color: C.text,
                       },
@@ -243,7 +255,7 @@ function Detail(props: { owner: SkillSettingsOwner }) {
                       })}
                       tone="danger"
                       disabled={disabled()}
-                      onPress={() => owner.deleting.set(entry)}
+                      onPress={() => owner.confirmDelete(entry)}
                     />
                   </If>
                 </SettingsSection>
@@ -336,11 +348,12 @@ function Removal(props: { owner: SkillSettingsOwner }) {
     <SettingsConfirm
       title={tr('Delete skill directory?')}
       body={entry().path}
+      error={owner.error()}
       confirm={tr('Delete')}
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={() => owner.manage({ entry: entry(), update: false })}
-      onCancel={() => owner.back()}
+      onCancel={owner.cancelDelete}
     />
   );
 }

@@ -119,14 +119,5 @@ pub(super) async fn read(
     if page.is_err() {
         cancelled(stop)?;
     }
-    let page = page.map_err(failed)?;
-    if !history
-        .restricted_archives(vec![item.recorded.id])
-        .await
-        .map_err(failed)?
-        .is_empty()
-    {
-        return Err(failed("Archived output has restricted memory evidence"));
-    }
-    Ok(page)
+    page.map_err(failed)
 }

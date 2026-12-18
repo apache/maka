@@ -86,11 +86,6 @@ export const configurations = {
         type: 'boolean',
         default: false,
       },
-      recaps: {
-        description: 'Enable explicit, bounded session recap requests and cached reads.',
-        type: 'boolean',
-        default: false,
-      },
       recall: {
         description: 'Explicit access to this Agent’s earlier conversations for model tools.',
         type: 'boolean',
@@ -125,14 +120,6 @@ export const configurations = {
         description: 'Initial policy within the selected workspace capability.',
         $ref: '#/$defs/AgentWorkspacePermissions',
       },
-      workspaceRoots: {
-        description:
-          'Installation-published directories, captured without creating workspace markers.',
-        type: 'array',
-        items: {
-          $ref: '#/$defs/DirectoryRootSpec',
-        },
-      },
       importRoots: {
         description: 'Explicit read-only roots for user-selected conversation sources.',
         type: 'array',
@@ -151,7 +138,7 @@ export const configurations = {
       },
     },
     additionalProperties: false,
-    required: ['permissions', 'workspaceRoots', 'tools'],
+    required: ['permissions', 'tools'],
     $defs: {
       McpServerConfiguration: {
         description:
@@ -342,7 +329,8 @@ export const configurations = {
         required: ['import'],
       },
       AgentExternalConfiguration: {
-        description: "Explicit opt-in to the three CLIs' native full-access tools and permissions.",
+        description:
+          "Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.",
         type: 'object',
         properties: {
           runtimes: {
@@ -356,6 +344,22 @@ export const configurations = {
           commands: {
             $ref: '#/$defs/AgentNativeCommands',
             default: {},
+          },
+          acpAgents: {
+            type: 'object',
+            additionalProperties: {
+              $ref: '#/$defs/AgentCustomAcpAgent',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+              not: {
+                enum: ['antigravity', 'codex', 'claude'],
+              },
+            },
           },
         },
         additionalProperties: false,
@@ -441,6 +445,50 @@ export const configurations = {
         additionalProperties: false,
         required: ['executable'],
       },
+      AgentCustomAcpAgent: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          enabled: {
+            type: 'boolean',
+            default: true,
+          },
+          executable: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          args: {
+            type: 'array',
+            items: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: [],
+          },
+          env: {
+            type: 'object',
+            additionalProperties: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              pattern:
+                '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+            },
+          },
+        },
+        additionalProperties: false,
+        required: ['name', 'executable'],
+      },
       AgentWorkspacePermissions: {
         type: 'object',
         properties: {
@@ -455,8 +503,6 @@ export const configurations = {
         required: ['access', 'requestPermissions'],
       },
       AgentWorkspaceAccess: {
-        description:
-          'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
         type: 'string',
         enum: ['read_only', 'workspace_write', 'danger_full_access'],
       },
@@ -581,7 +627,7 @@ export const configurations = {
             const: 'image',
           },
           {
-            description: 'Session-owned Computer REPL output, retained with its original receipt.',
+            description: 'Session-owned Computer output, retained with its original receipt.',
             type: 'string',
             const: 'computer',
           },
@@ -788,15 +834,6 @@ export const configurations = {
           'Explicit user root; only its standard .maka/skills and .agents/skills collections are scanned.',
         minLength: 1,
       },
-      projectRoots: {
-        type: 'array',
-        items: {
-          $ref: '#/$defs/DirectoryRootSpec',
-        },
-        description:
-          "Explicit ceilings for a request's selected project. An observation grants no access.",
-        default: [],
-      },
       bundled: {
         type: 'boolean',
         description:
@@ -826,19 +863,6 @@ export const configurations = {
     title: 'SkillLibraryConfiguration',
     $schema: 'https://json-schema.org/draft/2020-12/schema',
     $defs: {
-      DirectoryRootSpec: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          label: {
-            type: 'string',
-          },
-          path: {
-            type: 'string',
-          },
-        },
-        required: ['label', 'path'],
-      },
       SkillLibrarySource: {
         type: 'object',
         additionalProperties: false,
@@ -1267,6 +1291,12 @@ export const configurations = {
         description: 'A request header selected by Maka Host browser preparation policy.',
       },
     },
+  },
+  notes: {
+    type: 'object',
+    additionalProperties: false,
+    title: 'NotesConfiguration',
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
   },
   workspaceWeb: {
     type: 'object',

@@ -14,9 +14,11 @@ import ModClipboard from "./mod-clipboard";
 import ModFps from "./mod-fps";
 import ModFpsMode from "./mod-fps-mode";
 import ModPerfStats from "./mod-perf-stats";
+import ModInputModality from "./mod-input-modality";
 import ModUrlScheme from "./mod-url-scheme";
 import ModDesktop from "./mod-desktop";
 import ModDevice from "./mod-device";
+import ModExtensions from "./mod-extensions";
 import ModHaptics from "./mod-haptics";
 import ModHost from "./mod-host";
 import ModHostChannel from "./mod-host-channel";
@@ -25,7 +27,6 @@ import ModIos from "./mod-ios";
 import ModKeymap from "./mod-keymap";
 import ModMobile from "./mod-mobile";
 import ModPicker from "./mod-picker";
-import ModShare from "./mod-share";
 import ModNotifications from "./mod-notifications";
 import ModStorage from "./mod-storage";
 import ModWeb from "./mod-web";
@@ -42,9 +43,11 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-fps": ModFps,
   "mod-fps-mode": ModFpsMode,
   "mod-perf-stats": ModPerfStats,
+  "mod-input-modality": ModInputModality,
   "mod-url-scheme": ModUrlScheme,
   "mod-desktop": ModDesktop,
   "mod-device": ModDevice,
+  "mod-extensions": ModExtensions,
   "mod-host": ModHost,
   "mod-host-channel": ModHostChannel,
   "mod-haptics": ModHaptics,
@@ -53,7 +56,6 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-keymap": ModKeymap,
   "mod-mobile": ModMobile,
   "mod-picker": ModPicker,
-  "mod-share": ModShare,
   "mod-notifications": ModNotifications,
   "mod-storage": ModStorage,
   "mod-web": ModWeb,

@@ -17,11 +17,20 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { batch, cleanup, computed, effect, platform, signal, untracked } from 'nsh';
 import type { Host } from './host';
-import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentFileEntry,
+  ServiceMethods,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
+
+type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
+type DiskFileReadPath = ServiceMethods['agent']['resolveRevealTarget']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
-import type { TreeItem } from 'nsh/base';
+import type { TreeEntry, TreeItem } from 'nsh/base';
+import { externalBasename, treeFileActions } from './fileActions';
+export { externalBasename };
 import { pathTree } from './fileTreePaths';
 import { watchDirectory } from './workspaceDirectory';
 import { createText, errorText } from './text';
@@ -34,12 +43,35 @@ export type WorkspaceFileAnchor = {
   nonce?: number;
 };
 
+export type { DiskFileReadPath, FileReadPath };
+
+export function isWorkspacePath(path: FileReadPath): path is WorkspacePath {
+  return 'bytesBase64' in path;
+}
+
+export function isExternalFilePath(path: FileReadPath): path is { absolute: string } {
+  return 'absolute' in path;
+}
+
+export function isAttachmentFilePath(
+  path: FileReadPath,
+): path is Extract<FileReadPath, { attachment: unknown }> {
+  return 'attachment' in path;
+}
+
+export function filePathKey(path: FileReadPath): string {
+  if (isWorkspacePath(path)) return `ws:${path.bytesBase64}`;
+  if (isExternalFilePath(path)) return `ext:${path.absolute}`;
+  return `att:${JSON.stringify(path.attachment)}`;
+}
+
 export type WorkspaceFileTarget = {
   sessionId: string;
-  path: WorkspacePath;
+  path: FileReadPath;
   parent: WorkspacePath | null;
   title: string;
   anchor?: WorkspaceFileAnchor;
+  rawSource?: boolean;
 };
 
 export type WorkspaceFilesModel = ReturnType<typeof createWorkspaceFiles>;
@@ -202,6 +234,14 @@ export function createWorkspaceFiles(
     sessionId: options.sessionId,
     query,
     open,
+    actions(entry: TreeEntry) {
+      return treeFileActions(
+        host,
+        platform.idiom,
+        () => (options.active() ? options.sessionId() : null),
+        entry,
+      );
+    },
     note: (id: string) => (filtering() ? undefined : browse().notes.get(id)),
     items: () => (filtering() ? results().items : browse().items),
     expanded: () =>

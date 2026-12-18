@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use nsh_core::{
     Bounds, EventKind, NodeId, Point, Points,
-    selection::{SelectionModel, SelectionTexts},
+    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
 };
 use ratatui_core::{
     buffer::Buffer,
@@ -46,10 +46,21 @@ pub(crate) struct Selection {
     next: Option<Instant>,
     /// The scroll moved under the drag: extend it at `point` once laid out again.
     follow: bool,
-    /// The selectable view and selected text last reported to its
-    /// `onSelectionChange` (kept when the selection clears).
-    reported: Option<(NodeId, String)>,
+    /// The selectable view, selected text, ends and dragging state last
+    /// reported to its `onSelectionChange` (kept when the selection clears).
+    reported: Option<(NodeId, String, Option<Ends>, bool)>,
+    /// The texts of the ends' virtual list rows, kept rendered while
+    /// scrolled away (kept when the selection clears, to release them).
+    kept: KeptRows,
 }
+
+/// A selection's ends as `SelectionModel::ends` gives them: each text's
+/// node and the offset in it, which the core places in list items.
+pub(crate) type Ends = [(u64, u32); 2];
+
+/// An `onSelectionChange` due: the selectable view, the selected text,
+/// where it starts, its ends, and whether a drag is active.
+pub(crate) type Change = (NodeId, String, u32, Option<Ends>, bool);
 
 /// How often a drag held past a scroll view's edge scrolls it, by as many
 /// Cells as the pointer is past the edge.
@@ -58,24 +69,45 @@ const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 struct Texts<'a> {
     tree: &'a Mounter,
     geometry: Vec<&'a Geometry>,
+    /// The list marker beside each text (`selection::marker_of`).
+    markers: Vec<Option<String>>,
 }
 
 impl<'a> Texts<'a> {
     fn new(tree: &'a Mounter, geometry: &'a [Geometry], root: NodeId) -> Self {
-        let geometry = geometry
-            .iter()
-            .filter(|g| {
-                crate::keyboard::contains(tree, root, g.id)
-                    && tree.get(g.id).is_some_and(|view| {
-                        view.text.is_some()
-                            && view
-                                .text_content
-                                .as_ref()
-                                .is_some_and(|text| text.selectable != Some(false))
-                    })
-            })
-            .collect();
-        Self { tree, geometry }
+        let mut texts = Vec::new();
+        let mut markers = Vec::new();
+        // The last text left out (`selectable={false}`): maybe the marker
+        // of the next.
+        let mut chrome: Option<(String, Bounds<Points>)> = None;
+        for g in geometry {
+            if !crate::keyboard::contains(tree, root, g.id) {
+                continue;
+            }
+            let Some(text) = tree
+                .get(g.id)
+                .filter(|view| view.text.is_some())
+                .and_then(|view| view.text_content.as_ref())
+            else {
+                continue;
+            };
+            if text.selectable == Some(false) {
+                if let Some(frame) = g.text_frame {
+                    chrome = Some((text.text.to_string(), frame));
+                }
+                continue;
+            }
+            markers.push(
+                g.text_frame
+                    .and_then(|frame| marker_of(chrome.take().as_ref(), frame)),
+            );
+            texts.push(g);
+        }
+        Self {
+            tree,
+            geometry: texts,
+            markers,
+        }
     }
 
     fn layout(&self, i: usize) -> &CellLayout {
@@ -120,6 +152,9 @@ impl SelectionTexts for Texts<'_> {
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.geometry[i].text_frame.expect("text geometry")
     }
+    fn marker(&self, i: usize) -> Option<&str> {
+        self.markers[i].as_deref()
+    }
     fn continues(&self, i: usize) -> bool {
         self.tree
             .get(self.geometry[i].id)
@@ -163,6 +198,11 @@ impl Selection {
         self.root.is_some()
     }
 
+    /// Whether the active page selection covers a non-empty text range.
+    pub(crate) fn has_selection(&self) -> bool {
+        self.root.is_some() && !self.model.is_empty()
+    }
+
     /// `ref.clearSelection()` on view `id`: clears the selection when its
     /// selectable view is `id`, inside it or around it.
     pub(crate) fn clear_in(&mut self, tree: &Mounter, id: NodeId) {
@@ -174,9 +214,37 @@ impl Selection {
         }
     }
 
+    /// `ref.selectAll()` on view `id`: selects every text of the outermost
+    /// selectable view `id` is or is inside, as Ctrl+A does. `geometry` is
+    /// the last frame's.
+    pub(crate) fn select_in(&mut self, tree: &Mounter, geometry: &[Geometry], id: NodeId) {
+        let mut root = None;
+        let mut node = Some(id);
+        while let Some(at) = node {
+            let Some(view) = tree.get(at) else { break };
+            if view.props.selectable_view {
+                root = Some(at);
+            }
+            node = view.parent;
+        }
+        let Some(root) = root else { return };
+        if self.root != Some(root) {
+            self.clear();
+            self.root = Some(root);
+        }
+        let texts = Texts::new(tree, geometry, root);
+        if texts.is_empty() {
+            self.clear();
+            return;
+        }
+        self.model.texts_changed(&texts);
+        self.model.select_all(&texts);
+    }
+
     pub(crate) fn clear(&mut self) {
         *self = Self {
             reported: self.reported.take(),
+            kept: std::mem::take(&mut self.kept),
             ..Self::default()
         };
     }
@@ -185,39 +253,53 @@ impl Selection {
     /// text of the selectable view with the selection when it changed, and
     /// `""` for one that lost a non-empty selection (unless it is gone).
     /// `geometry` is the last frame's.
-    pub(crate) fn changes(
-        &mut self,
-        tree: &Mounter,
-        geometry: &[Geometry],
-    ) -> Vec<(NodeId, String, u32)> {
+    pub(crate) fn changes(&mut self, tree: &Mounter, geometry: &[Geometry]) -> Vec<Change> {
         let mut out = Vec::new();
         let current = self.root.filter(|&root| {
             tree.get(root).is_some_and(|view| {
                 view.props.selectable_view && view.events.contains(EventKind::SelectionChange)
             })
         });
-        if let Some((id, text)) = &self.reported
+        if let Some((id, text, _, _)) = &self.reported
             && Some(*id) != current
         {
             if !text.is_empty() && tree.get(*id).is_some() {
-                out.push((*id, String::new(), 0));
+                out.push((*id, String::new(), 0, None, false));
             }
             self.reported = None;
         }
         if let Some(root) = current {
-            let (text, start) = if self.model.is_empty() {
-                (String::new(), 0)
+            let (text, start, ends, dragging) = if self.model.is_empty() {
+                (String::new(), 0, None, false)
             } else {
                 let texts = Texts::new(tree, geometry, root);
-                (self.model.text(&texts), self.model.start_offset(&texts))
+                let text = self.model.text(&texts);
+                let dragging = !text.is_empty() && self.dragging && self.taking;
+                (
+                    text,
+                    self.model.start_offset(&texts),
+                    self.model.ends(&texts),
+                    dragging,
+                )
             };
-            let last = self.reported.as_ref().map_or("", |(_, t)| t.as_str());
-            if text != last {
-                out.push((root, text.clone(), start));
+            let last = self
+                .reported
+                .as_ref()
+                .map_or(("", None, false), |(_, t, e, d)| (t.as_str(), *e, *d));
+            if (text.as_str(), ends, dragging) != last {
+                out.push((root, text.clone(), start, ends, dragging));
             }
-            self.reported = Some((root, text));
+            self.reported = Some((root, text, ends, dragging));
         }
         out
+    }
+
+    /// The nodes whose virtual list rows to keep rendered
+    /// (`EngineControl::keep_rendered`) when they changed since the last
+    /// call; none once the selection clears.
+    pub(crate) fn kept_rows(&mut self) -> Option<Vec<NodeId>> {
+        let nodes = self.kept.changed(&self.model)?;
+        Some(nodes.into_iter().map(|n| n as NodeId).collect())
     }
 
     pub(crate) fn handle(&mut self, mouse: MouseInput, scene: Scene<'_>, clicks: u32) -> bool {
@@ -459,10 +541,39 @@ impl Selection {
         false
     }
 
-    /// While an input without its own selection holds focus, a non-empty page
-    /// selection still owns Copy and Escape; any other key clears it first so
-    /// the focused input edits cleanly.
-    pub(crate) fn key_while_editing(
+    /// Runs before app shortcuts for a non-empty page selection:
+    /// - bare Ctrl+C always copies (beating app-level `ctrl+c` interrupt),
+    /// - Escape / Ctrl+G clears the selection when an input without its own
+    ///   selection holds focus,
+    /// - other Copy aliases (Ctrl+Shift+C, Cmd+C, Ctrl+Insert, Alt+W) are left
+    ///   intact so explicit app shortcuts run first and `copy_key` copies if
+    ///   none match,
+    /// - any other key clears the selection while editing so bursts such as
+    ///   Ctrl+A -> Ctrl+C reach the editor cleanly.
+    pub(crate) fn pre_shortcut_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        editing: bool,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        if is_bare_ctrl_c(key, modifiers) || (editing && is_cancel_key(key, modifiers)) {
+            return self.key(key, modifiers, tree, geometry, clipboard);
+        }
+        if editing && !is_copy_key(key, modifiers) {
+            self.clear();
+        }
+        false
+    }
+
+    /// Copies a still-active page selection on any Copy alias after explicit
+    /// app shortcuts have had a chance to handle the keystroke.
+    pub(crate) fn copy_key(
         &mut self,
         key: &str,
         modifiers: crate::Modifiers,
@@ -470,19 +581,9 @@ impl Selection {
         geometry: &[Geometry],
         clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
     ) -> bool {
-        if self.root.is_none() || self.model.is_empty() {
-            return false;
-        }
-        let copy_or_escape = key == "Escape"
-            || (modifiers.ctrl && key == "g")
-            || ((modifiers.ctrl || modifiers.cmd) && key.eq_ignore_ascii_case("c"))
-            || (modifiers.ctrl && key == "Insert")
-            || (modifiers.alt && key == "w");
-        if copy_or_escape {
-            return self.key(key, modifiers, tree, geometry, clipboard);
-        }
-        self.clear();
-        false
+        self.has_selection()
+            && is_copy_key(key, modifiers)
+            && self.key(key, modifiers, tree, geometry, clipboard)
     }
 
     pub(crate) fn draw(&mut self, scene: Scene<'_>, buffer: &mut Buffer) {
@@ -536,4 +637,29 @@ impl Selection {
             }
         }
     }
+}
+
+fn is_bare_ctrl_c(key: &str, modifiers: crate::Modifiers) -> bool {
+    modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.cmd
+        && key.eq_ignore_ascii_case("c")
+}
+
+fn is_cancel_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    key == "Escape"
+        || (modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.cmd && key == "g")
+}
+
+fn is_copy_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    (((modifiers.ctrl && !modifiers.cmd) || (modifiers.cmd && !modifiers.ctrl))
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("c"))
+        || (modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.cmd
+            && key == "Insert")
+        || (modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.cmd && key == "w")
 }

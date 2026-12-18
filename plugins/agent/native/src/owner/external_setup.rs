@@ -18,7 +18,7 @@
  */
 
 use super::*;
-use maka_agent_api::{executor::NativeRuntime, external::ExternalUsageLimits};
+use maka_agent_api::{executor::ExternalRuntime, external::ExternalUsageLimits};
 
 impl Owner {
     async fn inspect_external(
@@ -51,16 +51,24 @@ impl Owner {
 
     pub(crate) async fn external_usage_limits(
         &self,
-        runtime: NativeRuntime,
+        runtime: String,
+        refresh: bool,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<serde_json::Value, String> {
         let encode = |result| serde_json::to_value(result).map_err(|error| error.to_string());
-        if !runtime.reports_usage_limits()
+        let Ok(parsed) = ExternalRuntime::parse(&runtime) else {
+            return encode(ExternalUsageLimits::Unsupported);
+        };
+        let supports_usage = match &parsed {
+            ExternalRuntime::Native(native) => native.reports_usage_limits(),
+            ExternalRuntime::Acp(_) => true,
+        };
+        if !supports_usage
             || !self
                 .settings
                 .external
                 .as_ref()
-                .is_some_and(|config| config.runtimes.enabled(runtime))
+                .is_some_and(|config| config.runtime_enabled(&parsed))
         {
             return encode(ExternalUsageLimits::Unsupported);
         }
@@ -76,7 +84,7 @@ impl Owner {
         match self
             .inspect_external(
                 cwd,
-                serde_json::json!({"kind":"usage_limits", "runtime":runtime}),
+                serde_json::json!({"kind":"usage_limits", "runtime":parsed.as_str(), "refresh":refresh}),
                 scope,
             )
             .await
@@ -84,7 +92,7 @@ impl Owner {
             Ok(Some(value)) => Ok(value),
             Ok(None) => encode(ExternalUsageLimits::Unsupported),
             Err(error) => {
-                tracing::debug!(%error, runtime = runtime.as_str(), "Native usage query failed");
+                tracing::debug!(%error, runtime = parsed.as_str(), "External usage query failed");
                 encode(ExternalUsageLimits::Unavailable)
             }
         }
@@ -93,6 +101,7 @@ impl Owner {
     pub(crate) async fn external_agents(
         &self,
         inspect: bool,
+        refresh: bool,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<maka_agent_api::external::ExternalAgents, String> {
         use maka_agent_api::external::{ConfigurationTarget, ExternalAgents, ExternalAgentsState};
@@ -110,7 +119,11 @@ impl Owner {
                 Err(message) => ExternalAgentsState::Unavailable { message },
                 Ok(Some(cwd)) => {
                     let result = self
-                        .inspect_external(cwd, serde_json::json!({"kind":"status"}), scope)
+                        .inspect_external(
+                            cwd,
+                            serde_json::json!({"kind":"status", "refresh":refresh}),
+                            scope,
+                        )
                         .await;
                     match result {
                         Ok(Some(value)) => match serde_json::from_value(value) {

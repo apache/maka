@@ -24,15 +24,16 @@ nsh-core = { workspace = true, features = ["declarations", "websocket", "updater
 # A Rust app's translations (`locales/`), compiled into its runners.
 nsh-i18n = { workspace = true, features = ["build"] }
 nsh-engine = { workspace = true, features = ["js"] }
-nsh-dev = { workspace = true, features = ["server"] }
+nsh-dev = { workspace = true, features = ["server", "client"] }
 nsh-js = { workspace = true, features = ["zlib", "crypto"] }
-nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-package.workspace = true
 nsh-testing = { workspace = true, features = ["agent", "bundle"] }
 crossbeam-channel.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 notify.workspace = true
+ignore.workspace = true
 log.workspace = true
 libc.workspace = true
 ureq.workspace = true

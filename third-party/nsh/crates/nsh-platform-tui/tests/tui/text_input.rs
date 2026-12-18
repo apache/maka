@@ -453,6 +453,21 @@ fn wide_input_glyphs_do_not_emit_spaces_over_their_continuation_cells() {
 }
 
 #[test]
+fn a_control_character_in_a_field_takes_a_blank_cell_where_the_caret_counts_it() {
+    // An escape has no shape, and the terminal would act on it: the field
+    // draws a blank Cell for it, as it does for a tab, so the text after
+    // it stays under the Cells the caret and the selection count.
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("a\u{1b}b".into()));
+    draw_until(&mut view, &mut terminal, &rx, "changes:1 sel:3-3");
+    terminal.backend_mut().assert_cursor_position((3, 0));
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "a");
+    assert_eq!(buffer[(1, 0)].symbol(), " ");
+    assert_eq!(buffer[(2, 0)].symbol(), "b");
+}
+
+#[test]
 fn readline_words_and_whitespace_kills_keep_their_distinct_boundaries() {
     let (mut view, mut terminal, rx) = field("");
     view.handle(Input::Paste("foo.bar baz".into()));
@@ -705,6 +720,47 @@ fn a_field_that_grows_with_its_wrapped_text_shows_its_first_row_again() {
     draw_until(&mut view, &mut terminal, &rx, "changes:1 height:32");
     draw_until(&mut view, &mut terminal, &rx, "abcdefghijklmnopqrs");
     terminal.backend_mut().assert_cursor_position((4, 1));
+}
+
+#[test]
+fn a_multiline_field_stops_at_its_maximum_height_and_scrolls_to_the_caret() {
+    // A composer's field grows with its draft up to its maximum (48pt:
+    // three rows); past it the draft scrolls in the field, the caret in
+    // view, and what is under the field stays where it was.
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r##"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const changes = signal(0);
+        mount(() => <View>
+            <Input multiline style={{ width: 160, maxHeight: 48 }}
+                onChange={() => changes.set(changes() + 1)} />
+            <Text>changes:{changes()}</Text>
+        </View>);
+    "##,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "changes:0");
+    view.handle(key("Tab"));
+    let draft = (1..=10)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view.handle(Input::Paste(draft));
+    draw_until(&mut view, &mut terminal, &rx, "changes:1");
+    let buffer = terminal.backend().buffer();
+    let row = |y: u16| -> String { (0..20).map(|x| buffer[(x, y)].symbol()).collect() };
+    // The last three lines, the caret after the last one.
+    assert_eq!(row(0).trim_end(), "line8");
+    assert_eq!(row(1).trim_end(), "line9");
+    assert_eq!(row(2).trim_end(), "line10");
+    assert!(row(3).starts_with("changes:1"), "{:?}", row(3));
+    terminal.backend_mut().assert_cursor_position((6, 2));
 }
 
 #[test]

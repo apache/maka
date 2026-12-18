@@ -32,6 +32,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub(super) struct Processes {
     calls: Arc<calls::Calls>,
     configuration: Configuration,
+    storage: Arc<storage::Storage>,
+    namespace: maka_plugin_core::storage::Namespace,
+    root: Arc<maka_event_log::root::RootOwner>,
     entries: Mutex<BTreeMap<String, Arc<Entry>>>,
     workers: Arc<Resources>,
     drain: CancellationToken,
@@ -49,6 +52,7 @@ pub(super) struct Running {
     chunks: tokio::sync::Mutex<mpsc::Receiver<Chunk>>,
     done: watch::Receiver<Option<Arc<Done>>>,
     root: watch::Receiver<Option<Result<(), String>>>,
+    physical_closed: std::sync::atomic::AtomicBool,
 }
 struct Done {
     exit: Result<Exit, String>,
@@ -68,10 +72,19 @@ impl JobProof {
     }
 }
 impl Processes {
-    pub fn new(calls: Arc<calls::Calls>, configuration: Configuration) -> Self {
+    pub fn new(
+        calls: Arc<calls::Calls>,
+        configuration: Configuration,
+        storage: Arc<storage::Storage>,
+        namespace: maka_plugin_core::storage::Namespace,
+        root: Arc<maka_event_log::root::RootOwner>,
+    ) -> Self {
         Self {
             calls,
             configuration,
+            storage,
+            namespace,
+            root,
             entries: Mutex::default(),
             workers: Arc::default(),
             drain: CancellationToken::new(),
@@ -125,6 +138,31 @@ impl Processes {
                 .map_err(|error| error.to_string()),
             None => Ok(()),
         }
+    }
+
+    pub async fn cleanup_staged_attachments(&self, scope: &Scope) -> Result<(), String> {
+        let Ok(issued) = self.calls.original_issued(scope) else {
+            return Ok(());
+        };
+        let running = issued.process.lock().unwrap().seal();
+        let Some(running) = running else {
+            return Ok(());
+        };
+        let physical_closed = running
+            .physical_closed
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !physical_closed {
+            return Ok(());
+        }
+        let Ok(paths) = running.private_paths() else {
+            return Ok(());
+        };
+        let inputs = std::path::PathBuf::from(paths.inputs_directory);
+        tokio::task::spawn_blocking(move || {
+            cleanup_staged_attachments_in_dir(&inputs, physical_closed)
+        })
+        .await
+        .map_err(|error| format!("ACP attachment cleanup worker failed: {error}"))?
     }
 
     pub async fn close_all(&self) -> Result<(), String> {
@@ -196,7 +234,33 @@ impl process::Processes for Processes {
                 chunks: tokio::sync::Mutex::new(receive),
                 done: completed,
                 root,
+                physical_closed: std::sync::atomic::AtomicBool::new(false),
             });
+            let executable = std::path::Path::new(&command.executable);
+            let root = self.root.canonical_path();
+            let program = if dunce::simplified(executable).starts_with(dunce::simplified(root)) {
+                let root = root.to_owned();
+                let dirs = tokio::task::spawn_blocking(move || {
+                    maka_capabilities::storage::Directories::open(&root)
+                })
+                .await
+                .map_err(|e| Error::Failed(e.to_string()))?
+                .map_err(|e| Error::Failed(e.to_string()))?;
+                let directory = dirs
+                    .bind(&self.namespace, scope.clone())
+                    .map_err(|e| Error::Failed(e.to_string()))?;
+                Some(Arc::new(
+                    maka_external_agent::install::installed_program(
+                        self.storage.as_ref(),
+                        &directory,
+                        executable,
+                    )
+                    .await
+                    .map_err(|e| Error::Failed(e.to_string()))?,
+                ))
+            } else {
+                None
+            };
             let input = serde_json::to_value(protocol::Run {
                 executable: command.executable,
                 args: command.args,
@@ -231,7 +295,7 @@ impl process::Processes for Processes {
                 let pumped = CancellationToken::new();
                 let work = async {
                     let result = pump(
-                        &calls, &request, &issued, &observing, input, chunks, started,
+                        &calls, &request, &issued, &observing, input, program, chunks, started,
                     )
                     .await;
                     pumped.cancel();
@@ -299,12 +363,14 @@ impl process::Processes for Processes {
         })
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     calls: &calls::Calls,
     request: &NativeRequest,
     issued: &calls::Issued,
     running: &Running,
     input: Value,
+    program: Option<Arc<maka_process::isolated::InstalledProgram>>,
     chunks: mpsc::Sender<Chunk>,
     started: oneshot::Sender<Uuid>,
 ) -> Done {
@@ -320,17 +386,15 @@ async fn pump(
         "resources":{"descriptors":resources.descriptors()?,"reacquisition":{"kind":"none"}},
     });
     eprintln!("acp process: stage=process_begin_enter");
-    let mut mutation = request
-        .begin_mutation(
-            "processes",
-            0,
-            "run".into(),
-            input,
-            issued.process_operation()?,
-            recovery.clone(),
-            resources,
-        )?
-        .await?;
+    let operation = issued.process_operation()?;
+    let mut mutation = match program {
+        Some(program) => request.begin_local_mutation(
+            "processes", 0, "run".into(), input, operation, recovery.clone(), program,
+        ).await?,
+        None => request.begin_mutation(
+            "processes", 0, "run".into(), input, operation, recovery.clone(), resources,
+        )?.await?,
+    };
     eprintln!("acp process: stage=process_begin_return");
     let reference = mutation.reference.clone();
     let lookup = request.lookup_intent(issued.process_operation()?)?;
@@ -478,12 +542,11 @@ impl Running {
                 .map(str::to_owned)
                 .ok_or_else(|| "Private process input path is not UTF-8".to_owned())
         };
+        let inputs = root.join("inputs");
         Ok(maka_external_agent::ports::PrivatePaths {
             working_directory: path(root.join("workspace"))?,
-            history_file: path(
-                root.join("inputs")
-                    .join(maka_agent_authority::executor::HISTORY_FILE),
-            )?,
+            history_file: path(inputs.join(maka_agent_authority::executor::HISTORY_FILE))?,
+            inputs_directory: path(inputs)?,
         })
     }
     pub fn original(&self) -> Result<&(Uuid, String), String> {
@@ -528,6 +591,9 @@ async fn close_running(
     if let Some(done) = running.done.borrow().clone()
         && matches!(done.job, JobProof::PreventedBeforeStart)
     {
+        running
+            .physical_closed
+            .store(true, std::sync::atomic::Ordering::Release);
         return Ok(());
     }
     let close_error = if !setup || !scope.cancellation.is_cancelled() {
@@ -540,7 +606,12 @@ async fn close_running(
         None
     };
     match calls.cleanup_original(scope, running, setup).await {
-        Ok(OperationCleanup::Confirmed) => Ok(()),
+        Ok(OperationCleanup::Confirmed) => {
+            running
+                .physical_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
         Ok(OperationCleanup::Unconfirmed) => Err(Error::CleanupUnconfirmed(
             close_error
                 .unwrap_or_else(|| "Original process physical closure is not yet confirmed".into()),
@@ -556,6 +627,45 @@ async fn close_running(
 
 async fn explicit_close(calls: &calls::Calls, entry: &Entry) -> Result<(), Error> {
     close_running(calls, &entry.scope, &entry.running).await
+}
+
+fn cleanup_staged_attachments_in_dir(
+    inputs: &std::path::Path,
+    physical_closed: bool,
+) -> Result<(), String> {
+    if !physical_closed {
+        return Ok(());
+    }
+    let entries = match std::fs::read_dir(inputs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "ACP attachment cleanup read_dir {} failed: {error}",
+                inputs.display()
+            ));
+        }
+    };
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("maka-acp-"))
+            && let Err(error) = maka_external_agent::remove_materialized_dir(&path)
+        {
+            failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ACP attachment cleanup failed: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 struct Bound {

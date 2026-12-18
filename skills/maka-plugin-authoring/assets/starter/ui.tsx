@@ -38,11 +38,11 @@ export function activate(context: UiContext) {
   return {
     exports: {
       root: { kind: 'root', render: Counter },
-      counter: { kind: 'panel', render: Counter },
+      counter: { kind: 'stage', render: Counter },
       openCounter: {
         kind: 'command',
         run() {
-          context.openPanel('counter');
+          context.openStage('counter');
         },
       },
     },

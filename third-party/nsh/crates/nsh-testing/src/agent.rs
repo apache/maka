@@ -15,6 +15,11 @@
 //! app's own waiting to show for 100 ms, 2 s at most. [`Native`]'s calls
 //! come from that thread; implementations do their work on the main thread
 //! and return when it is done.
+//!
+//! `nsh test --attach` takes the same steps on the app of a development
+//! session that runs already (`nsh run`, `nsh dev`): a host that takes them
+//! keeps its model in every such session ([`Tester::with_attach`]), so the
+//! steps find the views the app shows however long it ran.
 
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -87,13 +92,15 @@ const POLL: Duration = Duration::from_millis(20);
 const FRAME_LOOK: Duration = Duration::from_millis(2);
 /// The wall time `ms` milliseconds from the Unix epoch (before it when
 /// negative).
-fn unix_time(ms: f64) -> std::time::SystemTime {
-    let since = Duration::from_secs_f64(ms.abs() / 1000.0);
-    if ms >= 0.0 {
-        std::time::UNIX_EPOCH + since
-    } else {
-        std::time::UNIX_EPOCH - since
-    }
+fn unix_time(ms: f64) -> Option<std::time::SystemTime> {
+    crate::duration::system_time(ms)
+}
+
+/// A timeout or move the wire carries in whole milliseconds, bounded as the
+/// test side bounds it before sending.
+fn wire_time(ms: u64) -> Result<Duration, String> {
+    crate::duration::milliseconds_u64(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// How long moving the app's clock may take at most (the timers due on
@@ -109,6 +116,12 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
 
+/// How far from its window's origin, in points, a view in an overlay shown
+/// beyond its window counts as on screen: farther than any display reaches,
+/// so only its scroll views hide it (the core keeps the overlay on the
+/// window's display).
+const BEYOND_ROOT_REACH: f32 = 100_000.0;
+
 /// What a host's app shows, as test steps see it: the batches the host
 /// applied and the errors the app reported.
 #[derive(Default)]
@@ -117,6 +130,57 @@ pub struct Model {
     changed: Condvar,
     /// What the test set the app up with ([`Model::set_up`]).
     setup: Mutex<Option<Setup>>,
+    /// A test holds the app's manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): its platform's animations are timed by it
+    /// meanwhile ([`Model::clock_held`]).
+    #[cfg(target_os = "windows")]
+    clock_held: std::sync::atomic::AtomicBool,
+    /// The hold now on, if any: when it began and where the engine's clock
+    /// stood then ([`Model::hold`]).
+    #[cfg(target_os = "windows")]
+    hold: Mutex<Option<Hold>>,
+    /// How the holds of the app's manual clock that ended since a platform
+    /// last took one ended ([`Release`]), summed: what a platform that times
+    /// its animations by the held clock takes to let them go on from where
+    /// they stood, in place of jumping by the holds' real time
+    /// ([`Model::take_release`]).
+    #[cfg(target_os = "windows")]
+    released: Mutex<Option<Release>>,
+}
+
+/// The beginning of a hold of the app's manual clock ([`Model::hold`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hold {
+    /// When the engine took the hold.
+    pub at: std::time::Instant,
+    /// Where the engine's clock stood then.
+    pub clock: nsh_core::time::Instant,
+}
+
+/// How holds of the app's manual clock ended ([`Model::take_release`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub struct Release {
+    /// How far the engine's clock moved through them: what the test moved
+    /// it.
+    pub moved: std::time::Duration,
+    /// How long they lasted, in real time.
+    pub held: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl Release {
+    /// What they leave on a clock that goes on from where the animations
+    /// stood: in seconds, how far the engine's clock moved through the
+    /// holds less how long they lasted.
+    pub fn by(&self) -> f64 {
+        self.moved.as_secs_f64() - self.held.as_secs_f64()
+    }
 }
 
 /// What a test session's app starts with, in place of the platform's.
@@ -153,9 +217,14 @@ struct State {
     batches: u64,
     /// When the last one was.
     last: Option<Instant>,
-    /// What the app threw since the last step looked.
+    /// What the app threw since the last step looked: the latest
+    /// [`KEPT_ERRORS`], as a development session's app may run long
+    /// without a step looking.
     errors: Vec<String>,
 }
+
+/// How many of the app's errors a [`Model`] keeps for the next step.
+const KEPT_ERRORS: usize = 64;
 
 impl Model {
     /// Takes in a batch the host applied (on its main thread, after
@@ -183,7 +252,12 @@ impl Model {
     /// The app threw `message` (an exception that escaped a callback, a
     /// bundle that did not load): the step taken meanwhile fails with it.
     pub fn error(&self, message: impl Into<String>) {
-        self.lock().errors.push(message.into());
+        let mut state = self.lock();
+        if state.errors.len() == KEPT_ERRORS {
+            state.errors.remove(0);
+        }
+        state.errors.push(message.into());
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -232,6 +306,7 @@ impl Model {
             .as_deref()
             .and_then(nsh_core::platform::TemperatureUnit::parse);
         pins.reduce_motion = environment.reduced_motion;
+        pins.font_scale = environment.font_scale.map(|s| s as f32);
         pins.safe_area =
             environment
                 .safe_area
@@ -251,7 +326,8 @@ impl Model {
             forwarder: forward::Forwarder::new(send),
             clock: environment
                 .clock
-                .map(|ms| nsh_core::time::Clock::manual(unix_time(ms)).with_frames()),
+                .and_then(unix_time)
+                .map(|at| nsh_core::time::Clock::manual(at).with_frames()),
             engine: None,
             host_params: environment.host_params,
             host: None,
@@ -274,6 +350,17 @@ impl Model {
     /// host hands the engine back once it started
     /// ([`Model::engine_started`]).
     pub fn set_up_engine(&self, config: &mut nsh_engine::EngineConfig) {
+        // The views of the app it replaces are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        // Before the engine starts, not once it has: a host whose engine
+        // runs on the host's own thread (the web's) gets the app's first batch
+        // while starting it.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
         config.network = Some(Arc::new(forward::ForwardNetwork {
@@ -333,10 +420,11 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // Steps reach every view of a page, below its fold too, as the
-        // headless driver's do.
-        engine.set_content_culling(false);
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
+            // A test's steps reach every view of a page, below its fold
+            // too, as the headless driver's do; an attached session leaves
+            // the app as it runs.
+            engine.set_content_culling(false);
             setup.engine = Some(engine);
         }
     }
@@ -366,26 +454,48 @@ impl Model {
                 (Some(_), None) => return Err("the app's engine did not start".into()),
             }
         };
+        match change {
+            ClockChange::Pause => return self.hold_clock(&engine, &clock, true),
+            ClockChange::Resume => return self.hold_clock(&engine, &clock, false),
+            _ => {}
+        }
         let by = match change {
-            ClockChange::RunFor { ms } => Duration::from_millis(ms),
+            ClockChange::RunFor { ms } => wire_time(ms)?,
             ClockChange::FastForward { ms } => {
-                clock.advance_to(clock.now() + Duration::from_millis(ms));
+                let time = wire_time(ms)?;
+                let at = clock
+                    .now()
+                    .checked_add(time)
+                    .ok_or_else(crate::duration::clock_range)?;
+                clock.advance_to(at);
                 Duration::ZERO
             }
             ClockChange::SetSystemTime { unix_ms } => {
-                clock.set_system_time(unix_time(unix_ms));
+                let at = unix_time(unix_ms).ok_or_else(|| {
+                    format!("a time is milliseconds since the Unix epoch, not {unix_ms}")
+                })?;
+                clock.set_system_time(at);
                 return Ok(());
             }
+            // (Held or let go above.)
+            ClockChange::Pause | ClockChange::Resume => unreachable!("held above"),
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            engine.advance_clock(by, move || {
+            let advance = engine.advance_clock_withdrawable(by, move || {
                 let _ = tx.send(());
             });
             rx.recv_timeout(CLOCK_TIMEOUT).map_err(|_| {
+                // Withdrawn, a move the engine has not taken up yet cannot
+                // move the clock later, under the next change.
+                let late = if advance.withdraw() {
+                    ""
+                } else {
+                    " (it may still get there later)"
+                };
                 format!(
-                    "the app's clock did not get there in {} s",
+                    "the app's clock did not get there in {} s{late}",
                     CLOCK_TIMEOUT.as_secs()
                 )
             })
@@ -395,6 +505,151 @@ impl Model {
             engine.advance_clock(by, || {});
             Ok(())
         }
+    }
+
+    /// Holds the app's manual clock, or lets it move again ([`Model::move_clock`]
+    /// with [`ClockChange::Pause`], `clock.pause()`): the engine's frames no
+    /// longer move it, and one the app asks for waits for the test's next
+    /// move. Whether the app's animations can be held to the clock is the
+    /// platform's: where they keep a time of their own, this is an error.
+    fn hold_clock(
+        &self,
+        engine: &nsh_engine::EngineControl,
+        clock: &nsh_core::time::Clock,
+        held: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (engine, clock, held);
+            Err(crate::failure::unsupported_here(
+                if held { "clock.pause" } else { "clock.resume" },
+                "with `--target` it runs on Windows only for now; run the test without `--target`",
+            ))
+        }
+        // (Windows times its animations by the engine's clock while a test
+        // holds it.)
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let clock = clock.clone();
+            engine.hold_clock(held, move || {
+                // Where the engine's clock stands as the hold takes effect,
+                // read on its thread, before a frame moves it again.
+                let _ = tx.send(Hold {
+                    at: std::time::Instant::now(),
+                    clock: clock.now(),
+                });
+            });
+            let took = rx.recv_timeout(CLOCK_TIMEOUT);
+            let taken = took.map_err(|_| {
+                format!(
+                    "the app's engine did not {} its clock in {} s",
+                    if held { "hold" } else { "release" },
+                    CLOCK_TIMEOUT.as_secs()
+                )
+            })?;
+            self.noted(held, taken);
+            Ok(())
+        }
+    }
+
+    /// Notes what the engine took: a hold now on, or one let go
+    /// ([`Model::hold`], [`Model::take_release`]).
+    #[cfg(target_os = "windows")]
+    fn noted(&self, held: bool, taken: Hold) {
+        let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+        if held {
+            // (Held already: the hold stands as it began, when and where the
+            // clock was. The real time since is no hold's: taken as a new
+            // beginning, it would jump the animations it holds.)
+            if hold.is_none() {
+                *hold = Some(taken);
+            }
+            // The flag comes last: what reads it set finds the hold.
+            self.clock_held
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        // (Let go with no hold on: nothing ended. What a platform has not
+        // taken yet stays its to take.)
+        if let Some(began) = hold.take() {
+            let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+            let ended = Release {
+                moved: taken.clock.saturating_duration_since(began.clock),
+                held: taken.at.saturating_duration_since(began.at),
+            };
+            // Added to what no platform took yet, not put in its place. A
+            // platform takes an end when its clock is read with no hold on:
+            // a hold that begins before a frame reads it would end the last
+            // one's for good, and the real time of that hold would reach the
+            // animations, as a jump. It is counted meanwhile
+            // ([`Model::release_by`]).
+            *released = Some(match released.take() {
+                Some(earlier) => Release {
+                    moved: earlier.moved.saturating_add(ended.moved),
+                    held: earlier.held.saturating_add(ended.held),
+                },
+                None => ended,
+            });
+        }
+        // The flag comes last here too: what reads it clear finds how the
+        // hold ended.
+        self.clock_held
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The hold of the app's manual clock now on ([`Model::clock_held`]):
+    /// when it began, and where the engine's clock stood then. A platform
+    /// that times its animations by the engine's clock while it is held goes
+    /// by where they stood then.
+    #[cfg(target_os = "windows")]
+    pub fn hold(&self) -> Option<Hold> {
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How the holds of the app's manual clock that ended since a platform
+    /// last took one ended ([`Model::clock_held`]): given once, to what goes
+    /// on from where the engine's clock stood then (the Windows surface, for
+    /// the animations it times by the held clock).
+    #[cfg(target_os = "windows")]
+    pub fn take_release(&self) -> Option<Release> {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// What the holds that ended leave on a clock that goes on from where
+    /// the animations stood ([`Release::by`]), while no platform has taken
+    /// them yet ([`Model::take_release`]): for one that is held again
+    /// already, whose clock is not read without a hold on in between.
+    #[cfg(target_os = "windows")]
+    pub fn release_by(&self) -> f64 {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0.0, Release::by)
+    }
+
+    /// Whether a test holds the app's manual clock (`clock.pause()`): a
+    /// platform that times its animations by the engine's clock does so
+    /// meanwhile ([`Model::clock`]), and what waits for an animation to end
+    /// does not, as the clock stands until the test moves it.
+    #[cfg(target_os = "windows")]
+    pub fn clock_held(&self) -> bool {
+        self.clock_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The app's manual clock ([`Model::clock_held`]), once the test set the
+    /// app up.
+    #[cfg(target_os = "windows")]
+    pub fn clock(&self) -> Option<nsh_core::time::Clock> {
+        self.setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.clock.clone())
     }
 
     /// The text on the test's clipboard (after [`Model::set_up`]).
@@ -436,6 +691,19 @@ pub struct Activity {
     pub since_last: Option<Duration>,
 }
 
+/// Waits until `engine` ran what was sent to it before this call (an
+/// event, an answer) and submitted the batches it made, `timeout` at most:
+/// messages reach the engine in order, so its flush answers after them.
+/// False when the timeout ran out (the engine is busy, or stopped).
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_flushed(engine: &nsh_engine::EngineControl, timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.flush(move |_| {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}
+
 /// The app as an [`Agent`] sees it: the host's [`Model`] (the agent runs on
 /// the host), or one asked about through the host ([`RemoteScene`]: the
 /// web, whose agent runs in `nsh`).
@@ -445,14 +713,22 @@ pub trait Scene: Send + Sync {
     /// Waits until a batch after the `seen`th came or the app threw,
     /// `timeout` at most.
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
             match self.activity() {
-                Ok(a) if a.batches <= seen => std::thread::sleep(POLL.min(timeout)),
+                Ok(a) if a.batches <= seen => {
+                    std::thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())))
+                }
                 _ => return,
             }
         }
     }
+    /// Waits until the engine handled everything sent to it so far (the
+    /// events the step's input made) and submitted the batches that made,
+    /// `timeout` at most. A scene without the engine at hand (the web's,
+    /// asked through the host) returns at once, leaving the step to the
+    /// quiet window.
+    fn engine_caught_up(&self, _timeout: Duration) {}
     /// The app's errors since the last time, taken.
     fn take_errors(&self) -> Result<Vec<String>, String>;
     /// The semantic text of a composite input, when its native field is a sink.
@@ -496,9 +772,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -512,6 +788,11 @@ pub trait Scene: Send + Sync {
     /// The window's content is `size` ([`Native::viewport`]): what lies
     /// outside it, and no scroll view brings in, is not on screen.
     fn set_viewport(&self, size: Size<Points>) -> Result<(), String>;
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS/Android, `false` elsewhere).
+    fn set_native_header(&self, _native_header: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// The text view showing span `id` (a nested text that takes presses)
     /// and where in its text the span is (UTF-16 units); `None` for a view.
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String>;
@@ -534,6 +815,13 @@ pub trait Scene: Send + Sync {
     /// the agent moves as time passes in a step (a long press's hold) and
     /// in a wait (`waitFor`, `waitUntil`).
     fn manual_clock(&self) -> bool {
+        false
+    }
+    /// Whether a test holds the manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): then no step and no wait moves it, and the
+    /// animations, which a platform times by it, are not a change to wait
+    /// for.
+    fn clock_held(&self) -> bool {
         false
     }
     /// The embedding app sends event `name` to the app
@@ -570,6 +858,13 @@ pub trait Scene: Send + Sync {
         let _ = id;
         Ok(nsh_core::ROOT_ID)
     }
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 impl Scene for Model {
@@ -597,6 +892,9 @@ impl Scene for Model {
     fn window_of(&self, id: NodeId) -> Result<NodeId, String> {
         Ok(self.lock().screen.window_of(id))
     }
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self.lock().screen.beyond_root(id))
+    }
     fn canvas_node(&self, selector: &str) -> Result<Option<(NodeId, Point<Points>)>, String> {
         Ok(self.lock().screen.canvas_node(&Selector::parse(selector)?))
     }
@@ -612,6 +910,23 @@ impl Scene for Model {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
         })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn engine_caught_up(&self, timeout: Duration) {
+        let engine = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|setup| setup.engine.clone());
+        if let Some(engine) = engine
+            && !engine_flushed(&engine, timeout)
+        {
+            log::info!(
+                "test agent: the engine was still busy after {} ms; the step waits for its batches to stop",
+                timeout.as_millis()
+            );
+        }
     }
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
         let state = self.lock();
@@ -690,13 +1005,11 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        Ok(self.lock().screen.view_style(selector)?.map(|s| {
-            let mut style = ViewStyle::default();
-            style.background_color = s.background_color;
-            style.opacity = s.opacity;
-            style.effective_opacity = s.effective_opacity;
-            style
-        }))
+        Ok(self
+            .lock()
+            .screen
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
         Ok(self
@@ -715,10 +1028,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -742,6 +1055,10 @@ impl Scene for Model {
         self.lock().screen.set_viewport(size);
         Ok(())
     }
+    fn set_native_header(&self, native_header: bool) -> Result<(), String> {
+        self.lock().screen.set_native_header(native_header);
+        Ok(())
+    }
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String> {
         Ok(self.lock().screen.span(id))
     }
@@ -751,6 +1068,10 @@ impl Scene for Model {
     fn manual_clock(&self) -> bool {
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().is_some_and(|s| s.clock.is_some())
+    }
+    #[cfg(target_os = "windows")]
+    fn clock_held(&self) -> bool {
+        Model::clock_held(self)
     }
     fn send_host_event(&self, name: &str, data: serde_json::Value) -> Result<(), String> {
         Model::send_host_event(self, name, data)
@@ -801,6 +1122,7 @@ impl MenuValue {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             }),
             MenuValue::Submenu {
                 label,
@@ -1007,9 +1329,10 @@ impl Scene for RemoteScene {
         let wire: Wire = self.query(SceneQuery::Activity)?;
         Ok(Activity {
             batches: wire.batches,
-            since_last: wire
-                .since_last_ms
-                .map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0)),
+            since_last: wire.since_last_ms.map(|ms| {
+                Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+                    .unwrap_or(crate::duration::LONGEST_WAIT)
+            }),
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -1077,10 +1400,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1151,6 +1474,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
+    /// The frame in window coordinates for `app.layout`, including native
+    /// scrolling. Backends that apply visual transforms in `bounds` can
+    /// supply the frame before those transforms here.
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.bounds(id)
+    }
     /// How far scroll view `id` can still scroll along its axis
     /// (`horizontal`): back towards its start and on towards its end.
     /// `None` where the platform does not say: the agent's gestures find
@@ -1295,7 +1624,7 @@ pub trait Native: Send + Sync {
         let _ = content;
         Err(
             "pasting in tests is not supported on this platform yet: run the test headless, \
-             or on macOS, iOS or the web"
+             on a desktop platform, iOS or the web"
                 .into(),
         )
     }
@@ -1304,7 +1633,7 @@ pub trait Native: Send + Sync {
     /// ends with nothing committed.
     fn compose(&self, text: &str) -> Result<(), String> {
         let _ = text;
-        Err("`compose` runs headless and on macOS for now".into())
+        Err("`compose` runs headless, on macOS, Windows, iOS and Android for now".into())
     }
     /// Chooses the action of the open context menu (`Menu.popup`) at the
     /// end of `path`: the labels of the submenus on the way, then its own.
@@ -1325,10 +1654,17 @@ pub trait Native: Send + Sync {
     fn system_menu_open(&self) -> bool {
         false
     }
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS and Android, which mount `headerLeft`/`headerRight`/
+    /// `headerTitle` and ignore `header`; `false` elsewhere).
+    fn native_header(&self) -> bool {
+        false
+    }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -1354,18 +1690,18 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let _ = (at, uris);
-        Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
+        Err("`dropFiles` runs headless, on Linux, macOS and Windows for now".into())
     }
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux and on iOS for now".into())
+        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -1373,7 +1709,7 @@ pub trait Native: Send + Sync {
         let _ = keys;
         Err(crate::failure::unsupported_here(
             if down { "keyboard.down" } else { "keyboard.up" },
-            "holding keys runs headless and on Linux for now",
+            "holding keys runs headless, on Linux and Windows for now",
         ))
     }
     /// Types `text` into the focused input, key by key.
@@ -1403,6 +1739,9 @@ pub trait Native: Send + Sync {
     /// Answers the dialog the app shows now (the oldest): presses its
     /// button with the text `button`, or closes it without one.
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String>;
+    /// Time the agent spent waiting for the app to settle. A platform that
+    /// synthesizes click counts can exclude this from its inter-click interval.
+    fn did_settle(&self, _elapsed: Duration) {}
     /// Whether a native animation runs now that ends by itself: one that
     /// loops forever (a spinner) does not count, or no step would settle.
     fn animating(&self) -> bool;
@@ -1489,6 +1828,11 @@ impl Worker {
     }
 }
 
+/// What attaches a [`Model`] to the host's surface and makes the platform's
+/// [`Native`] ([`Tester`]).
+#[cfg(not(target_arch = "wasm32"))]
+type KeepModel = dyn Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync;
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A dev host's test session: when the server says it runs one
 /// ([`nsh_dev::DevEvent::Testing`]), it makes the app's [`Model`] and the
@@ -1496,8 +1840,13 @@ impl Worker {
 /// before the first bundle comes) and takes the steps that follow on a
 /// [`Worker`], answering each through the dev client.
 pub struct Tester {
-    start: Box<dyn Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync>,
-    client: std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>,
+    start: Box<KeepModel>,
+    /// What attaches the model to the surface in a development session
+    /// `nsh test --attach` may drive ([`Tester::with_attach`]).
+    attach: Option<Box<KeepModel>>,
+    /// Shared with the closures that answer: the dev client's thread makes
+    /// them, maybe before the thread that started it sets the client.
+    client: Arc<std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>>,
     worker: Mutex<Option<Worker>>,
     /// The model of the session's app, once it started.
     model: Mutex<Option<std::sync::Arc<Model>>>,
@@ -1511,13 +1860,36 @@ impl Tester {
     ) -> std::sync::Arc<Tester> {
         std::sync::Arc::new(Tester {
             start: Box::new(start),
-            client: std::sync::OnceLock::new(),
+            attach: None,
+            client: Arc::default(),
             worker: Mutex::new(None),
             model: Mutex::new(None),
         })
     }
 
-    /// The client that answers the steps (once it exists).
+    /// A host's tester that takes the steps of `nsh test --attach` in a
+    /// development session too ([`nsh_dev::DevEvent::Attachable`]): there
+    /// `attach` (on the dev client's thread) attaches the model to the
+    /// surface before the first bundle comes, as `start` does in a test
+    /// session, but leaves the app as it runs: no test drives it, so the
+    /// user's own input and the platform's settings stay as they are. The
+    /// host says it takes them ([`nsh_dev::HostInfo::attach`]).
+    pub fn with_attach(
+        start: impl Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync + 'static,
+        attach: impl Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync + 'static,
+    ) -> std::sync::Arc<Tester> {
+        std::sync::Arc::new(Tester {
+            start: Box::new(start),
+            attach: Some(Box::new(attach)),
+            client: Arc::default(),
+            worker: Mutex::new(None),
+            model: Mutex::new(None),
+        })
+    }
+
+    /// The client that answers the steps. Set it as soon as it started: what
+    /// the test is to hear until then (the outcomes of steps, the app's
+    /// requests, a traced app's batches) waits for it.
     pub fn set_client(&self, client: &std::sync::Arc<nsh_dev::DevClient>) {
         let _ = self.client.set(std::sync::Arc::downgrade(client));
     }
@@ -1526,7 +1898,11 @@ impl Tester {
     /// back the others.
     pub fn event(&self, event: nsh_dev::DevEvent) -> Option<nsh_dev::DevEvent> {
         match event {
-            nsh_dev::DevEvent::Testing => self.start(),
+            nsh_dev::DevEvent::Testing => self.start(&*self.start),
+            nsh_dev::DevEvent::Attachable => match &self.attach {
+                Some(attach) => self.start(&**attach),
+                None => log::warn!("the dev server offers attached steps this host does not take"),
+            },
             nsh_dev::DevEvent::Step { id, step } => self.take(id, step),
             nsh_dev::DevEvent::TestSetup {
                 storage,
@@ -1540,8 +1916,7 @@ impl Tester {
                         trace,
                         environment,
                         Arc::new(move |message| {
-                            let Some(client) = client.get().and_then(std::sync::Weak::upgrade)
-                            else {
+                            let Some(client) = client.wait().upgrade() else {
                                 return;
                             };
                             match message {
@@ -1567,17 +1942,19 @@ impl Tester {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn start(&self) {
+    /// Makes the app's model and the worker taking its steps, once:
+    /// `start` attaches the model to the surface.
+    fn start(&self, start: &KeepModel) {
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if worker.is_some() {
             return;
         }
         let model = std::sync::Arc::new(Model::default());
         *self.model.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
-        let native = (self.start)(model.clone());
+        let native = start(model.clone());
         let client = self.client.clone();
         let started = Worker::spawn(Agent::new(model, native), move |id, outcome| {
-            if let Some(client) = client.get().and_then(std::sync::Weak::upgrade) {
+            if let Some(client) = client.wait().upgrade() {
                 client.step_done(id, outcome);
             }
         });
@@ -1594,7 +1971,7 @@ impl Tester {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|w| w.take(id, step));
-        if !taken && let Some(client) = self.client.get().and_then(std::sync::Weak::upgrade) {
+        if !taken && let Some(client) = self.client.wait().upgrade() {
             client.step_done(
                 id,
                 StepOutcome::Failed {
@@ -1724,6 +2101,7 @@ pub struct Agent {
 impl Agent {
     /// An agent on the app `scene` sees, acting through `native`.
     pub fn new(scene: std::sync::Arc<dyn Scene>, native: Box<dyn Native>) -> Agent {
+        let _ = scene.set_native_header(native.native_header());
         Agent {
             scene,
             native,
@@ -1765,7 +2143,9 @@ impl Agent {
             self.sync_viewport()?;
         }
         match step {
-            TestStep::Ready { timeout_ms } => done(self.ready(Duration::from_millis(timeout_ms))),
+            TestStep::Ready { timeout_ms } => {
+                done(wire_time(timeout_ms).and_then(|timeout| self.ready(timeout)))
+            }
             TestStep::Press { selector } => done(self.press(&selector, None)),
             TestStep::PressAt { selector, x, y } => {
                 done(self.press(&selector, Some(point(px(x), px(y)))))
@@ -1837,8 +2217,9 @@ impl Agent {
             TestStep::Back => done(self.native.back().and_then(|()| self.settled())),
             TestStep::Forward => done(self.native.forward().and_then(|()| self.settled())),
             TestStep::Wait { ms } => {
+                let time = wire_time(ms)?;
                 self.clear_quiet();
-                std::thread::sleep(Duration::from_millis(ms));
+                std::thread::sleep(time);
                 done(self.check())
             }
             TestStep::Clock { change } => {
@@ -1848,19 +2229,20 @@ impl Agent {
                 selector,
                 timeout_ms,
                 gone,
-            } => done(self.wait_for(&selector, Duration::from_millis(timeout_ms), gone)),
+            } => done(
+                wire_time(timeout_ms).and_then(|timeout| self.wait_for(&selector, timeout, gone)),
+            ),
             TestStep::NextChange { timeout_ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
-                self.scene
-                    .wait_for_batch(seen, Duration::from_millis(timeout_ms));
+                self.scene.wait_for_batch(seen, wire_time(timeout_ms)?);
                 done(self.check())
             }
             TestStep::NextFrame { ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
-                let left = Duration::from_millis(ms);
-                if self.scene.manual_clock() {
+                let left = wire_time(ms)?;
+                if self.scene.manual_clock() && !self.scene.clock_held() {
                     self.next_frame(seen, left)?;
                 } else {
                     self.scene.wait_for_batch(seen, left);
@@ -1868,8 +2250,18 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
-            TestStep::Count { selector } => Ok(Value::from(self.scene.count(&selector)?)),
-            TestStep::Shows { selector } => Ok(Value::from(self.scene.matches(&selector)?)),
+            TestStep::Count { selector } => {
+                let count = self.scene.count(&selector)?;
+                let count = if count == 0 && self.system_control(&selector).is_some() {
+                    1
+                } else {
+                    count
+                };
+                Ok(Value::from(count))
+            }
+            TestStep::Shows { selector } => Ok(Value::from(
+                self.scene.matches(&selector)? || self.system_control(&selector).is_some(),
+            )),
             TestStep::Enabled { selector } => Ok(Value::from(self.scene.enabled(&selector)?)),
             TestStep::SpanStyle { selector } => {
                 serde_json::to_value(self.scene.span_style(&selector)?).map_err(|e| e.to_string())
@@ -1878,7 +2270,7 @@ impl Agent {
                 serde_json::to_value(self.scene.view_style(&selector)?).map_err(|e| e.to_string())
             }
             TestStep::Layout { selector } => {
-                serde_json::to_value(self.scene.layout(&selector)?).map_err(|e| e.to_string())
+                serde_json::to_value(self.layout(&selector)?).map_err(|e| e.to_string())
             }
             TestStep::Accessibility { selector } => {
                 serde_json::to_value(self.scene.accessibility(selector.as_deref())?)
@@ -1902,6 +2294,10 @@ impl Agent {
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Screenshot => {
                 use base64::Engine as _;
+                // What shows once the app is quiet and its finite
+                // animations ended (a color transition that started as the
+                // screen appeared), as an action step leaves it.
+                self.settled_unless_still()?;
                 let png = self.native.screenshot()?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
@@ -1946,6 +2342,7 @@ impl Agent {
                     .scene
                     .window_root(&id)?
                     .ok_or_else(|| format!("no window {id:?} is open"))?;
+                self.settled_unless_still()?;
                 let png = self
                     .native
                     .window_screenshot(root)
@@ -2101,6 +2498,41 @@ impl Agent {
         self.find_at(selector, what, target, None)
     }
 
+    /// Where the view `selector` names is ([`Scene::layout`]), placed
+    /// where the platform shows it when it is inside a scroll view. The
+    /// scene knows only the scrolls the core asked for; one the native
+    /// scroll view made itself (a wheel, a finger, [`Native::scroll`], the
+    /// content kept in place as rows above it go) moves the view on screen
+    /// alone, so its place and whether its scroll views cut it come from
+    /// the platform's views.
+    fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
+        let Some(mut layout) = self.scene.layout(selector)? else {
+            return Ok(None);
+        };
+        let Pick::One(id) = self.scene.pick(selector, PickTarget::View)? else {
+            return Ok(Some(layout));
+        };
+        let scrollers = self.scene.scroll_ancestors(id)?;
+        if scrollers.is_empty() {
+            return Ok(Some(layout));
+        }
+        let Some(bounds) = self.native.layout_bounds(id) else {
+            return Ok(Some(layout));
+        };
+        let bounds = Bounds::new(
+            bounds.origin,
+            Size::new(Points(layout.width), Points(layout.height)),
+        );
+        layout.x = bounds.origin.x.0;
+        layout.y = bounds.origin.y.0;
+        layout.clipped = scrollers.iter().any(|&(scroller, _)| {
+            self.native
+                .layout_bounds(scroller)
+                .is_some_and(|b| b.intersect(&bounds) != bounds)
+        });
+        Ok(Some(layout))
+    }
+
     /// [`Agent::find`] for a press at `position` in the view `selector`
     /// names (its top left corner), else where a tap lands.
     fn find_at(
@@ -2195,6 +2627,13 @@ impl Agent {
                 _ => id,
             };
             let at = self.scroll_into_view(view, selector)?;
+            // A match the core draws without a native view of its own (a
+            // cell's text in a row) is pressed at its middle as laid out,
+            // not at the middle of the view that takes the press.
+            let at = match inner {
+                Some(_) if view == id => self.drawn_match_center(id, selector).unwrap_or(at),
+                _ => at,
+            };
             if matches!(target, PickTarget::Input) {
                 // Scrolling can bring the field underneath another view.
                 self.scene.pick(selector, target)?;
@@ -2216,6 +2655,20 @@ impl Agent {
                 )
             })?;
         Ok((text, at.center()))
+    }
+
+    /// The middle of what `selector` matches as laid out, when it lies in
+    /// view `id` on screen (the view a press of it goes to).
+    fn drawn_match_center(&self, id: NodeId, selector: &str) -> Option<Point<Points>> {
+        let layout = self.scene.layout(selector).ok().flatten()?;
+        if layout.hidden || layout.width <= 0.0 || layout.height <= 0.0 {
+            return None;
+        }
+        let at = point(
+            px(layout.x + layout.width / 2.0),
+            px(layout.y + layout.height / 2.0),
+        );
+        self.native.bounds(id)?.contains(&at).then_some(at)
     }
 
     /// The middle of view `id` on screen, scrolled into view first when it
@@ -2270,6 +2723,20 @@ impl Agent {
             .window_size(window_root)
             .unwrap_or_else(|| self.native.viewport());
         let window = Bounds::new(Point::new(Points(0.0), Points(0.0)), window);
+        // An overlay shown beyond its window (a desktop's popup window) is
+        // where the core placed it on the display, whatever the window's
+        // bounds: only its scroll views hide what is in it.
+        let window = if self.scene.beyond_root(id)? {
+            Bounds::new(
+                Point::new(Points(-BEYOND_ROOT_REACH), Points(-BEYOND_ROOT_REACH)),
+                Size::new(
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                ),
+            )
+        } else {
+            window
+        };
         // Where a scroll view shows its content: its bounds clear of what
         // draws over its edges ([`Native::scroll_insets`]). A view under
         // those is hidden as one outside it is, and a finger scrolling it
@@ -2498,8 +2965,9 @@ impl Agent {
     }
 
     /// The bounds of the control the system draws for the app that
-    /// `selector` names alone (`id:<key>`, `label:<label>` or a bare name,
-    /// as a test id, else a label), when the platform shows one.
+    /// `selector` names alone (`id:<key>`, `label:<label>`,
+    /// `role:button[<label>]`, or a bare name as a test id, else a label),
+    /// when the platform shows one.
     fn system_control(&self, selector: &str) -> Option<Bounds<Points>> {
         use crate::selector::{Matcher, TextMatch};
         let parsed = Selector::parse(selector).ok()?;
@@ -2514,6 +2982,10 @@ impl Agent {
             Matcher::Label(TextMatch::Exact(label)) => {
                 self.native.system_control(SystemName::Label(label))
             }
+            Matcher::Role {
+                role,
+                name: Some(TextMatch::Exact(label)),
+            } if role == "button" => self.native.system_control(SystemName::Label(label)),
             Matcher::Any(name) => self
                 .native
                 .system_control(SystemName::TestId(name))
@@ -2525,9 +2997,10 @@ impl Agent {
 
     fn long_press(&self, selector: &str) -> Result<(), String> {
         let (id, at) = self.find(selector, "pressable view", PickTarget::LongPressable)?;
-        let hold = self.scene.long_press_delay(id)?.map_or(LONG_PRESS, |ms| {
-            Duration::from_secs_f64(f64::from(ms.max(0.0)) / 1000.0)
-        });
+        let hold = self
+            .scene
+            .long_press_delay(id)?
+            .map_or(Ok(LONG_PRESS), crate::duration::long_press_delay)?;
         // A little past the delay, as a finger holds on.
         let hold = hold + Duration::from_millis(100);
         if !self.scene.manual_clock() {
@@ -2739,12 +3212,14 @@ impl Agent {
     /// headless; it fails once that much real time passed too.
     fn wait_for(&self, selector: &str, timeout: Duration, gone: bool) -> Result<(), String> {
         Selector::parse(selector)?;
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         // On a manual clock: how far the wait moved it.
-        let mut moved = self.scene.manual_clock().then_some(Duration::ZERO);
+        let mut moved =
+            (self.scene.manual_clock() && !self.scene.clock_held()).then_some(Duration::ZERO);
         loop {
             let seen = self.scene.activity()?.batches;
-            let holds = self.scene.matches(selector)? != gone;
+            let holds =
+                (self.scene.matches(selector)? || self.system_control(selector).is_some()) != gone;
             self.check()?;
             if holds {
                 return Ok(());
@@ -2754,7 +3229,7 @@ impl Agent {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let what = if gone { "gone" } else { "showing" };
                 return Err(format!(
@@ -2793,7 +3268,8 @@ impl Agent {
     /// animation that ends by itself runs ([`Native::animating`]), or a
     /// window of the app's own waits to show ([`Native::opening`]).
     fn changing(&self) -> bool {
-        self.native.animating() || self.native.opening()
+        // (A held clock stops the animations too: they wait for the test.)
+        (!self.scene.clock_held() && self.native.animating()) || self.native.opening()
     }
 
     /// [`Agent::settled`], but not again for an app that has not changed
@@ -2816,7 +3292,16 @@ impl Agent {
     /// changes by itself: [`Agent::changing`]), [`SETTLE`] at most, then
     /// fails if it threw meanwhile.
     fn settled(&self) -> Result<(), String> {
+        let waiting = Instant::now();
         self.clear_quiet();
+        // The input the step gave the app was sent to the engine, but the
+        // engine may take longer than the quiet window to handle it (JS of
+        // a debug build on a busy machine): a window that starts before it
+        // is done ends the step before its batch came. The window starts
+        // once the engine handled what was sent and submitted its batches;
+        // what is left is the platform applying them, and what the app
+        // does by itself after.
+        self.scene.engine_caught_up(SETTLE);
         let start = Instant::now();
         // When an animation last ran or a window last waited to show: what
         // it ends with (a screen popped once it slid out, what a window
@@ -2854,6 +3339,7 @@ impl Agent {
             }
             self.scene.wait_for_batch(activity.batches, POLL);
         }
+        self.native.did_settle(waiting.elapsed());
         self.check()?;
         *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = quiet_batches;
         Ok(())
@@ -2911,9 +3397,134 @@ mod tests {
         geometry::{Size, point},
         prelude::*,
     };
+    use nsh_dev::{
+        ClientEvent, DevClient, DevEvent, DevServer, HostInfo,
+        protocol::{HostPlatform, WS_PATH},
+    };
     use nsh_engine::{EngineConfig, EngineControl};
 
     use super::{Key, *};
+
+    /// A pause while the clock is held already changes nothing: the hold
+    /// stands from when and where it began, so the real time between the two
+    /// pauses reaches no animation.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_pause_while_the_clock_is_held_already_changes_nothing() {
+        let model = Model::default();
+        let base = Instant::now();
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        model.noted(
+            true,
+            Hold {
+                at: base,
+                clock: clock.now(),
+            },
+        );
+        // 10 s of real time later, the clock 1 s on: paused again.
+        model.noted(
+            true,
+            Hold {
+                at: base + Duration::from_secs(10),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(model.clock_held());
+        assert_eq!(
+            model.hold(),
+            Some(Hold {
+                at: base,
+                clock: clock.now(),
+            })
+        );
+        // 4 s of real time later again, the clock 2 s on: let go. Both pauses
+        // are one hold.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(14),
+                clock: clock.now() + Duration::from_secs(3),
+            },
+        );
+        let taken = model.take_release().unwrap();
+        assert_eq!(
+            (taken.moved, taken.held, taken.by()),
+            (Duration::from_secs(3), Duration::from_secs(14), -11.0)
+        );
+    }
+
+    /// A hold that begins before a platform's frame took how the one before
+    /// it ended keeps that end: the real time of the first hold never reaches
+    /// the animations, as a jump.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_hold_begun_before_the_last_one_s_end_is_taken_keeps_it() {
+        let model = Model::default();
+        let base = Instant::now();
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        // The first hold: 10 s of real time, through which the test moved
+        // the clock 1 s.
+        model.noted(
+            true,
+            Hold {
+                at: base,
+                clock: clock.now(),
+            },
+        );
+        assert!(model.clock_held());
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(10),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(!model.clock_held());
+        assert!(model.hold().is_none());
+        // The second begins before any frame read a clock with no hold on.
+        model.noted(
+            true,
+            Hold {
+                at: base + Duration::from_secs(12),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(model.clock_held());
+        assert_eq!(
+            model.hold().map(|held| held.at),
+            Some(base + Duration::from_secs(12))
+        );
+        // A clock held again goes on from where the animations stood: the
+        // first hold's real time (9 s more than its clock moved) is out.
+        assert_eq!(model.release_by(), -9.0);
+        // The second: 4 s of real time, 2 s of the clock. Both ends go to
+        // the platform together.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(16),
+                clock: clock.now() + Duration::from_secs(3),
+            },
+        );
+        assert!(model.hold().is_none());
+        assert!(!model.clock_held());
+        let taken = model.take_release().unwrap();
+        assert_eq!(
+            (taken.moved, taken.held, taken.by()),
+            (Duration::from_secs(3), Duration::from_secs(14), -11.0)
+        );
+        assert_eq!(model.release_by(), 0.0);
+        assert!(model.take_release().is_none());
+        // Letting go with no hold on ends nothing.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(20),
+                clock: clock.now(),
+            },
+        );
+        assert!(model.take_release().is_none());
+    }
 
     /// A count and a button that adds one.
     #[component]
@@ -3022,6 +3633,7 @@ mod tests {
     struct Page {
         offset: Mutex<f32>,
         target: f32,
+        translation_y: f32,
         undone: Vec<usize>,
         /// Where each gesture's finger landed, along the scroll view.
         landed: Arc<Mutex<Vec<f32>>>,
@@ -3037,6 +3649,8 @@ mod tests {
         bar: f32,
         /// Where each press landed, down the window.
         pressed: Arc<Mutex<Vec<f32>>>,
+        /// Where each press landed, across the window.
+        pressed_x: Arc<Mutex<Vec<f32>>>,
     }
 
     impl Page {
@@ -3055,6 +3669,11 @@ mod tests {
 
     impl Native for Page {
         fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            let mut bounds = self.layout_bounds(id)?;
+            bounds.origin.y += px(self.translation_y);
+            Some(bounds)
+        }
+        fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             let y = match id {
                 2 => 0.0,
                 4 => self.insets.0 + self.target - *self.offset.lock().unwrap(),
@@ -3081,6 +3700,7 @@ mod tests {
         }
         fn press(&self, at: Point<Points>) {
             self.pressed.lock().unwrap().push(at.y.0);
+            self.pressed_x.lock().unwrap().push(at.x.0);
         }
         fn long_press(&self, _: Point<Points>, _: Duration) {}
         fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -3276,6 +3896,60 @@ mod tests {
     }
 
     #[test]
+    fn a_long_press_delay_that_is_no_time_fails_the_step() {
+        use nsh_core::{EventMask, MountItem, ViewKind, ViewProps};
+        for ms in [f32::INFINITY, 3.4e38, 1e22] {
+            let model = Arc::new(Model::default());
+            let mut events = EventMask::default();
+            events.set(EventKind::LongPress, true);
+            let props = ViewProps {
+                long_press_delay: Some(ms),
+                ..ViewProps::default()
+            };
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 1,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: Bounds::new(point(px(0.0), px(0.0)), size(px(40.0), px(40.0))),
+                    },
+                    MountItem::Events { id: 2, events },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    },
+                ],
+            });
+            let agent = Agent::new(
+                model,
+                Box::new(Field {
+                    did: Arc::default(),
+                    focused: Mutex::new(false),
+                }),
+            );
+            let outcome = agent.take(TestStep::LongPress {
+                selector: "view:2".into(),
+            });
+            assert!(
+                matches!(
+                    outcome,
+                    StepOutcome::Failed { ref message }
+                        if message.contains("a long-press delay is milliseconds")
+                ),
+                "ms={ms}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_view_under_the_insets_of_its_scroll_view_comes_out_from_under_them() {
         // The scroll view runs under a header 103 points tall and keeps 34
         // clear at its bottom, scrolled down 200 points: view 4's middle is
@@ -3307,6 +3981,91 @@ mod tests {
             !landed.is_empty() && landed.iter().all(|y| (103.0..=526.0).contains(y)),
             "{landed:?}"
         );
+    }
+
+    #[test]
+    fn a_press_of_a_text_drawn_without_a_native_view_lands_on_the_text() {
+        use nsh_core::{MountItem, ViewKind};
+        // A row that takes presses, with a cell's text the core draws in
+        // it (no native view, as a data table's): a press of the text goes
+        // to its middle, not to the row's.
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: 4,
+                    child: 5,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 5,
+                    frame: Bounds::new(point(px(200.0), px(0.0)), size(px(60.0), px(40.0))),
+                },
+                MountItem::Text {
+                    id: 5,
+                    text: Arc::new(nsh_core::AttributedText {
+                        text: "Oslo".into(),
+                        ..Default::default()
+                    }),
+                    layout: nsh_core::TextLayout(Arc::new(())),
+                    content: Bounds::default(),
+                },
+            ],
+        });
+        let page = Page {
+            target: 0.0,
+            ..Page::default()
+        };
+        let (pressed, pressed_x) = (page.pressed.clone(), page.pressed_x.clone());
+        let agent = Agent::new(model, Box::new(page));
+        let outcome = agent.take(TestStep::Press {
+            selector: "text:Oslo".into(),
+        });
+        assert!(matches!(outcome, StepOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(*pressed_x.lock().unwrap(), vec![230.0]);
+        assert_eq!(*pressed.lock().unwrap(), vec![20.0]);
+    }
+
+    #[test]
+    fn layout_places_a_view_where_its_natively_scrolled_scroll_view_shows_it() {
+        use nsh_core::{MountItem, ViewProps};
+        // The scroll view was scrolled down 200 points natively (a wheel, a
+        // finger): the scene still has it at its top.
+        let layout = |target: f32| {
+            let model = page_model();
+            let props = ViewProps {
+                test_id: Some("row".into()),
+                ..ViewProps::default()
+            };
+            let frame = Bounds::new(point(px(0.0), px(target)), size(px(320.0), px(40.0)));
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(props),
+                    },
+                    MountItem::Frame { id: 4, frame },
+                ],
+            });
+            let page = Page {
+                offset: Mutex::new(200.0),
+                target,
+                translation_y: 500.0,
+                ..Page::default()
+            };
+            let agent = Agent::new(model, Box::new(page));
+            let layout = agent.layout("id:row").unwrap().unwrap();
+            (layout.y, layout.clipped)
+        };
+        // 600 points down its content, it shows 400 points down the window,
+        // inside the scroll view.
+        assert_eq!(layout(600.0), (400.0, false));
+        // Scrolled past, it is cut.
+        assert_eq!(layout(100.0), (-100.0, true));
     }
 
     #[test]
@@ -3418,6 +4177,41 @@ mod tests {
             "{outcome:?}"
         );
         assert!(pressed.is_empty());
+    }
+
+    #[test]
+    fn an_app_keeps_the_batch_it_sends_while_its_engine_starts() {
+        // The web's engine runs on the page's thread: a Rust app's first
+        // batch comes while the engine starts, before the host hands the
+        // engine over. The views of the app before it are gone; its own
+        // stay (#4087).
+        let model = Model::default();
+        let first = |_: &Model| {
+            let (engine, batches) =
+                crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+            let batch = batches
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (engine, batch)
+        };
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let (old, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(old.control());
+        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        // The app reloads: the next engine's first batch comes before it
+        // started, as on the web.
+        model.set_up_engine(&mut config);
+        let (new, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(new.control());
+        let texts = model.texts().unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Count: 0").count(),
+            1,
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -3583,8 +4377,35 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         // Not one of the app's views: the platform's control of that name,
-        // by its id, its label, or either for a bare name.
-        for selector in ["id:more", "label:More", "more", "More"] {
+        // by its id, its label, role:button[label], or either for a bare name.
+        for selector in ["id:more", "label:More", "role:button[More]", "more", "More"] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(true)
+                },
+                "shows {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::Count {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::json!(1)
+                },
+                "count {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::WaitFor {
+                    selector: selector.into(),
+                    timeout_ms: 500,
+                    gone: false,
+                }),
+                ok,
+                "waitFor {selector}"
+            );
             assert_eq!(
                 agent.take(TestStep::Press {
                     selector: selector.into()
@@ -3595,7 +4416,21 @@ mod tests {
         }
         // Named by nothing the platform draws (or by more than a name): the
         // app's views' failure.
-        for selector in ["id:less", "text:More", "id:more >> nth=0"] {
+        for selector in [
+            "id:less",
+            "text:More",
+            "role:link[More]",
+            "id:more >> nth=0",
+        ] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(false)
+                },
+                "shows {selector}"
+            );
             assert!(
                 matches!(
                     agent.take(TestStep::Press { selector: selector.into() }),
@@ -3615,6 +4450,7 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             [
+                "press 500",
                 "press 500",
                 "press 500",
                 "press 500",
@@ -3924,6 +4760,8 @@ mod tests {
         inner: Arc<Model>,
         waits: std::sync::atomic::AtomicUsize,
         manual_clock: bool,
+        /// The app's engine, as a host's model has it once it started.
+        engine: Option<EngineControl>,
     }
 
     impl CountingScene {
@@ -3932,7 +4770,13 @@ mod tests {
                 inner,
                 waits: std::sync::atomic::AtomicUsize::new(0),
                 manual_clock,
+                engine: None,
             }
+        }
+
+        fn with_engine(mut self, engine: EngineControl) -> Self {
+            self.engine = Some(engine);
+            self
         }
 
         fn take_waits(&self) -> usize {
@@ -3943,6 +4787,11 @@ mod tests {
     impl Scene for CountingScene {
         fn activity(&self) -> Result<Activity, String> {
             self.inner.activity()
+        }
+        fn engine_caught_up(&self, timeout: Duration) {
+            if let Some(engine) = &self.engine {
+                engine_flushed(engine, timeout);
+            }
         }
         fn wait_for_batch(&self, seen: u64, timeout: Duration) {
             self.waits
@@ -4000,10 +4849,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {
@@ -4278,6 +5127,61 @@ mod tests {
         fn quit(&self) {}
     }
 
+    /// [`Tally`], whose press takes the app longer than the quiet window
+    /// to handle: JS of a debug build on a busy machine.
+    #[component]
+    fn SlowTally() -> impl IntoElement {
+        let count = signal(0_u32);
+        view()
+            .child(text(move || format!("Count: {}", count.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        std::thread::sleep(QUIET * 3);
+                        count.update(|c| *c += 1);
+                    })
+                    .child(text("Add")),
+            )
+    }
+
+    #[test]
+    fn a_step_ends_once_the_engine_handled_its_input() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<SlowTally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let scene =
+            Arc::new(CountingScene::new(model.clone(), false).with_engine(engine.control()));
+        let agent = Agent::new(
+            scene,
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        // Nothing comes back for longer than the quiet window after the
+        // press: the step still ends with what the press made.
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Add".into(),
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::Texts),
+            StepOutcome::Done {
+                value: serde_json::json!(["Count: 1", "Add"])
+            }
+        );
+        drop(engine);
+    }
+
     #[test]
     fn steps_wait_for_a_window_to_show_its_first_frame() {
         let (engine, batches) =
@@ -4342,6 +5246,105 @@ mod tests {
         assert!(scene.take_waits() > 0);
         assert!(!agent.native.opening());
 
+        drop(engine);
+    }
+
+    /// [`Fake`] running a native animation that ends by itself until
+    /// `ends_at`, as a color transition does that starts as a screen
+    /// appears; `mid` records a picture taken before it ended.
+    struct Animated {
+        fake: Fake,
+        ends_at: Arc<Mutex<Instant>>,
+        mid: Arc<AtomicBool>,
+    }
+
+    impl Native for Animated {
+        fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            self.fake.bounds(id)
+        }
+        fn viewport(&self) -> Size<Points> {
+            self.fake.viewport()
+        }
+        fn press(&self, at: Point<Points>) {
+            self.fake.press(at);
+        }
+        fn long_press(&self, _: Point<Points>, _: Duration) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _: &str) {}
+        fn key(&self, _: Key) {}
+        fn input_text(&self, _: NodeId) -> Option<String> {
+            None
+        }
+        fn back(&self) -> Result<(), String> {
+            Err("no back here".into())
+        }
+        fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn animating(&self) -> bool {
+            Instant::now() < *self.ends_at.lock().unwrap()
+        }
+        fn screenshot(&self) -> Result<Vec<u8>, String> {
+            if self.animating() {
+                self.mid.store(true, Ordering::Relaxed);
+            }
+            Ok(Vec::new())
+        }
+        fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_dark(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn a_screenshot_waits_for_a_finite_animation_to_end() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let ends_at = Arc::new(Mutex::new(Instant::now()));
+        let mid = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Animated {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                ends_at: ends_at.clone(),
+                mid: mid.clone(),
+            }),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::WaitFor {
+                selector: "Add".into(),
+                timeout_ms: 5000,
+                gone: false,
+            }),
+            ok
+        );
+
+        // A transition starts after the app was left quiet, without a
+        // batch: the picture shows its end, not its first frames.
+        *ends_at.lock().unwrap() = Instant::now() + QUIET * 3;
+        assert!(matches!(
+            agent.take(TestStep::Screenshot),
+            StepOutcome::Done { .. }
+        ));
+        assert!(!mid.load(Ordering::Relaxed));
+        assert!(Instant::now() >= *ends_at.lock().unwrap());
         drop(engine);
     }
 
@@ -4484,6 +5487,74 @@ mod tests {
             }),
             StepOutcome::Done { value } if value.is_array()
         ));
+        drop(engine);
+    }
+
+    /// The server's hello and its test's setup may come on the dev client's
+    /// thread before the thread that started the client sets it.
+    #[test]
+    fn a_session_that_starts_before_its_client_is_set_answers_the_test() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let control = engine.control();
+        let tester =
+            Tester::new(move |model| Box::new(Fake(control.clone(), Arc::default(), Some(model))));
+        let traced = Arc::new(Mutex::new(Vec::new()));
+        let heard = traced.clone();
+        let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc", None, move |event| {
+            if let ClientEvent::Trace { items } = event {
+                heard.lock().unwrap().extend(items);
+            }
+        })
+        .unwrap();
+        server.test_session();
+        server.set_test_trace(true);
+        let (tests, (set_up, is_set_up)) = (tester.clone(), std::sync::mpsc::channel());
+        let client = DevClient::start(
+            format!("ws://{}{WS_PATH}", server.local_addr()),
+            {
+                let mut host = HostInfo::new(HostPlatform::MacOs);
+                host.device = "tester".into();
+                host.bytecode_version = "bc".into();
+                host.tests = true;
+                host
+            },
+            move |event| {
+                let setup = matches!(event, DevEvent::TestSetup { .. });
+                tests.event(event);
+                if setup {
+                    let _ = set_up.send(());
+                }
+            },
+        )
+        .unwrap();
+        // The session started and no client is set.
+        is_set_up.recv_timeout(Duration::from_secs(10)).unwrap();
+        let model = tester.model().expect("the session's model");
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                model.apply(&batch);
+            }
+        });
+        let client = Arc::new(client);
+        let (late, setting) = (tester.clone(), client.clone());
+        let setting = std::thread::spawn(move || {
+            // Past the app's first batch and the step's arrival.
+            std::thread::sleep(Duration::from_millis(100));
+            late.set_client(&setting);
+        });
+        assert_eq!(
+            server.step(
+                TestStep::Ready { timeout_ms: 5000 },
+                Duration::from_secs(10)
+            ),
+            Ok(serde_json::Value::Null)
+        );
+        assert!(
+            !traced.lock().unwrap().is_empty(),
+            "the first batch's trace"
+        );
+        setting.join().unwrap();
         drop(engine);
     }
 }

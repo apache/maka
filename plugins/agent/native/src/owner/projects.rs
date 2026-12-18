@@ -86,16 +86,12 @@ impl Owner {
                 .cmp(&a.last_used_at)
                 .then_with(|| a.path.cmp(&b.path))
         });
+        let excluded = self.private_exclusions()?;
         let mut paths = Vec::new();
         for location in locations {
-            if workspace::observed(
-                self.workspace_roots.clone(),
-                &location.path,
-                self.home.as_deref(),
-                self.managed_worktrees.clone(),
-            )
-            .await?
-            .is_none()
+            if workspace::observed(&location.path, self.home.as_deref(), &excluded)
+                .await?
+                .is_none()
             {
                 continue;
             }
@@ -123,14 +119,12 @@ impl Owner {
             path,
         })
     }
-    async fn project_directory(&self, path: &str) -> Result<Option<ProjectRegistration>, String> {
-        let Some(directory) = workspace::selected(
-            self.workspace_roots.clone(),
-            path,
-            self.home.as_deref(),
-            self.managed_worktrees.clone(),
-        )
-        .await?
+    async fn project_directory(
+        &self,
+        path: &str,
+    ) -> Result<Option<(ProjectRegistration, filesystem::ResolvedProject)>, String> {
+        let excluded = self.private_exclusions()?;
+        let Some(directory) = workspace::selected(path, self.home.as_deref(), &excluded).await?
         else {
             return Ok(None);
         };
@@ -139,18 +133,15 @@ impl Owner {
         else {
             return Ok(None);
         };
-        if workspace::selected(
-            self.workspace_roots.clone(),
-            path,
-            self.home.as_deref(),
-            self.managed_worktrees.clone(),
-        )
-        .await?
-        .is_none_or(|current| current.identity != physical.observation)
+        if workspace::selected(path, self.home.as_deref(), &excluded)
+            .await?
+            .is_none_or(|current| current.identity != physical.observation)
         {
             return Ok(None);
         }
-        Ok(self.project_registration(directory.path, &physical))
+        Ok(self
+            .project_registration(directory.path, &physical)
+            .map(|registration| (registration, physical)))
     }
 
     fn project_registration(
@@ -175,7 +166,7 @@ impl Owner {
         let records = self.project_records().await?;
         let result = match input {
             ProjectsRead::Directory { path } => {
-                let Some(location) = self.project_directory(&path).await? else {
+                let Some((location, _)) = self.project_directory(&path).await? else {
                     return Ok(ProjectsPage::Unavailable);
                 };
                 let project = match records
@@ -245,7 +236,6 @@ impl Owner {
                     .owned_root()
                     .map_err(|error| error.to_string())?;
                 workspace::initialize(
-                    &owner.workspace_roots,
                     &input.path,
                     owner.home.as_deref(),
                     &owner.managed_worktrees,
@@ -282,7 +272,6 @@ impl Owner {
             .owned_root()
             .map_err(|_| "agent_root_unavailable")?;
         let Some((mut workspace, identity)) = workspace::initialize_observed(
-            &self.workspace_roots,
             path,
             self.home.as_deref(),
             &self.managed_worktrees,
@@ -338,14 +327,14 @@ impl Owner {
         &self,
         project_id: Uuid,
         path: &str,
-    ) -> Result<Option<(ProjectRecord, String)>, String> {
+    ) -> Result<Option<(ProjectRecord, String, filesystem::ResolvedProject)>, String> {
         let Some(record) = self.project_record(project_id).await? else {
             return Ok(None);
         };
         if record.archived_at.is_some() {
             return Ok(None);
         }
-        let Some(registration) = self.project_directory(path).await? else {
+        let Some((registration, physical)) = self.project_directory(path).await? else {
             return Ok(None);
         };
         if registration.identity != record.identity
@@ -356,7 +345,7 @@ impl Owner {
         {
             return Ok(None);
         }
-        Ok(Some((record, registration.path)))
+        Ok(Some((record, registration.path, physical)))
     }
 
     pub(super) async fn select_project(
@@ -364,7 +353,7 @@ impl Owner {
         project_id: Uuid,
         path: &str,
     ) -> Result<Option<PreparedProjectWorkspace>, String> {
-        let Some((record, path)) = self.project_selection(project_id, path).await? else {
+        let Some((record, path, _)) = self.project_selection(project_id, path).await? else {
             return Ok(None);
         };
         let writer = self
@@ -380,7 +369,6 @@ impl Owner {
             .owned_root()
             .map_err(|_| "agent_root_unavailable")?;
         let Some(mut workspace) = workspace::initialize(
-            &self.workspace_roots,
             &path,
             self.home.as_deref(),
             &self.managed_worktrees,
@@ -406,7 +394,7 @@ impl Owner {
     where
         S: Statement<Value = Result<T, ProjectError>>,
         T: std::marker::Send + 'static,
-        F: FnOnce(T) -> ProjectRecord + std::marker::Send + 'static,
+        F: Fn(T) -> ProjectRecord + std::marker::Send + 'static,
     {
         let root = self
             .store
@@ -483,7 +471,7 @@ impl Owner {
         let archiving = matches!(&input, ProjectChange::Archive { .. });
         match input {
             ProjectChange::Register { path, expected } => {
-                let Some(registration) = self.project_directory(&path).await? else {
+                let Some((registration, _)) = self.project_directory(&path).await? else {
                     return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                 };
                 let current = self
@@ -588,7 +576,7 @@ impl Owner {
                 if reference(&current) != project {
                     return Ok(NativeMutation::Returned(ProjectResult::Changed));
                 }
-                let Some(registration) = self.project_directory(&path).await? else {
+                let Some((registration, _)) = self.project_directory(&path).await? else {
                     return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                 };
                 let path = &registration.path;
@@ -600,6 +588,7 @@ impl Owner {
                 if other.as_ref().map(reference) != destination {
                     return Ok(NativeMutation::Returned(ProjectResult::Changed));
                 }
+                let excluded = self.private_exclusions()?;
                 let mut workspaces = Vec::new();
                 for path in std::iter::once(path.as_str()).chain(
                     current
@@ -608,22 +597,12 @@ impl Owner {
                         .chain(other.iter().flat_map(|project| &project.locations))
                         .map(|location| location.path.as_str()),
                 ) {
-                    let Some(directory) = workspace::selected(
-                        self.workspace_roots.clone(),
-                        path,
-                        self.home.as_deref(),
-                        self.managed_worktrees.clone(),
-                    )
-                    .await?
+                    let Some(directory) =
+                        workspace::selected(path, self.home.as_deref(), &excluded).await?
                     else {
                         return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                     };
-                    let directory = workspace::open_directory(
-                        &self.workspace_roots,
-                        &directory,
-                        &self.managed_worktrees,
-                    )
-                    .await?;
+                    let directory = workspace::open_directory(&directory, &excluded).await?;
                     workspaces.push(
                         self.store
                             .workspace(directory)
@@ -687,7 +666,6 @@ impl Owner {
                     .owned_root()
                     .map_err(|_| "agent_root_unavailable")?;
                 let Some(mut selected) = workspace::initialize(
-                    &self.workspace_roots,
                     path,
                     self.home.as_deref(),
                     &self.managed_worktrees,
@@ -792,11 +770,14 @@ impl<S, T, F> Statement for ProjectCompletion<S, F>
 where
     S: Statement<Value = Result<T, ProjectError>>,
     T: std::marker::Send + 'static,
-    F: FnOnce(T) -> ProjectRecord + std::marker::Send + 'static,
+    F: Fn(T) -> ProjectRecord + std::marker::Send + 'static,
 {
     type Value = ProjectCompletionValue;
     type Output = Value;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
@@ -807,7 +788,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(caller) = &self.caller {
@@ -837,7 +818,7 @@ where
         Ok(Prepared {
             value: ProjectCompletionValue {
                 result: serde_json::to_value(result)?,
-                notify: prepared.changed.then_some(self.root),
+                notify: prepared.changed.then(|| self.root.clone()),
             },
             changed: prepared.changed,
             notification: prepared.notification,

@@ -29,10 +29,12 @@ nsh run App.tsx --target android       # TSX 应用
 先启动模拟器或连接设备（`adb devices` 会列出它们）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
-`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。
+`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名
+（`nsh.json` 的 `id`）安装，启动器里显示应用的 `name` 和 Android `icon`；名称或图标变了会重新构建宿主
+（[开发宿主](./dev-server-and-debugging.md#nsh-run)）。
 
 这些开发构建中的 `libnsh.so` 不带调试信息，APK 因此小到能在模拟器上更新；完整的库在它旁边的 `symbols/<abi>/` 中，供 `ndk-stack`
-和调试器使用。设备没有空间更新开发宿主时，NSH 会先卸载它再重新安装：它只保存所运行应用写下的数据。应用自己的 APK 从不会被自动卸载：
+和调试器使用。设备没有空间更新共用的开发宿主（应用没有 `id` 时）时，NSH 会先卸载它再重新安装：它只保存所运行应用写下的数据。应用自己的 APK 从不会被自动卸载：
 错误信息会说明如何腾出空间。
 
 ## 打包
@@ -46,7 +48,8 @@ Rust 应用的 APK 带有它自己的 `libnsh.so`，用你的 crate 构建，其
 
 APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的 keystore，否则用调试密钥签名。发布签名和图标见[打包](./packaging.md#android)。
 
-NSH 以 16 KB ELF 对齐构建 `libnsh.so`，并将未压缩的原生库按 16 KB ZIP 边界打包。
+NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
+中的原生库不压缩，按 16 KB ZIP 边界存放。
 release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
 `.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
 
@@ -97,7 +100,8 @@ cargo xtask android-embed    # writes dist/nsh/embed/android/{nsh,nsh-dev}.aar
 
 AAR 包含 Java 运行时以及适用于 `arm64-v8a`、`armeabi-v7a` 和 `x86_64` 的 `libnsh.so`，库中带有符号：应用的 Gradle
 构建在打包时去除符号，并保留它们用于崩溃报告。它声明了 `INTERNET` 和
-`ACCESS_NETWORK_STATE` 权限，要求 **API 26**（Android 8）或更高版本。它自带 R8 规则（`proguard.txt`），开启混淆的构建会自动应用：原生库按名字
+`ACCESS_NETWORK_STATE` 权限，以及在 Android 13 之前让运行时注册的接收器只对应用自己开放的签名级权限
+`${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`（与 androidx 同名，二者会合并），要求 **API 26**（Android 8）或更高版本。它自带 R8 规则（`proguard.txt`），开启混淆的构建会自动应用：原生库按名字
 查找运行时的类，因此 `com.longbridge.nsh` 保持原样。
 
 把它加入应用模块，例如从 `libs` 文件夹引入：
@@ -182,6 +186,29 @@ setContentView(column);
 
 视图的尺寸就是应用的窗口：NSH 按视图的尺寸布局应用，尺寸变化时重新布局。再次加载会替换正在运行的应用。完整示例见
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`。
+
+### 宿主应用中的安全区域
+
+`NshView` 的安全区域来自它收到的 window insets：系统栏和刘海区域，减去视图没有压在下面的部分。应用用
+`safeAreaInsets()` 读取结果，再加上宿主用 `setAdditionalSafeAreaInsets` 额外设置的部分。
+
+- **窗口要画到系统栏下面。** 目标 Android 15（API 35）的应用默认就是 edge-to-edge。更早的版本要由宿主自己打开，
+  例如用 androidx 的 `EdgeToEdge.enable(activity)`，或 `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`。
+  否则系统栏在窗口外面，安全区域为 0。
+- **让 insets 传到视图。** 父视图上的监听器如果消费了 insets（返回 `WindowInsetsCompat.CONSUMED`，或给父视图加
+  padding 后往下传更小的 insets），`NshView` 的安全区域就是 0。请原样返回 insets。
+- **宿主自己的视图用同样的 insets 对齐。** 和应用并排的宿主视图（例如显示同一页面的 `WebView`）用
+  `ViewCompat.setOnApplyWindowInsetsListener` 读取，并原样返回 insets。insets 的单位是像素；除以
+  `getResources().getDisplayMetrics().density` 得到 dp，也就是默认缩放下 `WebView` 的 CSS 像素：
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // 把 bars.top / density 和 bars.bottom / density 作为 CSS 变量交给页面。
+    return insets;
+});
+```
 
 ## `NshView`
 
@@ -306,7 +333,7 @@ nsh.watchScroll("page", new NshView.ScrollWatcher() {
 
 ## 主题覆盖
 
-嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色）：
+嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。应用主题中由被覆盖的 token 派生的颜色（`"ring": "var(--primary)"`）会随覆盖变化，覆盖中的 `var()` 也可以引用应用自己的 token。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色；只在 `dark` 下设置的 token 保留应用的浅色模式值）：
 
 ```java
 nsh.setThemeOverrides("{ \"cssVars\": {"
@@ -379,10 +406,19 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 从前台的 activity 启动它，并返回它的 `ActivityResult`（结果码和对方返回的 intent），能跨越配置变更；`can_start(env, &intent)`
 判断是否有已安装的应用响应这个 intent。Android 11+ 只让应用看到 manifest 里查询过的应用：crate 在自己的 `Cargo.toml` 里声明这些查询
 （[打包的应用需要什么](./nshm.md#打包的应用需要什么)）。`output_file(env, name)` 在应用缓存里新建一个文件，并给出对方通过应用的
-file provider 写入的 `content://` URI（`MediaStore.EXTRA_OUTPUT`）；`picker::prepare_image(path, name, &request)` 像
+file provider 写入的 `content://` URI（`MediaStore.EXTRA_OUTPUT`）；`content_uri(env, path)` 是另一个应用读取应用自己存储中一个已有文件所用的
+`content://` URI 和 MIME 类型（用于分享或"用其他应用打开"intent 的 `EXTRA_STREAM`），文件不在应用存储中时为 `None`；`picker::prepare_image(path, name, &request)` 像
 `Picker.pickImages` 一样处理一个图片文件。`with_env(f)` 用当前线程的 JNI 环境运行 `f`（供应用和它的 nshm 的代码使用；其他 crate 通过上面的 `ndk-context` 获取 VM），返回它的结果或 JNI 错误（Java 异常会记录到日志并清除）。应用在后台时发起的请求以
 `ActivityError::NoActivity` 失败。`nsh-extra` 的相机
 （`crates/nsh-extra/src/camera/android.rs`）用到了它们全部。
+
+## 在 Rust 中显示系统界面
+
+需要显示系统界面（弹出菜单、对话框、分享面板）的 Rust 代码，从发起调用的那个 surface 显示它。在 UI 线程任务（`run_on_main_thread`）里，
+`nsh::presenting_activity(env)` 是这个 surface 的视图所在的 activity，没有元素作为锚点时在它之上显示（视图不在任何能显示界面的 activity
+里时为 `None`）；`nsh::native_view(env, node)` 是这个 surface 中某个元素的 `View`（元素 `ref` 的节点，即模块函数的 `NodeRef` 参数；
+`ROOT_ID` 是 surface 的根视图），无论它在 surface 里还是在某个 modal 里：属于这个元素的弹出窗口以它为锚点。两者都返回全局引用，
+不在这样的任务里时为 `None`，JNI 出错时返回该错误。两者都要在任务运行时取得。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的视图。
 
 ## 用 Rust 实现 Java 监听器
 
@@ -393,6 +429,15 @@ Java 发起调用的线程上交给 `handler`（方法名和参数），所以 c
 这种方式只能实现接口：接收抽象类的 API（`UtteranceProgressListener`）需要一个 Java 子类，由 crate 作为库自带（[Java 代码](./packaging.md#java-代码)）。
 返回基本类型的方法必须得到装箱成对应类型的值（`boolean` 对应 `java.lang.Boolean`）：在这里返回 `None`，或在 `Proxy` 丢弃后被调用，都会在 Java 中抛出
 `NullPointerException`。
+
+## 在 Rust 中接收广播
+
+以广播作答的 Android API（选择器的 `IntentSender` 报告用户选中的应用、闹钟或通知发回的 `PendingIntent`、下载完成）由
+`receiver::register(env, action, handler)` 接收：一个注册在 application 上、接收这个 action 的接收器，它收到的广播在 UI 线程上交给
+`handler`（广播的 `Intent`），所以 crate 不需要自带 `BroadcastReceiver` 子类。它不导出：只接收应用自己的广播（让 `PendingIntent`
+的 intent 指向应用自己的包名）和系统的广播，不接收其他应用的。Android 12 及以下靠运行时 manifest 声明的签名级权限做到这一点，所以
+另一个系统应用以自己身份发出的广播（如下载服务发出的 `DOWNLOAD_COMPLETE`）在那些版本上可能收不到。
+广播可能到来期间要一直持有返回的 `Receiver`；丢弃即注销。
 
 ## 来自其他代码的通知
 

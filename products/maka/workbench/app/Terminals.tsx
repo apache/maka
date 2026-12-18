@@ -17,21 +17,23 @@
  * under the License.
  */
 
+import { appUpdater } from './appUpdater';
 import { tr } from './locale';
 import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
+  radius,
   textTooltip,
 } from './ui';
 
@@ -39,58 +41,108 @@ type TerminalRow = ReturnType<TerminalsModel['entries']>[number];
 
 export function PersonalTerminals(props: {
   model: TerminalsModel;
-  entries: readonly TerminalRow[];
-  selected?: string;
   cwd?: string;
   open(entry: ResourceUpdate): void;
 }) {
   const model = props.model;
-  const hasShell = () => props.entries.length > 0;
+  const hasShell = () => model.shells().length > 0;
   return (
-    <View style={{ gap: 8, flexShrink: 0 }}>
+    <View testID="shell-strip" style={{ gap: 4, flexShrink: 0 }}>
       <If
         when={hasShell()}
         else={
-          <View style={{ gap: 8, paddingVertical: 16, alignItems: 'center' }}>
-            <Icon name="terminal" size={20} color={C.muted} />
-            <If when={props.cwd}>
-              <Directory path={props.cwd!} />
-            </If>
-            <StartTerminal model={model} iconOnly={false} />
-          </View>
+          <If
+            when={!model.error() && !model.pending().length && model.opening()}
+            else={
+              <View style={{ gap: 8, paddingVertical: 16, alignItems: 'center' }}>
+                <Icon name="terminal" size={20} color={C.muted} />
+                <If when={props.cwd}>
+                  <Directory path={props.cwd!} />
+                </If>
+                <StartTerminal model={model} iconOnly={false} />
+              </View>
+            }
+          >
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Starting shell…')}</Text>
+          </If>
         }
       >
-        <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+        <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center', flexShrink: 0 }}>
           <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
             <View style={{ flexDirection: 'row', gap: 4 }}>
-              <Each of={props.entries} key={(row) => row.value().result.ref}>
-                {(row, index) => (
-                  <Button
-                    selected={props.selected === row().value().result.ref}
-                    onPress={inputAction(props.open, row().value())}
-                    style={{ ...controlStyle, flexDirection: 'row', gap: 6, alignItems: 'center' }}
-                    selectedStyle={{ backgroundColor: C.cardRaised }}
-                    hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
-                  >
-                    <Icon name="terminal" size={14} color={C.muted} />
-                    <Text style={{ ...captionTextStyle, color: C.text }}>
-                      {tr('Shell {number}', { number: String(index() + 1) })}
-                    </Text>
-                  </Button>
-                )}
+              <Each of={model.shells()} key={(row) => row.value().result.ref}>
+                {(row) => {
+                  const entry = () => row().value();
+                  const ref = entry().result.ref;
+                  const name = () => tr('Shell {number}', { number: String(row().number) });
+                  const selected = () => model.selectedShellRef() === ref;
+                  const busy = () => model.closingAll() || model.closing().has(ref);
+                  return (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        borderRadius: radius(6),
+                        backgroundColor: selected() ? C.pressed : 'transparent',
+                      }}
+                    >
+                      <Button
+                        selected={selected()}
+                        disabled={busy()}
+                        accessibilityLabel={name()}
+                        onPress={() => props.open(entry())}
+                        style={{ paddingLeft: 8, paddingRight: 4, paddingVertical: 5 }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text
+                          style={{ ...captionTextStyle, color: selected() ? C.text : C.secondary }}
+                        >
+                          {name()}
+                        </Text>
+                      </Button>
+                      <Button
+                        accessibilityLabel={tr('Close {name}', { name: name() })}
+                        tooltip={textTooltip(() => tr('Close {name}', { name: name() }))}
+                        disabled={busy()}
+                        onPress={inputAction(model.closeShell, {
+                          sessionId: entry().sessionId,
+                          ref,
+                        })}
+                        style={{
+                          width: 24,
+                          height: 24,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: radius(4),
+                        }}
+                        hoverStyle={controlHoverStyle()}
+                        activeStyle={{ backgroundColor: C.pressed }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="close" size={12} color={C.muted} />
+                      </Button>
+                    </View>
+                  );
+                }}
               </Each>
             </View>
           </Scroll>
           <StartTerminal model={model} iconOnly />
         </View>
       </If>
-      <If when={Boolean(model.error()) || (model.known() && model.pending().length > 0)}>
+      <If
+        when={
+          (!appUpdater.isInstalling() && Boolean(model.error())) ||
+          (model.known() && model.pending().length > 0)
+        }
+      >
         <InlineCallout
-          tone={model.error() ? 'danger' : 'info'}
-          message={model.error() || tr('Checking terminal command status…')}
+          tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
+          message={
+            (!appUpdater.isInstalling() && model.error()) || tr('Checking terminal command status…')
+          }
           action={
-            model.error()
+            !appUpdater.isInstalling() && model.error()
               ? { label: tr('Refresh'), onPress: inputAction(model.refresh, null) }
               : undefined
           }
@@ -119,7 +171,9 @@ function StartTerminal(props: { model: TerminalsModel; iconOnly: boolean }) {
   return (
     <SettingsButton
       onPress={inputAction(model.start, null)}
-      disabled={model.starting() || !model.known() || !!model.pending().length}
+      disabled={
+        model.closingAll() || model.starting() || !model.known() || !!model.pending().length
+      }
       accessibilityLabel={tr('New terminal')}
       label={model.starting() ? tr('Starting shell…') : tr('New terminal')}
       tone={props.iconOnly ? 'quiet' : 'primary'}
@@ -144,7 +198,7 @@ export function AgentTerminals(props: {
   ]);
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 4 }}>
-      <If when={Boolean(props.model.error()) && items().length > 0}>
+      <If when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length > 0}>
         <InlineCallout
           tone="danger"
           message={props.model.error()}
@@ -152,7 +206,7 @@ export function AgentTerminals(props: {
         />
       </If>
       <If
-        when={Boolean(props.model.error()) && items().length === 0}
+        when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length === 0}
         else={
           <>
             <If when={items().length === 0 && !props.model.error()}>
@@ -166,7 +220,7 @@ export function AgentTerminals(props: {
                 item.kind === 'entry' ? item.row.value().result.ref : item.kind
               }
               estimatedItemSize={48}
-              accessibilityLabel={tr('Agent terminals')}
+              accessibilityLabel={tr('Agent commands')}
               style={{ flex: 1, minHeight: 0 }}
             >
               {(item) => {
@@ -177,15 +231,14 @@ export function AgentTerminals(props: {
                       accessibilityLabel={tr('Finished commands')}
                       onPress={() => expanded.set(!expanded())}
                       style={{
-                        ...controlStyle,
+                        ...controlStyle(),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 6,
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.muted} />
+                      <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.secondary} />
                       <Text style={{ ...captionTextStyle, color: C.text }}>
                         {tr('Finished commands')}
                       </Text>
@@ -218,16 +271,16 @@ function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUp
       accessibilityLabel={tr('Open terminal {name}', { name: title() })}
       tooltip={textTooltip(title)}
       style={{
-        ...controlStyle,
+        ...controlStyle(),
+        borderRadius: radius(8),
         minHeight: 48,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
       }}
-      hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
+      focusStyle={quietFocusStyle()}
     >
-      <Icon name="terminal" size={16} color={C.muted} />
+      <Icon name="terminal" size={16} color={C.secondary} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text style={[{ ...codeTextStyle, color: C.text }, { numberOfLines: 1 }]}>{title()}</Text>
         <Text

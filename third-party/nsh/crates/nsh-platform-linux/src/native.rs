@@ -53,7 +53,11 @@ use crate::{image::AssetBase, surface::Surface, view::NshView};
 #[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]
+mod web_evaluation;
+#[cfg(feature = "webview")]
 mod web_scheme;
+#[cfg(feature = "webview")]
+mod webkit;
 
 /// A native component made by a registered factory.
 ///
@@ -343,9 +347,15 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             Some(Host::Web(None))
         );
         if unmade {
-            let web = web::WebHost::new(surface, view, p);
-            if let Some(Host::Web(slot)) = surface.native.hosts.borrow_mut().get_mut(&view.id()) {
-                *slot = Some(web);
+            match web::WebHost::new(surface, view, p) {
+                Ok(web) => {
+                    if let Some(Host::Web(slot)) =
+                        surface.native.hosts.borrow_mut().get_mut(&view.id())
+                    {
+                        *slot = Some(web);
+                    }
+                }
+                Err(err) => log::error!(target: "js", "web view: {err}"),
             }
         }
     }
@@ -353,7 +363,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
     match (hosts.get_mut(&view.id()), props) {
         (Some(Host::Video(video)), NativeProps::Video(p)) => {
             let base = surface.native.asset_base.borrow();
-            video.set(view, p, base.as_ref());
+            video.set(surface, view, p, base.as_ref());
         }
         #[cfg(feature = "webview")]
         (Some(Host::Web(Some(web))), NativeProps::WebView(p)) => web.set(view, p),
@@ -407,6 +417,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
                 video.seek(*seconds);
             }
         }
+        Command::CaptureFrame { request, time } => {
+            if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
+                video.capture_frame(request, *time);
+            }
+        }
         Command::Native { name, args } => {
             if let Some(mut component) = take_component(surface, view.id()) {
                 component.command(name, args);
@@ -433,6 +448,42 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             }
         }
         #[cfg(feature = "webview")]
+        Command::Evaluate { .. } | Command::CancelEvaluate { .. } => {
+            // Outside the hosts' borrow: a reply may come at once.
+            let found = match surface.native.hosts.borrow().get(&view.id()) {
+                Some(Host::Web(Some(web))) => web.evaluations(),
+                _ => None,
+            };
+            match (found, command) {
+                (Some((evaluations, scripts)), Command::Evaluate { request, script }) => {
+                    evaluations.start(*request, script, scripts)
+                }
+                (Some((evaluations, _)), Command::CancelEvaluate { request }) => {
+                    evaluations.cancel(*request)
+                }
+                // No page (the placeholder): the request is aborted.
+                (None, Command::Evaluate { request, .. }) => surface.event(
+                    view.id(),
+                    EventKind::WebEvaluation,
+                    EventPayload::Map(vec![
+                        ("id", nsh_core::PayloadValue::Number(*request as f64)),
+                        (
+                            "data",
+                            nsh_core::PayloadValue::Str(
+                                serde_json::json!({
+                                    "status": "error",
+                                    "code": nsh_core::element::codes::WEBVIEW_ABORTED,
+                                    "message": "the web view is not available",
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                    ]),
+                ),
+                _ => {}
+            }
+        }
+        #[cfg(feature = "webview")]
         _ => {
             // Outside the hosts' borrow: WebKit may call back at once.
             let web = match surface.native.hosts.borrow().get(&view.id()) {
@@ -454,7 +505,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
 pub(crate) fn page_of(widget: &gtk::Widget) -> Option<gtk::Widget> {
     let mut current = Some(widget.clone());
     while let Some(w) = current {
-        if w.is::<webkit6::WebView>() {
+        if w.type_().name() == "WebKitWebView" {
             return Some(w);
         }
         if w.is::<NshView>() {
@@ -562,6 +613,18 @@ fn host(view: &NshView, widget: &gtk::Widget, sized: bool) {
     });
 }
 
+/// How a video and its poster fit their box.
+fn fit(mode: ResizeMode) -> gtk::ContentFit {
+    match mode {
+        ResizeMode::Cover => gtk::ContentFit::Cover,
+        ResizeMode::Stretch => gtk::ContentFit::Fill,
+        // GTK draws no picture at its natural size in a box of another:
+        // `center` shrinks it to fit, as `scale-down`.
+        ResizeMode::Center | ResizeMode::ScaleDown => gtk::ContentFit::ScaleDown,
+        ResizeMode::Contain => gtk::ContentFit::Contain,
+    }
+}
+
 fn bounds(width: f32, height: f32) -> Bounds<Points> {
     Bounds {
         origin: Point {
@@ -642,6 +705,8 @@ struct Status {
     buffering: Cell<bool>,
     /// Playing was asked for (applied again once the stream is prepared).
     playing: Cell<bool>,
+    /// The poster, hidden when the first frame is ready.
+    poster: std::cell::RefCell<Option<gtk::Picture>>,
 }
 
 impl Status {
@@ -657,8 +722,12 @@ impl Status {
 /// A video: its stream and the widget showing it.
 struct VideoHost {
     emitter: Emitter,
-    /// A `Picture`, or a `Video` with controls.
+    /// An `Overlay` holding the media and its poster.
     widget: Option<gtk::Widget>,
+    /// A `Picture`, or a `Video` with controls, inside the overlay.
+    media: Option<gtk::Widget>,
+    /// The image shown until the first frame.
+    poster: Option<gtk::Picture>,
     stream: Option<gtk::MediaFile>,
     status: Rc<Status>,
     /// The props applied (`None` before the first).
@@ -696,6 +765,8 @@ impl VideoHost {
                 id: view.id(),
             },
             widget: None,
+            media: None,
+            poster: None,
             stream: None,
             status: Rc::default(),
             props: None,
@@ -704,7 +775,13 @@ impl VideoHost {
         }
     }
 
-    fn set(&mut self, view: &NshView, p: &VideoProps, base: Option<&AssetBase>) {
+    fn set(
+        &mut self,
+        surface: &Rc<Surface>,
+        view: &NshView,
+        p: &VideoProps,
+        base: Option<&AssetBase>,
+    ) {
         let old = self.props.take();
         let first = old.is_none();
         let old = old.unwrap_or_default();
@@ -714,6 +791,10 @@ impl VideoHost {
         }
         if reopened || p.controls != old.controls {
             self.show(view, p.controls);
+        }
+        if reopened || p.poster != old.poster {
+            self.clear_poster();
+            self.load_poster(surface, p.poster.as_deref(), p.resize_mode);
         }
         if p.rate != 1.0 {
             static WARNED: AtomicBool = AtomicBool::new(false);
@@ -735,19 +816,17 @@ impl VideoHost {
             let waiting = !p.paused && !self.status.loaded.get() && !self.status.failed.get();
             self.status.set_buffering(&self.emitter, waiting);
         }
-        if let Some(widget) = &self.widget {
-            if let Some(picture) = widget.downcast_ref::<gtk::Picture>() {
-                picture.set_content_fit(match p.resize_mode {
-                    ResizeMode::Cover => gtk::ContentFit::Cover,
-                    ResizeMode::Stretch => gtk::ContentFit::Fill,
-                    // GTK draws no picture at its natural size in a box of
-                    // another: `center` shrinks it to fit, as `scale-down`.
-                    ResizeMode::Center | ResizeMode::ScaleDown => gtk::ContentFit::ScaleDown,
-                    ResizeMode::Contain => gtk::ContentFit::Contain,
-                });
-            } else if let Some(video) = widget.downcast_ref::<gtk::Video>() {
+        if let Some(media) = &self.media {
+            if let Some(picture) = media.downcast_ref::<gtk::Picture>() {
+                picture.set_content_fit(fit(p.resize_mode));
+            } else if let Some(video) = media.downcast_ref::<gtk::Video>() {
                 video.set_loop(p.repeat);
             }
+        }
+        if p.resize_mode != old.resize_mode
+            && let Some(poster) = &self.poster
+        {
+            poster.set_content_fit(fit(p.resize_mode));
         }
         if reopened || p.progress_interval_ms != old.progress_interval_ms {
             self.observe(p.progress_interval_ms);
@@ -813,6 +892,7 @@ impl VideoHost {
     /// Stops and drops the stream, or keeps it paused where dropping it would
     /// stop the window drawing.
     fn close(&mut self) {
+        self.clear_poster();
         let handlers = std::mem::take(&mut self.handlers);
         let Some(stream) = self.stream.take() else {
             return;
@@ -833,7 +913,7 @@ impl VideoHost {
         if let Some(old) = self.widget.take() {
             view.remove_native(&old);
         }
-        let widget: gtk::Widget = if controls {
+        let media: gtk::Widget = if controls {
             let video = gtk::Video::new();
             // nsh drives playback (`paused`), not the widget.
             video.set_autoplay(false);
@@ -847,8 +927,60 @@ impl VideoHost {
             picture.set_can_target(false);
             picture.upcast()
         };
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&media));
+        if let Some(poster) = &self.poster {
+            overlay.add_overlay(poster);
+        }
+        let widget = overlay.upcast();
         fill(view, &widget);
+        self.media = Some(media);
         self.widget = Some(widget);
+    }
+
+    /// Shows `source` (an image) over the video until its first frame.
+    fn load_poster(&mut self, surface: &Rc<Surface>, source: Option<&str>, mode: ResizeMode) {
+        let Some(source) = source else { return };
+        // The first frame is there: it replaces the poster.
+        if self.status.loaded.get() {
+            return;
+        }
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_can_target(false);
+        picture.set_content_fit(fit(mode));
+        if let Some(overlay) = self
+            .widget
+            .as_ref()
+            .and_then(|widget| widget.downcast_ref::<gtk::Overlay>())
+        {
+            overlay.add_overlay(&picture);
+        }
+        self.poster = Some(picture.clone());
+        *self.status.poster.borrow_mut() = Some(picture.clone());
+        let scale = surface.root.scale_factor() as f64;
+        let name = source.to_owned();
+        crate::image::load_bitmap(surface, source, scale, move |result| match result {
+            Ok((texture, _)) => picture.set_paintable(Some(&texture)),
+            Err(message) => log::warn!("video poster {name}: {message}"),
+        });
+    }
+
+    /// Removes the poster, if one shows.
+    fn clear_poster(&mut self) {
+        self.status.poster.take();
+        if let Some(poster) = self.poster.take() {
+            if let Some(overlay) = self
+                .widget
+                .as_ref()
+                .and_then(|widget| widget.downcast_ref::<gtk::Overlay>())
+            {
+                overlay.remove_overlay(&poster);
+            }
+            if poster.parent().is_some() {
+                poster.unparent();
+            }
+        }
     }
 
     /// Reports `onProgress` every `interval_ms` while playing.
@@ -890,6 +1022,71 @@ impl VideoHost {
             }
         }
     }
+
+    fn capture_frame(&self, request: &str, time: Option<f64>) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter.emit(EventKind::FrameCapture, || {
+                EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(msg)),
+                ])
+            });
+        };
+        let Some(stream) = &self.stream else {
+            emit_err("video player is not ready");
+            return;
+        };
+        let _ = time;
+        let paintable = stream.current_image();
+        let w = paintable.intrinsic_width().max(stream.intrinsic_width());
+        let h = paintable.intrinsic_height().max(stream.intrinsic_height());
+        if w <= 0 || h <= 0 {
+            emit_err("no decoded video frame available yet");
+            return;
+        }
+        let texture = if let Some(tex) = paintable.downcast_ref::<gtk::gdk::Texture>() {
+            Some(tex.clone())
+        } else {
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+            snapshot.to_node().and_then(|node| {
+                let bounds = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                let window_renderer = self
+                    .widget
+                    .as_ref()
+                    .and_then(|widget| widget.root())
+                    .and_then(|root| root.downcast::<gtk::Window>().ok())
+                    .and_then(|win| win.renderer());
+                if let Some(renderer) = window_renderer {
+                    Some(renderer.render_texture(&node, Some(&bounds)))
+                } else {
+                    let fallback = gtk::gsk::CairoRenderer::new();
+                    fallback.realize(None::<&gtk::gdk::Surface>).ok().map(|()| {
+                        let tex = fallback.render_texture(&node, Some(&bounds));
+                        fallback.unrealize();
+                        tex
+                    })
+                }
+            })
+        };
+        let Some(texture) = texture else {
+            emit_err("failed to render video frame texture");
+            return;
+        };
+        let png = texture.save_to_png_bytes();
+        let uri = nsh_core::platform::clipboard::data_uri("image/png", &png);
+        let req = request.to_owned();
+        self.emitter.emit(EventKind::FrameCapture, || {
+            EventPayload::Map(vec![
+                ("request", PayloadValue::Str(req)),
+                ("uri", PayloadValue::Str(uri)),
+                ("width", PayloadValue::Number(f64::from(w))),
+                ("height", PayloadValue::Number(f64::from(h))),
+            ])
+        });
+    }
 }
 
 impl Drop for VideoHost {
@@ -900,7 +1097,7 @@ impl Drop for VideoHost {
         // A removal animation may keep the view on screen a little longer:
         // it shows the last frame, without the stream.
         if let Some(picture) = self
-            .widget
+            .media
             .as_ref()
             .and_then(|w| w.downcast_ref::<gtk::Picture>())
         {
@@ -926,6 +1123,9 @@ fn loaded(stream: &gtk::MediaFile, emitter: &Emitter, status: &Status) {
         return;
     }
     status.loaded.set(true);
+    if let Some(poster) = status.poster.take() {
+        poster.set_visible(false);
+    }
     // Playing asked for before the pipeline was ready.
     if status.playing.get() && !stream.is_playing() {
         stream.set_playing(true);

@@ -273,7 +273,7 @@ async fn lossy(
                 }
             }
         }
-        tokio::task::yield_now().await;
+        tokio::task::coop::consume_budget().await;
     }
     Ok(result)
 }
@@ -757,6 +757,7 @@ pub(crate) async fn fit(
                 content.push(file.content.clone());
             }
             let recipe = MessageRecipe::User {
+                is_pinned_memory: false,
                 content: Arc::new(Items::new(content, owner.clone())),
                 provider_options: None,
             };

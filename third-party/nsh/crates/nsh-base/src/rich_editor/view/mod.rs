@@ -68,10 +68,19 @@ pub struct RichEditorProps {
     /// read-only too. A read-only editor still selects and copies.
     #[prop(default = true)]
     pub editable: Prop<bool>,
-    /// Leaves Tab and Shift+Tab to the platform's focus navigation.
-    /// App key bindings can still capture them explicitly.
+    /// The largest pasted file read, in bytes. Larger files reach
+    /// `onPasteFiles` in `tooLarge` with only their name, MIME type and size.
+    /// By default files of any size are read, as for an `Input`.
+    #[prop(default = u64::MAX)]
+    pub paste_max_size: Prop<u64>,
+    /// Room kept between the selection and the editor's edges when it is
+    /// scrolled into view, as ProseMirror's `scrollMargin`: one number for
+    /// every side, or the sides named (each left out 0). An app with a
+    /// toolbar floating over the editor's top keeps the caret clear of it
+    /// with `{ top: <the toolbar's height> }`. Default 0: the selection
+    /// scrolls just into the visible area. The layout does not change.
     #[prop(default)]
-    pub tab_navigation: Prop<bool>,
+    pub scroll_margin: Prop<EdgeInsets>,
     /// Shown in an empty textblock while the document has no content
     /// (Tiptap's placeholder extension): the one the selection is in, at
     /// the document's top level, while the document can be edited (`showOnlyCurrent`, `includeChildren`,
@@ -118,6 +127,18 @@ pub struct RichEditorProps {
     /// platforms without one show nothing.
     #[prop(rename = "inputAccessoryViewID")]
     pub input_accessory: Prop<Option<SharedString>>,
+    /// The keyboard corrects what is typed, as an `Input`'s `auto_correct`
+    /// (TS `autoCorrect`) lets it: spelling, the suggestions over a soft
+    /// keyboard and, on iOS and macOS, smart quotes, dashes and text
+    /// replacement. Default false: a document may hold code and
+    /// identifiers. Turn it on for an editor of prose (notes, a message).
+    #[prop(default)]
+    pub auto_correct: Prop<bool>,
+    /// Automatic capitalization, as an `Input`'s `auto_capitalize` (TS
+    /// `autoCapitalize`). Default `"none"`; `"sentences"` is what a
+    /// platform's own text view does for prose.
+    #[prop(default = AutoCapitalize::None)]
+    pub auto_capitalize: Prop<AutoCapitalize>,
     /// Tiptap's bubble menu: shown next to the selection while the app
     /// fills it (the app decides when, from the session's state: a link
     /// under the caret, a selection of text), above it, below it where
@@ -162,6 +183,18 @@ pub struct RichEditorFile {
     pub data: Vec<u8>,
 }
 
+/// A pasted file whose bytes exceed the editor's `pasteMaxSize`.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct RichEditorUnreadFile {
+    /// Its name.
+    pub name: String,
+    /// Its MIME type.
+    pub mime: String,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
 /// Files pasted into a `RichEditor`, which the app inserts as it likes (an
 /// image node, a link to a saved copy): the editor inserts nothing for them,
 /// as Tiptap's file handler leaves them to its `onPaste`.
@@ -170,8 +203,15 @@ pub struct RichEditorFile {
 pub struct RichEditorPastedFiles {
     /// Files with their bytes, in the platform's order.
     pub files: Vec<RichEditorFile>,
+    /// Files over the paste size limit, without their bytes.
+    pub too_large: Vec<RichEditorUnreadFile>,
     /// `file:` URLs of local files copied in a file manager.
     pub uris: Vec<String>,
+    /// Plain text copied along with the files (an Office copy carries a
+    /// picture of the selection as well as its text), or empty.
+    pub text: String,
+    /// The same content as HTML when the clipboard had it, or empty.
+    pub html: String,
 }
 
 /// A `RichEditor`'s selection, in document positions.
@@ -206,6 +246,37 @@ impl RichEditorSelection {
     }
 }
 
+/// How [`RichEditorApi::scroll_to_position`] places a document position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+#[prop(exact)]
+pub struct RichEditorScrollOptions {
+    /// Vertical alignment in the viewport. Defaults to `"nearest"`.
+    pub block: Option<ScrollAlignment>,
+    /// Whether to animate the scroll. Defaults to `true`.
+    pub animated: Option<bool>,
+}
+
+/// A table's row or column asking for its menu (`onTableMenu`): its handle
+/// was pressed and let go without dragging, after the press selected that
+/// row or column. A drag moves the row or column instead and reports nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct RichEditorTableMenu {
+    /// The position before the table, the `table` the table commands take
+    /// (`moveTableRow`, `setColumnWidth`).
+    pub table: u32,
+    /// The row, for a row's handle.
+    #[prop(skip_none)]
+    pub row: Option<u32>,
+    /// The column, for a column's handle.
+    #[prop(skip_none)]
+    pub column: Option<u32>,
+    /// The pressed handle's box in the root view: what a menu is placed
+    /// against.
+    pub bounds: Bounds<Points>,
+}
+
 /// The events of a [`RichEditor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 #[non_exhaustive]
@@ -217,6 +288,12 @@ pub enum RichEditorEvent {
         /// The full flow extent in points.
         content_size: Size<Points>,
     },
+    /// The editor's vertical scroll offset, scrollable content size, or viewport
+    /// size changed. First reports once the viewport is laid out. Sizes and
+    /// offsets are in points. The scrollable size includes content padding and
+    /// fills at least the viewport.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
     /// A table moved inside its horizontal viewport. Content overlays may need to reposition.
     TableScroll,
     /// The document changed.
@@ -238,6 +315,18 @@ pub enum RichEditorEvent {
     /// updated; a cancel can end composition without a document change.
     #[args(composing)]
     CompositionChange(bool),
+    /// Text was typed while the editor cannot be edited; the document is
+    /// unchanged. One per change of the platform's text (a key, a soft
+    /// keyboard's word, an input method's commit), not for text the app
+    /// inserts. A keyboard that replaces a word it typed (autocorrect, a
+    /// picked suggestion) reports again, so this is a sign of typing, not a
+    /// count of characters.
+    ReadonlyInput,
+    /// A table's row or column handle was pressed and let go without
+    /// dragging, after the press selected its row or column: where the app
+    /// opens its own menu for that row or column.
+    #[args(event)]
+    TableMenu(RichEditorTableMenu),
 }
 
 /// The methods of a [`RichEditor`]'s ref.
@@ -270,6 +359,25 @@ impl RichEditorApi {
     /// The selection.
     pub fn selection(&self) -> RichEditorSelection {
         RichEditorSelection::of(&self.rv.session.state())
+    }
+
+    /// The current offset of the editor's scroll view, in points. Its `x` is zero.
+    pub fn scroll_offset(&self) -> Point<Points> {
+        Point::new(Points::ZERO, self.rv.scrolled.get())
+    }
+
+    /// Scrolls immediately to the vertical part of `offset` in points,
+    /// within the scrollable range.
+    pub fn set_scroll_offset(&self, offset: Point<Points>) {
+        self.rv.set_scroll_offset(offset.y);
+    }
+
+    /// Scrolls the editor to document position `pos` without changing the selection.
+    /// Text positions use their line and block starts use the block's bounds.
+    /// Positions outside the document's range log a warning.
+    pub fn scroll_to_position(&self, pos: u32, options: Option<RichEditorScrollOptions>) {
+        self.rv
+            .scroll_to_position(pos as usize, options.unwrap_or_default());
     }
 
     /// Replaces the document with `doc` (ProseMirror's JSON), as a change

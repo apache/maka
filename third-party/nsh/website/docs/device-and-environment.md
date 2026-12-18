@@ -15,8 +15,10 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | Rust | TSX | Value |
 |---|---|---|
 | `window()` | `windowSize()` (`nsh`) | The surface's width and height, in points. |
+| `horizontal_size_class()`, `vertical_size_class()` | `horizontalSizeClass()`, `verticalSizeClass()` (`nsh`) | Whether the window has little room (`compact`) or plenty (`regular`) along each axis ([Size classes](#size-classes)). |
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
-| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default). |
+| `accent_color()` | `accentColor()` (`nsh`) | The accent color the user chose in the system's settings, or none ([`accentColor`](../modules/nsh.md#accentcolor)). |
+| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default), or the app's own (`set_font_scale`, `setFontScale`). |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |
 | `keyboard_height()`, `keyboard_duration()` | `keyboardFrame()` (`nsh`) | The software keyboard's height and animation duration. |
@@ -77,7 +79,7 @@ pub fn App() -> impl IntoElement {
 
 ## Window size and responsive layout
 
-`window()` (TSX: `windowSize()`) is the size of the surface NSH renders into: the screen on a phone, the window on an iPad in split view, the host view when NSH is embedded. On the desktops the app host is invisible, so this is the host surface's size, not the calling window's; read a window's own `state()?.contentBounds` and `state()?.scaleFactor` for layout inside it. Use it to change the layout, not only sizes:
+`window()` (TSX: `windowSize()`) is the size of the surface NSH renders into: the screen on a phone, the window on an iPad in split view, the host view when NSH is embedded. On macOS, Windows and Linux the app host is invisible, so this is the content size of the app's primary window: the first of its own windows still open, followed as the user resizes it, whichever window has the focus. When that window closes, it is the next one's. It is not the calling window's size: with several windows open, read a window's own `state()?.contentBounds` and `state()?.scaleFactor` for layout inside it. Use it to change the layout, not only sizes:
 
 ```tsx tabs
 import { Image, View } from "nsh";
@@ -113,6 +115,12 @@ fn gallery() -> impl IntoElement {
 ```
 
 Often flexbox, percentages and `aspect_ratio` (`aspectRatio`) do the job without reading the size at all; see [Layout](./layout.md). Rust's `style_when(|| window().width.0 >= 640.0, |s| s.flex_row())` switches styles with the width; in TSX with Tailwind, the breakpoint variants (`sm:`, `md:`, `lg:`, `xl:`, `2xl:`, `max-*:`, `min-[…]:`) and `portrait:` / `landscape:` follow the window too: `class="grid grid-cols-2 md:grid-cols-4"`.
+
+### Size classes
+
+`horizontalSizeClass()` and `verticalSizeClass()` (Rust: `horizontal_size_class()`, `vertical_size_class()`) tell a layout whether the window is `"compact"` or `"regular"` along one axis, without choosing a width of your own. On iOS they follow UIKit's size classes, so an iPad's classes change as its window is resized in split view or Stage Manager, at the points UIKit chooses. Everywhere else they come from `windowSize()`: a width or height below 600 points is `compact`, and 600 or more is `regular`. A reader updates only when its class changes, not on every resize.
+
+Use a size class for the system's own compact-or-regular decision, as [`SplitView`](../elements/split-view.md) does. When your layout has a breakpoint of its own, such as the 700 in the gallery above, compare `windowSize()` with it instead. See [`horizontalSizeClass`](../modules/nsh.md#horizontalsizeclass--verticalsizeclass) for the signatures.
 
 ## Dark mode
 
@@ -227,6 +235,40 @@ text("Today")
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
 The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text.
+
+`set_font_scale(Some(1.3))` (TSX: `setFontScale(1.3)` from `nsh`) shows the app's text at a size of its own, for a text size setting in the app. It is how a desktop app offers one: on macOS, `fontScale()` is otherwise always 1. `font_scale()` reads it at once and every text that allows font scaling is laid out again, as when the user changes the system's setting. It holds when the system's setting changes and over an [embedding app's](#in-an-embedding-app) text size; `None` (`"system"`) follows them again. A scale that is not a finite number above 0 throws a `TypeError` in TSX. The app sets it while it runs: to keep the user's choice, store it and set it again at launch.
+
+```tsx tabs
+import { signal, Text, View } from "nsh";
+import { setFontScale } from "nsh";
+
+const large = signal(false);
+
+<View onPress={() => { large.set(!large()); setFontScale(large() ? 1.3 : "system"); }} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
+  <Text class="text-neutral-900 dark:text-neutral-50">{large() ? "Default text size" : "Larger text"}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+let large = signal(false);
+
+view()
+    .on_press(move || {
+        large.set(!large.get());
+        set_font_scale(large.get().then_some(1.3));
+    })
+    .role(AccessibilityRole::Button)
+    .rounded_lg()
+    .px_4()
+    .py_2()
+    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
+    .child(
+        text(move || if large.get() { "Default text size" } else { "Larger text" })
+            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
+    )
+```
 
 ## Language and region
 
@@ -361,11 +403,11 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 ## In an embedding app
 
-An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own.
+An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own. The app's own language and text size (`setLocale`, `setFontScale`) win over the embedding app's while the app sets them.
 
 ## In the background
 
-`lifecycle()` (the same in TSX) says whether the user is using the app. It is `active` in the foreground, `inactive` while the app is still visible but another app or window has the focus (or the system shows something over it: the app switcher, an incoming call), and `background` while it is not visible: in the background on a phone, minimized on a desktop, a hidden tab on the web. Like every accessor it updates what read it, so an effect pauses a live feed, polling or a video in the background and resumes them when the user comes back:
+`lifecycle()` (the same in TSX) says whether the user is using the app. It is `active` in the foreground, `inactive` while the app is still visible but another app or window has the focus (or the system shows something over it: the app switcher, an incoming call, on Android the notification shade or a system dialog), and `background` while it is not visible: in the background on a phone, minimized on a desktop, a hidden tab on the web. Like every accessor it updates what read it, so an effect pauses a live feed, polling or a video in the background and resumes them when the user comes back:
 
 ```tsx tabs
 effect(() => {
@@ -480,6 +522,44 @@ fn BottomBar(cx: Scope<NoEvent>) -> impl IntoElement {
 
 On Android, a view embedded below a toolbar gets only the parts of the system bars that overlap it, like UIKit's safe area: no top inset if it does not reach the status bar.
 
+## Reserved regions
+
+Inside the safe area, a device can reserve parts of the surface. On iPhone Duo, the fold of the inner display divides the surface while the device is partly open, and the cameras show through the display. `reserved_regions()` (TSX: `reservedRegions()`) lists them in the surface's points, the coordinates layout uses. It updates when they change, as the device folds and opens:
+
+- `"division"`: the display divides there (a fold). Keep content clear of it: move a centered column to one side, or leave a gap down the middle.
+- `"occlusion"`: something covers it (a camera). Keep what matters out of it.
+
+Each region's `bounds` include the margin that interactive content keeps from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms. Android's folding displays (Jetpack WindowManager's display features) are a likely next source.
+
+```tsx tabs
+import { View, reservedRegions } from "nsh";
+
+function Chat() {
+  // A fold down the middle: the chat column moves to the right half.
+  const fold = () => reservedRegions().find((r) => r.kind === "division");
+  return (
+    <View style={{ flex: 1, paddingLeft: fold() ? fold()!.bounds.origin.x + fold()!.bounds.size.width : 0 }}>
+      <Messages />
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::{platform::ReservedRegionKind, prelude::*};
+
+fn chat() -> impl IntoElement {
+    view().flex_1().child(messages()).pl(move || {
+        let fold = reserved_regions()
+            .iter()
+            .find(|r| r.kind == ReservedRegionKind::Division);
+        Length::from(fold.map_or(px(0.0), |r| r.bounds.right()))
+    })
+}
+```
+
+In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold to lay out around, headless ([Testing](./testing-and-trace.md)). On the iPhone Duo simulator, Xcode's Device Hub folds the device.
+
 ## The platform
 
 `os()`, `os_version()`, `idiom()`, `is_desktop()` and `is_catalyst()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
@@ -524,7 +604,8 @@ area and the keyboard height are 0, `colorScheme()` follows the desktop's settin
 
 On [macOS](./macos.md) (the AppKit backend), `platform.os` is `"macos"`, the idiom `"desktop"` and
 `platform.version` the macOS version. The safe area and the keyboard height are 0, `colorScheme()` follows the
-system's appearance live, `fontScale()` is 1 and `pixelRatio()` the display's backing scale.
+system's appearance live, `fontScale()` is 1 unless the app sets its own ([Text size](#text-size)) and `pixelRatio()`
+the display's backing scale.
 
 On [Windows](./windows.md), `platform.os` is `"windows"`, the idiom `"desktop"` and `platform.version` `"10.0"`, on
 Windows 11 too (Windows kept the version number). The safe area and the keyboard height are 0, `colorScheme()` follows
@@ -544,15 +625,24 @@ In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal
 
 ## The app's data directory
 
-`data_dir()` in Rust, `process.dataDir` in TSX, is the directory the app keeps its own files in, such as a SQLite database, beside its `storage.json`, on every native platform, Android and iOS included. By default it is the app's id in the system's directory for apps' data: `~/Library/Application Support/<id>` on macOS, `%APPDATA%\<id>` on Windows, `$XDG_DATA_HOME/<id>` (`~/.local/share/<id>`) on Linux; an app embedded in another keeps it in the embedding app's. A desktop app can name its own with `nsh.json` `dataDir` ([Project structure](./project-structure.md)), and `process.dataDir` and `${dataDir}` follow it. It is `None` (`null`) where the host keeps no files for the app, such as the web. The directory may not exist yet, so create it before writing.
+In TSX, `process.dataDir` is the app's data directory, where NSH keeps `storage.json` by default. On macOS it defaults
+to `~/Library/Application Support/<id>`, on Windows to `%APPDATA%\<id>`, and on Linux to `$XDG_DATA_HOME/<id>`
+(`~/.local/share/<id>`). An embedded app uses the host's support directory. A desktop app can set `dataDir` in
+`nsh.json` to change both `process.dataDir` and `${dataDir}`. In Rust components,
+`nsh_core::prelude::data_dir()` reads this same directory from the reactive runtime.
+See [Project structure](./project-structure.md).
+
+In Rust, `nsh_core::data_dir()` gives the same per-app directory for persistent files such as a SQLite database.
+On Android it defaults to `filesDir/nsh/<app id>`. See [Files and folders](./rust.md#files-and-folders).
+
+When no path is available, such as on the web, both Rust helpers return `None` and `process.dataDir` is `null`.
+Create the directory before writing to it.
 
 A packaged desktop app writes its log lines to `logs/app.log` there: `log_file()` in Rust, `process.logFile` in TSX
 ([Log files and levels on the desktop](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)).
 
 ```rust
-use nsh_core::prelude::*;
-
-if let Some(dir) = data_dir() {
+if let Some(dir) = nsh_core::data_dir() {
     std::fs::create_dir_all(&dir)?;
     let db = dir.join("app.sqlite");
 }
@@ -563,7 +653,8 @@ if let Some(dir) = data_dir() {
 `app_info()` in Rust, `appInfo()` from `nsh` in TSX ([`appInfo`](../modules/nsh.md#appinfo)), is the app as it was
 built: its id, name, version and build number, and whether it is a development build. A package reports what
 `nsh package` names and versions it as, `--id`, `--name`, `--version` and `--build` included, with version `1.0.0` and
-build `1` where nothing gives them; other builds report `nsh.json`'s, `None` where it leaves them out. `nsh run`,
+build `1` where nothing gives them. In TSX, a signed package reports its header's, the release the device verified,
+even when its bundle was built with others; other builds report `nsh.json`'s, `None` where it leaves them out. `nsh run`,
 `nsh dev` and `nsh test` make development builds of a Rust app; `nsh package` does not.
 `app_info()` is `None` in a TSX app, where JS's `appInfo()` reports it.
 
@@ -603,11 +694,11 @@ view()
 
 ## Right to left
 
-When the device language is written right to left (Arabic, Hebrew, Persian, ...), NSH lays the app out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows the user's language by itself. A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
+When the device language is written right to left (Arabic, Hebrew, Persian, ...), NSH lays the app out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows the user's language by itself, and the app's own when it picks one with [`setLocale`](./i18n.md). A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
 
 Changes apply at once, without restarting the app; the demo on this page toggles the `direction` style.
 
-Write layouts that work both ways with the logical properties: in Rust `ms` / `me` and `ps` / `pe` (Tailwind's names), in TSX `marginStart` / `marginEnd`, `paddingStart` / `paddingEnd`, `start` / `end`, `borderTopStartRadius`, `textAlign: "start"` and so on, which mean left and right in left-to-right layouts and the reverse right to left. `left` and `right` (`marginLeft`, `paddingRight`, `left`, `textAlign: "left"`, ...) keep their sides in both, as in CSS. The `direction` style (`"inherit"`, `"ltr"`, `"rtl"`) overrides the direction for a subtree, for example to keep a phone number or a media player's controls left to right. The `rtl:` and `ltr:` Tailwind variants apply per direction.
+Write layouts that work both ways with the logical properties: in Rust `ms` / `me`, `ps` / `pe`, `start` / `end` and `text_start` / `text_end` (Tailwind's names), in TSX `marginStart` / `marginEnd`, `paddingStart` / `paddingEnd`, `start` / `end`, `borderTopStartRadius`, `textAlign: "start"` and so on, which mean left and right in left-to-right layouts and the reverse right to left. `left` and `right` (`marginLeft`, `paddingRight`, `left`, `textAlign: "left"`, ...) keep their sides in both, as in CSS. The `direction` style (`"inherit"`, `"ltr"`, `"rtl"`) overrides the direction for a subtree, for example to keep a phone number or a media player's controls left to right. The `rtl:` and `ltr:` Tailwind variants apply per direction.
 
 Horizontal scroll views and lists start at the right end in right-to-left layouts. On Android, the host app must declare `android:supportsRtl="true"` in its manifest for native widgets to mirror.
 

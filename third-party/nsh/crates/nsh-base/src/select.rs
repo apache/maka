@@ -23,6 +23,11 @@
 //!   Space) highlights the first enabled item, Up the last, and a press
 //!   nothing until a key or the pointer moves it. The highlighted item is
 //!   revealed.
+//! - **The search** (`searchable`) is the field's own query, each opening
+//!   starting from `defaultQuery` (else empty), or the app's when it sets
+//!   `query`; `onQueryChange({ query })` reports what the user typed in
+//!   the field, as `Combobox`'s does, so the app can mark the match in its
+//!   rows or clear the query itself.
 //! - **While open** the keys move the highlight (`Listbox::bind_keys`),
 //!   Return chooses it, and Escape, the back button, a press outside or on
 //!   the backdrop close it (`onCancel`, then `onOpenChange(false, …)`).
@@ -37,8 +42,10 @@
 //!   which goes on to what is under the pointer, or by Tab), the keyboard
 //!   focus returns to the trigger on the desktops.
 //!
-//! Typeahead binds one key per character, `a`–`z` and `0`–`9`: the
-//! letters and digits of a US layout, without input methods.
+//! Typeahead binds one key per character, `a`–`z` (with Shift too) and
+//! `0`–`9`: the letters and digits of a US layout, without input methods.
+//! While a string is being typed, Space goes on it rather than opening or
+//! choosing (`listbox::bind_typeahead`).
 
 use std::rc::Rc;
 
@@ -243,6 +250,12 @@ pub struct SelectProps {
     /// `testID` names the select's own view).
     #[prop(rename = "searchTestID")]
     pub search_test_id: Prop<Option<SharedString>>,
+    /// The query (controlled), with `searchable`: what the user typed in
+    /// the search field, which filters the items. The app owns it and sets
+    /// the one `onQueryChange` reports. Without it the field keeps its own.
+    pub query: Prop<Option<SharedString>>,
+    /// The query each opening starts with, while `query` is not set.
+    pub default_query: Prop<Option<SharedString>>,
     /// A clear button while an item is chosen (`gpui-component`'s
     /// `cleanable`): a press clears the value, reported by
     /// `onChange(null)`, and leaves the list closed.
@@ -254,6 +267,10 @@ pub struct SelectProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes it for screen readers (its error
+    /// or help line), read on the trigger after its name each time it is
+    /// focused, as a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Desktops: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -363,12 +380,17 @@ pub struct SelectProps {
 
 /// The events of a [`Select`].
 #[derive(Debug, Clone, PartialEq, Event)]
+#[non_exhaustive]
 pub enum SelectEvent {
     /// The user chose another item (a press, Return or Space, typeahead on
     /// the trigger): its value; `null` when the clear button cleared it.
     /// Set `value` to follow it.
     #[args(value)]
     Change(Option<SharedString>),
+    /// The user typed in the search field: the query. Set `query` to
+    /// follow it.
+    #[args(query)]
+    QueryChange(SharedString),
     /// The list opened or closed (by the trigger or its keys, a choice, a
     /// press outside or on the backdrop, Escape or back), with why: set
     /// `open` to follow it.
@@ -449,7 +471,8 @@ enum Opening {
 /// `searchable` a field above the items filters them, with `cleanable` a
 /// button after the trigger clears the value. The value is `value` and
 /// `onChange` (or the select's own, from `defaultValue`), the open state
-/// `open` and `onOpenChange` (or its own). It looks like
+/// `open` and `onOpenChange` (or its own), the search's query `query` and
+/// `onQueryChange` (or the field's own, from `defaultQuery`). It looks like
 /// nothing: the app styles the trigger, the popup (`popupClass`), the list
 /// (`listClass`), the rows (`itemClass`, with `focus:` for the highlighted
 /// row and `selected:` for the chosen one) and the headers (`groupClass`),
@@ -463,8 +486,10 @@ enum Opening {
 /// `clearButton`, each mark the middle of a slot three Cells wide that a
 /// press anywhere on takes ([`crate::terminal`]'s `trigger_marks` and
 /// `mark_slot`: muted, in the accent while focused, open or under the
-/// pointer). The app's `trigger` leaves those Cells free (three, six with
-/// the `×`). The list's rows are the items' titles from the
+/// pointer). The trigger is as wide as the select (the app's `trigger`
+/// too: a width the app gives the select reaches its band), and the app's
+/// `trigger` leaves those Cells free (three, six with the `×`). The list's
+/// rows are the items' titles from the
 /// row's start, with `✓` at the row's end while chosen, one full-width row
 /// each, which the terminal marks
 /// while highlighted (no `renderItem`, `renderGroup` or row classes there)
@@ -472,37 +497,59 @@ enum Opening {
 #[component]
 pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
+    // A disabled select never shows its list, even with `defaultOpen` or a
+    // controlled `open = true`.
+    let shown = move || open.get() && !props.disabled.get();
+    let shown_untracked = move || open.get_untracked() && !props.disabled.get_untracked();
     let value = ValueState::new(props.value, props.default_value);
     let current = computed(move || value.get());
-    let lb = Listbox::new(props.items, props.searchable, Query::own());
+    let lb = Listbox::new(
+        props.items,
+        props.searchable,
+        Query {
+            controlled: props.query,
+            default: props.default_query,
+        },
+    );
     // The app's element in the slot (or the view around what a Rust parent
     // fills it with): the combobox, what takes the keyboard, and what the
     // list is placed against.
     let anchor = element_ref();
     // Opened by a pointer, the list gives the keyboard focus back where it
     // was as it closes, not to the trigger (`back`).
-    crate::popup::note_focus_origin(move || open.get(), anchor);
+    crate::popup::note_focus_origin(shown, anchor);
     // Its width, once it is laid out.
     let width = signal(None::<Points>);
     let focused = signal(false);
+    // Turning disabled closes an uncontrolled list (so re-enabling later
+    // does not reopen it) and drops any keyboard focus on the trigger.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                open.reset_own();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    anchor.blur();
+                }
+            });
+        }
+    });
     let opening = stored(Opening::Press);
-    // Why it closed last: a press outside leaves the focus where it went.
-    let closed_by = stored(None::<OpenChangeReason>);
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if next && props.disabled.get_untracked() {
+        if props.disabled.get_untracked() {
             return;
         }
         if open.get_untracked() == next {
             return;
         }
-        if !next {
-            closed_by.replace(Some(reason));
-        }
         // Reported before the state follows: `onOpen` / `onClose` come
         // after it (as `Menu`'s order says: `onCancel`, `onOpenChange`,
         // then the lifecycle), in this same turn while the popup has no
-        // looks for its states.
-        open.request(next, || cx.emit(SelectEvent::OpenChange(next, reason)));
+        // looks for its states. The reason a close keeps says where the
+        // keyboard goes (`back`).
+        open.request_for(next, reason, || {
+            cx.emit(SelectEvent::OpenChange(next, reason))
+        });
     });
     // The value of item `item`, if it can be chosen.
     let choosable = move |item: usize| {
@@ -516,6 +563,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let choose: Rc<dyn Fn(usize)> = {
         let change = change.clone();
         Rc::new(move |item| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             let Some(next) = choosable(item) else {
                 return;
             };
@@ -536,7 +586,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     // Each opening starts on the chosen item, else as it was asked for.
     let was = stored(false);
     effect(move || {
-        let now = open.get();
+        let now = shown();
         if was.replace(now) == now {
             return;
         }
@@ -562,14 +612,14 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             });
         });
     });
-    lb.bind_keys(move || open.get(), choose.clone());
+    lb.bind_keys(shown, choose.clone());
 
     // The trigger's keys while it has the keyboard focus and the list is
     // closed: open it.
     {
         let change = change.clone();
         effect(move || {
-            if !focused.get() || open.get() || props.disabled.get() {
+            if !focused.get() || shown() || props.disabled.get() {
                 return;
             }
             let keys = [
@@ -600,16 +650,18 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     // without a search field it highlights. One binding for both, so
     // opening and closing the list binds nothing again.
     listbox::bind_typeahead(
-        When::Always,
         move || {
-            if open.get() {
+            if shown() {
                 !props.searchable.get()
             } else {
                 focused.get() && !props.disabled.get()
             }
         },
         Rc::new(move |c| {
-            if open.get_untracked() {
+            if props.disabled.get_untracked() {
+                return;
+            }
+            if shown_untracked() {
                 lb.type_ahead(c);
                 return;
             }
@@ -628,11 +680,12 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     );
 
     let hooks = Hooks {
-        open: Rc::new(move || open.get()),
+        open: Rc::new(shown),
         selected: Rc::new(move |v| current.with(|c| c.as_ref() == Some(v))),
         choose,
-        // Its query is the search field's own.
-        query_changed: Rc::new(|_| {}),
+        query_changed: Rc::new(move |query: &str| {
+            cx.emit(SelectEvent::QueryChange(query.to_owned().into()));
+        }),
         dismiss,
         shown: Rc::new(move |shown| {
             if shown {
@@ -642,13 +695,16 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             cx.emit(SelectEvent::Close);
         }),
         // The keyboard goes back to the trigger, unless a press outside,
-        // Tab or the app's `onChange` took it somewhere else.
+        // Tab, disabling the select or the app's `onChange` took it
+        // somewhere else.
         back: Rc::new(move |popup| {
-            let by = closed_by.replace(None);
-            if !matches!(
-                by,
-                Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
-            ) {
+            let reason = open.take_closed_by();
+            if !props.disabled.get_untracked()
+                && !matches!(
+                    reason,
+                    Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
+                )
+            {
                 anchor.focus_back(popup);
             }
         }),
@@ -704,7 +760,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     {
         let change = change.clone();
         listbox::bind_tab_out(
-            move || open.get(),
+            shown,
             Rc::new(move || change(false, OpenChangeReason::Focus)),
         );
     }
@@ -719,18 +775,19 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             $t.element_ref(&anchor)
                 .role(AccessibilityRole::Combobox)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 // While the list is open the trigger keeps the keyboard
                 // focus: the highlighted row is its active descendant.
                 .accessibility_active_descendant(
                     move || {
-                        if open.get() { lb.active_row() } else { None }
+                        if shown() { lb.active_row() } else { None }
                     },
                 )
-                .accessibility_controls(move || open.get().then_some(lb.listbox))
+                .accessibility_controls(move || shown().then_some(lb.listbox))
                 .disabled(props.disabled)
                 .focusable(move || !props.disabled.get())
                 .accessibility_state(move || AccessibilityState {
-                    expanded: Some(open.get()),
+                    expanded: Some(shown()),
                     has_popup: true,
                     disabled: props.disabled.get(),
                     ..AccessibilityState::default()
@@ -753,22 +810,34 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                         })
                 })
                 .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if props.disabled.get_untracked() {
+                        anchor.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || focused.set(false))
                 .on_press(move || {
+                    if props.disabled.get_untracked() {
+                        return;
+                    }
                     opening.replace(Opening::Press);
-                    toggle(!open.get_untracked(), OpenChangeReason::TriggerPress);
+                    toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
                 })
         }};
     }
     let clear_press = move || {
+        if props.disabled.get_untracked() {
+            return;
+        }
         if value.choose(None) {
             cx.emit(SelectEvent::Change(None));
         }
     };
     // The terminal's marks are lit while the trigger has the keys or its
     // list is open.
-    let lit = move || focused.get() || open.get();
+    let lit = move || !props.disabled.get() && (focused.get() || shown());
     let terminal = is_terminal();
     let trigger = match terminal {
         // The terminal's trigger, one row: the app's `trigger` (its
@@ -783,8 +852,13 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 })
             };
             let chosen = computed(move || titles().is_some());
+            // The content takes the select's width, so the marks are at
+            // the end of a band as wide as the select, as on the desktops:
+            // the app's band across it (its holder a box of its own, a
+            // column the band stretches across), base's own text up to
+            // the marks' box.
             let content = match untracked(|| props.trigger.with(Option::is_some)) {
-                true => props.trigger.place(|t| t),
+                true => props.trigger.place(|t| t.flex_auto().min_w(px(0.0))),
                 false => text(move || {
                     titles()
                         .or_else(|| {
@@ -799,6 +873,8 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                     move || !chosen.get(),
                     |s| s.text_color(tone_color(Tone::Muted)),
                 )
+                .flex_auto()
+                .min_w(px(0.0))
                 .into_element(),
             };
             // The marks over the band's end (`trigger_marks`): the clear
@@ -841,8 +917,11 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 .child(trigger_marks(clear, lit, {
                     let toggle = toggle.clone();
                     move || {
+                        if props.disabled.get_untracked() {
+                            return;
+                        }
                         opening.replace(Opening::Press);
-                        toggle(!open.get_untracked(), OpenChangeReason::TriggerPress);
+                        toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
                     }
                 }))
                 .into_element()
@@ -870,7 +949,6 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
     );
     view()
-        .when(terminal, |v| v.flex_row())
         .child(trigger)
         .child(clear)
         .child(listbox::present(lb, anchor, width, parts, hooks))

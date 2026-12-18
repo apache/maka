@@ -35,6 +35,7 @@ export const defaultLedgers = {
   'checkpoint-repository': ['platform/event-log/migrations/repository'],
   settings: ['plugins/settings/store/migrations'],
   deployment: ['products/maka/cli/migrations/deployment'],
+  'maka-server': ['platform/remote-transport/migrations'],
 };
 
 const migrationNamePattern = /^(\d+)_.+\.sql$/;

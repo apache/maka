@@ -31,12 +31,17 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
+  Button,
   C,
-  controlFocusStyle,
   controlHoverStyle,
+  floatingElevation,
+  floatingShadow,
+  lineWidth,
+  quietFocusStyle,
+  radius,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import { errorMessage } from '../../../../products/maka/workbench/app/text';
 import type {
@@ -79,7 +84,8 @@ export function ComputerStage(props: {
       return;
     }
     const target = stage.targets().find((target) => target.id === id);
-    if (target && props.frameReady(id) && !props.frameError(id)) props.onPresent(target);
+    if (stage.live() && target && props.frameReady(id) && !props.frameError(id))
+      props.onPresent(target);
   };
   const ordered = computed(() => {
     const targets = candidates();
@@ -93,7 +99,7 @@ export function ComputerStage(props: {
     const space = props.viewport;
     const layers = Math.max(0, count - 1);
     const limit = Math.min(
-      480,
+      stage.live() && stage.snapshot()?.mode === 'drive' ? 240 : 480,
       Math.max(240, Math.min(space.width * 0.42, space.height * 0.6)),
       Math.max(1, space.width - 48 - OFFSET_X * layers),
       Math.max(1, space.height - 88 - OFFSET_Y * layers),
@@ -118,7 +124,10 @@ export function ComputerStage(props: {
           .targets()
           .map((target) => props.frameError(target.id))
           .find(Boolean);
-  const present = () => stage.targets().length > 0 || stage.fault() !== null;
+  const present = () =>
+    stage.finished()
+      ? stage.hidden() || candidates().length > 0
+      : stage.hidden() || candidates().length > 0 || error() !== undefined;
   const content = computed(() =>
     !present()
       ? { width: 0, height: 0 }
@@ -171,14 +180,14 @@ export function ComputerStage(props: {
       maxWidth: Math.max(0, card.width - 16),
     };
   };
-  const iconButton: ViewStyle = {
+  const iconButton = (): ViewStyle => ({
     width: 28,
     height: 28,
     padding: 5,
-    borderRadius: 7,
+    borderRadius: radius(7),
     alignItems: 'center',
     justifyContent: 'center',
-  };
+  });
   return (
     <View
       accessibilityLabel={tr('computer.title')}
@@ -215,7 +224,7 @@ export function ComputerStage(props: {
         pointerEvents: 'box-none',
       }}
     >
-      <If when={stage.targets().length > 0 || stage.fault() !== null}>
+      <If when={present()}>
         <View
           onMouseEnter={() => hovered.set(true)}
           onMouseLeave={() => hovered.set(false)}
@@ -286,19 +295,20 @@ export function ComputerStage(props: {
                           padding: 0,
                           alignItems: 'stretch',
                           backgroundColor: C.background,
-                          borderRadius: 16,
-                          boxShadow: `0 6px 20px ${C.shadow}`,
+                          borderRadius: radius(16),
+                          boxShadow: floatingShadow(`0 6px 20px ${C.shadow}`),
                           transitionProperty: 'opacity',
                           transitionDuration: reduceMotion() ? 0 : 200,
                           transitionTimingFunction: 'ease-out',
                         }}
                         hoverStyle={{ opacity: 0.95 }}
-                        focusStyle={controlFocusStyle()}
+                        activeStyle={{ opacity: 0.85 }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <View
                           style={{
                             flexGrow: 1,
-                            borderRadius: 16,
+                            borderRadius: radius(16),
                             overflow: 'hidden',
                             filter: visible() || reduceMotion() ? 'blur(0px)' : 'blur(18px)',
                             transitionProperty: 'filter',
@@ -315,111 +325,158 @@ export function ComputerStage(props: {
               </Each>
             </View>
           </If>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 2,
-              flexWrap: 'wrap',
-              position: 'absolute',
-              ...toolbarPosition(),
-              zIndex: 6,
-              padding: 4,
-              borderRadius: 10,
-              backgroundColor: C.raised,
-              opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
-              transitionProperty: 'opacity',
-              transitionDuration: reduceMotion() ? 0 : 150,
-              justifyContent: 'flex-end',
-              pointerEvents:
-                stage.hidden() || error() || ready().length === 0 || controls() ? 'auto' : 'none',
-            }}
-          >
-            <If when={stage.hidden() || ready().length === 0 || error()}>
-              <View
-                style={{
-                  maxWidth: 300,
-                  gap: 4,
-                  padding: 8,
-                  borderRadius: 10,
-                  backgroundColor: C.raised,
-                }}
-              >
-                <Text style={{ fontSize: 11, color: error() ? C.warning : C.secondary }}>
-                  {tr(
-                    stage.hidden()
-                      ? 'computer.title'
-                      : error()
-                        ? 'computer.live_view_unavailable'
-                        : 'computer.waiting_for_live_frame',
-                  )}
-                </Text>
-                <If when={!stage.hidden() && error()}>
-                  <Text style={{ fontSize: 10, color: C.secondary, numberOfLines: 3 }}>
-                    {error()}
-                  </Text>
-                </If>
-              </View>
-            </If>
-            <If when={!stage.hidden() && error()}>
-              <Button
-                accessibilityLabel={tr('computer.retry_live_view')}
-                onPress={stage.retry}
-                style={iconButton}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
-              >
-                <Icon name="refresh" size={14} color={C.secondary} />
-              </Button>
-            </If>
-            <If when={!stage.hidden() && presented() !== null}>
-              <Text
-                style={{
-                  fontSize: 10,
-                  color: C.secondary,
-                  maxWidth: 120,
-                  flexShrink: 1,
-                  numberOfLines: 1,
-                  textOverflow: 'ellipsis',
-                }}
-              >
-                {stage.targets().find((target) => target.id === presented())?.title}
+          <If when={stage.finished() && stage.hidden()}>
+            <Button
+              accessibilityLabel={tr('Preview')}
+              onPress={inputAction(stage.toggleHidden, null)}
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 8,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                paddingHorizontal: 12,
+                height: 34,
+                borderRadius: radius(17),
+                backgroundColor: C.floating,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                boxShadow: floatingElevation(),
+              }}
+              hoverStyle={controlHoverStyle()}
+              activeStyle={{ opacity: 0.8 }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="check" size={14} color={C.accentText} />
+              <Text style={{ fontSize: fontSizes.caption, color: C.secondary }}>
+                {tr('computer.title')}
               </Text>
-              <Button
-                accessibilityLabel={tr(
-                  stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target',
-                )}
-                onPress={inputAction(stage.togglePin, null)}
-                style={iconButton}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
-              >
-                <Icon name="pin" size={14} color={stage.pinned() ? C.accent : C.secondary} />
-              </Button>
-              <If when={stage.pinned() || stage.selected() !== stage.snapshot()?.activeTargetId}>
-                <Button
-                  accessibilityLabel={tr('computer.follow_agent')}
-                  onPress={inputAction(stage.follow, null)}
-                  style={iconButton}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+              <Icon name="expand" size={14} color={C.secondary} />
+            </Button>
+          </If>
+          <If when={!stage.finished() || (!stage.hidden() && ready().length > 0)}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                flexWrap: 'wrap',
+                position: 'absolute',
+                ...toolbarPosition(),
+                zIndex: 6,
+                padding: 4,
+                borderRadius: radius(10),
+                // It floats over the conversation, so it is drawn as what floats is.
+                backgroundColor: C.floating,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                boxShadow: floatingElevation(),
+                opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
+                transitionProperty: 'opacity',
+                transitionDuration: reduceMotion() ? 0 : 150,
+                justifyContent: 'flex-end',
+                pointerEvents:
+                  stage.hidden() || error() || ready().length === 0 || controls() ? 'auto' : 'none',
+              }}
+            >
+              <If when={!stage.finished() && (stage.hidden() || ready().length === 0 || error())}>
+                <View
+                  style={{
+                    maxWidth: 300,
+                    gap: 4,
+                    padding: 8,
+                  }}
                 >
-                  <Icon name="play" size={14} color={C.secondary} />
+                  <Text
+                    style={{
+                      fontSize: fontSizes.caption,
+                      color: error() ? C.warning : C.secondary,
+                    }}
+                  >
+                    {tr(
+                      stage.hidden()
+                        ? 'computer.title'
+                        : error()
+                          ? 'computer.live_view_unavailable'
+                          : 'computer.waiting_for_live_frame',
+                    )}
+                  </Text>
+                  <If when={!stage.hidden() && error()}>
+                    <Text
+                      style={{ fontSize: fontSizes.micro, color: C.secondary, numberOfLines: 3 }}
+                    >
+                      {error()}
+                    </Text>
+                  </If>
+                </View>
+              </If>
+              <If when={!stage.finished() && !stage.hidden() && error()}>
+                <Button
+                  accessibilityLabel={tr('computer.retry_live_view')}
+                  onPress={stage.retry}
+                  style={iconButton()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="refresh" size={14} color={C.secondary} />
                 </Button>
               </If>
-            </If>
-            <Button
-              accessibilityLabel={tr(
-                stage.hidden() ? 'computer.show_live_view' : 'computer.hide_live_view',
-              )}
-              onPress={inputAction(() => stage.hidden.set(!stage.hidden()), null)}
-              style={iconButton}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
-            >
-              <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
-            </Button>
-          </View>
+              <If when={!stage.hidden() && presented() !== null}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    color: C.secondary,
+                    maxWidth: 120,
+                    flexShrink: 1,
+                    numberOfLines: 1,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {stage.targets().find((target) => target.id === presented())?.title}
+                </Text>
+                <If when={stage.live()}>
+                  <Button
+                    accessibilityLabel={tr(
+                      stage.pinned() ? 'computer.unpin_target' : 'computer.pin_target',
+                    )}
+                    onPress={inputAction(stage.togglePin, null)}
+                    style={iconButton()}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Icon
+                      name="pin"
+                      size={14}
+                      color={stage.pinned() ? C.accentText : C.secondary}
+                    />
+                  </Button>
+                  <If when={!stage.following()}>
+                    <Button
+                      accessibilityLabel={tr('computer.follow_agent')}
+                      onPress={inputAction(stage.follow, null)}
+                      style={iconButton()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Icon name="play" size={14} color={C.secondary} />
+                    </Button>
+                  </If>
+                </If>
+              </If>
+              <Button
+                accessibilityLabel={tr(
+                  stage.finished()
+                    ? 'Collapse'
+                    : stage.hidden()
+                      ? 'computer.show_live_view'
+                      : 'computer.hide_live_view',
+                )}
+                onPress={inputAction(stage.toggleHidden, null)}
+                style={iconButton()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
+              </Button>
+            </View>
+          </If>
         </View>
       </If>
     </View>

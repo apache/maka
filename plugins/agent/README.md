@@ -29,7 +29,7 @@
 | Storage & folding | [`state/`](state/src/lib.rs) | SQLite migrations on `RootStore`, atomic fact commits, history snapshots, FTS/Recall indexes, and deterministic state projections |
 | Execution loop | [`engine/`](engine/src/lib.rs), [`tools/`](tools/src/lib.rs), [`tool-catalog/`](tool-catalog/src/lib.rs) | Durable obligation-frontier reconciler, context compaction, and V8/Python Code Mode cells |
 | Model & MCP protocols | [`provider-protocol/`](provider-protocol/src/lib.rs), [`model/`](model/src/lib.rs), [`providers/`](providers/src/lib.rs), [`mcp/`](mcp/src/lib.rs) | Pure-Rust OpenAI Responses, Chat Completions, Anthropic Messages, OAuth/API-key providers, and `rmcp` stdio/Streamable-HTTP clients |
-| Auxiliary features | [`assistant/`](assistant/src/lib.rs), [`goal/`](goal/src/lib.rs), [`scheduler/`](scheduler/engine/src/lib.rs), [`session-title/`](session-title/src/lib.rs), [`session-recap/`](session-recap/src/lib.rs), [`session-import/`](session-import/src/lib.rs), [`insights/`](insights/src/lib.rs), [`acp-executor/`](acp-executor/native/src/lib.rs) | System prompts & Recall tools, persistent Goals, cron/interval schedules, auto-titling, session recaps/imports, analytics, and ACP subprocess executors |
+| Auxiliary features | [`assistant/`](assistant/src/lib.rs), [`goal/`](goal/src/lib.rs), [`scheduler/`](scheduler/engine/src/lib.rs), [`session-title/`](session-title/src/lib.rs), [`session-import/`](session-import/src/lib.rs), [`insights/`](insights/src/lib.rs), [`acp-executor/`](acp-executor/native/src/lib.rs) | System prompts & Recall tools, persistent Goals, cron/interval schedules, auto-titling, session imports, analytics, and ACP subprocess executors |
 | Live Host owner | [`authority/`](authority/src/lib.rs), [`native/`](native/src/lib.rs) | Activation custody, workspace permission intersection, RPC handlers, `Session*` tools, and built-in external CLI drivers |
 
 ## Sessions, Rooms, and collaboration tools
@@ -38,13 +38,25 @@ Workbench clients consume granular RPC methods on [`maka-agent-api`](api/src/con
 
 - **`Read("maka://session/<id>")`** — Renders a clean Markdown digest of any readable Agent conversation or Room (pinned to a consistent `through` watermark across pages), linking full tool outputs at `maka://session/<id>/tool-results/<event-id>`.
 - **`SessionList` / `SessionRead`** — Search conversations or inspect metadata, active/latest `RunId` status, blockers, pending questions, queued messages, and paged transcripts in one call.
-- **`SessionCreate`** — Creates an Agent conversation or shared Room (`kind: "room"`), optionally branching via `forkFrom`, allocating a managed Git `worktree`, or applying a subagent `presetId`.
+- **`SessionCreate`** — Creates an Agent conversation or shared Room (`kind: "room"`), optionally branching via `forkFrom`, allocating a managed Git `worktree`, or applying an Agent Role via `role`.
 - **`SessionSend`** — Posts to a Room (with atomic `@mentions` and `replyTo`) or sends/steers a message to an Agent session. Agent-to-worker sends default to `onComplete: "notify_caller"`, waking the caller with an inline `<worker_result>` summary when the worker finishes.
 - **`SessionRespond` / `SessionStop` / `SessionManage`** — Answer worker questions/approvals, stop active runs, edit queued messages, continue terminal runs, or update/archive/restore/remove sessions.
+
+### Retrying a message submission
+
+Use `agent.submitMessage` to queue a message without steering the active turn. A `queued` result means the Host accepted the message, not that the agent delivered or answered it. Omitting `idempotencyKey` or passing `null` makes each call independent.
+
+To retry after a disconnect, reuse the key in the same session. If the original message is pending or has been delivered, the Host returns `duplicate` with its message ID and does not enqueue the retry. If the queued message was cancelled before delivery, retrying the key queues a new message with a fresh ID. `agent.lookupSubmission` requires a key and returns the pending or delivered message ID, or `null` if there is none.
+
+To withdraw a queued message, call `agent.withdrawSubmission` with its `sessionId` and `messageId`. A `cancelled` result means the message was cancelled before delivery. A `delivered` result means it was already delivered and cannot be recalled. An unknown message ID in that session is an error, not a successful cancellation.
+
+These are public Agent service methods, not an ACP-only privilege. The key is shared within the target session; it is not a secret or proof of caller identity. The Host checks method grants and session control and execution authority independently of the key. Custom Host publications with explicit method lists must grant each method they need.
 
 ## Memory records
 
 User-controlled memory endpoints (`memories`, `memory`, `memoryHistory`, `changeMemory`, `memorySource`, and `memoryEvidence` in [`api/src/contract/memory.rs`](api/src/contract/memory.rs)) manage personal and project-scoped memory records on the State Root. Edits use revision CAS; suppressing a record hides matching content from ordinary reads and history while retaining the underlying audit record. Model reads require live execution authority plus both `memory.enabled` and `memory.agentReadEnabled` in settings preferences (disabling model reads leaves user management available). Assertions can bind verified conversation spans via `changeMemory.add_evidence`, and `create.incognito` marks an immutable memory-privacy boundary inherited by derived sessions.
+
+Automatic compaction and marked Runs share one background extraction queue.
 
 ## Proactive discovery
 
@@ -54,9 +66,9 @@ One investigation occupies the shared slot through cleanup and report handoff. T
 
 See the [product guide](../../products/maka/README.md#proactive-discovery), [schedule contract](api/src/contract/scheduler.rs), and [Host tests](native/src/owner/driver/tests/model_recovery/discovery.rs).
 
-## Subagent presets
+## Agent Roles
 
-Reusable subagent roles (`presets`, `preset`, `createPreset`, `updatePreset`, `deletePreset` in [`api/src/preset.rs`](api/src/preset.rs), exposed to agents as `SubagentPreset*` tools) store a name, selection description, system instruction, model target, and thinking level inside the Host's Agent scope. Mutations require `expectedRevision` and commit through the Host operation journal. Pass a preset ID to `SessionCreate.presetId` to spawn a worker prebound to that role.
+File-driven, reusable Agent Roles (`roles`, `watchRoles`, `role`, `saveRole`, `deleteRole` in [`api/src/role.rs`](api/src/role.rs), exposed via the lean `AgentRole` tool for Bot and direct Markdown editing in ordinary sessions) live as Markdown files with YAML frontmatter in 4-tier precedence order: `<workspace>/.maka/agents/<slug>.md`, `<workspace>/.agents/agents/<slug>.md`, `~/.maka/agents/<slug>.md`, and `~/.agents/agents/<slug>.md`. A Role optionally declares a native model or external executor backend (omitted inherits the caller/global default), ceiling-clipped `permissions` (`inherit` | `read_only` | `workspace_write`), `workspace` mode (`same` | `worktree`), associated `skills`, and a role instruction body. Creating a Direct Chat, Room participant, or delegated subagent freezes an immutable `AppliedRole` snapshot preserved across fork and checkpoint handoff.
 
 ## MCP servers
 

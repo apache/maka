@@ -20,14 +20,14 @@
 use super::{anthropic, anthropic_documents, body, error, events, request};
 
 use crate::{ModelError, ProviderFailureReason};
-use maka_agent_facts::model::budget;
+use maka_agent_facts::model::{ModelUsage, budget};
 use maka_agent_ports::model::{Context, Emission, Lifetime, ProviderAdapter, Request, Session};
 use maka_capabilities::http;
 use maka_provider_protocol::{
     anthropic as protocol_anthropic, chat_completions as chat, output::Event,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
@@ -38,9 +38,36 @@ use tokio_util::sync::CancellationToken;
 // deltas share it by bytes. Active streams retain no artificial admission lease.
 const OUTPUT_WINDOW: u32 = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+const WITHOUT_USAGE_CAPACITY: usize = 1024;
+
+#[derive(Default)]
+struct BoundedRouteSet {
+    entries: HashSet<(u64, String)>,
+    order: VecDeque<(u64, String)>,
+}
+
+impl BoundedRouteSet {
+    fn contains(&self, route: &(u64, String)) -> bool {
+        self.entries.contains(route)
+    }
+
+    fn insert(&mut self, route: (u64, String)) {
+        if self.entries.contains(&route) {
+            return;
+        }
+        if self.entries.len() >= WITHOUT_USAGE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(route.clone());
+        self.order.push_back(route);
+    }
+}
+
 struct Shared {
     output: Arc<Semaphore>,
-    without_usage: Mutex<HashSet<(u64, String)>>,
+    without_usage: Mutex<BoundedRouteSet>,
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -167,6 +194,31 @@ impl Decoder {
             }
         }
     }
+    fn terminal_usage(&self, batch: &[Event]) -> Option<ModelUsage> {
+        use maka_provider_protocol::output::Stop;
+
+        // Chat emits its Finish at the end of the stream. A Messages batch can
+        // contain several messages, of which the adapter consumes only the first.
+        if matches!(self, Self::Chat(stream) if !stream.terminal()) {
+            return None;
+        }
+        for event in batch {
+            match event {
+                Event::Error(_) => return None,
+                Event::ProviderError { usage, .. } => {
+                    return usage.as_deref().map(events::model_usage);
+                }
+                Event::Finish(finish) => {
+                    if matches!(finish.reason, Stop::Interrupted | Stop::Error) {
+                        return None;
+                    }
+                    return finish.usage.as_ref().map(events::model_usage);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
     async fn resolve(
         &self,
         events: &mut [Event],
@@ -266,6 +318,7 @@ async fn run_inner(
         body,
         mut decoder,
         compatible,
+        request_compression,
         mut anthropic_source,
         mut chat,
     } = prepared;
@@ -358,7 +411,7 @@ async fn run_inner(
                 method: maka_plugin_core::http::Method::Post,
                 url: url.clone(),
                 headers: headers.clone(),
-                body: upload,
+                body: super::compress::encode_body(upload, request_compression),
             },
         )
         .await
@@ -375,9 +428,22 @@ async fn run_inner(
         let retry_after = super::retry::at(&response.head);
         events.evidence.retry_at_unix_ms = retry_after;
         if !(200..300).contains(&status) || !sse {
-            let read = read_body(&body.0, &response.head, context).await;
-            let bytes = match read {
-                Ok(bytes) => bytes,
+            let read = read_body(&body.0, context).await;
+            let (mut bytes, truncated) = match read {
+                Ok(result) => result,
+                Err(error @ (ModelError::Cancelled | ModelError::CleanupUnconfirmed)) => {
+                    return Err(error);
+                }
+                Err(_)
+                    if request_compression == crate::RequestCompression::Zstd && status == 415 =>
+                {
+                    return Err(super::compress::unsupported_encoding_error(
+                        request_compression,
+                        status,
+                        &[],
+                    )
+                    .expect("zstd 415 error"));
+                }
                 Err(error)
                     if !(200..300).contains(&status)
                         && (matches!(error, ModelError::TimedOut)
@@ -395,9 +461,6 @@ async fn run_inner(
                 if text.contains("stream_options") || text.contains("include_usage") {
                     {
                         let mut cache = shared.without_usage.lock().expect("usage cache");
-                        if cache.len() >= 1024 {
-                            cache.clear();
-                        }
                         cache.insert(route.clone());
                     }
                     encoded_header = tokio::select! {
@@ -409,6 +472,14 @@ async fn run_inner(
                     body.0.close().await.map_err(body_error)?;
                     continue;
                 }
+            }
+            if truncated {
+                bytes.extend_from_slice(b" [response body truncated]");
+            }
+            if let Some(error) =
+                super::compress::unsupported_encoding_error(request_compression, status, &bytes)
+            {
+                return Err(error);
             }
             return Err(events
                 .evidence
@@ -443,9 +514,8 @@ async fn run_inner(
                     // Bound the vector of decoded events even if an HTTP peer
                     // combines many records into one transport chunk.
                     for bytes in bytes.chunks(16 * 1024) {
-                        let mut decoded = decoder.push(bytes)?;
-                        decoder.resolve(&mut decoded, &context.cancellation).await?;
-                        emit(decoded, &mut events, context, &shared).await?;
+                        let decoded = decoder.push(bytes)?;
+                        emit(&decoder, decoded, &mut events, context, &shared).await?;
                         if events.finished {
                             body.0.close().await.map_err(body_error)?;
                             return Ok(());
@@ -453,9 +523,8 @@ async fn run_inner(
                     }
                 }
                 None => {
-                    let mut decoded = decoder.finish()?;
-                    decoder.resolve(&mut decoded, &context.cancellation).await?;
-                    emit(decoded, &mut events, context, &shared).await?;
+                    let decoded = decoder.finish()?;
+                    emit(&decoder, decoded, &mut events, context, &shared).await?;
                     return if events.finished {
                         Ok(())
                     } else {
@@ -534,11 +603,16 @@ async fn dispatch(
 }
 
 async fn emit(
-    decoded: Vec<Event>,
+    decoder: &Decoder,
+    mut decoded: Vec<Event>,
     events: &mut events::Events,
     context: &Context,
     shared: &Shared,
 ) -> Result<(), ModelError> {
+    if let Some(usage) = decoder.terminal_usage(&decoded) {
+        context.events.observe_terminal_usage(usage);
+    }
+    decoder.resolve(&mut decoded, &context.cancellation).await?;
     for event in decoded {
         if let Some(event) = events.push(event)? {
             let size = budget::reservation(&event, OUTPUT_WINDOW)?;
@@ -573,17 +647,10 @@ fn header<'a>(head: &'a http::Head, name: &str) -> Option<&'a str> {
 }
 async fn read_body(
     body: &Arc<dyn http::Body>,
-    head: &http::Head,
     context: &Context,
-) -> Result<Vec<u8>, ModelError> {
-    let limit = || ModelError::Adapter("provider response body exceeds 8 MiB".into());
-    if header(head, "content-length")
-        .and_then(|n| n.parse::<usize>().ok())
-        .is_some_and(|n| n > RESPONSE_LIMIT)
-    {
-        return Err(limit());
-    }
+) -> Result<(Vec<u8>, bool), ModelError> {
     let mut bytes = Vec::new();
+    let mut truncated = false;
     while let Some(chunk) = tokio::time::timeout(context.idle_timeout, body.next())
         .await
         .map_err(|_| ModelError::TimedOut)?
@@ -600,10 +667,13 @@ async fn read_body(
         })?
     {
         context.events.progress();
-        if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-            return Err(limit());
+        let remaining = RESPONSE_LIMIT.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok((bytes, truncated))
 }

@@ -28,6 +28,20 @@ import { messageBytes, sameHistoryRow, type Row } from './history';
 import type { MessageMenu } from './messageMenu';
 import { IconButton } from './ui';
 
+export async function writeClipboardText(text: string): Promise<void> {
+  if ((await Clipboard.writeText(text)) === 'failed') {
+    throw new UiError('Could not copy to the clipboard.');
+  }
+}
+
+export function reportClipboardError(reason: unknown): void {
+  toast.show({
+    id: 'message.copy',
+    tone: 'danger',
+    message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
+  });
+}
+
 export type OriginalMessage = {
   sessionId: string;
   key: string;
@@ -135,7 +149,7 @@ export function MessageCopy(props: {
     try {
       const content = await readOriginal(host, original, () => owns(original));
       if (content === null) return;
-      await Clipboard.writeText(content);
+      await writeClipboardText(content);
       if (owns(original)) {
         copied.set(true);
         if (resetTimer !== null) clearTimeout(resetTimer);
@@ -147,11 +161,7 @@ export function MessageCopy(props: {
     } catch (reason) {
       if (owns(original)) {
         copied.set(false);
-        toast.show({
-          id: 'message.copy',
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-        });
+        reportClipboardError(reason);
       }
     } finally {
       if (owns(original)) busy.set(false);

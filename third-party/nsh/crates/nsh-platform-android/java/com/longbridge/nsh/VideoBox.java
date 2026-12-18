@@ -2,8 +2,10 @@ package com.longbridge.nsh;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.Drawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -11,7 +13,10 @@ import android.media.MediaPlayer;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
+import android.widget.ImageView;
+import android.util.Base64;
 import android.widget.MediaController;
+import java.io.ByteArrayOutputStream;
 import java.util.Objects;
 
 /**
@@ -23,10 +28,17 @@ import java.util.Objects;
 final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureListener,
         MediaController.MediaPlayerControl {
     private final TextureView texture;
+    private final ImageView poster;
+    private Images.Image posterImage;
     private final NshView host;
     private MediaPlayer player;
     private Surface surface;
     private String source;
+    private String posterSource;
+    /** The poster has not been replaced by the video's first frame. */
+    private boolean posterVisible;
+    /** The video drew a frame since it was opened. */
+    private boolean framed;
     private boolean prepared;
     private boolean paused, muted, repeat;
     /** The `paused` prop last configured (the controller plays and pauses without it). */
@@ -49,10 +61,13 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         this.host = host;
         texture = (TextureView) widget;
         texture.setSurfaceTextureListener(this);
+        poster = new ImageView(context);
+        poster.setVisibility(GONE);
+        addView(poster);
     }
 
-    void configure(String source, boolean paused, boolean muted, float volume, float rate, boolean repeat,
-            int resizeMode, boolean controls, float progressInterval, int audioSession) {
+    void configure(String source, String poster, boolean paused, boolean muted, float volume, float rate,
+            boolean repeat, int resizeMode, boolean controls, float progressInterval, int audioSession) {
         // `paused` is acted on when it changes (or for a new source):
         // `start()` on a video that ended plays it over, and one the
         // controller paused would play on, whenever another prop (the
@@ -78,6 +93,12 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         if (resizeMode != this.resizeMode) {
             this.resizeMode = resizeMode;
             fit();
+            applyPosterScale();
+        }
+        if (!Objects.equals(poster, posterSource)) {
+            posterSource = poster;
+            posterVisible = poster != null && !framed;
+            showPoster();
         }
         if (controls && controller == null) {
             controller = new MediaController(getContext());
@@ -97,6 +118,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     private void open() {
         release();
+        framed = false;
+        posterVisible = posterSource != null;
+        showPoster();
         if (source == null) return;
         MediaPlayer p = new MediaPlayer();
         player = p;
@@ -196,6 +220,30 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         if (player != null && prepared) player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
     }
 
+    void captureFrame(String request, float seconds) {
+        String req = request == null ? "" : request;
+        Bitmap frame = texture.getBitmap();
+        if (frame == null) {
+            mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
+                    new Object[] {req, "no decoded video frame available yet"});
+            return;
+        }
+        int width = frame.getWidth();
+        int height = frame.getHeight();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean ok = frame.compress(Bitmap.CompressFormat.PNG, 100, out);
+        frame.recycle();
+        if (!ok) {
+            mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
+                    new Object[] {req, "failed to encode video frame as PNG"});
+            return;
+        }
+        String uri = "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        mounter.eventMap(id, Native.FRAME_CAPTURE,
+                new String[] {"request", "uri", "width", "height"},
+                new Object[] {req, uri, (double) width, (double) height});
+    }
+
     /** Scales the picture inside the view by `resizeMode`. */
     private void fit() {
         int w = texture.getWidth(), h = texture.getHeight();
@@ -217,6 +265,55 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         fit();
+        fillPoster(w, h);
+        if (posterVisible && poster.getDrawable() == null) showPoster();
+    }
+
+    /** Shows `posterSource` under the video until its first frame. */
+    private void showPoster() {
+        setPoster(null);
+        if (!posterVisible || posterSource == null) return;
+        applyPosterScale();
+        int maxPx = Math.max(getWidth(), getHeight());
+        if (maxPx <= 0) return;
+        String uri = posterSource;
+        // A cropped poster fills the view, so it decodes for the view's shape (`CoverDecode.side`).
+        boolean cover = resizeMode == 0;
+        int coverWidth = cover ? getWidth() : 0, coverHeight = cover ? getHeight() : 0;
+        Images.Image cached = mounter.images.request(uri, maxPx, coverWidth, coverHeight, 0, false, (image, error) -> {
+            if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
+            setPoster(image);
+        });
+        if (cached != null) setPoster(cached);
+    }
+
+    private void setPoster(Images.Image image) {
+        if (image != null) image.retain();
+        if (posterImage != null) posterImage.release();
+        posterImage = image;
+        if (image != null && image.content instanceof Bitmap) poster.setImageBitmap((Bitmap) image.content);
+        else poster.setImageDrawable(image == null ? null : (Drawable) image.content);
+        poster.setVisibility(image == null ? GONE : VISIBLE);
+    }
+
+    private void applyPosterScale() {
+        poster.setScaleType(resizeMode == 0
+                ? ImageView.ScaleType.CENTER_CROP
+                : resizeMode == 2 ? ImageView.ScaleType.FIT_XY : ImageView.ScaleType.FIT_CENTER);
+    }
+
+    private void fillPoster(int w, int h) {
+        Box.Frame f = Box.frame(poster);
+        f.left = 0;
+        f.top = 0;
+        f.right = w;
+        f.bottom = h;
+        Box.place(poster);
+    }
+
+    void hidePoster() {
+        posterVisible = false;
+        setPoster(null);
     }
 
     @Override
@@ -338,7 +435,10 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     }
 
     @Override
-    public void onSurfaceTextureUpdated(SurfaceTexture st) {}
+    public void onSurfaceTextureUpdated(SurfaceTexture st) {
+        framed = true;
+        if (posterVisible) hidePoster();
+    }
 
     // --- MediaController.MediaPlayerControl ------------------------------------
     // The controller plays and pauses the player directly; JS learns about it

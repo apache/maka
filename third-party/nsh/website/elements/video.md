@@ -84,6 +84,7 @@ A video takes the props of a [view](./view.md) (it has no children) plus:
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
 | `src` | `video(url)` | `string` | | The video's URL (in Rust, an asset's `uri` too: `video(CLIP.uri)`). |
+| `poster` | `.poster(url)` | `string` | | An image shown while the video loads, until its first frame is ready. |
 | `paused` | `.paused(..)` | `boolean` | `false` | Playback is paused. |
 | `muted` | `.muted(..)` | `boolean` | `false` | No sound. |
 | `volume` | `.volume(..)` | `number` | `1` | 0..1. |
@@ -133,8 +134,8 @@ video(url)
 
 When the app declares [capabilities](../docs/sandbox-and-capabilities.md), video sources load from the hosts `network`
 allows; a source on another host shows an empty view and reports `onError` with `code` `"ERR_ACCESS_DENIED"`. A local
-file (an absolute path or a `file:` URL) plays on the desktops when `fs.read` holds it, and not on mobile or the web; a
-relative path plays only on the web, as the page's.
+file (an absolute path or a `file:` URL) plays on the desktops, iOS and Android when `fs.read` holds it, and not on the
+web; a relative path plays only on the web, as the page's.
 
 ## Platform notes
 

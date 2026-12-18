@@ -25,12 +25,24 @@ use maka_agent_state::{
     queue::{PreparedRequest, RequestId},
 };
 use maka_capabilities::call::Scope;
-use maka_plugin_core::operation::RecoveryRef;
 
 impl Owner {
-    pub(super) async fn capture_sandbox(
+    pub(super) async fn requested_sandbox(
         &self,
         configuration: &ResolvedConfiguration,
+        floor: &maka_sandbox::Sandbox,
+    ) -> Result<maka_sandbox::Sandbox, String> {
+        self.requested_workspace_sandbox(
+            &configuration.workspace,
+            configuration.permissions.access,
+            floor,
+        )
+        .await
+    }
+    pub(super) async fn requested_workspace_sandbox(
+        &self,
+        workspace: &Workspace,
+        access: WorkspaceAccess,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<maka_sandbox::Sandbox, String> {
         let root = self
@@ -39,8 +51,7 @@ impl Owner {
             .map_err(|error| error.to_string())?
             .canonical_path()
             .to_path_buf();
-        let workspace = configuration.workspace.clone();
-        let access = configuration.permissions.access;
+        let workspace = workspace.clone();
         let (sandbox, _) =
             tokio::task::spawn_blocking(move || workspace::sandbox(&workspace, access, &root))
                 .await
@@ -48,17 +59,32 @@ impl Owner {
         let sandbox = sandbox
             .intersect(floor)
             .map_err(|error| error.to_string())?;
-        match self.store.checkpoint_execution() {
+        if matches!(sandbox, maka_sandbox::Sandbox::Disabled) {
+            return Ok(sandbox);
+        }
+        sandbox
+            .intersect(&self.private_path_protection)
+            .map_err(|error| error.to_string())
+    }
+    pub(super) async fn capture_sandbox(
+        &self,
+        configuration: &ResolvedConfiguration,
+        floor: &maka_sandbox::Sandbox,
+    ) -> Result<maka_sandbox::Sandbox, String> {
+        let sandbox = self.requested_sandbox(configuration, floor).await?;
+        let sandbox = match self.store.checkpoint_execution() {
             Some(execution) => sandbox
                 .intersect(&execution.grant().permissions.sandbox)
-                .map_err(|error| error.to_string()),
-            None => Ok(sandbox),
+                .map_err(|error| error.to_string())?,
+            None => sandbox,
+        };
+        if matches!(sandbox, maka_sandbox::Sandbox::Disabled) {
+            return Ok(sandbox);
         }
+        sandbox
+            .intersect(&self.private_path_protection)
+            .map_err(|error| error.to_string())
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Admission captures source content with target-specific identity and original call authority"
-    )]
     pub(super) async fn freeze_request(
         &self,
         session_id: &str,
@@ -66,7 +92,6 @@ impl Owner {
         basis: &CapturedRun,
         required_tools: BTreeSet<String>,
         key: &str,
-        operation: &RecoveryRef,
         parent: &Scope,
     ) -> Result<(PreparedRequest, Vec<ContentBlob>), String> {
         self.freeze_captured_request(
@@ -75,7 +100,7 @@ impl Owner {
             basis,
             required_tools,
             key,
-            Some(operation.fingerprint.clone()),
+            Some(basis.fingerprint.clone()),
             parent,
         )
         .await
@@ -147,6 +172,7 @@ impl Owner {
         let request = PreparedRequest {
             id: RequestId(key.into()),
             message_id: source.message.message_id,
+            enqueue_memory_epoch: spec.automatic_memory_epoch,
             spec,
             source: source_blob.reference().clone(),
             resources: resources.reference().clone(),
@@ -163,6 +189,7 @@ impl Owner {
         input: RunInput,
         parent: &Scope,
     ) -> Result<(RunSpec, Vec<ContentBlob>), String> {
+        self.check_pinned_model(&execution.session_id, basis)?;
         let trigger = match &input {
             RunInput::Continuation { claim, .. } => Trigger::Continuation {
                 source: claim.source.execution.run_id,
@@ -208,12 +235,7 @@ impl Owner {
         if configuration.workspace != basis.workspace || configuration.binding != basis.binding {
             return Err("agent_workspace_binding_changed".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        workspace::validate(&configuration.workspace, &self.managed_worktrees).await?;
         let permission_basis = configuration.permission_basis();
         let recovery = match &input {
             RunInput::Message {
@@ -226,7 +248,27 @@ impl Owner {
         if recovery {
             configuration.permissions.access = WorkspaceAccess::ReadOnly;
             configuration.permissions.request_permissions = false;
+        } else if !basis
+            .executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection))
+            && let Some(native_access) = configuration.native_access_before_external
+        {
+            configuration.permissions.access = native_access;
         }
+        let host_capabilities = if configuration.host_capabilities.is_empty()
+            || configuration.permissions.access == WorkspaceAccess::ReadOnly
+            || self.store.checkpoint_execution().is_some()
+            || self.scheduler.investigation_profile(session_id).is_some()
+        {
+            HostCapabilities::default()
+        } else if let Some(caller) = self.agent_caller(parent).await? {
+            configuration
+                .host_capabilities
+                .intersect(caller.host_capabilities)
+        } else {
+            configuration.host_capabilities
+        };
         let permission_ceiling = maka_sandbox::Permissions {
             sandbox: self
                 .capture_sandbox(&configuration, parent.sandbox_floor())
@@ -281,6 +323,13 @@ impl Owner {
                         .and_then(crate::executor::Accepted::editing_tools)
                 }),
         )?;
+        let excluded = match (host_capabilities.desktop, host_capabilities.browser) {
+            (true, true) => &[][..],
+            (false, true) => &["Desktop"][..],
+            (true, false) => &["Browser"][..],
+            (false, false) => &["Desktop", "Browser"][..],
+        };
+        let catalog = catalog.excluding(excluded);
         let selection = crate::tools::SelectionSnapshot {
             definitions: catalog.definitions().cloned().collect(),
             direct_only: catalog.direct_only_names().into_iter().collect(),
@@ -293,6 +342,7 @@ impl Owner {
             } else {
                 self.tool_basis
                     .iter()
+                    .filter(|tool| !excluded.contains(&tool.name()))
                     .map(crate::tools::SelectedTool::declaration)
                     .collect()
             },
@@ -330,7 +380,16 @@ impl Owner {
             .map(ContentBlob::json)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let memory = basis
+            .memory
+            .as_deref()
+            .map(ContentBlob::json)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let spec = RunSpec {
+            automatic_memory_epoch: basis.automatic_memory_epoch,
+            memory_admission: basis.memory_admission,
+            memory_projection: memory.as_ref().map(|blob| blob.reference().clone()),
             schema_version: SCHEMA_VERSION,
             owner: self.run_owner(),
             session_id: session_id.into(),
@@ -340,6 +399,7 @@ impl Owner {
             workspace: configuration.workspace.path.clone(),
             permission_basis,
             permission_ceiling,
+            host_capabilities,
             network_approval_ceiling,
             filesystem_approval_ceiling,
             backend,
@@ -358,6 +418,7 @@ impl Owner {
             budget_basis: budget.basis.as_ref().map(|basis| basis.reference().clone()),
         };
         contents.extend([system, tools, input]);
+        contents.extend(memory);
         contents.extend(compaction_prompt);
         contents.extend(budget.basis);
         Ok((spec, contents))

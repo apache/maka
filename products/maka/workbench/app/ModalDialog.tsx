@@ -17,25 +17,66 @@
  * under the License.
  */
 
-import { platform, Text, View, windowSize, type JSX, type ViewStyle } from 'nsh';
+import {
+  cleanup,
+  keyboardFrame,
+  platform,
+  safeArea,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+  type JSX,
+  type Signal,
+  type ViewStyle,
+} from 'nsh';
 import { Dialog } from 'nsh/base';
 import { dialogTop } from './chrome';
-import { C } from './ui';
+import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
 
-const WIDTHS = { alert: 400, form: 520, editor: 720, page: 880 } as const;
+const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
+type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
+const openModalSurfaces = (): Signal<number> => {
+  const host = globalThis as GlobalWithOpenModals;
+  if (!host[OPEN_MODAL_SURFACES_KEY]) host[OPEN_MODAL_SURFACES_KEY] = signal(0);
+  return host[OPEN_MODAL_SURFACES_KEY]!;
+};
+export const hasOpenModalSurface = (insideDialog = false) =>
+  openModalSurfaces()() > (insideDialog ? 1 : 0);
+
+/**
+ * Main-window modal `<Dialog>` wrapper: tracks mounted modal dialogs so page-level
+ * `Escape` bindings (such as Settings) yield while any main-window dialog is open.
+ */
+export function WindowDialog(props: Parameters<typeof Dialog>[0]) {
+  const modals = openModalSurfaces();
+  modals.set(untracked(modals) + 1);
+  cleanup(() => {
+    modals.set(Math.max(0, untracked(modals) - 1));
+  });
+  return <Dialog {...props} />;
+}
+
+const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;
 
 /**
  * A modal over the window: the scrim and the card every dialog shares. The
  * card keeps `surface`, the fill its controls' `raised` and `background` are
  * set against, and takes the floating family's line, radius and shadow. `onCancel` gets Escape; the caller closes.
- * `height` makes it fill the window up to that height, for editors and pages;
+ * `height` makes it fill the window up to that height, for editors;
  * a launcher opens an eighth of the window down so typing does not move it,
  * and a press on its scrim cancels it too: nothing typed there is lost.
  */
 export function ModalDialog(props: {
   size: keyof typeof WIDTHS;
+  role?: 'dialog' | 'alertdialog';
+  accessibilityLabel?: string;
+  accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. */
+  dismissOnBackdrop?: boolean;
   onOpen?(): void;
   onCancel(): void;
   style?: ViewStyle;
@@ -43,23 +84,33 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
   return (
-    <Dialog
+    <WindowDialog
       animation="none"
+      role={props.role}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityDescription={props.accessibilityDescription}
       closeOnEscape={false}
       closeOnBackdropPress={false}
       closeOnSwipe={false}
       onOpen={props.onOpen}
       onCancel={props.onCancel}
-      backdropStyle={props.launcher ? { backgroundColor: C.scrim } : undefined}
+      backdropStyle={dismissOnBackdrop ? { backgroundColor: C.scrim } : undefined}
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
         alignItems: 'center',
-        padding: 16,
+        paddingLeft: 16 + insets().left,
+        paddingRight: 16 + insets().right,
+        paddingBottom: 16 + bottomInset(),
         paddingTop:
-          props.launcher && windowSize().height >= 480 ? windowSize().height / 8 : dialogTop(16),
-        ...(props.launcher ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
+          (props.launcher && windowSize().height >= 480
+            ? Math.round(windowSize().height / 8)
+            : dialogTop(16)) + insets().top,
+        ...(dismissOnBackdrop ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
       }}
     >
       <View
@@ -78,29 +129,49 @@ export function ModalDialog(props: {
         {props.children}
       </View>
       {props.outside}
-    </Dialog>
+    </WindowDialog>
   );
 }
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
-  backgroundColor: C.surface,
-  borderWidth: 1,
-  borderColor: C.line,
-  borderRadius: 12,
-  ...(platform.idiom === 'terminal' ? {} : { boxShadow: `0 16px 48px ${C.shadow}` }),
+  ...(platform.idiom === 'terminal'
+    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    : {
+        backgroundColor: C.floating,
+        borderColor: C.lineSoft,
+        borderRadius: radius(24),
+        boxShadow: dialogElevation(),
+      }),
+  borderWidth: lineWidth(),
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
-export function DialogHeader(props: { title: string; detail?: string }) {
+export function DialogHeader(props: {
+  title: string;
+  icon?: JSX.Element;
+  detail?: string;
+  wrapTitle?: boolean;
+}) {
+  const title = (
+    <Text
+      role="header"
+      style={[
+        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
+        props.wrapTitle ? undefined : { numberOfLines: 2 },
+      ]}
+    >
+      {props.title}
+    </Text>
+  );
   return (
     <View style={{ gap: 8 }}>
-      <Text
-        role="header"
-        style={[{ ...textStyle, fontWeight: '600', color: C.text }, { numberOfLines: 2 }]}
-      >
-        {props.title}
-      </Text>
+      <If when={props.icon} else={title}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          {props.icon}
+          {title}
+        </View>
+      </If>
       <If when={props.detail}>
         <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
       </If>
@@ -125,4 +196,4 @@ export function DialogFooter(props: { children: JSX.Element }) {
   );
 }
 
-const textStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };
+const textStyle = { fontSize: fontSizes.body, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };

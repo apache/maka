@@ -49,7 +49,7 @@ fn code() -> impl IntoElement {
 }
 ```
 
-编辑器填满应用给它的盒子（`flex-1`、一个高度），在其中滚动文本：纵向总是可以滚动；行比盒子长时可以横向滚动；开启 `softWrap` 后长行在编辑器的宽度处换行，不再横向滚动。
+编辑器填满应用给它的盒子（`flex-1`、一个高度），在其中滚动文本：纵向总是可以滚动；行比盒子长时可以横向滚动；开启 `softWrap` 后长行在编辑器的宽度处换行，不再横向滚动。代码和拉丁文字在空格处换行，`->` 这样的运算符和路径不会被拆开；中日韩文字按 Unicode 的断行规则换行，与其他文本一致：可以在字与字之间换行，`，`、`）` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="the-text"></a>
 
@@ -260,7 +260,7 @@ async function lint(text: string) {
 
 ## 装饰
 
-`decorations` 为应用选择的范围设置样式：来自语言服务器的语义高亮、正在执行的语句、评审中改动的行。装饰的 `class` 和 `style` 设置其文本的样式；`lineClass` 和 `lineStyle` 设置其所在各行的样式，位于文本后面。与诊断一样，它们在编辑中留在自己的文本上，直到应用设置新的装饰。
+`decorations` 为应用选择的范围设置样式：来自语言服务器的语义高亮、正在执行的语句、评审中改动的行。装饰的 `class` 和 `style` 设置其文本的样式；`lineClass` 和 `lineStyle` 设置其所在各行的样式，位于文本后面；`label` 在其范围的位置显示一段文字（[标签](#labels)）。与诊断一样，它们在编辑中留在自己的文本上，直到应用设置新的装饰。输入法组字时，组字文本就地显示在该行中，该行保留其装饰：其后的文本连同自己的装饰一起后移，组字文本的样式与上屏后相同（光标两侧都被装饰覆盖时在装饰之内，装饰在光标处开始或结束时不在其内）。
 
 ```tsx
 const range = (line: number, start: number, end: number) => ({ start: { line, column: start }, end: { line, column: end } });
@@ -278,6 +278,25 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 ```
 
 <a id="gutter-and-overview-ruler-marks"></a>
+
+### 字体
+
+装饰的 `fontFamily` 和 `fontSize` 设置其文本的字体，于是基于 `Editor` 的 Markdown 笔记应用可以让行内代码和代码块用等宽字体、让标题更大。编辑器用这个字体测量文本：光标、选区、点击和软换行都随之而定。一行的高度取其中最大的文本所需：编辑器的 `lineHeight` 按字号等比放大（13 点、行高 20 点的编辑器中，26 点的标题占 40 点的一行），且不低于 `lineHeight`。带字体的装饰重叠时，最内层装饰的字体族和字号胜出，两者各自取（内层的 `fontFamily` 保留外层的 `fontSize`）。字体请在这里设置，不要用 `class` 或 `style`，编辑器不会按它们测量。在终端中文本保持在其单元格中。
+
+```tsx
+<Editor
+  value={notes()}
+  onChange={({ value }) => notes.set(value)}
+  fontFamily="Inter"
+  fontSize={15}
+  lineHeight={24}
+  decorations={[
+    { range: range(0, 0, 14), fontSize: 22, class: "font-semibold" },
+    { range: range(2, 8, 20), fontFamily: "Menlo", class: "bg-zinc-500/10" },
+  ]}
+  class="flex-1"
+/>
+```
 
 ### 行号槽与概览标尺标记
 
@@ -318,6 +337,83 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
   decorations={semanticTokens().map((t) => ({ range: range(t.line, t.start, t.end), token: kinds[t.type] }))}
   class="flex-1"
 />
+```
+
+<a id="labels"></a>
+
+### 标签
+
+装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` 设置的字体（标题中的日期与标题同样大小），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
+
+```tsx
+<Editor
+  value={note()}
+  onChange={({ value }) => note.set(value)}
+  decorations={reminders(note()).map((r) => ({
+    range: r.range,
+    label: r.relative, // "明天 09:00"
+    labelClass: "px-1.5 rounded-md bg-amber-500/15 text-amber-700",
+  }))}
+  class="flex-1"
+/>
+```
+
+<a id="blocks"></a>
+
+## 块
+
+`blocks` 在两行之间留出一块空间，放应用自己的内容，由 `renderBlock` 渲染：Markdown 笔记应用在 `![](…)` 源码那一行下面显示图片，代码评审在所评论的行下面显示评论，检查工具在问题所在行下面显示问题。块指定它的 `line`（从 0 开始），位于这一行的上方或下方（`placement`，默认 `below`；Rust 中用 `EditorBlock::above(id, line, height)` 或 `EditorBlock::below(id, line, height)`；软换行的行，块在它第一个显示行的上方或最后一个显示行的下方），高 `height` 点。内容填满这块空间，宽度与文本区相同；放不下的部分被裁掉。`id` 让内容得以保留：块进入视野时渲染，块留在视野中且不变时保留，离开视野时释放，所以有很多图片的长文档只创建屏幕上的那些。没有 `renderBlock` 时，块是一块空白。
+
+块不是文本。光标上下移动时越过它，选区和复制不包含它，它旁边的行号槽是空的。有 `renderBlock` 时，在块上面的按下、拖动和指针都属于它的内容，光标留在原处。空白的块（没有 `renderBlock`）把它们交给文本：在它上面按下或拖动，落在它旁边那一行上，按指针的横向位置定位（在一行上方的块落在这一行的第一个显示行，下方的块落在最后一个显示行）。在块上面滚动滚轮或滑动手指会滚动文本。编辑器的高度、滚动到某一行或光标处、拖动选择时的自动滚动，以及 Page Up / Page Down 翻过的一页，都计入它的高度。
+
+编辑文本时，块跟着它的行移动，直到应用传入新的块：在一行的任一端输入换行，块仍留在这一行的文本旁；上方新增的行把块往下推；一行被删掉时，它的块留在原处，靠在接替它位置的那一行旁边。折叠会隐藏被折叠的行的块，以及折叠首行下方的块。在终端中，块占整行。
+
+```tsx
+// Markdown 笔记中的图片，各自显示在它的源码行下面。
+const images = computed(() => {
+  const seen = new Map<string, number>();
+  return note()
+    .split("\n")
+    .flatMap((line, i) => {
+      const src = /^!\[[^\]]*\]\((.+)\)$/.exec(line.trim())?.[1];
+      if (!src) return [];
+      const n = seen.get(src) ?? 0;
+      seen.set(src, n + 1);
+      // 以图片而不是行号作键：在它上方输入时，内容保留。
+      return [{ id: `${src}#${n}`, line: i, src }];
+    });
+});
+
+<Editor
+  value={note()}
+  onChange={({ value }) => note.set(value)}
+  softWrap
+  blocks={images().map((image) => ({ id: image.id, line: image.line, height: 180 }))}
+  renderBlock={(block) => (
+    <Image src={images().find((image) => image.id === block.id)?.src ?? ""} class="flex-1 my-2 object-contain" />
+  )}
+  class="flex-1"
+/>
+```
+
+Rust 中：
+
+```rust
+use nsh_base::{editor, editor::EditorBlock};
+use nsh_core::prelude::*;
+
+// 第 0 行上方一张卡片，第 4 行下方留出图片的空间。
+fn note() -> impl IntoElement {
+    editor()
+        .default_value("# Trip\n\nDay one\n\n![](beach.jpg)\n")
+        .soft_wrap(true)
+        .blocks(vec![
+            EditorBlock::above("summary", 0, px(48.0)),
+            EditorBlock::below("beach.jpg#0", 4, px(180.0)),
+        ])
+        .render_block(|block: &EditorBlock| view().flex_1().child(text(block.id.clone())))
+        .flex_1()
+}
 ```
 
 <a id="folding"></a>
@@ -387,6 +483,7 @@ const breakpoints = signal<number[]>([]);
 - 继续输入时列表就地过滤：查询按顺序、不区分大小写地匹配每一项的 `filterText`（否则是它的标签），以查询开头的项在前，其次是最紧凑的匹配，再按 `sortText` 排序。匹配的字母会突出显示。传入 `incomplete: true`（`presentCompletions(id, items, true)`）时，编辑器随着继续输入再次请求。
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
 - 接受时，用该项的 `insertText`（否则是它的标签）替换它的 `range`（否则是查询），作为撤销一次撤回的一步，在光标处以及前面文本相同的其他每个光标处进行，并报告 `onCompletionAccept({ item })`。
+- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
 在没有列表显示时停止输入一段时间（`inlineCompletionDelay`，默认 300 毫秒），会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 以淡色在光标处显示 `text`，Tab 插入它，Escape、编辑或移动清除它。
@@ -478,6 +575,14 @@ let editor!: EditorRef;
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
 
+编辑器放在圆角容器里，或上面浮着栏时，`scrollbarInset` 让滚动条与编辑器各边保持这段距离，和[滚动视图](./scroll.md)的一样；文本仍从下面滚过。竖向滚动条和概览标尺按它的上、下、右边让开，横向滚动条（未开 `softWrap` 时）按它的左、右、下边让开。
+
+```tsx
+<View class="flex-1 overflow-hidden rounded-xl border border-border">
+  <Editor defaultValue={source()} language="rust" scrollbarInset={{ top: 8, bottom: 8 }} class="flex-1" />
+</View>
+```
+
 `showWhitespaces` 把每个空格显示为 `·`、每个制表符显示为 `→`（`whitespace` 部件），`rulers` 在它的每一列画一条线（`ruler` 部件），作为行长度的参考线。
 
 ```tsx
@@ -491,11 +596,28 @@ let editor!: EditorRef;
 />
 ```
 
+`onScroll({ offset, contentSize, size })` 报告文本滚动到的位置，键与 [`Scroll`](./scroll.md) 的相同：`offset` 即 `scrollOffset()`，`contentSize` 是文本滚动经过的内容的尺寸，`size` 是视口的尺寸。不设 `softWrap` 时，内容的宽度是视口的宽度加上文本能横向滚动的距离；自动换行时，内容与视口同宽，`offset.x` 为 0。编辑器完成布局时触发一次，之后其中任何一项变化时再触发：滚动、改变大小，以及改变了内容尺寸的编辑或折叠。放在标题下面的编辑器可以在文本滚到顶边下面时，在顶边画一条线或做渐隐：
+
+```tsx
+const scrolled = signal(false);
+
+<View style={{ flex: 1 }}>
+  <View class={scrolled() ? "h-px bg-border" : "h-px"} />
+  <Editor
+    defaultValue={notes()}
+    language="markdown"
+    softWrap
+    onScroll={({ offset }) => scrolled.set(offset.y > 0)}
+    style={{ flex: 1 }}
+  />
+</View>
+```
+
 <a id="methods"></a>
 
 ## 方法
 
-`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。
+`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。在编辑器首次布局之前（例如挂载时对 ref 的 effect 里）调用 `scrollToLine`、`revealPosition` 和 `goToLine`，会在编辑器有了尺寸后再滚动；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|
@@ -630,7 +752,7 @@ let editor!: EditorRef;
 | `deprecatedText` | `deprecated` 诊断的文本 | 删除线 |
 | `whitespace` | 空格和制表符的标记（`showWhitespaces`） | `·` 和 `→`，`muted-foreground` 的 60 % |
 | `ruler` | `rulers` 的线 | 1 点宽的 `border` 线 |
-| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点 |
+| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点；在 iOS 上圆点连着一条沿该端所在行的 2pt 竖线，颜色与圆点相同 |
 | `selectionHandleStart`、`selectionHandleEnd` | 起点的圆点（在其行上方）和终点的圆点（在其行下方），在 `selectionHandle` 之后 | |
 | `completionMenu` | 补全列表的框 | `popover`、1pt 的 `border`、圆角、阴影 |
 | `completionItem` | 列表的每一项 | 一行的高度，8pt 的内边距 |
@@ -666,13 +788,16 @@ let editor!: EditorRef;
 | `activeLine` | `.active_line(..)` | `boolean` | `true` | 高亮有光标的行。 |
 | `indentGuides` | `.indent_guides(..)` | `boolean` | `true` | 缩进参考线。 |
 | `scrollBeyondLastLine` | `.scroll_beyond_last_line(..)` | `boolean \| number` | `true` | 文本可以滚动到最后一行之后：最多一屏（`true`）、完全不（`false`）或若干行。 |
+| `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动条与编辑器各边保持的距离（[尺寸与滚动](#尺寸与滚动)）。 |
 | `fontFamily` | `.font_family(..)` | `string` | 主题的 `font-mono` | 绘制和测量文本所用的字体。 |
 | `fontSize` | `.font_size(..)` | `number` | `13` | 字号，单位为点。 |
 | `lineHeight` | `.line_height(..)` | `number` | `20` | 一行的高度，单位为点；在终端里一行就是一个 Cell。 |
 | `search` | `.search(..)` | `EditorSearch` | | 要查找的内容（[查找与替换](#find-and-replace)）。 |
 | `diagnostics` | `.diagnostics(..)` | `EditorDiagnostic[]` | `[]` | 要标记的问题（[诊断](#diagnostics)）。 |
-| `decorations` | `.decorations(..)` | `EditorDecoration[]` | `[]` | 应用设置样式的范围（[装饰](#decorations)）。 |
+| `decorations` | `.decorations(..)` | `EditorDecoration[]` | `[]` | 应用设置样式或显示为标签的范围（[装饰](#decorations)）。 |
 | `gutterDecorationsWidth` | `.gutter_decorations_width(..)` | `number` | `3` | 行号槽中装饰标记条的宽度，单位为点。 |
+| `blocks` | `.blocks(..)` | `EditorBlock[]` | `[]` | 行与行之间放应用内容的空间（[块](#blocks)）。 |
+| `renderBlock` | `.render_block(..)` | `(block: EditorBlock) => JSX.Element` | | 视野中的块的内容。 |
 | `classes` | `.classes(..)` | `EditorClasses` | `{}` | 按部件的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `EditorStyles` | `{}` | 按部件的内联样式，优先于类。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | | 读屏软件对编辑器的称呼。 |
@@ -708,6 +833,7 @@ let editor!: EditorRef;
 | `onInlineCompletionRequest` | `.on_inline_completion_request(\|event: &EditorInlineCompletionRequest\| ..)` | 输入停顿了：`{ id, offset, position }`，用于行内补全。 |
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | 编辑器请求一个定义：`{ id, position, offset, range, trigger }`（[跳转到定义](#跳转到定义与代码操作)）。 |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | 用户请求代码操作：`{ range, position, bounds? }`。 |
+| `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | 文本滚动了，或者内容或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `EditorEvent::Scroll(offset, content_size, size)`）。编辑器完成布局时触发一次，之后其中任何一项变化时再触发（[尺寸与滚动](#size-and-scrolling)）。 |
 
 <a id="accessibility"></a>
 

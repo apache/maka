@@ -33,71 +33,6 @@ pub fn entity_id(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-impl ComputerAppIdentity {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        computer_app_identity(&self.application_id)
-    }
-}
-
-fn computer_app_identity(application_id: &str) -> Result<(), &'static str> {
-    if application_id.trim().is_empty()
-        || application_id.trim() != application_id
-        || application_id.contains('\0')
-    {
-        return Err("Invalid computer application identity");
-    }
-    Ok(())
-}
-
-impl ComputerAppDisplay {
-    pub fn validate(&self, platform: ComputerAppPlatform) -> Result<(), &'static str> {
-        if self.name.trim().is_empty() || self.name.contains('\0') {
-            return Err("Invalid computer application display name");
-        }
-        let absolute = match platform {
-            ComputerAppPlatform::Macos => self.app_path.starts_with('/'),
-            ComputerAppPlatform::Windows => windows_absolute(&self.app_path),
-        };
-        if !absolute || self.app_path.contains('\0') {
-            return Err("Computer application display path must be absolute");
-        }
-        if self
-            .warning
-            .as_ref()
-            .is_some_and(|warning| warning.trim().is_empty() || warning.contains('\0'))
-        {
-            return Err("Invalid computer application warning");
-        }
-        Ok(())
-    }
-}
-
-impl ComputerAppDecision {
-    pub fn validate_for(&self, allow_always: bool) -> Result<(), &'static str> {
-        if *self == Self::Always && !allow_always {
-            return Err("Persistent computer application approval was not offered");
-        }
-        Ok(())
-    }
-}
-
-impl ComputerAppActivity {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        for id in [
-            &self.execution.session_id,
-            &self.execution.turn_id,
-            &self.operation_id,
-        ] {
-            entity_id(id)?;
-        }
-        self.target.validate()?;
-        let GrantScope::ComputerApp { platform, .. } = &self.target.scope else {
-            return Err("Computer application activity requires an application scope");
-        };
-        self.display.validate(*platform)
-    }
-}
-
 impl GrantTarget {
     pub fn validate(&self) -> Result<(), &'static str> {
         for id in [
@@ -122,10 +57,7 @@ impl GrantTarget {
                     return Err("Browser scope must be a canonical HTTP origin");
                 }
             }
-            (
-                GrantCapability::ComputerUse | GrantCapability::ComputerAudio,
-                GrantScope::Capability {},
-            ) => {}
+            (GrantCapability::ComputerAudio, GrantScope::Capability {}) => {}
             (
                 GrantCapability::BrowserHistory,
                 GrantScope::BrowserProfile {
@@ -137,9 +69,6 @@ impl GrantTarget {
                     return Err("Invalid browser profile identity");
                 }
                 entity_id(generation)?;
-            }
-            (GrantCapability::ComputerUse, GrantScope::ComputerApp { application_id, .. }) => {
-                computer_app_identity(application_id)?
             }
             (
                 GrantCapability::DesktopMcp | GrantCapability::Mcp,
@@ -262,29 +191,13 @@ impl InteractionRequest {
                     return Err("Invalid interaction tool use identity");
                 }
                 target.validate()?;
-                if matches!(target.scope, GrantScope::ComputerApp { .. }) {
-                    return Err("Computer application consent requires a typed request");
-                }
             }
-            Self::ComputerApp {
+            Self::Historical {
                 tool_use_id,
-                native_operation_id,
-                target,
-                basis,
-                display,
-                authority_revision,
-                ..
+                summary,
             } => {
-                entity_id(tool_use_id)?;
-                entity_id(native_operation_id)?;
-                basis.validate()?;
-                target.validate()?;
-                let GrantScope::ComputerApp { platform, .. } = &target.scope else {
-                    return Err("Computer application consent requires an application scope");
-                };
-                display.validate(*platform)?;
-                if *authority_revision > MAX_SAFE_INTEGER {
-                    return Err("Invalid computer application authority revision");
+                if tool_use_id.is_empty() || summary.is_empty() {
+                    return Err("Invalid historical interaction");
                 }
             }
             Self::SystemPermission {
@@ -359,6 +272,7 @@ impl InteractionOutcome {
                 Self::QuestionAnswer { answers, .. },
             ) => question::validate_answer_count(answers, questions),
             (_, Self::Closure { .. })
+            | (InteractionRequest::Historical { .. }, Self::HistoricalDecision { .. })
             | (InteractionRequest::SessionApproval { .. }, Self::SessionApprovalDecision { .. })
             | (InteractionRequest::ServiceApproval { .. }, Self::ServiceApprovalDecision { .. })
             | (InteractionRequest::SystemPermission { .. }, Self::SystemPermissionGranted { .. })
@@ -369,10 +283,6 @@ impl InteractionOutcome {
             (InteractionRequest::Form { fields, .. }, Self::FormAnswer { result, .. }) => {
                 result.validate_for_fields(fields)
             }
-            (
-                InteractionRequest::ComputerApp { allow_always, .. },
-                Self::ComputerAppDecision { decision, .. },
-            ) => decision.validate_for(*allow_always),
             _ => Err("Interaction outcome does not match request"),
         }
     }
@@ -429,12 +339,7 @@ impl InteractionAnswer {
             (Self::Form { result }, InteractionRequest::Form { fields, .. }) => {
                 result.validate_for_fields(fields)
             }
-            (
-                Self::ComputerApp { decision },
-                InteractionRequest::ComputerApp { allow_always, .. },
-            ) => decision.validate_for(*allow_always),
-            (Self::ComputerAppCancel {}, InteractionRequest::ComputerApp { .. })
-            | (Self::SystemPermissionCancel {}, InteractionRequest::SystemPermission { .. }) => {
+            (Self::SystemPermissionCancel {}, InteractionRequest::SystemPermission { .. }) => {
                 Ok(())
             }
             _ => Err("Interaction answer does not match request"),
@@ -496,28 +401,6 @@ impl SessionGrant {
         }
         Ok(())
     }
-}
-
-fn windows_absolute(path: &str) -> bool {
-    fn drive(path: &str) -> bool {
-        let bytes = path.as_bytes();
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
-    }
-    fn unc(rest: &str) -> bool {
-        let mut parts = rest.split('\\');
-        matches!((parts.next(), parts.next()), (Some(server),Some(share))
-            if !server.is_empty()&&!share.is_empty()&&!matches!(server,"."|".."|"?")&&!matches!(share,"."|".."))
-    }
-    let path = path.replace('/', "\\");
-    if let Some(rest) = path.strip_prefix("\\\\?\\") {
-        return drive(rest)
-            || (rest
-                .as_bytes()
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
-                && unc(&rest[4..]));
-    }
-    drive(&path) || path.strip_prefix("\\\\").is_some_and(unc)
 }
 
 impl SystemPermissionApplicationLocation {

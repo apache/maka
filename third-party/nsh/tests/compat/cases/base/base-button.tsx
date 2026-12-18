@@ -2,7 +2,8 @@
 // `nsh/base`, a press target with no look of its own: presses
 // (`onPress`, and `onPressDown` / `onPressUp` as the platform reports
 // them), its role and states as screen readers get them (`role`,
-// `accessibilityLabel`, `selected`, `disabled`, `busy`), the app's look (`style`,
+// `accessibilityLabel`, `selected`, `disabled`, `busy`, `expanded` and
+// `hasPopup`), the app's look (`style`,
 // `class`, `selectedStyle` while selected, `disabledStyle` while
 // disabled), how far outside it presses count (`hitSlop`, a number for
 // every side or some sides), all following signals, and the mouse over
@@ -23,6 +24,7 @@ function App() {
   const mouse = signal("none");
   const saving = signal(false);
   const saves = signal(0);
+  const menuOpen = signal(false);
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <Button
@@ -95,6 +97,9 @@ function App() {
         <Text>{saving() ? "Saving…" : "Save"}</Text>
       </Button>
       <Text>{`Saves: ${saves()}`}</Text>
+      <Button testID="actions" hasPopup expanded={menuOpen()} onPress={() => menuOpen.set(!menuOpen())}>
+        <Text>Actions</Text>
+      </Button>
     </View>
   );
 }

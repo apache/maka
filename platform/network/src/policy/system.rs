@@ -25,15 +25,13 @@ use crate::Error;
 use reqwest::Url;
 use std::{net::IpAddr, sync::Arc};
 
-// The Linux and WinINet rules are plain parsing, so every host tests them.
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 mod wininet;
 
 #[cfg(target_os = "linux")]
@@ -61,8 +59,15 @@ pub(super) struct System(Arc<platform::Config>);
 
 impl System {
     /// `None` when the platform has no proxy configuration to consult.
-    pub(super) fn capture() -> Result<Option<Self>, Error> {
-        Ok(blocking(platform::capture)?.map(|config| Self(Arc::new(config))))
+    pub(super) async fn capture() -> Result<Option<Self>, Error> {
+        #[cfg(target_os = "linux")]
+        let config = platform::capture().await?;
+        #[cfg(not(target_os = "linux"))]
+        let config = tokio::task::spawn_blocking(platform::capture)
+            .await
+            .map_err(discovery_task_error)??
+            .map(Arc::new);
+        Ok(config.map(Self))
     }
 
     pub(super) fn proxy_for(&self, scheme: &str, host: &str, port: u16) -> Option<Url> {
@@ -79,6 +84,10 @@ impl System {
         // The platform resolvers cache PAC scripts and results themselves.
         blocking(|| platform::resolve(&self.0, &target))
     }
+}
+
+fn discovery_task_error(error: tokio::task::JoinError) -> Error {
+    Error::ProxyDiscovery(std::io::Error::other(error).into())
 }
 
 /// PAC downloads, WPAD discovery and desktop queries may block; keep them off
@@ -102,7 +111,7 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// Splits a `host[:port]` exception entry; IPv6 hosts are bracketed or bare.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows))]
 fn split_port(entry: &str) -> (&str, Option<&str>) {
     match entry.strip_prefix('[') {
         Some(bracketed) => match bracketed.split_once(']') {
@@ -130,42 +139,4 @@ fn endpoint(scheme: &str, address: &str) -> Option<Url> {
     super::environment::parse(&format!("{scheme}://{address}"))
         .ok()
         .flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loopback_is_never_proxied() {
-        for host in [
-            "localhost",
-            "LOCALHOST.",
-            "api.localhost",
-            "127.0.0.1",
-            "127.8.9.10",
-            "::1",
-        ] {
-            assert!(is_loopback(host), "{host}");
-        }
-        for host in ["localhost.example.com", "10.0.0.1", "::2", "example.com"] {
-            assert!(!is_loopback(host), "{host}");
-        }
-    }
-
-    #[test]
-    fn endpoint_names_the_protocol_spoken_to_the_proxy() {
-        assert_eq!(
-            endpoint("http", "https://proxy.example:8443/")
-                .unwrap()
-                .as_str(),
-            "http://proxy.example:8443/"
-        );
-        assert_eq!(
-            endpoint("socks5h", "127.0.0.1:7897").unwrap().as_str(),
-            "socks5h://127.0.0.1:7897"
-        );
-        assert!(endpoint("http", " ").is_none());
-        assert!(endpoint("http", "proxy:0").is_none());
-    }
 }

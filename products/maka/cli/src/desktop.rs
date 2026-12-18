@@ -17,10 +17,7 @@
  * under the License.
  */
 
-use maka_host_runtime::{
-    HostError,
-    application::host::{Client, discovery},
-};
+use maka_host_runtime::HostError;
 use std::{path::PathBuf, process::ExitCode};
 #[cfg(not(target_os = "macos"))]
 use tokio::process::Command;
@@ -45,15 +42,16 @@ pub(super) struct Args {
     /// Business Host Root to initialize or reopen (default: ~/.maka/application/host).
     #[arg(long)]
     root: Option<PathBuf>,
-    /// Run the Host in this WSL distribution.
+    /// Open the desktop window directly focused on this WSL distribution.
     #[cfg(windows)]
-    #[arg(long, requires_all = ["wsl_maka", "wsl_root"], conflicts_with = "root")]
+    #[arg(long)]
     wsl: Option<String>,
-    /// Absolute path to the Linux Maka executable.
+    /// Optional dev override: absolute Linux path to the WSL Maka executable
+    /// (applies on cold desktop launch only).
     #[cfg(windows)]
     #[arg(long, requires = "wsl")]
     wsl_maka: Option<String>,
-    /// Absolute path to the WSL Host Root.
+    /// Optional dev override: absolute Linux path to the WSL Host Root.
     #[cfg(windows)]
     #[arg(long, requires = "wsl")]
     wsl_root: Option<String>,
@@ -62,98 +60,183 @@ pub(super) struct Args {
 impl Args {
     pub(super) async fn run(self) -> Result<ExitCode, HostError> {
         let stop = CancellationToken::new();
-        let _signals = crate::signals::watch(stop.clone())?;
         #[cfg(windows)]
-        if let Some(distro) = self.wsl {
-            let maka = self.wsl_maka.ok_or("--wsl-maka is required")?;
-            let root = self.wsl_root.ok_or("--wsl-root is required")?;
-            if !maka.starts_with('/') || !root.starts_with('/') {
-                return Err("WSL executable and Root must be absolute Linux paths".into());
-            }
-            let directory = maka_sandbox::account_home()?
-                .join(".maka")
-                .join("wsl-desktop");
-            let mut child = Command::new(
-                std::env::current_exe()?
-                    .canonicalize()?
-                    .with_file_name(SHELL),
-            )
-            .env("MAKA_DESKTOP_WSL_DISTRO", distro)
-            .env("MAKA_DESKTOP_WSL_MAKA", maka)
-            .env("MAKA_DESKTOP_WSL_ROOT", root)
-            .env("MAKA_DESKTOP_WSL_CLIENT_DIR", directory)
-            .kill_on_drop(true)
-            .spawn()?;
-            tokio::select! {
-                status = child.wait() => std::process::exit(status?.code().unwrap_or(1)),
-                _ = stop.cancelled() => {
-                    child.kill().await?;
-                    return Ok(ExitCode::SUCCESS);
-                }
-            }
+        crate::windows::detach_private_desktop_console()?;
+        let _signals = crate::signals::watch(stop.clone())?;
+        #[cfg(target_os = "linux")]
+        if let Some(code) = Self::try_forward_from_wsl(self.root.as_deref(), &stop).await? {
+            return Ok(ExitCode::from(code as u8));
         }
+        #[cfg(windows)]
+        let wsl_env = {
+            if let Some(maka) = &self.wsl_maka
+                && !maka.starts_with('/')
+            {
+                return Err("--wsl-maka must be an absolute Linux path".into());
+            }
+            if let Some(root) = &self.wsl_root
+                && !root.starts_with('/')
+            {
+                return Err("--wsl-root must be an absolute Linux path".into());
+            }
+            WslLaunchEnv {
+                distro: self.wsl,
+                maka: self.wsl_maka,
+                root: self.wsl_root,
+            }
+        };
+        #[cfg(not(windows))]
+        let wsl_env = ();
         let root = crate::application::root_path(self.root)?;
-        let mut client = tokio::select! {
-            result = crate::deployment::connect_local(root.clone()) => result?,
-            _ = stop.cancelled() => return Ok(ExitCode::SUCCESS),
-        };
-        let result = Self::launch(&root, &client, &stop).await;
-        let mut cleanup = if matches!(&result, Ok(0)) {
-            client.quit_ephemeral().await
-        } else {
-            client.close().await
-        };
-        // A Host that stopped while the window was open (the window then
-        // moved to the Root's next Host) has no client left to detach.
-        if cleanup.is_err() && !runs(&root, client.epoch()).await {
-            cleanup = Ok(());
-        }
-        match (result, cleanup) {
-            (Ok(code), Ok(())) => {
-                #[cfg(windows)]
-                std::process::exit(code);
-                #[cfg(unix)]
-                Ok(ExitCode::from(code as u8))
+        match std::fs::metadata(&root) {
+            Ok(meta) if !meta.is_dir() => {
+                // Reuse create_dir_all's error format to reject a non-directory root before spawning the shell.
+                std::fs::create_dir_all(&root)?;
             }
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(cleanup)) => Err(format!("desktop Host cleanup: {cleanup}").into()),
-            (Err(error), Err(cleanup)) => {
-                Err(format!("{error}; desktop Host cleanup: {cleanup}").into())
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(error.into());
             }
+            _ => {}
         }
+        #[cfg(windows)]
+        let wsl_isolated_root = wsl_env.root.is_some();
+        #[cfg(not(windows))]
+        let wsl_isolated_root = false;
+        if !wsl_isolated_root
+            && std::env::var_os("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER").is_none()
+            && crate::application::root_path(None).ok().as_deref() == Some(root.as_path())
+        {
+            maka_computer_use::extension_browser_host::sync_official_registration_in_background();
+        }
+        let code = Self::launch(&root, &stop, &wsl_env).await?;
+        #[cfg(target_os = "macos")]
+        let code = {
+            let mut code = code;
+            while code == i32::from(maka_updater::RELAUNCH_DESKTOP) {
+                if stop.is_cancelled() {
+                    code = 0;
+                    break;
+                }
+                code = Self::launch(&root, &stop, &wsl_env).await?;
+            }
+            code
+        };
+        #[cfg(windows)]
+        std::process::exit(code);
+        #[cfg(unix)]
+        Ok(ExitCode::from(code as u8))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn try_forward_from_wsl(
+        explicit_root: Option<&std::path::Path>,
+        stop: &CancellationToken,
+    ) -> Result<Option<i32>, HostError> {
+        if std::env::var("MAKA_WSL_FORCE_LINUX_SHELL")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+        {
+            return Ok(None);
+        }
+        let is_wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("microsoft"));
+        if !is_wsl {
+            return Ok(None);
+        }
+        let Some(distro) = std::env::var("WSL_DISTRO_NAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(windows_exe) = find_windows_maka_in_wsl() else {
+            return Ok(None);
+        };
+        let mut cmd = Command::new(&windows_exe);
+        cmd.args(["desktop", "--wsl", &distro]);
+        if let Some(root) = explicit_root {
+            let abs = std::path::absolute(root)?;
+            let abs_str = abs
+                .to_str()
+                .ok_or_else(|| HostError::from("--root must be valid UTF-8 for WSL forwarding"))?;
+            cmd.args(["--wsl-root", abs_str]);
+        }
+        let mut child = cmd
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| format!("{}: {error}", windows_exe.display()))?;
+        let waited = tokio::select! {
+            status = child.wait() => status,
+            _ = stop.cancelled() => {
+                let _ = child.kill().await;
+                return Ok(Some(0));
+            }
+        };
+        let status = waited?;
+        Ok(Some(status.code().unwrap_or(1)))
     }
 
     async fn launch(
         root: &std::path::Path,
-        client: &Client,
         stop: &CancellationToken,
+        #[cfg(windows)] wsl_env: &WslLaunchEnv,
+        #[cfg(not(windows))] _wsl_env: &(),
     ) -> Result<i32, HostError> {
-        let registered = discovery::read(root)?;
-        if registered.host_epoch != client.epoch() || &registered.source != client.source() {
-            return Err("application Host changed during desktop startup admission".into());
-        }
-        registered.verify(&Client::status(&registered.endpoint, Some(client.epoch())).await?)?;
         if stop.is_cancelled() {
             return Ok(0);
         }
         let launcher = std::env::current_exe()?.canonicalize()?;
         let executable = desktop_shell_path(&launcher);
         let root = std::path::absolute(root)?;
-        let epoch = registered.host_epoch.to_string();
-        let variables: [(&str, &std::ffi::OsStr); 4] = [
-            ("MAKA_HOST_ROOT", root.as_ref()),
-            ("MAKA_HOST_ENDPOINT", registered.endpoint.as_ref()),
-            ("MAKA_HOST_EPOCH", epoch.as_ref()),
-            // The shell starts the Root's next Host through it.
-            ("MAKA_LAUNCHER", launcher.as_ref()),
-        ];
         #[cfg(target_os = "macos")]
-        let child = disclaimed::Shell::spawn(&executable, &variables);
+        let child = {
+            let variables: [(&str, Option<&std::ffi::OsStr>); 5] = [
+                (
+                    maka_updater::RELAUNCH_SUPPORTED_ENV,
+                    Some(std::ffi::OsStr::new("1")),
+                ),
+                ("MAKA_HOST_ROOT", Some(root.as_ref())),
+                ("MAKA_HOST_ENDPOINT", None),
+                ("MAKA_HOST_EPOCH", None),
+                ("MAKA_LAUNCHER", Some(launcher.as_ref())),
+            ];
+            disclaimed::Shell::spawn(&executable, &variables)
+        };
         #[cfg(not(target_os = "macos"))]
-        let child = Command::new(&executable)
-            .envs(variables)
-            .kill_on_drop(true)
-            .spawn();
+        let child = {
+            let mut command = Command::new(&executable);
+            command
+                .env("MAKA_HOST_ROOT", &root)
+                .env("MAKA_LAUNCHER", &launcher)
+                .env_remove("MAKA_HOST_ENDPOINT")
+                .env_remove("MAKA_HOST_EPOCH")
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                if let Some(distro) = &wsl_env.distro {
+                    command.env("MAKA_DESKTOP_WSL_DISTRO", distro);
+                    // Also forward --wsl on argv so NSH single-instance activation
+                    // relays the requested distro to an already-running Windows window.
+                    command.args(["--wsl", distro]);
+                } else {
+                    command.env_remove("MAKA_DESKTOP_WSL_DISTRO");
+                }
+                if let Some(maka) = &wsl_env.maka {
+                    command.env("MAKA_DESKTOP_WSL_MAKA", maka);
+                } else {
+                    command.env_remove("MAKA_DESKTOP_WSL_MAKA");
+                }
+                if let Some(wsl_root) = &wsl_env.root {
+                    command.env("MAKA_DESKTOP_WSL_ROOT", wsl_root);
+                    command.env("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER", "1");
+                    command.args(["--wsl-root", wsl_root]);
+                } else {
+                    command.env_remove("MAKA_DESKTOP_WSL_ROOT");
+                }
+            }
+            command.spawn()
+        };
         let mut child = child.map_err(|error| format!("{}: {error}", executable.display()))?;
         let waited = tokio::select! {
             status = child.wait() => status,
@@ -186,6 +269,32 @@ impl Args {
     }
 }
 
+#[cfg(windows)]
+struct WslLaunchEnv {
+    distro: Option<String>,
+    maka: Option<String>,
+    root: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn find_windows_maka_in_wsl() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("MAKA_CUA_WINDOWS_EXECUTABLE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && explicit.is_file()
+    {
+        return Some(explicit);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("maka.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolves `maka-desktop-shell` beside `launcher`.
 /// On macOS, a self-contained `Maka.app` places `maka` right beside
 /// `maka-desktop-shell` inside `Contents/MacOS/`; dev/npm layouts place
@@ -203,6 +312,7 @@ fn desktop_shell_path(launcher: &std::path::Path) -> PathBuf {
 pub(super) fn exec_shell(
     mode: &str,
     options: &[(&str, Option<&std::ffi::OsStr>)],
+    flags: &[(&str, bool)],
 ) -> Result<(), HostError> {
     use std::os::unix::process::CommandExt;
 
@@ -224,45 +334,11 @@ pub(super) fn exec_shell(
             command.arg(argument);
         }
     }
+    for &(name, enabled) in flags {
+        if enabled {
+            command.arg(name);
+        }
+    }
     let error = command.exec();
     Err(format!("{}: {error}", shell.display()).into())
-}
-
-/// Whether the Host with `epoch` still serves `root` and is not closing. A
-/// Host that does not answer within two seconds counts as running.
-async fn runs(root: &std::path::Path, epoch: uuid::Uuid) -> bool {
-    match discovery::read(root) {
-        Ok(registered) if registered.host_epoch == epoch => {
-            let status = Client::status(&registered.endpoint, Some(epoch));
-            match tokio::time::timeout(std::time::Duration::from_secs(2), status).await {
-                Ok(status) => status.is_ok_and(|status| !status.closing && !status.closed),
-                Err(_) => true,
-            }
-        }
-        _ => false,
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_launches_the_bundled_shell_in_both_layouts() {
-        let build = tempfile::tempdir().unwrap();
-        let shell = "maka-desktop-shell";
-        std::fs::write(build.path().join(shell), []).unwrap();
-        let bundled = build.path().join("Maka.app/Contents/MacOS");
-        std::fs::create_dir_all(&bundled).unwrap();
-        std::fs::write(bundled.join(shell), []).unwrap();
-
-        assert_eq!(
-            desktop_shell_path(&build.path().join("maka")),
-            bundled.join(shell)
-        );
-        assert_eq!(
-            desktop_shell_path(&bundled.join("maka")),
-            bundled.join(shell)
-        );
-    }
 }

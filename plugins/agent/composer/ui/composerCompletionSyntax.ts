@@ -61,7 +61,7 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
   const marker = text[start];
   if (
     start >= caret ||
-    (marker !== '/' && marker !== '@') ||
+    (marker !== '/' && marker !== '@' && marker !== '$') ||
     (start > 0 && !whitespace(text[start - 1]))
   )
     return null;
@@ -87,13 +87,16 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
     if (caret > end) return null;
     const prefixEnd = closed ? Math.min(caret, end - 1) : caret;
     query = quotedPrefix(text.slice(content, Math.max(content, prefixEnd)));
-  } else if (marker === '/') {
+  } else if (marker === '/' || marker === '$') {
     const name = /[\p{L}\p{N}\p{M}._:-]*/uy;
     name.lastIndex = end;
     name.exec(text);
     end = name.lastIndex;
-    if (caret > end || text[end] === '/') return null;
-    query = text.slice(start + 1, caret).replace(/^skill:/, '');
+    if (caret > end || (marker === '/' && text[end] === '/')) return null;
+    query =
+      marker === '/'
+        ? text.slice(start + 1, caret).replace(/^skill:/, '')
+        : text.slice(start + 1, caret);
   } else {
     while (end < caret && !whitespace(text[end]) && text[end] !== '"') end++;
     if (caret > end) return null;
@@ -104,7 +107,12 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
   }
   if (query === null) return null;
   return {
-    kind: marker === '@' ? 'file' : text.startsWith('/skill:', start) ? 'skill' : 'slash',
+    kind:
+      marker === '@'
+        ? 'file'
+        : marker === '$' || text.startsWith('/skill:', start)
+          ? 'skill'
+          : 'slash',
     start,
     end,
     query,
@@ -173,11 +181,97 @@ export function fileInvocation(path: string): string {
   return '@' + (!path || /[\s"'\\\u0000-\u001f\u007f]/.test(path) ? JSON.stringify(path) : path);
 }
 
-/** A session reference retains its title and stable ID in the message text. */
-export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | 'kind'>): string {
-  const label = (session.title || session.id)
+/** A personal note reference retains its title and stable note:// URI in the message text. */
+function encodeNoteUriPath(raw: string): string {
+  return raw
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\s/g, (ch) => encodeURIComponent(ch));
+}
+
+export function noteInvocation(note: { id: string; title: string; uri?: string }): string {
+  const label = (note.title || note.id)
     .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
-    .replace(/[\\\]/]/g, '\\$&');
+    .replace(/[\\\]]/g, '\\$&');
+  const rawUri =
+    note.uri && note.uri.startsWith('note://')
+      ? `note://${encodeNoteUriPath(note.uri.slice('note://'.length))}`
+      : `note://${encodeNoteUriPath(
+          note.id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F'),
+        )}`;
+  return `[@${label}](${rawUri})`;
+}
+
+/** A session reference retains its title and stable ID in the message text. */
+export function sessionInvocation(
+  session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
+    readonly rootId?: string;
+    readonly rootName?: string;
+    readonly isBot?: boolean;
+  },
+): string {
+  const baseTitle = session.title || (session.isBot ? 'Maka Bot' : session.id);
+  const displayTitle =
+    session.isBot && session.rootId && session.rootName
+      ? `${baseTitle} (${session.rootName})`
+      : baseTitle;
+  const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
   const marker = session.kind === 'room' ? '#' : '@';
-  return `[${marker}${label}](maka://session/${session.id})`;
+  const target = session.rootId
+    ? `maka://root/${session.rootId}/session/${session.id}`
+    : `maka://session/${session.id}`;
+  return `[${marker}${label}](${target})`;
+}
+
+export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  const compactQuery = query.replace(/\s+/g, '');
+  const targets = computerName
+    ? ['maka bot', computerName.toLowerCase(), `maka bot ${computerName}`.toLowerCase()]
+    : ['maka bot'];
+  return targets.some(
+    (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
+  );
+}
+
+export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit: number): T[] {
+  const out: T[] = [];
+  const cursors = groups.map(() => 0);
+  while (out.length < limit) {
+    let advanced = false;
+    for (let i = 0; i < groups.length && out.length < limit; i += 1) {
+      const group = groups[i]!;
+      const index = cursors[i]!;
+      if (index < group.length) {
+        out.push(group[index]!);
+        cursors[i] = index + 1;
+        advanced = true;
+      }
+    }
+    if (!advanced) break;
+  }
+  return out;
+}
+
+/**
+ * Takes every reference to one session out of a draft, whatever title it shows, with the
+ * spaces around it: one space stays only where two words met.
+ */
+export function stripSessionReference(draft: string, sessionId: string): string {
+  const id = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const reference = new RegExp(
+    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://(?:root/[a-f0-9]{64}/)?session/${id}\\)[ \\t]*`,
+    'g',
+  );
+  return draft.replace(reference, (found, at: number) => {
+    const before = draft[at - 1];
+    const after = draft[at + found.length];
+    return before !== undefined &&
+      after !== undefined &&
+      !/\s/.test(before) &&
+      !/[\s.,;:!?)\]}]/.test(after)
+      ? ' '
+      : '';
+  });
 }

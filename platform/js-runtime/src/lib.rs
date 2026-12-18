@@ -17,7 +17,6 @@
  * under the License.
  */
 
-pub mod automation;
 mod bridge;
 mod embedded;
 mod evaluate;
@@ -506,61 +505,65 @@ pub fn tool_identifier(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod array_buffer_budget_tests {
+mod helper_tests {
     use super::*;
+    use maka_agent_facts::tools::{ToolError, ToolFuture};
+    use serde_json::Value;
+
+    struct EmptyTools;
+    impl ToolExecutor for EmptyTools {
+        fn names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn invoke(
+            &self,
+            _name: String,
+            _input: Value,
+            _cancellation: CancellationToken,
+        ) -> ToolFuture {
+            Box::pin(async { Err(ToolError::Failed("unused".into())) })
+        }
+    }
 
     #[tokio::test]
-    async fn bounded_allocator_rejects_over_budget_and_disables_resizable_buffers() {
-        initialize_platform();
-        let mut runtime = JsRuntime::try_new(RuntimeOptions {
-            create_params: Some(bounded_create_params(16 * 1024 * 1024)),
-            ..Default::default()
-        })
-        .unwrap();
-        disable_resizable_array_buffers(&mut runtime).unwrap();
-
-        let result = runtime
-            .execute_script(
-                "budget-check",
-                r#"(() => {
-                    const ok = new Uint8Array(8 * 1024 * 1024);
-                    let single = "allowed";
-                    try { new ArrayBuffer(17 * 1024 * 1024); } catch (e) { single = e.name; }
-                    let cumulative = "allowed";
-                    try { new Uint8Array(9 * 1024 * 1024); } catch (e) { cumulative = e.name; }
-                    let resizable = "allowed";
-                    try { new ArrayBuffer(64, { maxByteLength: 32 * 1024 * 1024 }); } catch (e) { resizable = e.name; }
-                    let growable = "allowed";
-                    if (typeof SharedArrayBuffer === "function") {
-                        try { new SharedArrayBuffer(64, { maxByteLength: 32 * 1024 * 1024 }); } catch (e) { growable = e.name; }
-                    } else {
-                        growable = "RangeError";
-                    }
-                    return JSON.stringify({
-                        okLen: ok.byteLength,
-                        single,
-                        cumulative,
-                        resizable,
-                        growable,
-                        hasResize: "resize" in ArrayBuffer.prototype,
-                    });
-                })()"#,
+    async fn generated_image_helper_accepts_host_ref_and_legacy_image_url() {
+        let executor = CodeExecutor::new(CellLimits::default()).unwrap();
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        context.authorize_image(&maka_agent_facts::tool_output::ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: maka_agent_facts::attachment::StorageRef::SessionFile {
+                session_id: "sess-js".into(),
+                relative_path: "tool-projection-1".into(),
+            },
+        });
+        let result = executor
+            .execute_with_context(
+                r#"
+                generatedImage({
+                    kind: "image",
+                    mimeType: "image/png",
+                    ref: { kind: "session_file", sessionId: "sess-js", relativePath: "tool-projection-1" },
+                    output_hint: "from ref",
+                });
+                generatedImage({
+                    image_url: "data:image/png;base64,AA==",
+                    output_hint: "from url",
+                });
+                "#
+                .into(),
+                Arc::new(EmptyTools),
+                CancellationToken::new(),
+                context.clone(),
             )
+            .await
             .unwrap();
-        deno_core::scope!(scope, runtime);
-        let local = v8::Local::new(scope, result);
-        let json: serde_json::Value =
-            serde_json::from_str(&local.to_rust_string_lossy(scope)).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "okLen": 8 * 1024 * 1024,
-                "single": "RangeError",
-                "cumulative": "RangeError",
-                "resizable": "RangeError",
-                "growable": "RangeError",
-                "hasResize": false,
-            })
-        );
+        assert!(matches!(result, CellResult::Success { .. }), "{result:?}");
+        let outputs = context.take_output();
+        assert_eq!(outputs.len(), 4);
+        assert!(matches!(outputs[0], CellOutput::Image { .. }));
+        assert!(matches!(&outputs[1], CellOutput::Text { text } if text == "from ref"));
+        assert!(matches!(outputs[2], CellOutput::Media { .. }));
+        assert!(matches!(&outputs[3], CellOutput::Text { text } if text == "from url"));
     }
 }

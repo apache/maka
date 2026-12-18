@@ -11,9 +11,9 @@ use nsh_core::{
 
 use crate::text::{Prepared, WebLayout, WebTextEngine};
 
-/// The issue's paragraph, `n` times.
+/// A paragraph of CJK, Latin, a tag and a mention, `n` times.
 fn paragraph(n: usize) -> String {
-    "看多 $NVDA.US @Alice 的下一个季度 ".repeat(n)
+    "期待 #v2.1 @Alice 的下一个版本 ".repeat(n)
 }
 
 fn bold() -> ResolvedTextStyle {

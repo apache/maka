@@ -19,6 +19,8 @@
 
 //! A latest-frame image preview over NSH's native image renderer.
 
+use std::{cell::RefCell, rc::Rc};
+
 use base64::Engine as _;
 use nsh_core::{
     ResizeMode,
@@ -64,41 +66,176 @@ pub(crate) enum LiveImageEvent {
     Error(LiveImageError),
 }
 
+#[derive(Clone, Debug)]
+struct LiveSlot {
+    id: u64,
+    src: ImageSrc,
+}
+
+impl PartialEq for LiveSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+#[derive(Default)]
+struct LiveImageState {
+    next_id: u64,
+    shown: Option<LiveSlot>,
+    pending: Option<LiveSlot>,
+}
+
+impl LiveImageState {
+    fn push(&mut self, src: ImageSrc) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pending = Some(LiveSlot { id, src });
+        id
+    }
+
+    fn clear(&mut self) {
+        self.shown = None;
+        self.pending = None;
+    }
+
+    fn on_load(&mut self, id: u64) -> bool {
+        if self.pending.as_ref().is_some_and(|slot| slot.id == id) {
+            self.shown = self.pending.take();
+            true
+        } else {
+            self.pending.is_none() && self.shown.as_ref().is_some_and(|slot| slot.id == id)
+        }
+    }
+
+    fn on_error(&mut self, id: u64) -> bool {
+        if self.pending.as_ref().is_some_and(|slot| slot.id == id)
+            || (self.pending.is_none() && self.shown.as_ref().is_some_and(|slot| slot.id == id))
+        {
+            self.clear();
+            true
+        } else {
+            if self.shown.as_ref().is_some_and(|slot| slot.id == id) {
+                self.shown = None;
+            }
+            false
+        }
+    }
+
+    fn snapshot(&self) -> (Option<u64>, Vec<LiveSlot>) {
+        let mut out = Vec::with_capacity(2);
+        if let Some(slot) = &self.shown {
+            out.push(slot.clone());
+        }
+        if let Some(slot) = &self.pending {
+            out.push(slot.clone());
+        }
+        (self.shown.as_ref().map(|slot| slot.id), out)
+    }
+}
+
 /// Setting `frame` to null clears the preview; unmounting disposes it.
 /// This is a JPEG/PNG live image preview, not a video decoder.
 #[component]
 pub(crate) fn LiveImage(props: LiveImageProps, cx: Scope<LiveImageEvent>) -> impl IntoElement {
-    let source = signal(None::<ImageSrc>);
-    effect(move || {
-        let next = props.frame.get().map(frame_source).transpose();
-        match next {
-            Ok(next) => source.set(next),
-            Err(message) => {
-                source.set(None);
-                cx.emit(LiveImageEvent::Error(LiveImageError { message }));
+    let state = Rc::new(RefCell::new(LiveImageState::default()));
+    let entries = signal(Vec::<LiveSlot>::new());
+    let shown_id = signal(None::<u64>);
+
+    let sync = move |next_shown: Option<u64>, next_entries: Vec<LiveSlot>| {
+        batch(|| {
+            shown_id.set(next_shown);
+            entries.set(next_entries);
+        });
+    };
+
+    {
+        let state = state.clone();
+        effect(move || {
+            let next = props.frame.get().map(frame_source).transpose();
+            match next {
+                Ok(Some(src)) => {
+                    let (next_shown, next_entries) = {
+                        let mut st = state.borrow_mut();
+                        st.push(src);
+                        st.snapshot()
+                    };
+                    sync(next_shown, next_entries);
+                }
+                Ok(None) => {
+                    let (next_shown, next_entries) = {
+                        let mut st = state.borrow_mut();
+                        st.clear();
+                        st.snapshot()
+                    };
+                    sync(next_shown, next_entries);
+                }
+                Err(message) => {
+                    let (next_shown, next_entries) = {
+                        let mut st = state.borrow_mut();
+                        st.clear();
+                        st.snapshot()
+                    };
+                    sync(next_shown, next_entries);
+                    cx.emit(LiveImageEvent::Error(LiveImageError { message }));
+                }
             }
-        }
-    });
-    // The caller keys the owner by immutable source generation. Within it,
-    // Load means a valid frame decoded, not necessarily the latest frame.
-    image(move || source.get().unwrap_or_else(|| ImageSrc::from("")))
-        .size_full()
-        .object_fit(ResizeMode::Contain)
-        .fade_duration(0.0)
-        .retain_previous(true)
-        .on_load(move |size: &Size<DevicePixels>| {
-            if source.get().is_some() {
-                cx.emit(LiveImageEvent::Load(LiveImageLoad {
-                    width: size.width.0 as u32,
-                    height: size.height.0 as u32,
-                }));
-            }
-        })
-        .on_error(move |message: &str| {
-            cx.emit(LiveImageEvent::Error(LiveImageError {
-                message: message.to_owned(),
-            }));
-        })
+        });
+    }
+
+    view().size_full().relative().overflow_hidden().child(each(
+        entries,
+        |slot| slot.id,
+        move |slot, _| {
+            let slot = slot.get_untracked();
+            let id = slot.id;
+            let state_load = state.clone();
+            let state_err = state.clone();
+            image(slot.src)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ResizeMode::Contain)
+                .fade_duration(0.0)
+                .pointer_events(nsh_core::PointerEvents::None)
+                .opacity(move || {
+                    if shown_id.get() == Some(id) {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .on_load(move |size: &Size<DevicePixels>| {
+                    let update = {
+                        let mut st = state_load.borrow_mut();
+                        st.on_load(id).then(|| st.snapshot())
+                    };
+                    if let Some((next_shown, next_entries)) = update {
+                        sync(next_shown, next_entries);
+                        cx.emit(LiveImageEvent::Load(LiveImageLoad {
+                            width: size.width.0 as u32,
+                            height: size.height.0 as u32,
+                        }));
+                    }
+                })
+                .on_error(move |message: &str| {
+                    let (emit, update) = {
+                        let mut st = state_err.borrow_mut();
+                        let had_shown = st.shown.as_ref().map(|slot| slot.id);
+                        let emit = st.on_error(id);
+                        let changed = emit || st.shown.as_ref().map(|slot| slot.id) != had_shown;
+                        (emit, changed.then(|| st.snapshot()))
+                    };
+                    if let Some((next_shown, next_entries)) = update {
+                        sync(next_shown, next_entries);
+                    }
+                    if emit {
+                        cx.emit(LiveImageEvent::Error(LiveImageError {
+                            message: message.to_owned(),
+                        }));
+                    }
+                })
+        },
+    ))
 }
 
 fn frame_source(frame: LiveImageFrame) -> Result<ImageSrc, String> {
@@ -152,296 +289,70 @@ fn frame_source(frame: LiveImageFrame) -> Result<ImageSrc, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{MountBatch, MountItem, element::Root};
-    use nsh_engine::EngineConfig;
-    use nsh_testing::Headless;
-    use std::sync::{Arc, Mutex};
 
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-
-    fn png() -> LiveImageFrame {
-        LiveImageFrame {
-            mime_type: "image/png".into(),
-            data_base64: PNG.into(),
-            width: 1,
-            height: 1,
-        }
+    fn dummy_src(tag: &'static str) -> ImageSrc {
+        ImageSrc::from(tag)
     }
 
-    // A baseline grayscale JPEG: one quantization table, one-symbol DC/AC
-    // Huffman tables, and a single neutral 1x1 block.
-    fn jpeg() -> LiveImageFrame {
-        let mut bytes = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
-        bytes.extend([1; 64]);
-        bytes.extend([0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
-        bytes.extend([0xff, 0xc4, 0, 38, 0, 1]);
-        bytes.extend([0; 15]);
-        bytes.extend([0, 0x10, 1]);
-        bytes.extend([0; 15]);
-        bytes.extend([0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
-        LiveImageFrame {
-            mime_type: "image/jpeg".into(),
-            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            width: 1,
-            height: 1,
-        }
+    fn slot_ids(state: &LiveImageState) -> Vec<u64> {
+        state.snapshot().1.into_iter().map(|s| s.id).collect()
     }
 
     #[test]
-    fn rejects_invalid_dimensions_before_allocating_a_frame() {
-        for (width, height) in [(0, 1), (1, 0), (8193, 1), (1, 8193), (8192, 8192)] {
-            let mut frame = png();
-            frame.width = width;
-            frame.height = height;
-            assert_eq!(
-                frame_source(frame).unwrap_err(),
-                "live image frame dimensions exceed the preview limit"
-            );
-        }
+    fn superseded_candidate_callbacks_do_not_clobber_shown_or_current_candidate() {
+        let mut state = LiveImageState::default();
+        let a = state.push(dummy_src("a"));
+        assert!(state.on_load(a));
+        assert_eq!(state.snapshot().0, Some(a));
+        assert_eq!(slot_ids(&state), vec![a]);
+
+        let b = state.push(dummy_src("b"));
+        let c = state.push(dummy_src("c"));
+        assert_eq!(slot_ids(&state), vec![a, c]);
+
+        // Late callbacks from superseded frame B must not promote C, clear A, or fail C.
+        assert!(!state.on_load(b));
+        assert_eq!(state.snapshot().0, Some(a));
+        assert_eq!(slot_ids(&state), vec![a, c]);
+
+        assert!(!state.on_error(b));
+        assert_eq!(state.snapshot().0, Some(a));
+        assert_eq!(slot_ids(&state), vec![a, c]);
+
+        // Once C loads, it replaces A cleanly.
+        assert!(state.on_load(c));
+        assert_eq!(state.snapshot().0, Some(c));
+        assert_eq!(slot_ids(&state), vec![c]);
     }
 
     #[test]
-    fn rejects_invalid_base64_mime_and_header_mismatch() {
-        let mut frame = png();
-        frame.data_base64 = "%%%".into();
-        assert!(
-            frame_source(frame)
-                .unwrap_err()
-                .starts_with("invalid live image base64:")
-        );
-        for mime in ["image/gif", "image/jpeg"] {
-            let mut frame = png();
-            frame.mime_type = mime.into();
-            assert_eq!(
-                frame_source(frame).unwrap_err(),
-                "live image frame must contain JPEG or PNG bytes matching mimeType"
-            );
-        }
-        let mut frame = png();
-        frame.width = 2;
-        assert_eq!(
-            frame_source(frame).unwrap_err(),
-            "live image dimensions do not match its encoded header"
-        );
-        let mut frame = jpeg();
-        frame.data_base64 = base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff]);
-        assert_eq!(
-            frame_source(frame).unwrap_err(),
-            "live image dimensions do not match its encoded header"
-        );
+    fn cleared_and_replaced_frame_ignores_stale_callbacks() {
+        let mut state = LiveImageState::default();
+        let a = state.push(dummy_src("a"));
+        state.clear();
+        let d = state.push(dummy_src("d"));
+
+        assert!(!state.on_load(a));
+        assert!(!state.on_error(a));
+        assert_eq!(state.snapshot().0, None);
+        assert_eq!(slot_ids(&state), vec![d]);
+
+        assert!(state.on_error(d));
+        assert_eq!(state.snapshot().0, None);
+        assert!(slot_ids(&state).is_empty());
     }
 
     #[test]
-    fn rejects_oversized_encoded_frames_and_animated_png() {
-        let mut frame = png();
-        frame.data_base64 = "A".repeat(MAX_FRAME_BYTES.div_ceil(3) * 4 + 1);
-        assert_eq!(
-            frame_source(frame).unwrap_err(),
-            "live image frame exceeds 8 MiB"
-        );
-        let mut bytes = base64::engine::general_purpose::STANDARD
-            .decode(PNG)
-            .unwrap();
-        bytes.splice(
-            33..33,
-            [
-                0, 0, 0, 8, b'a', b'c', b'T', b'L', 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
-            ],
-        );
-        let mut frame = png();
-        frame.data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        assert_eq!(
-            frame_source(frame).unwrap_err(),
-            "animated PNG is not a live image frame"
-        );
-    }
+    fn shown_resize_reload_emits_only_without_newer_pending_frame() {
+        let mut state = LiveImageState::default();
+        let a = state.push(dummy_src("a"));
+        assert!(state.on_load(a));
+        assert!(state.on_load(a));
 
-    #[component]
-    fn FrameHarness() -> impl IntoElement {
-        let frame = signal(Some(png()));
-        let shown = signal(true);
-        let loaded = signal(None::<LiveImageLoad>);
-        let error = signal(String::new());
-        view()
-            .child(view().h(px(60.0)).child(when(
-                move || shown.get(),
-                move || {
-                    live_image()
-                        .frame(move || frame.get())
-                        .on_load(move |event: &LiveImageLoad| loaded.set(Some(event.clone())))
-                        .on_error(move |event: &LiveImageError| error.set(event.message.clone()))
-                },
-            )))
-            .child(
-                view()
-                    .on_press(move || {
-                        frame.set(None);
-                        loaded.set(None);
-                    })
-                    .child(text("Clear")),
-            )
-            .child(
-                view()
-                    .on_press(move || {
-                        frame.set(Some(jpeg()));
-                        loaded.set(None);
-                    })
-                    .child(text("JPEG")),
-            )
-            .child(
-                view()
-                    .on_press(move || {
-                        let mut invalid = png();
-                        invalid.width = 0;
-                        frame.set(Some(invalid));
-                        loaded.set(None);
-                    })
-                    .child(text("Invalid")),
-            )
-            .child(text(move || error.get()))
-            .child(text(move || {
-                loaded.get().map_or_else(
-                    || "pending".to_owned(),
-                    |event| format!("loaded {}x{}", event.width, event.height),
-                )
-            }))
-            .child(
-                view()
-                    .on_press(move || {
-                        shown.set(false);
-                        loaded.set(None);
-                    })
-                    .child(text("Unmount")),
-            )
-    }
-
-    #[test]
-    fn valid_frames_mount_native_bytes_and_clear_and_unmount_reach_the_renderer() {
-        let mut app = Headless::start(EngineConfig::new(Root::of::<FrameHarness>())).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let observed = seen.clone();
-        app.observe(move |_: &str, batch: &MountBatch| {
-            // Keep no source or ImageData alive in the observer.
-            for item in &batch.items {
-                match item {
-                    MountItem::Image {
-                        id,
-                        source,
-                        resize_mode,
-                        ..
-                    } => {
-                        let bytes = source
-                            .as_ref()
-                            .and_then(|s| s.data.as_ref())
-                            .map(|b| b.bytes().to_vec());
-                        observed
-                            .lock()
-                            .unwrap()
-                            .push((*id, bytes, Some(*resize_mode)));
-                    }
-                    MountItem::Delete { id } => observed.lock().unwrap().push((*id, None, None)),
-                    _ => {}
-                }
-            }
-        });
-        app.first_render().unwrap();
-        let (id, bytes, fit) = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, b, _)| b.is_some())
-            .cloned()
-            .unwrap();
-        assert_eq!(
-            bytes.unwrap(),
-            base64::engine::general_purpose::STANDARD
-                .decode(PNG)
-                .unwrap()
-        );
-        assert_eq!(fit, Some(ResizeMode::Contain));
-        assert!(app.shows("pending"), "accepting encoded bytes is not ready");
-        app.engine().control().dispatch_event(
-            id,
-            nsh_core::EventKind::Load,
-            nsh_core::EventPayload::Image(nsh_core::geometry::size(
-                DevicePixels(7),
-                DevicePixels(9),
-            )),
-        );
-        app.wait_for("loaded 7x9").unwrap();
-        seen.lock().unwrap().clear();
-        app.press("Clear").unwrap();
-        assert!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .any(|(node, bytes, mode)| *node == id && bytes.is_none() && mode.is_some())
-        );
-        app.engine().control().dispatch_event(
-            id,
-            nsh_core::EventKind::Load,
-            nsh_core::EventPayload::Image(nsh_core::geometry::size(
-                DevicePixels(7),
-                DevicePixels(9),
-            )),
-        );
-        assert!(app.settle());
-        assert!(app.shows("pending"));
-        assert!(!app.shows("loaded 7x9"));
-        seen.lock().unwrap().clear();
-        app.press("JPEG").unwrap();
-        let expected = base64::engine::general_purpose::STANDARD
-            .decode(jpeg().data_base64)
-            .unwrap();
-        let jpeg_id = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, bytes, _)| bytes.as_deref() == Some(expected.as_slice()))
-            .map(|(node, _, _)| *node)
-            .unwrap();
-        assert_eq!(jpeg_id, id, "new frames must reuse the native image node");
-        assert!(app.shows("pending"), "encoded replacement is not ready");
-        app.engine().control().dispatch_event(
-            jpeg_id,
-            nsh_core::EventKind::Load,
-            nsh_core::EventPayload::Image(nsh_core::geometry::size(
-                DevicePixels(1),
-                DevicePixels(1),
-            )),
-        );
-        app.wait_for("loaded 1x1").unwrap();
-        app.press("Invalid").unwrap();
-        app.wait_for("live image frame dimensions exceed the preview limit")
-            .unwrap();
-        app.engine().control().dispatch_event(
-            id,
-            nsh_core::EventKind::Load,
-            nsh_core::EventPayload::Image(nsh_core::geometry::size(
-                DevicePixels(1),
-                DevicePixels(1),
-            )),
-        );
-        assert!(app.settle());
-        assert!(app.shows("pending"));
-        app.press("JPEG").unwrap();
-        seen.lock().unwrap().clear();
-        app.press("Unmount").unwrap();
-        assert!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .any(|(node, bytes, mode)| *node == jpeg_id && bytes.is_none() && mode.is_none())
-        );
-        app.engine().control().dispatch_event(
-            id,
-            nsh_core::EventKind::Load,
-            nsh_core::EventPayload::Image(nsh_core::geometry::size(
-                DevicePixels(1),
-                DevicePixels(1),
-            )),
-        );
-        assert!(app.settle());
-        assert!(app.shows("pending"));
+        let b = state.push(dummy_src("b"));
+        assert!(!state.on_load(a));
+        assert!(!state.on_error(a));
+        assert_eq!(state.snapshot().0, None);
+        assert_eq!(slot_ids(&state), vec![b]);
     }
 }

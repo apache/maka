@@ -164,15 +164,20 @@ tab: a press selects it, a drag moves its panel, screen readers hear it as a tab
 | `zoomed` | `boolean` | Its group is zoomed. |
 
 The tabs are a row in a horizontal scroll view inside the bar: tabs that do not fit scroll instead of running past the
-bar's end, and the tab that becomes the displayed one is brought into view. The bar's classes style the bar itself,
+bar's end, and the tab that becomes the displayed one is brought into view, and kept in view when the bar narrows. The bar's classes style the bar itself,
 so space the tabs with `tabClass` (a margin), not with a `gap` on `tabBarClass`.
 
 `renderToolbar` renders the toolbar at the end of a group's tab bar for the group's displayed tab: that panel's
 actions, such as a button that adds a tab or a zoom button, as a GPUI dock panel's toolbar buttons. It gets the
 same `DockTab` as `renderTab` (`panel`, `group`, `index`, `zoomed`, ...), so a different panel shows different
 actions and the ref's `toggleZoom(tab.group)` acts on its group. It is a child of the tab bar after the tabs' scroll
-view, so it keeps its place while the tabs scroll and the bar's own layout places it (`ml-auto` on what it returns
-pushes it to the end of a `flex-row` bar). In the compact presentation the one tab bar ends with the shown tab's.
+view, so it keeps its place while the tabs scroll. It takes the room the tabs leave in the bar, and never less than
+what it returns needs: `ml-auto` on what it returns pushes it to the end of the bar, and `flex-1` fills the rest of the
+bar, for a line under it that runs to the bar's end. In the compact presentation the one tab bar ends with the shown tab's.
+
+`renderTabBarPrefix` is its counterpart at the start of the bar, before the tabs' scroll view, with the same
+`DockTab`: room or controls that stay put while the tabs scroll, such as space for window controls over the
+top-left group only (`tabBarStyle` would give every group that space).
 
 ```tsx
 renderToolbar={(tab) => (
@@ -220,13 +225,42 @@ A tab dragged over a group shows where it would land, and the drop puts it there
 | The middle of a group's content | Joins that group |
 | An edge of a group's content (its outer 35% on each side) | Splits that group: a new group of its own on that side |
 
-While a drag hovers, the area shows the drop indicator over the part of the group the panel would take (all of its
+While a drag hovers a group's content, the area shows the drop indicator over the part of the group the panel would take (all of its
 content to join, half of it to split): a part the
 app styles (`dropIndicatorClass`), with content of its own if the app renders some (`renderDropIndicator`, told the
-`group`, the `side` it splits off or the tab bar `index`). It moves to each new place natively, easing there and fading in on another group as the last one fades out (at once when the user asks for less motion). What follows the pointer or finger is the app's too
+`group` and the `side` it splits off). While a drag runs along a tab bar (the compact strip's too), the area draws an
+insertion line instead, between the tabs where the panel would land: a 2-point line as tall as the bar (across a
+vertical bar), in the theme's `ring` color, and the content is not tinted. It moves to each new place natively, easing there and fading in on another group as the last one fades out (at once when the user asks for less motion). What follows the pointer or finger is the app's too
 (`renderDragPreview`). A drop is one change of the layout, reported once; a drop that would change nothing changes nothing.
 
-A locked area, a zoomed one, and a group's last panel when nothing sits beside the group drag nothing.
+A locked area, a zoomed one, and the center's last panel when nothing sits beside its group drag nothing. A dock's last panel can be dragged out: the dock keeps its `open` state and size but takes no room (and is no drop target) until a panel is added to it again with `addPanel`.
+
+### Tearing a tab off
+
+On the desktops (macOS, Windows, Linux), a tab dragged out of the area's window and released there changes nothing in
+the layout and reports `onPanelDropOutside` with the `panel` and the `screenPoint` where the pointer lifted (`null` on
+Linux, where GTK does not tell a window where it is on screen). The app tears the panel off itself: it opens a window
+with [`Window.open`](../modules/nsh-desktop.md#windowopen), placed at `screenPoint` when there is one, shows the panel in
+an area there and removes it from this one (`removePanel`, which reports `onPanelRemove` as for any panel that leaves).
+A release inside the window that lands on no group, an area in a modal (a `Dialog`), a locked area and the other
+platforms report nothing; a full-screen window leaves no room outside it on its display. A drag between two windows,
+or out to another app, is not supported.
+
+```tsx
+<DockArea
+  ref={area}
+  layout={layout()}
+  onLayoutChange={(e) => layout.set(e.layout)}
+  onPanelDropOutside={({ panel, screenPoint }) => {
+    Window.open(() => <PanelWindow panel={panel} />, {
+      id: `panel-${panel}`,
+      title: panel,
+      ...(screenPoint ? { defaultPosition: screenPoint } : {}),
+    });
+    area.removePanel(panel);
+  }}
+/>
+```
 
 ## Docks
 
@@ -322,8 +356,10 @@ pane becomes a bottom sheet:
   a panel of another group makes that group the one shown.
 - The left and right docks are drawers over the center from their edge, as wide as the dock, and the bottom dock is a
   sheet as tall as the dock. One shows at a time, when the app presents it (`toggleDock`, `setDockOpen`, which
-  dismiss the other); it slides in and out, and a press on its backdrop, Escape or back dismiss it. Entering the
-  compact presentation shows none.
+  dismiss the other); it slides in and out inside the area's own frame (a narrow pane beside a sidebar leaves the
+  sidebar alone), and a press on its backdrop, Escape or back dismiss it. Entering the
+  compact presentation shows none, except a dock opened in the same change (an app whose `compact` turns on while
+  that dock is open presents it at once).
 - A tab dragged (a finger after a long press, a pointer at once) moves within the tab bar to reorder it.
 
 Every panel stays placed in both presentations, so switching keeps its content. The drawer or sheet shown is the
@@ -362,7 +398,8 @@ rest of the area.
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | none | A panel's content, by its key (`panel.id`). |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | the key | What a tab shows. |
 | `renderToolbar` | `.render_toolbar(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | The toolbar at the end of a group's tab bar, for its displayed tab: that panel's actions (a new tab, a zoom button). |
-| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | none | What is inside the drop indicator: `group`, `side`, `index`. |
+| `renderTabBarPrefix` | `.render_tab_bar_prefix(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | What a group's tab bar starts with, before its tabs, for its displayed tab. |
+| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | none | What is inside the drop indicator over a group's content: `group`, `side` (not called over a tab bar, which shows the insertion line). |
 | `renderDock` | `.render_dock(\|dock\| ..)` | `(dock: DockInfo) => JSX.Element` | none | A dock's own chrome, before its layout: `placement`, `open` (shown in the current presentation), `size`, `collapsible`. |
 | `renderEmpty` | `.render_empty(\|placement\| ..)` | `(placement: DockPlacement) => JSX.Element` | none | What an empty center shows. |
 | `renderDragPreview` | `.render_drag_preview(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | What follows the pointer or finger while a tab is dragged. |
@@ -391,6 +428,7 @@ rest of the area.
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`: a panel left the area for good: closed, removed, or missing from a new layout. A panel that moves never hears it. |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | A group zoomed in or out: `{ panel }`, the panel it displays, or `null`. |
 | `onDockOpenChange` | `.on_dock_open_change(\|e: &DockAreaEvent\| ..)` (`DockOpenChange(placement, open)`) | `{ placement, open }`: a dock showed or hid: its layout `open` changed in the full presentation, its drawer or sheet was shown or dismissed in the compact one, or the presentation switched. |
+| `onPanelDropOutside` | `.on_panel_drop_outside(\|e: &DockAreaEvent\| ..)` (`PanelDropOutside(panel, screen_point)`) | Desktops only: `{ panel, screenPoint }`: a tab was released outside the area's window. The layout does not change; `screenPoint` is where the pointer lifted, in screen coordinates (`null` on Linux). |
 
 ## Parts
 
@@ -400,12 +438,13 @@ rest of the area.
 | A tab group | a region | `groupClass`, `groupStyle` | |
 | A tab bar | a group | `tabBarClass`, `tabBarStyle` | |
 | A tab | a tab bar | `tabClass`, `tabStyle`; `renderTab` | `selected:`, `active:`, `hover:` |
+| Tab bar prefix | the start of a tab bar | `renderTabBarPrefix` | |
 | Toolbar | the end of a tab bar | `renderToolbar` | |
 | A group's content | a group | `contentClass`, `contentStyle`; `renderPanel` | |
 | A handle's indicator | between a split's groups, at a dock's edge | `handleClass`, `handleStyle` | `group-hover:`, `group-active:` |
 | A handle's thumb | centered on a handle's line | `handleThumbClass`, `handleThumbStyle` | `group-hover:`, `group-active:` (pressed until the drag ends) |
 | A dock | an edge | `dockClass`, `dockStyle`; `renderDock` | |
-| The drop indicator | over a group during a drag | `dropIndicatorClass`, `dropIndicatorStyle`; `renderDropIndicator` | |
+| The drop indicator | over a group's content during a drag (a tab bar shows an insertion line) | `dropIndicatorClass`, `dropIndicatorStyle`; `renderDropIndicator` | |
 | The drag preview | under the pointer or finger | `renderDragPreview` | |
 | The empty center | the center | `renderEmpty` | |
 | A drawer, the sheet, the backdrop | over the center, compact | `drawerClass`, `sheetClass`, `backdropClass` (and their styles) | |

@@ -19,13 +19,15 @@
 
 pub(crate) mod files;
 mod projects;
-pub(crate) use projects::{Catalog, ClientGeneration, Prepared, Projects};
+pub(crate) use projects::{
+    Catalog, ClientGeneration, LiveServer, McpLayerOrigin, Prepared, Projects,
+};
 
 use crate::owner::access::RunAccess;
 use maka_agent_api::{contract::WorkspaceAccess, session::ResolvedConfiguration};
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
-    configuration::mcp::ServerConfiguration,
+    configuration::mcp::{ServerConfiguration, Transport},
     tool_call::ToolRejection,
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolError, ToolHandler, ToolNesting,
@@ -40,6 +42,26 @@ use std::{
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
+
+// Display only. Request URLs and persisted configuration retain their full query.
+pub(crate) fn display_http_url(raw: &str) -> Option<(String, bool)> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let has_query = url.query().is_some();
+    if has_query {
+        url.set_query(None);
+        Some((url.into(), true))
+    } else {
+        Some((raw.to_owned(), false))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CleanupMaterial {
@@ -72,6 +94,21 @@ impl StartupError {
         }
     }
 }
+pub(crate) async fn capture_http_route(
+    configuration: &maka_config::ConfigurationStore,
+) -> Result<maka_network::Policy, &'static str> {
+    let network = configuration
+        .network_configuration()
+        .await
+        .map_err(|_| "MCP network settings are unavailable")?;
+    maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+        .await
+        .map_err(|error| match error {
+            maka_network::Error::ProxyDiscovery(_) => "MCP system proxy discovery failed",
+            _ => "MCP network settings are invalid",
+        })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CloseError {
     pub message: String,
@@ -140,14 +177,9 @@ impl Servers {
                 return Err(StartupError::clean("MCP server names must be unique"));
             }
         }
-        let network = configuration
-            .network_configuration()
-            .await
-            .map_err(|_| StartupError::clean("MCP network settings are unavailable"))?;
-        let network =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| StartupError::clean("MCP network settings are invalid"))?;
-        for config in configurations {
+        let mut slots: Vec<Option<Server>> = vec![None; configurations.len()];
+        let mut to_connect: Vec<(usize, &ServerConfiguration)> = Vec::new();
+        for (index, config) in configurations.iter().enumerate() {
             let kept = previous.and_then(|previous| {
                 previous
                     .servers
@@ -155,32 +187,92 @@ impl Servers {
                     .find(|server| server.name == config.name && server.connection.available())
             });
             if let Some(kept) = kept {
-                servers.push(kept.clone());
-                continue;
+                slots[index] = Some(kept.clone());
+            } else {
+                to_connect.push((index, config));
             }
-            let connection = match Connection::connect_cancellable(
-                config.clone(),
-                network.clone(),
-                cancellation.clone(),
+        }
+        let http_route = if to_connect
+            .iter()
+            .any(|(_, config)| matches!(config.transport, Transport::StreamableHttp { .. }))
+        {
+            Some(
+                capture_http_route(configuration)
+                    .await
+                    .map_err(StartupError::clean)?,
             )
-            .await
-            {
-                Ok(connection) => connection,
-                Err(error) => {
-                    let mut message = format!("MCP server {}: {}", config.name, error.message);
-                    let mut original: Vec<_> = error.material.into_iter().collect();
-                    let started = servers.except(previous);
-                    if let Err(cleanup) = started.close().await {
-                        message.push_str(&format!("; {}", cleanup.message));
-                        original.extend(cleanup.material.original);
-                    }
-                    let material = (!original.is_empty()).then(|| CleanupMaterial {
-                        _connections: started.connections(),
-                        original,
-                    });
-                    return Err(StartupError { message, material });
+        } else {
+            None
+        };
+        let batch_cancel = cancellation.child_token();
+        let root_error: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+        let outcomes =
+            futures_util::future::join_all(to_connect.into_iter().map(|(index, config)| {
+                let route = match &config.transport {
+                    Transport::Stdio { .. } => maka_network::Policy::default(),
+                    Transport::StreamableHttp { .. } => http_route
+                        .as_ref()
+                        .expect("HTTP route captured for StreamableHttp transport")
+                        .clone(),
+                };
+                let cancel = batch_cancel.clone();
+                let sibling_cancel = batch_cancel.clone();
+                let root_error = root_error.clone();
+                async move {
+                    let result = Connection::connect_cancellable(config.clone(), route, cancel)
+                        .await
+                        .map_err(|error| {
+                            let formatted =
+                                format!("MCP server {}: {}", config.name, error.message);
+                            if !sibling_cancel.is_cancelled() {
+                                let _ = root_error.set(formatted.clone());
+                            }
+                            sibling_cancel.cancel();
+                            (formatted, error.material)
+                        });
+                    (index, config, result)
                 }
-            };
+            }))
+            .await;
+        let mut first_error: Option<String> = None;
+        let mut original_cleanup = Vec::new();
+        let mut newly_opened = Vec::new();
+        for (index, config, result) in outcomes {
+            match result {
+                Ok(connection) => {
+                    newly_opened.push((index, config, connection));
+                }
+                Err((message, material)) => {
+                    if first_error.is_none() {
+                        first_error = Some(message);
+                    }
+                    if let Some(material) = material {
+                        original_cleanup.push(material);
+                    }
+                }
+            }
+        }
+        if let Some(mut message) = root_error.get().cloned().or(first_error) {
+            let mut started = Self::default();
+            for (_, config, connection) in newly_opened {
+                started.servers.push(Server {
+                    name: config.name.clone(),
+                    generation: String::new(),
+                    connection,
+                    live_bindings: Vec::new(),
+                });
+            }
+            if let Err(cleanup) = started.close().await {
+                message.push_str(&format!("; {}", cleanup.message));
+                original_cleanup.extend(cleanup.material.original);
+            }
+            let material = (!original_cleanup.is_empty()).then(|| CleanupMaterial {
+                _connections: started.connections(),
+                original: original_cleanup,
+            });
+            return Err(StartupError { message, material });
+        }
+        for (index, config, connection) in newly_opened {
             let generation = format!("mcp:{}:{}", config.name, uuid::Uuid::new_v4());
             let live_bindings = connection
                 .tools()
@@ -203,12 +295,15 @@ impl Servers {
                     }
                 })
                 .collect();
-            servers.push(Server {
+            slots[index] = Some(Server {
                 name: config.name.clone(),
                 generation,
                 connection,
                 live_bindings,
             });
+        }
+        for server in slots.into_iter().flatten() {
+            servers.push(server);
         }
         Ok(servers)
     }
@@ -252,6 +347,11 @@ impl Servers {
             .iter()
             .all(|server| server.connection.available())
     }
+    pub(crate) fn server_connections(&self) -> impl Iterator<Item = (&str, &Connection)> {
+        self.servers
+            .iter()
+            .map(|server| (server.name.as_str(), &server.connection))
+    }
     fn connections(&self) -> Vec<Connection> {
         self.servers
             .iter()
@@ -259,10 +359,14 @@ impl Servers {
             .collect()
     }
     pub async fn close(&self) -> Result<(), CloseError> {
+        let results = futures_util::future::join_all(
+            self.servers.iter().map(|server| server.connection.close()),
+        )
+        .await;
         let mut message = None;
         let mut original = Vec::new();
-        for server in &self.servers {
-            if let Err(cause) = server.connection.close().await {
+        for result in results {
+            if let Err(cause) = result {
                 message.get_or_insert(cause.message);
                 original.push(cause.material);
             }
@@ -288,8 +392,33 @@ impl LiveBinding {
     pub(super) fn available(&self) -> bool {
         self.binding.connection.available()
     }
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.definition.name
+    }
+    pub(crate) fn invoke_background(
+        &self,
+        input: serde_json::Value,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> maka_agent_facts::tools::ToolFuture {
+        let connection = self.binding.connection.clone();
+        let remote = self.binding.remote_name.clone();
+        let input_projection = self.binding.input_projection;
+        Box::pin(async move {
+            if !connection.available() {
+                return Err(ToolError::Failed("MCP server is unavailable".into()));
+            }
+            if cancellation.is_cancelled() {
+                return Err(ToolError::Failed("MCP tool cancelled".into()));
+            }
+            let input = input_projection
+                .decode(input)
+                .map_err(|rejection| ToolError::Failed(rejection.to_string()))?;
+            let success = connection.call(remote, input, cancellation).await?;
+            success.into_json().map_err(ToolError::Failed)
+        })
+    }
+    pub(super) fn server(&self) -> &str {
+        &self.binding.server
     }
     pub(super) fn declaration(&self) -> ToolRegistration {
         self.registration(ToolHandler::Declaration(self.definition.name.clone()))
@@ -323,8 +452,21 @@ struct RunBinding {
     binding: Binding,
     access: Arc<RunAccess>,
 }
+pub(crate) fn floor_allows_mcp(floor: &maka_sandbox::Sandbox) -> bool {
+    match floor {
+        maka_sandbox::Sandbox::Disabled => true,
+        maka_sandbox::Sandbox::Managed { filesystem, .. } => {
+            filesystem.default == maka_sandbox::filesystem::Access::Write
+                || filesystem
+                    .rules
+                    .iter()
+                    .any(|rule| rule.access == maka_sandbox::filesystem::Access::Write)
+        }
+        maka_sandbox::Sandbox::External { .. } => false,
+    }
+}
 pub(crate) fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<(), &'static str> {
-    if matches!(floor, maka_sandbox::Sandbox::Disabled) {
+    if floor_allows_mcp(floor) {
         Ok(())
     } else {
         Err(
@@ -332,12 +474,14 @@ pub(crate) fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<
         )
     }
 }
-fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
-    configuration.permissions.access == WorkspaceAccess::DangerFullAccess
-        && configuration
-            .tools
-            .as_ref()
-            .is_none_or(|names| names.iter().any(|allowed| allowed == name))
+pub(crate) fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
+    matches!(
+        configuration.permissions.access,
+        WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess
+    ) && configuration
+        .tools
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|allowed| allowed == name))
 }
 impl ToolPreparer for RunBinding {
     fn names(&self) -> Vec<String> {
@@ -403,5 +547,79 @@ impl ToolPreparer for RunBinding {
                 })
             }))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+
+    #[tokio::test]
+    async fn concurrent_reopen_preserves_root_cause_error_over_sibling_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let configuration = maka_config::ConfigurationStore::for_root(root)
+            .await
+            .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let configs = vec![
+            ServerConfiguration {
+                name: "slow_first".into(),
+                transport: Transport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: cwd.clone(),
+                    env: BTreeMap::new(),
+                    pass_env: Vec::new(),
+                },
+                tools: None,
+                read_only_tools: Vec::new(),
+                preapproved: false,
+                startup_timeout_ms: 10_000,
+                call_timeout_ms: 10_000,
+            },
+            ServerConfiguration {
+                name: "fast_failing_second".into(),
+                transport: Transport::Stdio {
+                    command: "/nonexistent-maka-mcp-binary-for-test".into(),
+                    args: Vec::new(),
+                    cwd,
+                    env: BTreeMap::new(),
+                    pass_env: Vec::new(),
+                },
+                tools: None,
+                read_only_tools: Vec::new(),
+                preapproved: false,
+                startup_timeout_ms: 10_000,
+                call_timeout_ms: 10_000,
+            },
+        ];
+
+        let err = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Servers::open(&configs, &configuration),
+        )
+        .await
+        .expect("concurrent MCP open must abort slow sibling promptly when second server fails")
+        {
+            Ok(_) => panic!("expected MCP startup failure"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("fast_failing_second"),
+            "root-cause error must identify the failing server, got: {}",
+            err.message
+        );
+        configuration.shutdown().await.unwrap();
     }
 }

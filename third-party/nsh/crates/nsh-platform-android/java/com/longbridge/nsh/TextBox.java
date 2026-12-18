@@ -25,6 +25,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
@@ -46,6 +48,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
     A11y a11y;
     private Layout layout;
     private float contentX, contentY, contentWidth, contentHeight;
+    /** How far down the text draws: the content box, or the last line a line limit shows if that is higher. */
+    private float shownHeight;
+    /**
+     * Whether lines are cut (a line limit, or lines past the box): only then
+     * is the text clipped. Otherwise glyphs draw past their line boxes, as in
+     * CSS, where a line height under the font's (`lineHeight` equal to
+     * `fontSize`) leaves descenders and accents outside the box.
+     */
+    private boolean cut;
 
     /** Press handling, once the view has press listeners. */
     Pressable press;
@@ -65,6 +76,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
     }
 
     /** Attachments are placed by the core (`Box.place`). */
@@ -105,7 +122,14 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private android.view.ActionMode mode;
     private SelectionHandle startHandle, endHandle;
     private android.graphics.Paint highlightPaint;
-    private final android.graphics.Path selectionPath = new android.graphics.Path();
+    // Made at first use, like the paints and paths below: most texts are
+    // never selected or decorated, and a page mounts hundreds of them.
+    private android.graphics.Path selectionPath;
+
+    private android.graphics.Path selectionPath() {
+        if (selectionPath == null) selectionPath = new android.graphics.Path();
+        return selectionPath;
+    }
     private float downX, downY;
     /** The long press selected: the rest of the gesture moves the selection's end. */
     private boolean extending;
@@ -129,6 +153,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
             if (endHandle != null) endHandle.tint(selectionColor);
             if (selStart >= 0 || areaStart >= 0) invalidate();
         }
+    }
+
+    /** Where its characters are: {@link TextLayouts#geometry} of its layout. */
+    Layout geometry() {
+        return TextLayouts.geometry(layout);
     }
 
     Layout layout() {
@@ -163,6 +192,19 @@ final class TextBox extends android.view.ViewGroup implements Node {
         invalidate();
     }
 
+    /**
+     * The taps of selectable text that does not listen to them itself: as on
+     * the Web and iOS, a tap goes on to the nearest box outwards that listens
+     * to taps (a pressable row, a terminal), and a long press that selects
+     * cancels that box's press.
+     */
+    private final Box.LongOnly taps = new Box.LongOnly(this);
+
+    private void forwardTaps(android.view.MotionEvent e, boolean selecting) {
+        if (selecting) taps.longPressed();
+        else taps.forward(e, press != null && mounter.handlesTap(id), mounter);
+    }
+
     /** Hands the touch to the press listeners, or cancels their press once a selection took over. */
     private void forwardPress(android.view.MotionEvent e, boolean selecting) {
         if (press == null) return;
@@ -186,10 +228,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         if (areaGesture != null) {
             forwardPress(e, areaGesture.selecting());
+            forwardTaps(e, areaGesture.selecting());
             return areaGesture.onTextTouch(this, e);
         }
         if (!selectable) return press != null && press.onTouchEvent(e);
         forwardPress(e, extending);
+        forwardTaps(e, extending);
         switch (e.getActionMasked()) {
             case android.view.MotionEvent.ACTION_DOWN:
                 downX = e.getX();
@@ -439,8 +483,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return;
                 }
                 android.graphics.RectF bounds = new android.graphics.RectF();
-                layout.getSelectionPath(selStart, selEnd, selectionPath);
-                selectionPath.computeBounds(bounds, true);
+                android.graphics.Path path = selectionPath();
+                geometry().getSelectionPath(selStart, selEnd, path);
+                path.computeBounds(bounds, true);
                 out.set(Math.round(contentX + bounds.left), Math.round(contentY + bounds.top),
                         Math.round(contentX + bounds.right), Math.round(contentY + bounds.bottom));
             }
@@ -457,6 +502,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         int[] at = new int[2];
         getLocationInWindow(at);
+        Layout layout = geometry();
         int startLine = layout.getLineForOffset(selStart);
         startHandle.place(at[0] + contentX + layout.getPrimaryHorizontal(selStart),
                 at[1] + contentY + layout.getLineBottom(startLine));
@@ -573,7 +619,31 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.contentY = y;
         this.contentWidth = width;
         this.contentHeight = height;
+        int shown = TextLayouts.shownLines(layout);
+        this.shownHeight = shown < layout.getLineCount()
+                ? Math.min(height, shown > 0 ? layout.getLineBottom(shown - 1) : 0)
+                : height;
+        // Measured heights are exact (a fractional line height), the layout's
+        // lines whole pixels: up to a pixel taller than the box is no cut.
+        this.cut = shown < layout.getLineCount() || layout.getLineTop(layout.getLineCount()) > height + 1;
         invalidate();
+    }
+
+    /**
+     * Whether {@link #onDraw}'s text may draw in {@code [rx0, ry0, rx1, ry1]} in local coords: its clip rect (an em
+     * above the box to the last shown line), or, when the text is not cut, its lines and an em above and below them.
+     */
+    boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
+        if (layout == null) return false;
+        float x0 = contentX, y0 = contentY;
+        float x1 = x0 + Math.max(contentWidth, layout.getWidth());
+        float y1 = y0 + shownHeight;
+        float em = layout.getPaint().getTextSize();
+        y0 -= em;
+        if (!cut) {
+            y1 = Math.max(y1, contentY + layout.getLineTop(layout.getLineCount())) + em;
+        }
+        return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
     @Override
@@ -581,8 +651,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (layout == null) return;
         canvas.save();
         canvas.translate(contentX, contentY);
-        // Lines past `numberOfLines` (clip mode) stay outside the box.
-        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), contentHeight);
+        // Lines past the box, and past `numberOfLines` (`text-clip`, which
+        // StaticLayout lays out), do not draw. Text that is not cut is not
+        // clipped: its glyphs may reach past the box (see `cut`). Lines are
+        // cut at the bottom only: the first line's accents may rise past the top.
+        if (cut) {
+            canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
+        }
         drawBackgrounds(canvas);
         if (selStart >= 0) highlight(canvas, selStart, selEnd);
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
@@ -590,8 +665,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color
-            // where it drew (antialiasing kept).
-            int saved = canvas.saveLayer(null, null);
+            // where it drew (antialiasing kept). The layer reaches an em past
+            // the lines, as far as `textIntersects` counts glyphs drawing.
+            float em = layout.getPaint().getTextSize();
+            int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
+                    Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
             layout.draw(canvas);
             drawDecorations(canvas);
             canvas.drawColor(colored ? color : transitionColor, android.graphics.PorterDuff.Mode.SRC_IN);
@@ -619,8 +697,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
             highlightPaint.setColor(color);
         }
-        layout.getSelectionPath(start, end, selectionPath);
-        canvas.drawPath(selectionPath, highlightPaint);
+        android.graphics.Path path = selectionPath();
+        geometry().getSelectionPath(start, end, path);
+        canvas.drawPath(path, highlightPaint);
     }
 
     /** An animated `color` (ARGB) the whole text is drawn in. */
@@ -713,13 +792,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
-    private final android.graphics.Paint decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.Paint decorationPaint;
 
-    private final android.graphics.Path decorationPath = new android.graphics.Path();
+    private android.graphics.Path decorationPath;
 
-    private final android.graphics.Paint backgroundPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.Paint backgroundPaint;
 
-    private final android.graphics.RectF backgroundRect = new android.graphics.RectF();
+    private android.graphics.RectF backgroundRect;
 
     /** Span backgrounds: a rounded box on each line a span reaches, its
      * fonts' ascent to descent around the baseline. */
@@ -729,6 +808,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         android.text.Spanned spanned = (android.text.Spanned) text;
         TextLayouts.Background[] backgrounds = spanned.getSpans(0, text.length(), TextLayouts.Background.class);
         if (backgrounds.length == 0) return;
+        if (backgroundPaint == null) {
+            backgroundPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            backgroundRect = new android.graphics.RectF();
+        }
         int lines = layout.getLineCount();
         for (TextLayouts.Background bg : backgrounds) {
             int start = spanned.getSpanStart(bg), end = spanned.getSpanEnd(bg);
@@ -756,6 +839,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         android.text.Spanned spanned = (android.text.Spanned) text;
         TextLayouts.Decoration[] decorations = spanned.getSpans(0, text.length(), TextLayouts.Decoration.class);
         if (decorations.length == 0) return;
+        if (decorationPaint == null) decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         int lines = layout.getLineCount();
         for (TextLayouts.Decoration d : decorations) {
             int start = spanned.getSpanStart(d), end = spanned.getSpanEnd(d);
@@ -784,7 +868,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 float x1 = layout.getPrimaryHorizontal(a);
                 float x2 = b < layout.getLineEnd(line) ? layout.getPrimaryHorizontal(b) : layout.getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
-                float baseline = layout.getLineBaseline(line);
+                // A shifted run's lines go with its glyphs.
+                float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
                     float y = baseline + (Float.isNaN(d.offsetPx) ? d.sizePx * 0.11f : d.offsetPx + thickness / 2);
                     line(canvas, d.style, x1, x2, y, thickness);
@@ -808,6 +893,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 break;
             case 4: {
                 float amplitude = thickness * 1.5f, period = Math.max(4, thickness * 4);
+                if (decorationPath == null) decorationPath = new android.graphics.Path();
                 decorationPath.reset();
                 decorationPath.moveTo(x1, y);
                 int steps = Math.max(2, (int) Math.ceil((x2 - x1) / period * 8));

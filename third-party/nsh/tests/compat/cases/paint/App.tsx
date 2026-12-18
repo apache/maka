@@ -8,6 +8,7 @@ import PaintBorders from "./paint-borders";
 import PaintClipPath from "./paint-clip-path";
 import PaintCurrentColor from "./paint-current-color";
 import PaintEffects from "./paint-effects";
+import PaintImageRendering from "./paint-image-rendering";
 import PaintInlineAlign from "./paint-inline-align";
 import PaintMisc from "./paint-misc";
 import PaintMotion from "./paint-motion";
@@ -15,6 +16,7 @@ import PaintObjectPosition from "./paint-object-position";
 import PaintShadows from "./paint-shadows";
 import PaintTailwind from "./paint-tailwind";
 import PaintText from "./paint-text";
+import PaintTextIndent from "./paint-text-indent";
 import StateStyles from "./state-styles";
 import StateChecked from "./state-checked";
 import StateIndeterminate from "./state-indeterminate";
@@ -28,11 +30,13 @@ const cases: Record<string, () => JSX.Element> = {
   "paint-clip-path": PaintClipPath,
   "paint-current-color": PaintCurrentColor,
   "paint-effects": PaintEffects,
+  "paint-image-rendering": PaintImageRendering,
   "paint-misc": PaintMisc,
   "paint-motion": PaintMotion,
   "paint-object-position": PaintObjectPosition,
   "paint-shadows": PaintShadows,
   "paint-text": PaintText,
+  "paint-text-indent": PaintTextIndent,
   "paint-tailwind": PaintTailwind,
   "state-styles": StateStyles,
   "state-checked": StateChecked,

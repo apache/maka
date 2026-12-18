@@ -164,8 +164,20 @@ impl DataWriter {
     }
     /// A coalescible committed-write hint. Subscribe before reading a level;
     /// the receiver owns no SQL lease or execution authority.
+    /// Process-unique monotonic identifier for the live RootOwner instance backing this writer.
+    pub fn store_instance_id(&self) -> Option<u64> {
+        self.owner.upgrade().map(|owner| owner.instance_id())
+    }
     pub fn subscribe_changes(&self) -> Result<tokio::sync::watch::Receiver<()>, StoreError> {
         Ok(self.scoped()?.connection.subscribe_changes())
+    }
+    pub fn subscribe_session(
+        &self,
+        session: &str,
+    ) -> Result<crate::SessionSubscription, StoreError> {
+        let log = self.scoped_enqueued()?;
+        log.check_bound_session(session)?;
+        Ok(log.subscribe_session_commits(session))
     }
     /// Use the Root's bounded read lanes. Once enqueued, the actual SQL job owns
     /// its Root work pin even if this observing future disappears.
@@ -303,6 +315,9 @@ impl<S: Statement> Statement for ScopedResult<S> {
     type Value = S::Value;
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn needs_prepare(&self) -> bool {
+        self.statement.needs_prepare()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut retained = self.statement.retain();
         retained.push(self.custody.clone());
@@ -312,10 +327,19 @@ impl<S: Statement> Statement for ScopedResult<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
         self.custody.owned_root()?;
         self.statement.execute(connection)
+    }
+    fn finalize_batch(
+        value: &mut Self::Value,
+        connection: &SqliteConnection,
+    ) -> Result<(), StoreError> {
+        S::finalize_batch(value, connection)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)
@@ -356,15 +380,15 @@ impl DataChange {
 }
 trait CompletionResult<T>: Send + 'static {
     fn expected(&self) -> Option<&OperationResult>;
-    fn result(self, value: &T) -> Result<OperationResult, StoreError>;
+    fn result(&self, value: &T) -> Result<OperationResult, StoreError>;
 }
 struct FixedResult(OperationResult);
 impl<T> CompletionResult<T> for FixedResult {
     fn expected(&self) -> Option<&OperationResult> {
         Some(&self.0)
     }
-    fn result(self, _: &T) -> Result<OperationResult, StoreError> {
-        Ok(self.0)
+    fn result(&self, _: &T) -> Result<OperationResult, StoreError> {
+        Ok(self.0.clone())
     }
 }
 struct ComputedResult(OutputValidator);
@@ -372,7 +396,7 @@ impl<T: serde::Serialize> CompletionResult<T> for ComputedResult {
     fn expected(&self) -> Option<&OperationResult> {
         None
     }
-    fn result(self, value: &T) -> Result<OperationResult, StoreError> {
+    fn result(&self, value: &T) -> Result<OperationResult, StoreError> {
         let value = serde_json::to_value(value)?;
         (self.0)(&value)?;
         Ok(OperationResult::Success { value })
@@ -391,6 +415,9 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
     type Value = CombinedValue<S::Value>;
     type Output = OperationObservation;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD || WriteOutcome::PREPARE_OFF_THREAD;
+    fn needs_prepare(&self) -> bool {
+        self.statement.needs_prepare() || WriteOutcome::PREPARE_OFF_THREAD
+    }
     fn prepare(self) -> Result<Self, StoreError> {
         Ok(Self {
             statement: self.statement.prepare()?,
@@ -398,10 +425,22 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
             result: self.result,
         })
     }
+    fn finalize_batch(
+        value: &mut Self::Value,
+        connection: &SqliteConnection,
+    ) -> Result<(), StoreError> {
+        if let Some(state) = value.state.as_mut() {
+            S::finalize_batch(state, connection)?;
+        }
+        WriteOutcome::finalize_batch(&mut value.outcome, connection)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         self.statement.retain()
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(original) = self
             .completion
             .existing(connection, self.result.expected())?
@@ -417,7 +456,7 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
         }
         let state = self.statement.execute(connection)?;
         let result = self.result.result(&state.value)?;
-        let outcome = self.completion.returned(result).execute(connection)?;
+        let outcome = self.completion.returned(result).execute_owned(connection)?;
         Ok(Prepared {
             value: CombinedValue {
                 outcome: outcome.value,

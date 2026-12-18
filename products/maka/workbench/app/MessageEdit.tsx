@@ -22,7 +22,7 @@ import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
 import type { Signal } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { useHost } from './host';
 import {
   canRegenerateFromText,
@@ -33,17 +33,21 @@ import {
 } from './history';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
 import type { MessageMenu } from './messageMenu';
+import { hasOpenModalSurface } from './ModalDialog';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import { Icon } from './Icon';
 import {
-  C,
+  Button,
   bodyTextStyle,
+  C,
   captionTextStyle,
   controlDisabledStyle,
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
   IconButton,
+  lineWidth,
+  radius,
 } from './ui';
 
 type Target = OriginalMessage & { turnId?: string };
@@ -302,31 +306,32 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
       if (props.state() === sending) props.state.set({ ...sending, sending: false });
     }
   };
-  let unbind = () => {};
-  cleanup(() => unbind());
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    return keymap.bind(
+      'escape',
+      () => {
+        if (!composing()) cancel();
+      },
+      { when: 'always' },
+    );
+  });
   return (
     <If when={edit()}>
       {(current) => (
         <View
-          ref={(node) => {
-            unbind();
-            unbind = keymap.bind(
-              'escape',
-              () => {
-                if (!composing()) cancel();
-              },
-              { when: 'always', within: node },
-            );
-          }}
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
           style={{ alignSelf: 'flex-end', width: '78%', minWidth: 0, gap: 8 }}
         >
           <View
             style={{
               paddingHorizontal: 16,
               paddingVertical: 12,
-              borderRadius: 20,
-              backgroundColor: C.card,
-              borderWidth: 1,
+              borderRadius: radius(20),
+              backgroundColor: C.sheet,
+              borderWidth: lineWidth(),
               borderColor: C.accent,
             }}
           >
@@ -389,8 +394,7 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               accessibilityLabel={tr('Cancel')}
               disabled={current().sending}
               onPress={inputAction(cancel, null)}
-              style={controlStyle}
-              hoverStyle={controlHoverStyle()}
+              style={controlStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -400,13 +404,12 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               accessibilityLabel={tr('Send edited message in a fork')}
               disabled={!sendable()}
               onPress={inputAction(send, target())}
-              style={{ ...controlStyle, flexDirection: 'row', alignItems: 'center', gap: 4 }}
-              hoverStyle={controlHoverStyle()}
+              style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="send" color={C.accent} />
-              <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Send')}</Text>
+              <Icon name="send" color={C.accentText} />
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Send')}</Text>
             </Button>
           </View>
         </View>
@@ -493,20 +496,19 @@ export function TurnRetry(props: {
           gap: 8,
           minWidth: 0,
           // The glyph starts where the failure above it does.
-          marginLeft: -controlStyle.paddingHorizontal,
+          marginLeft: -controlStyle().paddingHorizontal,
         }}
       >
         <Button
           accessibilityLabel={tr('Retry')}
           disabled={pending()}
           onPress={inputAction(retry, target())}
-          style={{ ...controlStyle, flexDirection: 'row', alignItems: 'center', gap: 4 }}
-          hoverStyle={controlHoverStyle()}
+          style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
           focusStyle={controlFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="refresh" color={C.accent} />
-          <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Retry')}</Text>
+          <Icon name="refresh" color={C.accentText} />
+          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
         </Button>
       </View>
     </If>

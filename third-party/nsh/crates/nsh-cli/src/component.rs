@@ -11,7 +11,7 @@
 //! one directory, `nsh/`, laid out as the distribution, with its record
 //! `components/<name>.json`: the version and revision it was built at,
 //! which must be this CLI's (a nightly's components are replaced every
-//! night; a CLI of another night is told to `nsh update`).
+//! night; a CLI of another night is told to `nsh upgrade`).
 //!
 //! `nsh component pack` (hidden, the release workflow's) moves each
 //! component out of a distribution into its archive, leaving the core.
@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{runtime, self_update, ui};
+use crate::{runtime, self_update, self_update::Channel, ui};
 
 /// A component of the distribution.
 #[derive(Debug)]
@@ -70,7 +70,7 @@ pub(crate) const COMPONENTS: &[Component] = &[
         what: "iOS runtimes (`--target ios`, `catalyst`, `nsh package --target ios`)",
         paths: &["runtime/ios"],
         per_host: true,
-        hosts: Some(&["macos-arm64"]),
+        hosts: Some(&["macos-arm64", "macos-x86_64"]),
     },
     Component {
         name: "web",
@@ -78,6 +78,27 @@ pub(crate) const COMPONENTS: &[Component] = &[
         paths: &["runtime/web"],
         per_host: false,
         hosts: None,
+    },
+    Component {
+        name: "windows-linker",
+        what: "linker of the Windows runner (`nsh package --target windows`)",
+        paths: &["runtime/windows/nsh-windows-app.link/bin"],
+        per_host: false,
+        hosts: Some(&["windows-x86_64"]),
+    },
+    Component {
+        name: "macos-linker",
+        what: "linker of the macOS runner (`nsh package --target macos`)",
+        paths: &["runtime/macos/nsh-macos-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["macos-arm64"]),
+    },
+    Component {
+        name: "linux-linker",
+        what: "linker of the Linux runner (`nsh package --target linux`)",
+        paths: &["runtime/linux/nsh-linux-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["linux-x86_64"]),
     },
     Component {
         name: "gpui",
@@ -209,7 +230,20 @@ pub(crate) fn ensure(root: &Path, name: &str, missing: &Path) -> anyhow::Result<
             component.what
         ));
     }
-    add(root, component)?;
+    match add(root, component) {
+        Err(err) if err.is::<OtherBuild>() && Channel::current() == Channel::Nightly => {
+            // The nightly release keeps only its latest build: a runtime
+            // built with this nsh is gone. Bring nsh up to that build (which
+            // adds its components again) and run the command with it.
+            ui::note(format!(
+                "{} on the nightly channel is newer than this nsh: updating nsh first",
+                component.what
+            ));
+            self_update::update(Some(Channel::Nightly))?;
+            rerun()?;
+        }
+        result => result?,
+    }
     if !missing.exists() {
         let file = missing.file_name().unwrap_or(missing.as_os_str());
         bail!("the component `{name}` holds no {}", file.to_string_lossy());
@@ -332,6 +366,29 @@ fn add_from(root: &Path, component: &Component, url: &str, label: &str) -> anyho
     result
 }
 
+/// A release's component built by another nsh than this one.
+#[derive(Debug)]
+struct OtherBuild;
+
+impl std::fmt::Display for OtherBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the component was built by another nsh")
+    }
+}
+
+impl std::error::Error for OtherBuild {}
+
+/// Runs this command again with the nsh now installed in its place, and
+/// exits with its status.
+fn rerun() -> anyhow::Result<std::convert::Infallible> {
+    let exe = runtime::cli_exe()?;
+    let status = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .status()
+        .with_context(|| format!("run {}", exe.display()))?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 /// Moves `component`'s paths from the unpacked archive `from` into the
 /// distribution at `root`, once its record says it was built with this CLI.
 fn install(root: &Path, component: &Component, from: &Path) -> anyhow::Result<()> {
@@ -343,15 +400,11 @@ fn install(root: &Path, component: &Component, from: &Path) -> anyhow::Result<()
     .with_context(|| format!("read {}", record_path.display()))?;
     if !record.matches_this_build() {
         let this = Record::this_build();
-        bail!(
+        return Err(anyhow::Error::new(OtherBuild).context(format!(
             "the release's `{}` was built from {} ({}), this nsh from {} ({}): \
-             run `nsh update` and try again",
-            component.name,
-            record.version,
-            record.commit,
-            this.version,
-            this.commit
-        );
+             run `nsh upgrade` and try again",
+            component.name, record.version, record.commit, this.version, this.commit
+        )));
     }
     for path in component.paths {
         let source = from.join(path);
@@ -512,7 +565,11 @@ mod tests {
             Component::named("web").unwrap().asset("linux-x86_64"),
             "nsh-web.tar.gz"
         );
-        assert!(!Component::named("ios").unwrap().for_host("linux-x86_64"));
+        let ios = Component::named("ios").unwrap();
+        assert!(!ios.for_host("linux-x86_64"));
+        assert!(ios.for_host("macos-arm64"));
+        assert!(ios.for_host("macos-x86_64"));
+        assert_eq!(ios.asset("macos-x86_64"), "nsh-ios-macos-x86_64.tar.gz");
         assert!(Component::named("nope").is_err());
     }
 
@@ -586,7 +643,7 @@ mod tests {
 
     fn sha256(bytes: &[u8]) -> String {
         use sha2::{Digest as _, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
+        crate::hex(&Sha256::digest(bytes))
     }
 
     #[test]
@@ -704,7 +761,7 @@ mod tests {
         fs::write(tui.record(&from), serde_json::to_vec(&other).unwrap()).unwrap();
         let root = dir.join("root");
         let error = install(&root, tui, &from).unwrap_err().to_string();
-        assert!(error.contains("nsh update"), "{error}");
+        assert!(error.contains("nsh upgrade"), "{error}");
         assert!(!tui.installed(&root));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -727,7 +784,7 @@ mod tests {
             serde_json::to_vec(&Record::this_build()).unwrap(),
         )
         .unwrap();
-        // Installed, but left by another release: `nsh update` and `ensure`
+        // Installed, but left by another release: `nsh upgrade` and `ensure`
         // replace it instead of using it.
         assert!(ios.installed(&root));
         assert!(!ios.current(&root));

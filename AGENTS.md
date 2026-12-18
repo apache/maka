@@ -25,7 +25,8 @@
 - Encode invariants in types so illegal states are unrepresentable; use enums for state machines and newtypes for identities and units.
 - Keep ownership explicit and prefer borrowing; do not clone data or stack `Arc` / `Mutex` to work around the borrow checker.
 - Use `Option` for expected absence and `Result` for expected failure; preserve error causes and never swallow errors silently.
-- Test observable behavior rather than implementation details. Keep only tests that catch real regressions; avoid duplicate assertions and brittle implementation-coupled checks.
+- Follow the AI-native verification architecture in [docs/testing-architecture.md](docs/testing-architecture.md): keep permanent tests as non-gameable oracles (types, pure-core invariants, boundary simulation with `RuntimeAuditor`, time capsules), and treat one-off reproduction scripts as ephemeral probes—do not commit white-box mock unit test graveyards.
+- Respect the Protected Oracle Surface declared in [oracles/manifest.json](oracles/manifest.json) (`node scripts/ci.mjs check oracles`): never weaken or edit protected oracles to make a failing implementation pass.
 - Evaluate cost at real data scale, runtime duration, and concurrency—not just small inputs or single-call latency.
 - Keep hot paths focused on required data; avoid full scans, redundant computation or copies, and unbounded state growth.
 - Account for reads, writes, cache maintenance, cleanup, and recovery together so fixes do not shift bottlenecks onto another path.
@@ -33,7 +34,7 @@
 - Never run blocking I/O or long-running CPU work on async executor threads.
 - Verify indexes, caches, and batching against real execution paths; when fixing one site, audit all peer paths.
 - Let layout speak for itself. Communicate intent through structure, hierarchy, and interaction rather than slogans, decoration, or explanatory filler.
-- Keep comments sparse and explain only critical invariants, trade-offs, or safety preconditions that code cannot express; update or remove stale comments with the code.
+- Keep comments hazard-only: never narrate code or repeat internal contracts in prose; only document non-local external hazards (OS/SQLite/AppKit quirks, workspace feature unification, `SAFETY` preconditions). Keep `node scripts/ci.mjs check comments` clean (zero `TODO`/`FIXME` markers and no broken repo path references).
 - Confine `unsafe` to the smallest possible boundary, document the safety invariant, and wrap it in a safe interface.
 
 ## Persisted State & Upgrade Compatibility

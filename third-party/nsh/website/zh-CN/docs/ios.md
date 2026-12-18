@@ -28,7 +28,9 @@ nsh run App.tsx --target ios                          # TSX 应用
 ```
 
 `nsh` 会使用已启动的模拟器，或者启动最新的 iPhone。对 Rust 应用，它用你的 crate 构建应用自己的 runner 并安装，在终端显示日志；
-修改 crate 的 Rust 代码会重新构建并重启应用。对 TSX 应用，它安装开发宿主，并在你保存时更新应用，日志显示在终端中。`--device`
+修改 crate 的 Rust 代码会重新构建并重启应用。对 TSX 应用，它安装开发宿主，并在你保存时更新应用，日志显示在终端中。
+宿主以应用的身份安装：使用 `nsh.json` 的 `id`，主屏幕上显示应用的 `name` 和 iOS `icon`，它的钥匙串项和数据都是应用自己的
+（[开发宿主](./dev-server-and-debugging.md#nsh-run)）。`--device`
 按名称或 UDID 选择模拟器。查看应用在 iPhone 上的效果请用模拟器；[Mac Catalyst](./getting-started.md#mac-catalyst)
 （`--target catalyst`）用于 Catalyst 特有的工作。
 
@@ -391,7 +393,7 @@ app.watchScroll("page", sheet)
 
 ## 主题覆盖
 
-嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色）：
+嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。应用主题中由被覆盖的 token 派生的颜色（`"ring": "var(--primary)"`）会随覆盖变化，覆盖中的 `var()` 也可以引用应用自己的 token。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色；只在 `dark` 下设置的 token 保留应用的浅色模式值）：
 
 ```swift
 try app.setThemeOverrides("""
@@ -425,8 +427,10 @@ app.onOpenURL = { url in
 
 需要显示系统视图控制器（相机、分享面板）的 Rust 代码，把它弹在发起调用的那个 surface 之上。在主线程任务（`run_on_main_thread`）里，
 `nsh_platform_ios::presenting_controller(mtm)` 是这个 surface 所在窗口最上层的视图控制器，没有时取应用的 key window。
+`native_view(mtm, node)` 是这个 surface 中某个元素的 `UIView`（元素 `ref` 的节点，即模块函数的 `NodeRef` 参数；`ROOT_ID` 是 surface
+的根视图），无论它在 surface 里还是在某个 modal 里：属于这个元素的 popover 以它为来源视图，就像 iPad 上分享面板指向它的按钮。两者都要在任务运行时取得。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的视图。
 `prepare_image(bytes, name, &request)` 像 `Picker.pickImages` 一样处理图片数据：摆正方向，按请求缩放和编码。`nsh-extra` 的相机
-（`crates/nsh-extra/src/camera/ios.rs`）用到了这两个函数。
+（`crates/nsh-extra/src/camera/ios.rs`）用到了 `presenting_controller` 和 `prepare_image`。
 
 ## 限制
 

@@ -35,6 +35,422 @@ use serde_json::json;
 
 mod policy;
 
+#[tokio::test]
+async fn magpie_discovery_preserves_advertised_model_capabilities() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::configuration::ModelModality::{Audio, Image, Pdf, Text, Video};
+    use maka_agent_facts::execution::ThinkingLevel::Ultra;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let binding = binding("magpie");
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({"data":[
+            {
+                "id":"codex/gpt-6.2-sol","display_name":"GPT-6.2-Sol",
+                "context_length":500000,"context_window":500000,
+                "max_input_tokens":500000,"max_output_tokens":128000,
+                "modalities":{"input":["text","image"]},
+                "reasoning":true,"reasoning_levels":["low","medium","high","xhigh","max","ultra"],
+                "supported_parameters":["tools","tool_choice","reasoning"],
+                "tool_call":true,"web_search":"native"
+            },
+            {"id":"gemini/gemini-3.1-pro-preview","modalities":{"input":["text","image","audio","video","pdf"]}},
+            {"id":"fixture/text","modalities":{"input":["text"],"output":["text"]}},
+            {"id":"fixture/unknown"},
+            {"id":"fixture/generator","kind":"image"}
+        ]}),
+    });
+    let discovered = binding
+        .discover(
+            Discovery {
+                connection: request(&binding, "unused", ModelOverride::default()).connection,
+                credential: None,
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let [sol, gemini, text, unknown, generator] = discovered.as_slice() else {
+        panic!("unexpected model inventory: {discovered:?}");
+    };
+    assert_eq!(sol.id, "codex/gpt-6.2-sol");
+    assert_eq!(sol.display_name.as_deref(), Some("GPT-6.2-Sol"));
+    assert_eq!(sol.context_window, Some(500_000));
+    assert_eq!(sol.input_limit, Some(500_000));
+    assert_eq!(sol.max_output_tokens, Some(128_000));
+    let capabilities = sol.capabilities.unwrap();
+    assert_eq!(capabilities.vision, Some(true));
+    assert_eq!(capabilities.reasoning, Some(true));
+    assert_eq!(capabilities.function_calling, Some(true));
+    assert_eq!(capabilities.web_search, Some(true));
+    assert_eq!(sol.modalities.as_ref().unwrap().input, [Text, Image]);
+    assert_eq!(
+        sol.thinking_levels.as_deref(),
+        Some([Low, Medium, High, Xhigh, Max, Ultra].as_slice())
+    );
+    assert_eq!(gemini.id, "gemini/gemini-3.1-pro-preview");
+    assert_eq!(gemini.capabilities.unwrap().vision, Some(true));
+    assert_eq!(
+        gemini.modalities.as_ref().unwrap().input,
+        [Text, Image, Audio, Video, Pdf]
+    );
+    assert_eq!(text.capabilities.unwrap().vision, Some(false));
+    assert_eq!(text.modalities.as_ref().unwrap().output, [Text]);
+    assert_eq!(unknown.capabilities.unwrap().vision, None);
+    assert_eq!(unknown.modalities, None);
+    assert_eq!(generator.id, "fixture/generator");
+    let gen_caps = generator.capabilities.unwrap();
+    assert_eq!(gen_caps.image_generation, Some(true));
+    assert_eq!(gen_caps.chat, Some(false));
+    assert_eq!(gen_caps.web_search, None);
+
+    let requests = transport.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one discovery request");
+    };
+    assert_eq!(request.url, "https://relay.test/v1/models");
+    assert!(
+        request
+            .headers
+            .iter()
+            .any(|(name, value)| name == "x-magpie-drawers" && value == "1")
+    );
+}
+
+#[test]
+fn image_generation_routing_prefers_active_connection_and_falls_back_deterministically() {
+    use maka_agent_facts::configuration::policy::ImageGenerationPolicy;
+    use maka_agent_facts::configuration::{
+        ConnectionCatalogEntry, ModelCapabilities, ModelModalities, ModelModality,
+    };
+    use maka_agent_facts::provider::Identity;
+    use maka_plugin_core::scope::Scope;
+    use maka_providers::image_generation::{ImageWire, resolve};
+
+    let codex_conn = ConnectionCatalogEntry {
+        connection_id: "conn-codex".into(),
+        revision: 1,
+        slug: "chatgpt".into(),
+        name: "ChatGPT".into(),
+        provider: Identity {
+            package_id: maka_providers::codex::ID.into(),
+            entry_id: maka_providers::codex::ID.into(),
+            scope: Scope::Profile,
+            name: "chatgpt".into(),
+        },
+        configuration: json!({}),
+        enabled: true,
+        models: vec![ModelInfo::new("gpt-6-astra")],
+        enabled_model_ids: vec!["gpt-6-astra".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let mut magpie_img = ModelInfo::new("codex/gpt-image-2");
+    magpie_img.capabilities = Some(ModelCapabilities {
+        chat: Some(false),
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    let magpie_conn = ConnectionCatalogEntry {
+        connection_id: "conn-magpie".into(),
+        revision: 1,
+        slug: "magpie".into(),
+        name: "Magpie".into(),
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "magpie".into(),
+        },
+        configuration: json!({"baseUrl": "https://magpie.example/v1"}),
+        enabled: true,
+        models: vec![ModelInfo::new("claude/sonnet"), magpie_img],
+        enabled_model_ids: vec!["claude/sonnet".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let mut or_chat_img = ModelInfo::new("google/gemini-3-pro-image");
+    or_chat_img.capabilities = Some(ModelCapabilities {
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    or_chat_img.modalities = Some(ModelModalities {
+        input: vec![ModelModality::Text, ModelModality::Image],
+        output: vec![ModelModality::Text, ModelModality::Image],
+    });
+    let mut or_only_img = ModelInfo::new("black-forest-labs/flux.2-pro");
+    or_only_img.capabilities = Some(ModelCapabilities {
+        chat: Some(false),
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    or_only_img.modalities = Some(ModelModalities {
+        input: vec![ModelModality::Text],
+        output: vec![ModelModality::Image],
+    });
+    let openrouter_conn = ConnectionCatalogEntry {
+        connection_id: "conn-or".into(),
+        revision: 1,
+        slug: "openrouter".into(),
+        name: "OpenRouter".into(),
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "openrouter".into(),
+        },
+        configuration: json!({}),
+        enabled: true,
+        models: vec![or_only_img, or_chat_img],
+        enabled_model_ids: vec![],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let connections = vec![openrouter_conn, magpie_conn, codex_conn];
+
+    // Active connection wins when it provides an image model.
+    let active_magpie = resolve(
+        &ImageGenerationPolicy::Auto,
+        &connections,
+        Some("conn-magpie"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(active_magpie.connection_id, "conn-magpie");
+    assert_eq!(active_magpie.model_id, "codex/gpt-image-2");
+    assert_eq!(active_magpie.wire, ImageWire::OpenAiImages);
+
+    // Cross-connection fallback prefers ChatGPT subscription (built-in gpt-image-2 even without discovered image models).
+    let fallback = resolve(
+        &ImageGenerationPolicy::Auto,
+        &connections,
+        Some("conn-anthropic"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fallback.connection_id, "conn-codex");
+    assert_eq!(
+        fallback.model_id,
+        maka_providers::codex::DEFAULT_IMAGE_MODEL
+    );
+    assert_eq!(fallback.wire, ImageWire::CodexImages);
+
+    // OpenRouter splits chat-multimodal vs image-only wires.
+    let or_chat = resolve(
+        &ImageGenerationPolicy::Target {
+            connection_id: "conn-or".into(),
+            model_id: "google/gemini-3-pro-image".into(),
+        },
+        &connections,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(or_chat.wire, ImageWire::OpenRouterChat);
+    let or_img = resolve(
+        &ImageGenerationPolicy::Target {
+            connection_id: "conn-or".into(),
+            model_id: "black-forest-labs/flux.2-pro".into(),
+        },
+        &connections,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(or_img.wire, ImageWire::OpenRouterImages);
+
+    assert!(
+        resolve(
+            &ImageGenerationPolicy::Disabled,
+            &connections,
+            Some("conn-magpie"),
+            None,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn openai_and_xai_bare_discovered_ids_enrich_from_public_snapshot_and_strip_responses_base() {
+    use maka_agent_facts::configuration::{ConnectionCatalogEntry, ModelInfo};
+    use maka_agent_facts::provider::Identity;
+    use maka_plugin_core::scope::Scope;
+    use maka_providers::image_generation::{ImageWire, base_url_for, candidates};
+
+    let snap = snapshot();
+    let openai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-openai".into(),
+        revision: 1,
+        slug: "openai".into(),
+        name: "OpenAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "openai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://proxy.example.com/v1/responses" }),
+        models: vec![ModelInfo::new("gpt-5.5"), ModelInfo::new("gpt-image-2")],
+        enabled_model_ids: vec!["gpt-5.5".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let xai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-xai".into(),
+        revision: 1,
+        slug: "xai".into(),
+        name: "xAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "xai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://api.x.ai/v1" }),
+        models: vec![ModelInfo::new("grok-imagine-image-2.0")],
+        enabled_model_ids: vec![],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+
+    // Without snapshot, bare IDs have no capabilities; with snapshot, discovered IDs resolve.
+    assert!(candidates(&[openai_conn.clone(), xai_conn.clone()], None).is_empty());
+    let found = candidates(&[openai_conn.clone(), xai_conn], Some(&snap));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].model_id, "gpt-image-2");
+    assert_eq!(found[0].wire, ImageWire::OpenAiImages);
+    assert_eq!(found[1].model_id, "grok-imagine-image-2.0");
+    assert_eq!(found[1].wire, ImageWire::XaiImages);
+    assert_eq!(found[1].display_name, "Grok Imagine Image 2.0");
+
+    // Undiscovered OpenAI image models (e.g. gpt-image-1.5) are NOT fabricated from snapshot.
+    assert!(!found.iter().any(|c| c.model_id == "gpt-image-1.5"));
+
+    // Responses-style base URL reduces to the API base before appending /images/*.
+    assert_eq!(
+        base_url_for(&openai_conn).unwrap(),
+        "https://proxy.example.com/v1"
+    );
+}
+
+#[tokio::test]
+async fn openrouter_discovery_requests_text_and_image_modalities() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let provider = binding("openrouter");
+    let configuration = provider
+        .configure(json!({"baseUrl":"https://openrouter.test/api/v1"}))
+        .unwrap();
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({
+            "data": [
+                {
+                    "id": "black-forest-labs/flux.2-pro",
+                    "name": "FLUX.2 Pro",
+                    "endpoints": ["/api/v1/images"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "openai/gpt-image-2.6-flare:batch",
+                    "name": "GPT Image 2.6 Flare (batch)",
+                    "endpoints": ["/api/v1/batches"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "google/gemini-3-pro-image",
+                    "name": "Nano Banana Pro",
+                    "endpoints": ["/api/v1/chat/completions"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["text", "image"]
+                    }
+                }
+            ]
+        }),
+    });
+    let discovered = provider
+        .discover(
+            Discovery {
+                connection: Connection {
+                    id: "conn-or".into(),
+                    revision: 1,
+                    configuration,
+                },
+                credential: Some(Credential {
+                    secret: "sk-or-test".into(),
+                    refresh_at: None,
+                }),
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovered.len(), 3);
+    let flux = discovered
+        .iter()
+        .find(|m| m.id == "black-forest-labs/flux.2-pro")
+        .unwrap();
+    assert_eq!(flux.capabilities.unwrap().image_generation, Some(true));
+    assert_eq!(flux.capabilities.unwrap().chat, Some(false));
+
+    let batch = discovered
+        .iter()
+        .find(|m| m.id == "openai/gpt-image-2.6-flare:batch")
+        .unwrap();
+    assert_eq!(batch.capabilities.unwrap().image_generation, Some(false));
+    assert_eq!(batch.capabilities.unwrap().chat, Some(false));
+
+    let requests = transport.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one discovery request");
+    };
+    assert_eq!(
+        request.url,
+        "https://openrouter.test/api/v1/models?output_modalities=text%2Cimage"
+    );
+}
+
 fn snapshot() -> std::sync::Arc<maka_providers::catalog::Snapshot> {
     std::sync::Arc::new(maka_providers::catalog::Snapshot::bundled().unwrap())
 }
@@ -415,5 +831,398 @@ async fn repeated_definitions_keep_each_captured_model_observation() {
                 "provider {provider}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn api_request_compression_defaults_to_none_and_verify_handles_zstd_and_415() {
+    use futures_util::StreamExt;
+    use futures_util::future::BoxFuture;
+    use maka_agent_ports::model::{
+        Connect, Error as ModelError, RequestCompression, Socket, TextStream, Transport,
+    };
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Error, Verification};
+    use maka_capabilities::http;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    struct CapturedRequest {
+        headers: Vec<(String, String)>,
+        length: Option<u64>,
+        body: Vec<u8>,
+    }
+
+    struct CaptureTransport {
+        status: u16,
+        captured: Mutex<Vec<CapturedRequest>>,
+    }
+
+    struct EmptyBody;
+    impl http::Body for EmptyBody {
+        fn next(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, http::Error>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn cancel(&self) {}
+        fn close(&self) -> BoxFuture<'_, Result<(), http::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl Transport for CaptureTransport {
+        fn identity(&self) -> u64 {
+            1
+        }
+        fn request(
+            &self,
+            request: http::Request,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<http::Response, ModelError>> {
+            let status = self.status;
+            Box::pin(async move {
+                let length = request.body.length();
+                let mut stream = request.body.into_stream();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                self.captured.lock().unwrap().push(CapturedRequest {
+                    headers: request.headers,
+                    length,
+                    body: bytes,
+                });
+                Ok(http::Response {
+                    head: http::Head {
+                        status,
+                        url: request.url,
+                        headers: vec![],
+                    },
+                    body: Arc::new(EmptyBody),
+                })
+            })
+        }
+        fn connect(&self, _: Connect) -> BoxFuture<'_, Result<Arc<dyn Socket>, ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected socket".into())) })
+        }
+        fn send_text(
+            &self,
+            _: Arc<dyn Socket>,
+            _: TextStream,
+        ) -> BoxFuture<'_, Result<(), ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected socket".into())) })
+        }
+    }
+
+    let openai = binding("openai");
+    // Legacy config defaults to None; explicit zstd resolves to Zstd
+    for (setting, expected) in [
+        (None, RequestCompression::None),
+        (Some("zstd"), RequestCompression::Zstd),
+        (Some("none"), RequestCompression::None),
+    ] {
+        let mut config = json!({"baseUrl": "https://relay.test/v1"});
+        if let Some(value) = setting {
+            config["requestCompression"] = json!(value);
+        }
+        let model = openai
+            .prepare(Resolve {
+                service_tier: None,
+                connection: Connection {
+                    id: "conn".into(),
+                    revision: 1,
+                    configuration: config,
+                },
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(model.request_compression, expected);
+    }
+
+    let zstd_connection = Connection {
+        id: "conn".into(),
+        revision: 1,
+        configuration: json!({
+            "baseUrl": "https://relay.test/v1",
+            "requestCompression": "zstd"
+        }),
+    };
+    let cred = Some(Credential {
+        secret: "sk-test".into(),
+        refresh_at: None,
+    });
+
+    // verify() on legacy/uncompressed connection preserves exact Content-Length (no 411 regression)
+    let plain_connection = Connection {
+        id: "conn-plain".into(),
+        revision: 1,
+        configuration: json!({"baseUrl": "https://relay.test/v1"}),
+    };
+    let plain_transport = Arc::new(CaptureTransport {
+        status: 200,
+        captured: Mutex::new(Vec::new()),
+    });
+    openai
+        .verify(
+            Verification {
+                connection: plain_connection,
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: plain_transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let captured = plain_transport.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        assert!(
+            !req.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        );
+        assert_eq!(
+            req.length,
+            Some(req.body.len() as u64),
+            "uncompressed verify() must preserve exact Content-Length"
+        );
+    }
+
+    // verify() with zstd sends content-encoding: zstd and valid compressed JSON
+    let ok_transport = Arc::new(CaptureTransport {
+        status: 200,
+        captured: Mutex::new(Vec::new()),
+    });
+    openai
+        .verify(
+            Verification {
+                connection: zstd_connection.clone(),
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: ok_transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let captured = ok_transport.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "zstd")
+        );
+        let decoded =
+            zstd::stream::decode_all(req.body.as_slice()).expect("valid zstd verify body");
+        let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(json["model"], "gpt-5.2");
+    }
+
+    // verify() rejects conflicting Content-Encoding custom header
+    let conflict = openai
+        .verify(
+            Verification {
+                connection: zstd_connection.clone(),
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::from([("Content-Encoding".into(), "gzip".into())]),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: ok_transport,
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await;
+    assert!(matches!(conflict, Err(Error::Invalid(_))));
+
+    // verify() maps HTTP 415 with zstd to explicit Error::Rejected
+    let reject_transport = Arc::new(CaptureTransport {
+        status: 415,
+        captured: Mutex::new(Vec::new()),
+    });
+    let rejected = openai
+        .verify(
+            Verification {
+                connection: zstd_connection,
+                credential: cred,
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: reject_transport,
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await;
+    match rejected {
+        Err(Error::Rejected(message)) => {
+            assert!(message.contains("Content-Encoding: zstd"));
+            assert!(message.contains("HTTP 415"));
+        }
+        other => panic!("expected Error::Rejected for HTTP 415, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn responses_discovery_and_probe_share_the_configured_base() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Discovery, Verification};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, configured, base, probe) in [
+        (
+            "openai-responses-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/responses",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/v1/responses/",
+            "http://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/relay/v1",
+            "http://relay.test/relay/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/api/",
+            "http://relay.test/api",
+            "responses",
+        ),
+        (
+            "openai",
+            "https://relay.test/v1/responses",
+            "https://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "chat/completions",
+        ),
+    ] {
+        let binding = binding(provider);
+        let connection = Connection {
+            id: "relay".into(),
+            revision: 1,
+            configuration: binding.configure(json!({"baseUrl": configured})).unwrap(),
+        };
+        let credential = Some(Credential {
+            secret: "sk-test".into(),
+            refresh_at: None,
+        });
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({"data": []}),
+        });
+        let context = || Context {
+            transport: transport.clone(),
+            cancellation: CancellationToken::new(),
+            interaction: None,
+        };
+        binding
+            .discover(
+                Discovery {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: Default::default(),
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        binding
+            .verify(
+                Verification {
+                    connection,
+                    credential,
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("relay-model"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        let urls: Vec<_> = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [format!("{base}/models"), format!("{base}/{probe}")],
+            "{provider} at {configured}"
+        );
+    }
+}
+
+#[test]
+fn custom_openai_endpoints_advertise_a_versioned_example_base() {
+    for (provider, example) in [
+        ("openai-compatible", Some("https://api.example.com/v1")),
+        (
+            "openai-responses-compatible",
+            Some("https://api.example.com/v1"),
+        ),
+        ("new-api", Some("https://api.example.com/v1")),
+        ("sub2api", Some("https://api.example.com/v1")),
+        ("cloudflare-workers-ai", None),
+        ("anthropic-compatible", None),
+        ("openai", None),
+        ("ollama", None),
+    ] {
+        let binding = binding(provider);
+        let schema = &binding.descriptor().configuration_schema;
+        assert_eq!(
+            schema["properties"]["baseUrl"]["examples"][0].as_str(),
+            example,
+            "{provider}"
+        );
+        binding
+            .configure(json!({"baseUrl": "http://relay.test"}))
+            .unwrap();
     }
 }

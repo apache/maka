@@ -12,7 +12,9 @@
 //! tap clears (a finger that scrolls a scroll view is no tap), and the edit menu (`UIEditMenuInteraction` from iOS 16,
 //! `UIMenuController` before) offers Copy and Select All, which the
 //! responder answers as the first responder (so do ⌘C and ⌘A on hardware
-//! keyboards). As in UIKit's text views, the long press plays an impact
+//! keyboards); the other hardware keys go through the area's raw key path
+//! (`KeyDown` / `KeyUp`, capture rules, bubbling to listening ancestors)
+//! while it holds the selection, as on the other backends. As in UIKit's text views, the long press plays an impact
 //! (the weight of a long press opening a menu) when it selects, and each
 //! time a drag moves an end a selection tick.
 //! Pointers (Mac Catalyst's mouse, iPad trackpads) select as on the
@@ -38,7 +40,8 @@ use nsh_core::{
     AttributedText, Bounds, Color, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, reading_order, reorder,
+        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step, marker_of,
+        reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -49,12 +52,16 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSNumber, NSObject, NSString};
+use objc2_foundation::{
+    NSArray, NSNumber, NSObject, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
+};
+use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
     UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
     UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILongPressGestureRecognizer, UIMenu,
-    UIMenuElement, UIPanGestureRecognizer, UIResponder, UIScrollView, UISelectionFeedbackGenerator,
-    UITapGestureRecognizer, UITouch, UITraitEnvironment, UIView,
+    UIMenuElement, UIPanGestureRecognizer, UIPress, UIPressesEvent, UIResponder, UIScrollView,
+    UISelectionFeedbackGenerator, UITapGestureRecognizer, UITextField, UITextView, UITouch,
+    UITraitEnvironment, UIView,
 };
 
 use crate::{native_view::NshView, text_view::TextView};
@@ -84,6 +91,8 @@ struct Entry {
     frame: Bounds<Points>,
     /// It continues the text before it (`ViewProps::continues_text`).
     continues: bool,
+    /// The list marker beside it (`selection::marker_of`).
+    marker: Option<String>,
 }
 
 /// The texts of an area as the model sees them.
@@ -112,6 +121,10 @@ impl SelectionTexts for AreaTexts {
 
     fn copied(&self, i: usize, range: std::ops::Range<u32>) -> String {
         self.entries[i].text.copied_text(range)
+    }
+
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        Some(&self.entries[i].text)
     }
 
     fn frame(&self, i: usize) -> Bounds<Points> {
@@ -151,12 +164,17 @@ impl SelectionTexts for AreaTexts {
     fn continues(&self, i: usize) -> bool {
         self.entries[i].continues
     }
+
+    fn marker(&self, i: usize) -> Option<&str> {
+        self.entries[i].marker.as_deref()
+    }
 }
 
 impl AreaTexts {
     /// The texts of `area`'s subtree, in document order.
     fn list(area: &UIView) -> Self {
-        fn walk(view: &UIView, area: &UIView, out: &mut Vec<Entry>) {
+        type Chrome = Option<(String, Bounds<Points>)>;
+        fn walk(view: &UIView, area: &UIView, out: &mut Vec<Entry>, chrome: &mut Chrome) {
             // In reading order: a virtual list's recycled cells are mounted
             // in no particular order.
             let start = out.len();
@@ -177,24 +195,29 @@ impl AreaTexts {
                     let Some(content) = text.attributed() else {
                         continue;
                     };
-                    if content.selectable == Some(false) {
-                        continue;
-                    }
                     let Some(rect) = text.content_box() else {
                         continue;
                     };
                     let r = text.convertRect_toView(rect, Some(area));
+                    let frame = bounds(
+                        pt(r.origin),
+                        size(px(r.size.width as f32), px(r.size.height as f32)),
+                    );
+                    if content.selectable == Some(false) {
+                        // A list marker, maybe: the next text's copy starts
+                        // with it.
+                        *chrome = Some((content.text.to_string(), frame));
+                        continue;
+                    }
                     out.push(Entry {
                         continues: text.continues_text(),
                         view: text.retain(),
+                        marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
-                        frame: bounds(
-                            pt(r.origin),
-                            size(px(r.size.width as f32), px(r.size.height as f32)),
-                        ),
+                        frame,
                     });
                 } else {
-                    walk(&child, area, out);
+                    walk(&child, area, out, chrome);
                 }
                 runs.push((frame, from..out.len()));
             }
@@ -203,7 +226,7 @@ impl AreaTexts {
             }
         }
         let mut entries = Vec::new();
-        walk(area, area, &mut entries);
+        walk(area, area, &mut entries, &mut None);
         Self {
             area: Some(area.retain()),
             entries,
@@ -264,6 +287,59 @@ impl AreaTexts {
     }
 }
 
+/// The least and the greatest content offset of `scroll`.
+fn offset_limits(scroll: &UIScrollView) -> (CGPoint, CGPoint) {
+    let (b, content) = (scroll.bounds(), scroll.contentSize());
+    let inset = scroll.adjustedContentInset();
+    let min = CGPoint::new(-inset.left, -inset.top);
+    let max = CGPoint::new(
+        (content.width + inset.right - b.size.width).max(min.x),
+        (content.height + inset.bottom - b.size.height).max(min.y),
+    );
+    (min, max)
+}
+
+/// `scroll`'s content offset moved by `d`, within its limits.
+fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
+    let (b, (min, max)) = (scroll.bounds(), offset_limits(scroll));
+    CGPoint::new(
+        (b.origin.x + d.x).clamp(min.x, max.x),
+        (b.origin.y + d.y).clamp(min.y, max.y),
+    )
+}
+
+/// Whether `location` (in `area`'s coordinates) lands on a pressable target
+/// (a view or ancestor with an enabled `PressRecognizer` handling taps, or a
+/// pressable link span). When none exists, pointer drags select immediately
+/// without waiting for `PRESS_SLOP`.
+fn has_press_target(area: &UIView, location: CGPoint) -> bool {
+    let hit = area.hitTest_withEvent(location, None);
+    if let Some(view) = hit.as_ref()
+        && let Some(text) = view.downcast_ref::<TextView>()
+    {
+        let local = area.convertPoint_toView(location, Some(view));
+        if text
+            .link_at(local)
+            .is_some_and(|link| nsh_core::input::has_tap(link.events))
+        {
+            return true;
+        }
+    }
+    let mut current = hit.or_else(|| Some(area.retain()));
+    while let Some(v) = current {
+        if let Some(recognizers) = v.gestureRecognizers()
+            && recognizers.iter().any(|r| {
+                r.downcast_ref::<crate::press::PressRecognizer>()
+                    .is_some_and(crate::press::PressRecognizer::handles_tap)
+            })
+        {
+            return true;
+        }
+        current = v.superview();
+    }
+    false
+}
+
 /// `color` at `alpha` of its opacity.
 fn faded(color: Color, alpha: f64) -> Color {
     let a = (color.0 & 0xff) as f64 * alpha;
@@ -278,6 +354,10 @@ struct Selected {
     bounds: Option<Bounds<Points>>,
     /// Only for change detection; the core computes the callback's page bounds.
     origin: Point<Points>,
+    /// The anchor's and the focus's text nodes and offsets
+    /// (`SelectionModel::ends`), which the core places in list items.
+    ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 #[derive(Default)]
@@ -295,6 +375,8 @@ pub(crate) struct AreaIvars {
     touch: Cell<bool>,
     /// The end a handle drag moves, and from the finger to the caret.
     dragging: Cell<Option<(Handle, CGPoint)>>,
+    /// True while a long-press selection drag is still extending before lift.
+    long_press_dragging: Cell<bool>,
     /// The engine, told which virtual list rows the ends are in.
     control: RefCell<Option<EngineControl>>,
     /// Those rows, kept rendered.
@@ -315,6 +397,20 @@ pub(crate) struct AreaIvars {
     listens: Cell<bool>,
     /// The selection last reported to `onSelectionChange`.
     reported: RefCell<Selected>,
+    /// Where a selecting pointer drag is (window coordinates), while its
+    /// button is down.
+    pointer: Cell<Option<CGPoint>>,
+    /// Where the active pointer gesture began (window coordinates), to share
+    /// the `PRESS_SLOP` drag threshold with `PressRecognizer`.
+    pointer_start: Cell<Option<CGPoint>>,
+    /// Whether pointer moves should extend a text selection immediately
+    /// (true when no press target competes at the start point, on multi-click
+    /// or Shift-click, or once window displacement crosses `PRESS_SLOP`).
+    pointer_dragging: Cell<bool>,
+    /// The autoscroll's display link while it runs ([`AreaResponder::autoscroll`]),
+    /// and when its last frame was.
+    autoscroll: RefCell<Option<Retained<CADisplayLink>>>,
+    last_frame: Cell<Option<f64>>,
 }
 
 define_class!(
@@ -341,6 +437,36 @@ define_class!(
             resigned
         }
 
+        /// Hardware keys: Copy and Select All come as key commands
+        /// (`canPerformAction:withSender:`); the presses left go through
+        /// the area's raw key path ([`crate::keyboard::area_began`]), so
+        /// the area and its ancestors hear them while it holds the
+        /// selection, as a focused view's would.
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.area_presses(presses, crate::keyboard::area_began) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.area_presses(presses, crate::keyboard::area_ended) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.area_presses(presses, crate::keyboard::area_cancelled) {
+                // SAFETY: calling the superclass implementation.
+                let _: () =
+                    unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+            }
+        }
+
         #[unsafe(method(canPerformAction:withSender:))]
         fn can_perform_action(&self, action: Sel, _sender: Option<&AnyObject>) -> bool {
             if action == sel!(copy:) {
@@ -355,12 +481,16 @@ define_class!(
 
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            let text = {
+            let (text, html) = {
                 let texts = self.ivars().texts.borrow();
-                self.ivars().model.borrow().text(&*texts)
+                let model = self.ivars().model.borrow();
+                (model.text(&*texts), model.html(&*texts))
             };
-            if !text.is_empty() {
-                crate::system::set_clipboard(&text);
+            // Bold, italic and links go as HTML too, for rich text editors.
+            match html {
+                _ if text.is_empty() => {}
+                Some(html) => crate::system::set_clipboard_html(&text, &html),
+                None => crate::system::set_clipboard(&text),
             }
         }
 
@@ -393,9 +523,12 @@ define_class!(
                     let mut model = self.ivars().model.borrow_mut();
                     (model.select_word_at(&*texts, at), !model.is_empty())
                 };
+                self.ivars().long_press_dragging.set(selected);
                 self.becomeFirstResponder();
                 if changed {
                     self.redraw();
+                } else if selected {
+                    self.report();
                 }
                 if selected {
                     self.press_haptic();
@@ -409,8 +542,13 @@ define_class!(
                     self.redraw();
                     self.selection_haptic();
                 }
-            } else if state == UIGestureRecognizerState::Ended {
-                self.show_menu();
+            } else {
+                if self.ivars().long_press_dragging.replace(false) {
+                    self.report();
+                }
+                if state == UIGestureRecognizerState::Ended {
+                    self.show_menu();
+                }
             }
         }
 
@@ -448,18 +586,40 @@ define_class!(
                 // UIKeyModifierFlags (NSInteger).
                 let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
                 let clicks = self.click_count(location);
+                let shift = modifiers & SHIFT != 0;
+                let window_start = recognizer.locationInView(None);
+                let has_press = has_press_target(&area, location);
+                self.ivars().pointer_start.set(Some(window_start));
+                self.ivars()
+                    .pointer_dragging
+                    .set(!has_press || clicks > 1 || shift);
                 let changed = {
                     let texts = self.ivars().texts.borrow();
                     self.ivars()
                         .model
                         .borrow_mut()
-                        .press(&*texts, at, clicks, modifiers & SHIFT != 0)
+                        .press(&*texts, at, clicks, shift)
                 };
                 self.becomeFirstResponder();
                 if changed {
                     self.redraw();
+                } else if self.ivars().pointer_dragging.get()
+                    && !self.ivars().model.borrow().is_empty()
+                {
+                    self.report();
                 }
             } else if state == UIGestureRecognizerState::Changed {
+                if !self.ivars().pointer_dragging.get() {
+                    let window_at = recognizer.locationInView(None);
+                    let past_slop = self.ivars().pointer_start.get().is_some_and(|start| {
+                        (window_at.x - start.x).hypot(window_at.y - start.y)
+                            > CGFloat::from(nsh_core::input::PRESS_SLOP.0)
+                    });
+                    if !past_slop {
+                        return;
+                    }
+                    self.ivars().pointer_dragging.set(true);
+                }
                 let changed = {
                     let texts = self.ivars().texts.borrow();
                     self.ivars().model.borrow_mut().drag(&*texts, at)
@@ -467,6 +627,36 @@ define_class!(
                 if changed {
                     self.redraw();
                 }
+                // A drag held near or past the edge of a scroll view around
+                // its focus scrolls it (#2996).
+                let window_at = recognizer.locationInView(None);
+                self.ivars().pointer.set(Some(window_at));
+                if self.past_edge(window_at).is_some() {
+                    self.autoscroll();
+                }
+            } else {
+                self.ivars().pointer.set(None);
+                self.ivars().pointer_start.set(None);
+                let ended = self.ivars().pointer_dragging.replace(false);
+                self.stop_autoscroll();
+                if ended {
+                    self.report();
+                }
+            }
+        }
+
+        #[unsafe(method(autoscrollFrame:))]
+        fn autoscroll_frame(&self, link: &CADisplayLink) {
+            // Frames as long as at 60 Hz move as far whatever the display's
+            // rate.
+            let now = link.timestamp();
+            let scale = self
+                .ivars()
+                .last_frame
+                .replace(Some(now))
+                .map_or(1.0, |l| ((now - l) * 60.0).clamp(0.25, 4.0));
+            if !self.autoscroll_step(scale) {
+                self.stop_autoscroll();
             }
         }
 
@@ -497,6 +687,7 @@ define_class!(
                 self.ivars()
                     .dragging
                     .set(Some((handle, CGPoint::new(mid.x - finger.x, mid.y - finger.y))));
+                self.report();
             } else if state == UIGestureRecognizerState::Changed {
                 let Some((handle, delta)) = self.ivars().dragging.get() else { return };
                 let at = pt(CGPoint::new(finger.x + delta.x, finger.y + delta.y));
@@ -529,11 +720,15 @@ define_class!(
                     self.redraw();
                     self.selection_haptic();
                 }
-            } else if state == UIGestureRecognizerState::Ended
-                || state == UIGestureRecognizerState::Cancelled
-            {
-                self.ivars().dragging.set(None);
-                self.show_menu();
+            } else {
+                if self.ivars().dragging.take().is_some() {
+                    self.report();
+                }
+                if state == UIGestureRecognizerState::Ended
+                    || state == UIGestureRecognizerState::Cancelled
+                {
+                    self.show_menu();
+                }
             }
         }
 
@@ -631,6 +826,22 @@ define_class!(
     }
 );
 
+/// Whether the view under `at` (in `area`'s coordinates) is a text input,
+/// or inside one, below `area`: it selects its own text.
+fn over_input(area: &UIView, at: CGPoint) -> bool {
+    let mut view = area.hitTest_withEvent(at, None);
+    while let Some(v) = view {
+        if std::ptr::eq::<UIView>(&*v, area) {
+            return false;
+        }
+        if v.isKindOfClass(UITextField::class()) || v.isKindOfClass(UITextView::class()) {
+            return true;
+        }
+        view = v.superview();
+    }
+    false
+}
+
 /// Whether `recognizer` is a scroll view's drag.
 fn is_scroll_pan(recognizer: &UIGestureRecognizer) -> bool {
     recognizer.isKindOfClass(UIPanGestureRecognizer::class())
@@ -712,6 +923,17 @@ impl AreaResponder {
         this
     }
 
+    /// Runs `path` (one of [`crate::keyboard`]'s area entries) for presses
+    /// delivered to the responder as the first responder: whether they
+    /// were consumed.
+    fn area_presses(
+        &self,
+        presses: &NSSet<UIPress>,
+        path: fn(&UIView, &NSSet<UIPress>) -> bool,
+    ) -> bool {
+        self.isFirstResponder() && self.superview().is_some_and(|area| path(&area, presses))
+    }
+
     /// Whether JS listens to the area's `onSelectionChange`.
     pub(crate) fn set_listens(&self, listens: bool) {
         self.ivars().listens.set(listens);
@@ -726,6 +948,12 @@ impl AreaResponder {
 
     /// The area is no longer one: its gestures, handles and highlight go.
     pub(crate) fn detach(&self) {
+        self.ivars().pointer.set(None);
+        self.ivars().pointer_start.set(None);
+        self.ivars().pointer_dragging.set(false);
+        self.ivars().long_press_dragging.set(false);
+        self.ivars().dragging.set(None);
+        self.stop_autoscroll();
         self.clear_selection();
         if self.isFirstResponder() {
             self.resignFirstResponder();
@@ -757,6 +985,17 @@ impl AreaResponder {
         self.clear_selection();
     }
 
+    /// Selects every text (`ref.selectAll()`), as the edit menu's Select
+    /// All does after a long press: with the handles and the edit menu.
+    pub(crate) fn select_everything(&self) {
+        self.hide_menu();
+        self.ivars().touch.set(true);
+        // Taking the first responder ends any other area's selection.
+        self.becomeFirstResponder();
+        // SAFETY: this class's own `selectAll:`, which takes any sender.
+        let _: () = unsafe { msg_send![self, selectAll: std::ptr::null::<AnyObject>()] };
+    }
+
     /// A mount batch was applied: while something is selected, the
     /// texts, highlight and handles follow what changed.
     pub(crate) fn batch_applied(&self) {
@@ -774,6 +1013,104 @@ impl AreaResponder {
             self.place_handles();
             self.report();
         }
+    }
+
+    /// The innermost scroll view around the selection's focus (inside the
+    /// area or around it) that can still move toward where the pointer at
+    /// `at` (window coordinates) is near or past its edge, and its new
+    /// content offset after one 60 Hz frame ([`autoscroll_step`]).
+    fn past_edge(&self, at: CGPoint) -> Option<(Retained<UIScrollView>, CGPoint)> {
+        let start: Retained<UIView> = {
+            let focus = self.ivars().model.borrow().focus();
+            let texts = self.ivars().texts.borrow();
+            match focus.and_then(|f| texts.entries.get(f.text)) {
+                Some(e) => Retained::into_super(Retained::into_super(e.view.clone())),
+                None => self.superview()?,
+            }
+        };
+        let mut view = Some(start);
+        while let Some(v) = view {
+            if let Some(scroll) = v.downcast_ref::<UIScrollView>()
+                && scroll.isScrollEnabled()
+            {
+                let b = scroll.bounds();
+                let (min, max) = offset_limits(scroll);
+                let p = scroll.convertPoint_fromView(at, None);
+                let step = |at: CGFloat, origin: CGFloat, extent: CGFloat| {
+                    autoscroll_step(Points((at - origin) as f32), Points(extent as f32)).0
+                        as CGFloat
+                };
+                // Along the axes it scrolls only.
+                let dx = if max.x > min.x {
+                    step(p.x, b.origin.x, b.size.width)
+                } else {
+                    0.0
+                };
+                let dy = if max.y > min.y {
+                    step(p.y, b.origin.y, b.size.height)
+                } else {
+                    0.0
+                };
+                let to = scrolled_to(scroll, CGPoint::new(dx, dy));
+                if (to.x - b.origin.x).abs() > 0.5 || (to.y - b.origin.y).abs() > 0.5 {
+                    return Some((scroll.retain(), CGPoint::new(dx, dy)));
+                }
+            }
+            view = v.superview();
+        }
+        None
+    }
+
+    /// Scrolls on every frame while the selecting pointer stays near or
+    /// past the edge of a scroll view around the focus, held still too:
+    /// faster the further past, the selection extended each frame. It
+    /// stops when the button goes up, the pointer comes back inside or the
+    /// content ends.
+    fn autoscroll(&self) {
+        if self.ivars().autoscroll.borrow().is_some() {
+            return;
+        }
+        // SAFETY: `autoscrollFrame:` is implemented by the responder; the
+        // link retains it until `stop_autoscroll` invalidates the link (the
+        // drag ends or the area is detached).
+        let link =
+            unsafe { CADisplayLink::displayLinkWithTarget_selector(self, sel!(autoscrollFrame:)) };
+        crate::animation::full_rate(&link);
+        // SAFETY: the main run loop; common modes keep it running while a
+        // scroll view tracks.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        self.ivars().last_frame.set(None);
+        *self.ivars().autoscroll.borrow_mut() = Some(link);
+    }
+
+    fn stop_autoscroll(&self) {
+        if let Some(link) = self.ivars().autoscroll.take() {
+            link.invalidate();
+        }
+    }
+
+    /// One frame of the autoscroll, `scale` frames at 60 Hz long; false
+    /// when it is over.
+    fn autoscroll_step(&self, scale: f64) -> bool {
+        let (Some(at), Some(area)) = (self.ivars().pointer.get(), self.superview()) else {
+            return false;
+        };
+        let Some((scroll, d)) = self.past_edge(at) else {
+            return false;
+        };
+        let to = scrolled_to(&scroll, CGPoint::new(d.x * scale, d.y * scale));
+        scroll.setContentOffset_animated(to, false);
+        // The texts moved: the focus follows the pointer over them.
+        self.refresh_texts();
+        let local = area.convertPoint_fromView(at, None);
+        let changed = {
+            let texts = self.ivars().texts.borrow();
+            self.ivars().model.borrow_mut().drag(&*texts, pt(local))
+        };
+        if changed {
+            self.redraw();
+        }
+        true
     }
 
     /// Lists the texts again; the model hears of new ones.
@@ -828,19 +1165,33 @@ impl AreaResponder {
         if is_tap {
             return !empty;
         }
-        // A long press or a pointer press begins on a text (a pointer press
-        // anywhere while something is selected, which it clears).
         let at = recognizer.locationInView(Some(&area));
+        if over_input(&area, at) {
+            // A press on an input is the input's, to place its caret and
+            // take the focus: a pointer press there only clears the area's
+            // selection, as a click in a field of a native window does
+            // (#3776, #3777).
+            if self.is_pointer(recognizer) && !empty {
+                self.clear_selection();
+            }
+            return false;
+        }
+        // A long press or a pointer press begins on a text (a pointer press
+        // anywhere while something is selected, which it clears). Only the
+        // part of a text that shows counts: a scroll view may clip it out
+        // of sight, under another view of the area (#3776).
         self.refresh_texts();
         let over_text = {
             let texts = self.ivars().texts.borrow();
-            texts.entries.iter().any(|e| {
+            let point = CGRect::new(at, CGSize::ZERO);
+            texts.entries.iter().enumerate().any(|(i, e)| {
                 let f = e.frame;
                 let slop = 4.0;
                 at.x >= f.origin.x.0 as CGFloat - slop
                     && at.y >= f.origin.y.0 as CGFloat - slop
                     && at.x <= (f.origin.x.0 + f.size.width.0) as CGFloat + slop
                     && at.y <= (f.origin.y.0 + f.size.height.0) as CGFloat + slop
+                    && texts.shows(i, point)
             })
         };
         over_text || (self.is_pointer(recognizer) && !empty)
@@ -1018,13 +1369,20 @@ impl AreaResponder {
                 Selected::default()
             } else {
                 let texts = self.ivars().texts.borrow();
+                let text = model.text(&*texts);
+                let dragging = !text.is_empty()
+                    && (self.ivars().pointer_dragging.get()
+                        || self.ivars().long_press_dragging.get()
+                        || self.ivars().dragging.get().is_some());
                 Selected {
-                    text: model.text(&*texts),
+                    text,
                     start: model.start_offset(&*texts),
                     bounds: model.selected_bounds(&*texts),
+                    ends: model.ends(&*texts),
                     origin: texts.area.as_ref().map_or(Point::default(), |area| {
                         pt(area.convertPoint_toView(CGPoint::ZERO, None))
                     }),
+                    dragging,
                 }
             }
         };
@@ -1035,9 +1393,13 @@ impl AreaResponder {
         let mut fields = vec![
             ("text", PayloadValue::Str(selected.text)),
             ("start", PayloadValue::Number(f64::from(selected.start))),
+            ("dragging", PayloadValue::Bool(selected.dragging)),
         ];
         if let Some(bounds) = selected.bounds {
             fields.push(("bounds", PayloadValue::Bounds(bounds)));
+        }
+        if let Some(ends) = selected.ends {
+            fields.extend(nsh_core::selection::end_fields(ends));
         }
         // Not borrowed while the handler runs: it may detach the area.
         let control = self.ivars().control.borrow().clone();
@@ -1381,5 +1743,155 @@ mod tests {
     fn faded_keeps_the_color() {
         assert_eq!(faded(Color(0x0a84ffff), 0.2), Color(0x0a84ff33));
         assert_eq!(faded(Color(0x0a84ff00), 0.2), Color(0x0a84ff00));
+    }
+
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn has_press_target_matches_only_enabled_tap_recognizers() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared =
+            crate::mount::SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = crate::target::EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        let area = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 100.0)),
+        );
+        let row = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(200.0, 40.0)),
+        );
+        let leaf = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(10.0, 5.0), CGSize::new(100.0, 30.0)),
+        );
+        row.addSubview(&leaf);
+        area.addSubview(&row);
+
+        let on_leaf = CGPoint::new(20.0, 20.0);
+        let below_row = CGPoint::new(20.0, 70.0);
+
+        // Plain selectable area with no press recognizer: pointer drag starts immediately.
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Recognizer that only observes style or long presses does not compete with pointer drag.
+        let press = crate::press::PressRecognizer::new(mtm, &target);
+        row.addGestureRecognizer(&press);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        press.set_own(true, true, false);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Enabled tap recognizer competes on the row and its descendants, not outside it.
+        press.set_own(true, true, true);
+        assert!(press.handles_tap());
+        assert!(has_press_target(&area, on_leaf));
+        assert!(!has_press_target(&area, below_row));
+
+        // Disabling the recognizer drops competition immediately.
+        press.setEnabled(false);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Inline TextLink spans compete only when they carry a tap listener:
+        // hover/hint-only spans allow immediate selection unless an ancestor handles taps.
+        use nsh_core::{
+            AttributedText, EventKind, EventMask, ResolvedTextStyle, TextEngine, TextLink,
+            TextSpan,
+            geometry::{Bounds, Size, point, px},
+        };
+        let mut press_events = EventMask::default();
+        press_events.set(EventKind::Press, true);
+        let text = AttributedText {
+            text: "hover\nclick".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 11,
+                style: ResolvedTextStyle::default(),
+            }],
+            links: vec![
+                TextLink {
+                    start: 0,
+                    end: 5,
+                    node: 10,
+                    events: EventMask::default(),
+                    focus_stop: false,
+                },
+                TextLink {
+                    start: 6,
+                    end: 11,
+                    node: 11,
+                    events: press_events,
+                    focus_stop: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let ct = crate::text::CoreTextEngine::default();
+        let prepared = ct.prepare(&text);
+        let layout = ct.layout(&prepared, Size::new(px(180.0), px(50.0)));
+        let text_view = TextView::new(mtm);
+        let frame = CGRect::new(CGPoint::new(0.0, 45.0), CGSize::new(180.0, 50.0));
+        text_view.setFrame(frame);
+        text_view.set_layout(
+            Arc::new(text),
+            layout,
+            Bounds::new(point(px(0.0), px(0.0)), Size::new(px(180.0), px(50.0))),
+        );
+        area.addSubview(&text_view);
+
+        // First line ("hover"): hover-only span is not a tap target.
+        let on_hover_span = CGPoint::new(10.0, 52.0);
+        // Second line ("click"): pressable link span is a tap target.
+        let on_tap_span = CGPoint::new(10.0, 72.0);
+        let hover_local = area.convertPoint_toView(on_hover_span, Some(&text_view));
+        let tap_local = area.convertPoint_toView(on_tap_span, Some(&text_view));
+        assert_eq!(text_view.link_at(hover_local).map(|l| l.node), Some(10));
+        assert_eq!(text_view.link_at(tap_local).map(|l| l.node), Some(11));
+        assert!(!has_press_target(&area, on_hover_span));
+        assert!(has_press_target(&area, on_tap_span));
+
+        // Putting the hover-only text view inside a pressable row still protects the row's tap.
+        text_view.removeFromSuperview();
+        text_view.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(180.0, 40.0),
+        ));
+        row.addSubview(&text_view);
+        press.setEnabled(true);
+        assert!(has_press_target(&area, CGPoint::new(10.0, 8.0)));
+
+        // Keep engine alive until after UIKit assertions complete.
+        let _ = Arc::new(engine);
     }
 }

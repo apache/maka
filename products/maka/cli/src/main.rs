@@ -20,6 +20,7 @@
 use clap::Parser;
 mod access;
 mod acp;
+mod activation;
 mod application;
 mod args;
 mod candidate;
@@ -33,9 +34,11 @@ mod host_client;
 mod initialize;
 mod logging;
 mod operation;
+mod relay;
 mod run;
 mod sandbox;
 mod serve;
+mod server;
 mod signals;
 mod startup;
 #[cfg(target_os = "macos")]
@@ -55,7 +58,6 @@ fn main() -> std::process::ExitCode {
     {
         return wsl_stdio::entry();
     }
-    #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(maka_agent_native::FRONT_HELPER))
     {
@@ -76,14 +78,50 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(maka_process::isolated::HELPER))
     {
-        let mut args = std::env::args_os().skip(2);
-        let result = match (args.next(), args.next()) {
+        let mut args = std::env::args_os().skip(2).peekable();
+        let resource = args.next();
+        #[cfg(windows)]
+        let state_root = if args.peek().is_some_and(|arg| arg == "--root") {
+            args.next();
+            Some(args.next().map(std::path::PathBuf::from))
+        } else {
+            None
+        };
+        let result = match (resource, args.next()) {
+            #[cfg(windows)]
+            (Some(role), Some(resource))
+                if role == "--snapshot" && args.next().is_none() && state_root.is_none() =>
+            {
+                maka_process::isolated::run_snapshot(std::path::Path::new(&resource))
+            }
+            (Some(probe), None) if probe == maka_process::isolated::PROBE => {
+                return std::process::ExitCode::SUCCESS;
+            }
             (Some(resource), None) => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .and_then(|runtime| {
+                    let sandbox_runtime = maka_process::isolated::SandboxRuntime::default();
+                    #[cfg(target_os = "linux")]
+                    let sandbox_runtime =
+                        sandbox_runtime.with_network_helper(std::env::current_exe()?);
+                    #[cfg(windows)]
+                    let sandbox_runtime = match state_root {
+                        Some(Some(root)) if root.is_absolute() => sandbox_runtime.with_backend(
+                            std::sync::Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
+                                &root,
+                                &std::env::current_exe()?,
+                            )),
+                        ),
+                        _ => {
+                            return Err(std::io::Error::other(
+                                "isolated helper requires an absolute StateRoot",
+                            ));
+                        }
+                    };
                     let result = runtime.block_on(maka_process::isolated::run_helper(
                         std::path::Path::new(&resource),
+                        &sandbox_runtime,
                     ));
                     // Tokio's stdin read can outlive its cancelled relay; this process exits next.
                     runtime.shutdown_background();
@@ -102,11 +140,6 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(maka_js_runtime::automation::WORKER))
-    {
-        return maka_js_runtime::automation::run();
-    }
     logging::initialize_extension_browser_trace_if_requested();
     if let Some(exit) = maka_computer_use::extension_browser_host::bootstrap() {
         return exit;
@@ -124,7 +157,7 @@ fn main() -> std::process::ExitCode {
             maka_process::network_namespace::HELPER,
         ))
     {
-        let mut args = std::env::args_os().skip(2);
+        let mut args = std::env::args_os().skip(2).peekable();
         let result = match (
             args.next()
                 .and_then(|fd| fd.to_str().and_then(|fd| fd.parse().ok())),
@@ -163,7 +196,7 @@ fn main() -> std::process::ExitCode {
             maka_host_runtime::sandbox::windows::READ_PREPARATION,
         ))
     {
-        let mut args = std::env::args_os().skip(2);
+        let mut args = std::env::args_os().skip(2).peekable();
         let result = match (args.next(), args.next()) {
             (Some(root), None) => maka_host_runtime::sandbox::windows::prepare_default_reads(
                 std::path::Path::new(&root),
@@ -215,6 +248,14 @@ fn main() -> std::process::ExitCode {
         }
     }
     let cli = args::Cli::parse();
+    #[cfg(unix)]
+    if cli.is_host_service()
+        && let Some(path) = maka_process::login_path::resolve()
+    {
+        // Services inherit the manager's PATH, not the launcher's.
+        // SAFETY: Host argument parsing starts no threads; logging and Tokio start below.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     #[cfg(target_os = "linux")]
     if cli.is_terminal_shell()
         && std::path::Path::new("/dev/dxg").exists()
@@ -239,10 +280,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("logging startup: {error}");
         return std::process::ExitCode::FAILURE;
     }
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    match build_runtime() {
         Ok(runtime) => runtime.block_on(run(cli)),
         Err(error) => {
             if cli.is_terminal_shell() {
@@ -253,6 +291,18 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        // Match the 8 MiB main-thread stack (`/STACK:8388608` on Windows MSVC
+        // and the default on Linux/macOS) so deep async call chains on worker
+        // threads do not hit Rust's 2 MiB default thread stack limit.
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE)
+        .enable_all()
+        .build()
 }
 
 #[cfg(windows)]
@@ -313,5 +363,45 @@ async fn run(cli: args::Cli) -> std::process::ExitCode {
             std::process::ExitCode::from(error_exit)
         }
         Ok(exit) => exit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_runtime;
+
+    #[inline(never)]
+    fn recurse_with_stack(depth: usize, acc: u8) -> u8 {
+        let mut frame = [acc; 16 * 1024];
+        let index = depth % frame.len();
+        let byte = std::hint::black_box(&mut frame)[index];
+        if depth == 0 {
+            byte
+        } else {
+            let next = recurse_with_stack(depth - 1, byte.wrapping_add(1));
+            std::hint::black_box(frame[0]).wrapping_add(next)
+        }
+    }
+
+    #[test]
+    fn runtime_worker_threads_exceed_default_two_mib_stack() {
+        let runtime = build_runtime().expect("build CLI Tokio runtime");
+        let caller = std::thread::current().id();
+        // 193 * 16 KiB (~3 MiB) of live stack frames overflows Rust's 2 MiB
+        // default worker thread stack while fitting comfortably in 8 MiB.
+        let sum = runtime.block_on(async {
+            tokio::spawn(async move {
+                assert_ne!(
+                    std::thread::current().id(),
+                    caller,
+                    "spawned task must execute on a Tokio worker thread"
+                );
+                recurse_with_stack(192, 1)
+            })
+            .await
+            .expect("worker task should not overflow stack")
+        });
+        let expected = (1u8..=193u8).fold(0u8, u8::wrapping_add);
+        assert_eq!(sum, expected);
     }
 }

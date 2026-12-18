@@ -1,0 +1,1299 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
+import {
+  hasAgentEndpoint,
+  takeSessionHead,
+  hostMutate,
+  hostQuery,
+  MutationNotSubmitted,
+  MutationRejected,
+  watchHost,
+  onWatchAvailability,
+  type HostWatch,
+  type AgentBackendPreference,
+  type AgentProject,
+  type AgentSession,
+  type ServiceMethods,
+  type AgentSessionPage,
+  type AgentWorkspaceSelection,
+} from '../bridge';
+import {
+  activeHostInfo,
+  connectedHosts,
+  hostById,
+  isBootstrapped,
+  retryDisconnectedHosts,
+  savedHosts,
+  scopedHosts,
+  selectedScopeRootId,
+  showToast,
+} from './hostPool';
+import { tr } from '../locale';
+import { hapticNotification, hapticSelection } from './preferences';
+import {
+  catalogInput,
+  listSessionPage,
+  readCatalog,
+  catalogHead,
+  type CatalogWindow,
+} from './sessionCatalog';
+
+export interface ScopedSession {
+  key: string;
+  rootId: string;
+  hostName: string;
+  session: AgentSession;
+}
+
+interface SessionSnapshot {
+  generation: number;
+  catalog: CatalogWindow;
+  items: ScopedSession[];
+}
+
+type SessionRetry =
+  | { kind: 'failed'; extension: boolean; error: string }
+  | { kind: 'interrupted'; extension: boolean };
+
+type SessionWindow =
+  | { kind: 'ready'; snapshot: SessionSnapshot }
+  | { kind: 'extending'; snapshot: SessionSnapshot }
+  | {
+      kind: 'loadingHead';
+      snapshot?: SessionSnapshot;
+      retry?: SessionRetry;
+      extend: boolean;
+      explicit: boolean;
+    }
+  | (SessionRetry & { snapshot?: SessionSnapshot });
+
+const sessionsByHost = signal<Record<string, SessionWindow>>({});
+type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
+const botsByHost = signal<Record<string, BotOutbox>>({});
+
+export const scopedBots = computed(() =>
+  connectedHosts()
+    .filter(
+      ({ host, connection }) =>
+        hasAgentEndpoint(connection) &&
+        (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
+    )
+    .map(({ host }) => {
+      const outbox = botsByHost()[host.rootId];
+      const session = outbox?.sessionId
+        ? findScopedSession(host.rootId, outbox.sessionId)
+        : undefined;
+      return { host, outbox, session };
+    }),
+);
+
+export async function openHostBot(rootId: string, hostName: string): Promise<ScopedSession> {
+  const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
+    'agent',
+    'openBot',
+    {},
+    { rootId },
+  );
+  if (result.kind !== 'opened')
+    throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
+  const observed = await hostQuery<{ session: AgentSession }>(
+    'agent',
+    'observe',
+    { sessionId: result.sessionId },
+    rootId,
+  );
+  await refreshHostSessions(rootId, hostName, 'mutation');
+  return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
+}
+
+const searchQuery = signal('');
+const showArchived = signal(false);
+
+interface SessionSubscription {
+  connectionGeneration: number;
+  stopCatalog?: HostWatch;
+  catalogWatchError: Signal<string | null>;
+  stopBot: HostWatch;
+  headRequest?: { watchRevision?: string };
+  botRequest?: object;
+}
+
+interface CatalogHead {
+  generation: number;
+  page: AgentSessionPage;
+}
+
+const activeSubscriptions = new Map<string, SessionSubscription>();
+const pendingHeads = signal<Partial<Record<string, CatalogHead>>>({});
+
+function dropPendingHead(rootId: string) {
+  pendingHeads.update((previous) => {
+    if (!Object.hasOwn(previous, rootId)) return previous;
+    const next = { ...previous };
+    delete next[rootId];
+    return next;
+  });
+}
+
+let browsingScope: string | undefined;
+
+function publishPendingHead(rootId: string) {
+  const head = pendingHeads()[rootId];
+  if (!head) return;
+  dropPendingHead(rootId);
+  const host = hostById(rootId);
+  if (host) applySessionPage(rootId, host.hostName, head);
+}
+
+export function setCatalogBrowsing(awayFromTop: boolean) {
+  const scope = awayFromTop ? (selectedScopeRootId() ?? 'all') : undefined;
+  if (scope === browsingScope) return;
+  browsingScope = scope;
+  for (const rootId of Object.keys(pendingHeads()))
+    if (scope !== 'all' && rootId !== scope) publishPendingHead(rootId);
+}
+
+export function catalogHeadDeferred(rootId: string) {
+  return Object.hasOwn(pendingHeads(), rootId);
+}
+
+let subSeq = 0;
+let initialized = false;
+
+export const sessionSearchQuery = () => searchQuery();
+export const showingArchivedSessions = () => showArchived();
+
+export function setSessionSearchQuery(q: string) {
+  searchQuery.set(q);
+}
+
+export function setShowingArchivedSessions(archived: boolean) {
+  if (showArchived() === archived) return;
+  pendingHeads.set({});
+  for (const sub of activeSubscriptions.values()) sub.headRequest = undefined;
+  sessionsByHost.set({});
+  showArchived.set(archived);
+  void refreshAllSessions();
+}
+
+const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function compareSessionHeads(a: ScopedSession, b: ScopedSession) {
+  return (
+    Number(Boolean(b.session.pinned)) - Number(Boolean(a.session.pinned)) ||
+    (b.session.updatedAt ?? 0) - (a.session.updatedAt ?? 0) ||
+    compareIds(a.session.id, b.session.id) ||
+    compareIds(a.rootId, b.rootId)
+  );
+}
+
+const scopedCatalog = computed(() => {
+  const hosts = scopedHosts();
+  const windows = sessionsByHost();
+  let hasHead = false;
+  let partial = false;
+  const heads = hosts.flatMap(({ rootId, hostName }) => {
+    const connection = activeHostInfo(rootId);
+    const snapshot = windows[rootId]?.snapshot;
+    if (connection && !hasAgentEndpoint(connection) && !snapshot) return [];
+    hasHead ||= snapshot !== undefined;
+    partial ||=
+      !snapshot ||
+      !hasAgentEndpoint(connection) ||
+      hostSessionSync(rootId).kind !== 'idle' ||
+      snapshot.catalog.after !== null;
+    return snapshot?.items.length ? [{ hostName, items: snapshot.items, index: 0 }] : [];
+  });
+  const rows: ScopedSession[] = [];
+  // Retain each Host's cursor order even when its next head is unknown.
+  while (heads.length > 0) {
+    let winner = 0;
+    for (let source = 1; source < heads.length; source++) {
+      const a = heads[source];
+      const b = heads[winner];
+      if (compareSessionHeads(a.items[a.index], b.items[b.index]) < 0) winner = source;
+    }
+    const head = heads[winner];
+    const item = head.items[head.index++];
+    rows.push(item.hostName === head.hostName ? item : { ...item, hostName: head.hostName });
+    if (head.index === head.items.length) heads.splice(winner, 1);
+  }
+  return { rows, complete: hasHead && !partial };
+});
+
+export const scopedCatalogComplete = computed(() => scopedCatalog().complete);
+
+export const catalogSessions = computed(() => {
+  const archived = showArchived();
+  const bots = botsByHost();
+  return scopedCatalog().rows.filter(
+    ({ rootId, session }) =>
+      bots[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+  );
+});
+
+export const runningChats = computed(() => {
+  if (showArchived()) return [];
+  return connectedHosts()
+    .flatMap(({ host: { rootId, hostName }, connection }) => {
+      // The visible list can be frozen while reading. Never mix its suffix with a newer head.
+      const pending = pendingHeads()[rootId];
+      const snapshot = sessionsByHost()[rootId]?.snapshot;
+      const head = pending ?? snapshot;
+      if (
+        !hasAgentEndpoint(connection) ||
+        head?.generation !== connection.generation ||
+        hostSessionSync(rootId).kind === 'failed'
+      )
+        return [];
+      const { sessions } = 'page' in head ? head.page : head.catalog;
+      const botSessionId = botsByHost()[rootId]?.sessionId;
+      const rows: ScopedSession[] = [];
+      for (const session of sessions) {
+        if (
+          session.id === botSessionId ||
+          session.archived ||
+          chatSection({ session }) !== 'working'
+        )
+          continue;
+        rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
+      }
+      return rows;
+    })
+    .sort(compareSessionHeads);
+});
+
+export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
+  const q = searchQuery().trim().toLowerCase();
+  if (!q) return catalogSessions();
+  return catalogSessions().filter((item) => {
+    const hay = [
+      item.session.title,
+      item.session.workspace?.path ?? '',
+      item.hostName,
+      projectName(item),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
+  if (session.activity === 'waiting') return 'attention';
+  if (session.activity === 'working' || session.hasActiveChildren) return 'working';
+  return session.pinned && !session.archived ? 'pinned' : 'recent';
+}
+
+export function hostSessions(rootId: string): readonly ScopedSession[] {
+  return sessionsByHost()[rootId]?.snapshot?.items ?? [];
+}
+
+export function findScopedSession(rootId: string, sessionId: string): ScopedSession | undefined {
+  return hostSessions(rootId).find((s) => s.session.id === sessionId);
+}
+
+export async function markSessionRead(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  messageId: string,
+) {
+  const result = await hostMutate<ServiceMethods['agent']['markRead']['output']>(
+    'agent',
+    'markRead',
+    { sessionId, messageId },
+    { rootId, generation },
+  );
+  if (result.kind === 'rejected')
+    throw new Error('Host rejected markRead', { cause: result.reason });
+  if (activeHostInfo(rootId)?.generation !== generation) return;
+  const { session } = result;
+  if (session.id !== sessionId || session.hasUnread || session.lastReadMessageId !== messageId)
+    return;
+  // A scrolled catalog defers new heads. Update only the acknowledged tail,
+  // keeping the cursor, row order and any newer pending head intact.
+  const window = sessionsByHost()[rootId];
+  const snapshot = window?.snapshot;
+  if (!snapshot || snapshot.generation !== generation || window.kind === 'extending') return;
+  const index = snapshot.catalog.sessions.findIndex((row) => row.id === sessionId);
+  const row = snapshot.catalog.sessions[index];
+  if (!row?.hasUnread || row.tailMessageId !== messageId) return;
+  const sessions = snapshot.catalog.sessions.slice();
+  sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
+  const items = snapshot.items.slice();
+  items[index] = { ...items[index], session: sessions[index] };
+  setWindow(rootId, {
+    ...window,
+    snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
+  });
+}
+
+const sessionFilter = () => (showArchived() ? 'archived' : 'all');
+
+function setWindow(rootId: string, window: SessionWindow) {
+  sessionsByHost.update((prev) => ({ ...prev, [rootId]: window }));
+}
+
+function pendingRetry(window?: SessionWindow) {
+  if (window?.kind === 'loadingHead') return window.retry;
+  if (window?.kind === 'failed' || window?.kind === 'interrupted') return window;
+}
+
+function sessionSnapshot(
+  rootId: string,
+  hostName: string,
+  generation: number,
+  catalog: CatalogWindow,
+): SessionSnapshot {
+  return {
+    generation,
+    catalog,
+    items: catalog.sessions.map((session) => ({
+      key: rootId + '::' + session.id,
+      rootId,
+      hostName,
+      session,
+    })),
+  };
+}
+
+async function extendSessionWindow(rootId: string, hostName: string, snapshot: SessionSnapshot) {
+  const sub = activeSubscriptions.get(rootId);
+  if (!sub || activeHostInfo(rootId)?.generation !== sub.connectionGeneration) return;
+  const window = { kind: 'extending', snapshot } as const;
+  setWindow(rootId, window);
+  const current = () =>
+    sessionsByHost()[rootId] === window &&
+    activeHostInfo(rootId)?.generation === sub.connectionGeneration;
+  try {
+    const catalog = await readCatalog(rootId, sessionFilter(), current, {
+      kind: 'extend',
+      window: snapshot.catalog,
+    });
+    if (!catalog || !current()) return;
+    if (catalog.revision !== snapshot.catalog.revision) sub.headRequest = undefined;
+    setWindow(rootId, {
+      kind: 'ready',
+      snapshot: sessionSnapshot(rootId, hostName, sub.connectionGeneration, catalog),
+    });
+  } catch (cause) {
+    if (current())
+      setWindow(rootId, { kind: 'failed', snapshot, extension: true, error: errorMessage(cause) });
+  }
+}
+
+export function watchSideQuestions(
+  item: ScopedSession,
+  enabled: () => boolean,
+  active: () => boolean,
+) {
+  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions', active);
+}
+
+export function watchRelatedSessions(
+  rootId: string,
+  sessionId: string,
+  enabled: () => boolean,
+  kind: 'children' | 'side_questions',
+  active = enabled,
+) {
+  const sessions = signal<AgentSession[] | null>(null);
+  const error = signal<string | null>(null);
+  const scope = { kind, sessionId } as const;
+  const connectedGeneration = computed(() => activeHostInfo(rootId)?.generation);
+  effect(() => {
+    const generation = connectedGeneration();
+    if (!enabled() || generation == null) return;
+    sessions.set(null);
+    error.set(null);
+    let revision: string | undefined;
+    let epoch = 0;
+    const report = (cause: unknown) => {
+      console.warn('Could not load related conversations', kind, cause);
+      error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
+    };
+    const stop = watchHost<AgentSessionPage>(
+      rootId,
+      generation,
+      kind + ':' + rootId + ':' + ++subSeq,
+      'catalog',
+      catalogInput('all', undefined, scope),
+      (page) => {
+        if (page.revision === revision) return;
+        revision = page.revision;
+        const request = ++epoch;
+        const current = () =>
+          epoch === request && activeHostInfo(rootId)?.generation === generation;
+        void readCatalog(rootId, 'all', current, { kind: 'head', page }, scope).then(
+          (catalog) => {
+            if (!catalog || !current()) return;
+            sessions.set(
+              kind === 'children'
+                ? catalog.sessions
+                    .filter((s) => !s.branch?.side)
+                    .sort(
+                      (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id.localeCompare(b.id),
+                    )
+                : catalog.sessions.filter(
+                    (s) => s.branch?.side && s.branch.sessionId === sessionId,
+                  ),
+            );
+            error.set(null);
+          },
+          (cause) => {
+            if (!current()) return;
+            revision = undefined;
+            report(cause);
+          },
+        );
+      },
+      (cause) => {
+        epoch++;
+        revision = undefined;
+        report(cause);
+      },
+    );
+    onWatchAvailability(stop.setAvailable, active);
+    cleanup(() => {
+      epoch++;
+      stop();
+    });
+  });
+  return { sessions, error };
+}
+
+const errorMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+function applySessionPage(rootId: string, hostName: string, { generation, page }: CatalogHead) {
+  const previous = sessionsByHost()[rootId];
+  const cached = previous?.snapshot;
+  const sameRevision = cached && cached.catalog.revision === page.revision;
+  if (
+    sameRevision &&
+    cached.generation === generation &&
+    (previous?.kind === 'extending' || previous?.kind === 'ready')
+  )
+    return;
+  // The push is a complete head, not a delta. No row or cursor in an older
+  // suffix is guaranteed to survive a deletion, insertion or reorder.
+  let snapshot: SessionSnapshot;
+  try {
+    snapshot = sameRevision
+      ? { ...cached, generation }
+      : sessionSnapshot(rootId, hostName, generation, catalogHead(page));
+  } catch (cause) {
+    setWindow(rootId, {
+      kind: 'failed',
+      snapshot: previous?.snapshot,
+      extension:
+        previous?.kind === 'extending' ||
+        (previous?.kind === 'loadingHead' && previous.extend) ||
+        Boolean(pendingRetry(previous)?.extension),
+      error: errorMessage(cause),
+    });
+    return;
+  }
+  const retry = pendingRetry(previous);
+  if (snapshot.catalog.after !== null) {
+    if (previous?.kind === 'loadingHead' && previous.extend)
+      return extendSessionWindow(rootId, hostName, snapshot);
+    if (retry?.extension) {
+      setWindow(rootId, { ...retry, snapshot });
+      return;
+    }
+  }
+  setWindow(rootId, { kind: 'ready', snapshot });
+}
+
+export function hostSessionSync(rootId: string) {
+  const connection = activeHostInfo(rootId);
+  if (!connection || !hasAgentEndpoint(connection)) return { kind: 'idle' } as const;
+  const window = sessionsByHost()[rootId];
+  const sub = activeSubscriptions.get(rootId);
+  const watchError =
+    sub?.connectionGeneration === connection.generation ? sub.catalogWatchError() : null;
+  if (window?.kind === 'failed') return { kind: 'failed', error: window.error } as const;
+  if (watchError || window?.kind === 'interrupted')
+    return { kind: 'failed', error: watchError ?? undefined } as const;
+  if (!window || window.kind === 'loadingHead') return { kind: 'syncing' } as const;
+  return { kind: 'idle' } as const;
+}
+
+export const scopedSessionLoad = computed(() => {
+  const windows = sessionsByHost();
+  let hasItems = false;
+  let loading = false;
+  let refreshing = false;
+  let failed = false;
+  for (const { rootId } of scopedHosts()) {
+    const snapshot = windows[rootId]?.snapshot;
+    if (snapshot?.items.length) hasItems = true;
+    const sync = hostSessionSync(rootId);
+    if (sync.kind === 'failed') failed = true;
+    if (sync.kind === 'syncing') {
+      if (snapshot) refreshing = true;
+      else loading = true;
+    }
+  }
+  return { hasItems, loading, refreshing, failed };
+});
+
+function scopedWindows() {
+  const scope = selectedScopeRootId();
+  const byHost = sessionsByHost();
+  return connectedHosts().flatMap(({ host, connection }) => {
+    const window = byHost[host.rootId];
+    return window && (scope === null || scope === host.rootId) && hasAgentEndpoint(connection)
+      ? [{ host, window }]
+      : [];
+  });
+}
+
+const extendableSnapshot = (window: SessionWindow) =>
+  window.kind === 'ready' && window.snapshot.catalog.after !== null ? window.snapshot : undefined;
+export const canLoadMoreSessions = () =>
+  scopedWindows().some(({ window }) => extendableSnapshot(window) !== undefined);
+export const loadingMoreSessions = () =>
+  scopedWindows().some(
+    ({ window }) => window.kind === 'extending' || window.kind === 'loadingHead',
+  );
+export const sessionPaginationFailed = () =>
+  scopedWindows().some(({ window }) => window.kind === 'failed' || window.kind === 'interrupted');
+
+export async function loadMoreSessions() {
+  await Promise.all(
+    scopedWindows().map(({ host: { rootId, hostName }, window }) => {
+      const snapshot = extendableSnapshot(window);
+      if (!snapshot) return;
+      if (Object.hasOwn(pendingHeads(), rootId)) return publishPendingHead(rootId);
+      return extendSessionWindow(rootId, hostName, snapshot);
+    }),
+  );
+}
+
+export function retryHostSessions(rootId: string) {
+  const host = hostById(rootId);
+  const sub = activeSubscriptions.get(rootId);
+  if (!host || !sub) return;
+  const window = sessionsByHost()[rootId];
+  if (window?.kind === 'failed' || window?.kind === 'interrupted')
+    void refreshHostSessions(rootId, host.hostName, 'retry');
+  else sub.stopCatalog?.retry();
+}
+
+function holdsCatalog(rootId: string) {
+  return browsingScope === 'all' || browsingScope === rootId;
+}
+
+// Catalog revisions are opaque digests. A live delivery wins over a
+// background sample, even when its revision looks older.
+const liveHeads = new Map<string, number>();
+
+function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
+  liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
+  const window = sessionsByHost()[rootId];
+  if (
+    holdsCatalog(rootId) &&
+    window?.snapshot &&
+    !(window.kind === 'loadingHead' && window.explicit) &&
+    window.snapshot.catalog.revision !== head.page.revision
+  ) {
+    // A browse spans transport generations. Keep the last complete head apart
+    // from its displayed predecessor until the reader leaves that window.
+    pendingHeads.update((previous) => ({ ...previous, [rootId]: head }));
+    if (window.kind === 'extending' || window.kind === 'loadingHead') {
+      const retry = window.kind === 'loadingHead' ? window.retry : undefined;
+      setWindow(
+        rootId,
+        retry?.extension
+          ? { ...retry, snapshot: window.snapshot }
+          : { kind: 'ready', snapshot: window.snapshot },
+      );
+    }
+    return;
+  }
+  dropPendingHead(rootId);
+  return applySessionPage(rootId, hostName, head);
+}
+
+function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
+  sub.stopCatalog = watchHost<AgentSessionPage>(
+    rootId,
+    sub.connectionGeneration,
+    'catalog:' + rootId + ':' + ++subSeq,
+    'catalog',
+    catalogInput('all'),
+    (page) => {
+      if (showArchived()) return;
+      const window = sessionsByHost()[rootId];
+      if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
+        // The stream may still be delivering a pre-mutation page. Only a
+        // list dispatched after the edit can acknowledge the explicit read.
+        if (
+          page.revision !== window.snapshot?.catalog.revision &&
+          page.revision !== pendingHeads()[rootId]?.page.revision
+        )
+          sub.headRequest.watchRevision = page.revision;
+        return;
+      }
+      sub.headRequest = undefined;
+      void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
+    },
+    (cause) => sub.catalogWatchError.set(errorMessage(cause)),
+    () => sub.catalogWatchError.set(null),
+  );
+}
+
+export async function refreshHostSessions(
+  rootId: string,
+  hostName: string,
+  reason: 'background' | 'mutation' | 'retry' = 'background',
+) {
+  const sub = activeSubscriptions.get(rootId);
+  if (!sub) return;
+  const retry = reason === 'retry';
+  if (retry) sub.stopCatalog?.retry();
+  const request: NonNullable<SessionSubscription['headRequest']> = {};
+  sub.headRequest = request;
+  sub.botRequest = request;
+  const current = () =>
+    activeSubscriptions.get(rootId) === sub &&
+    activeHostInfo(rootId)?.generation === sub.connectionGeneration;
+  const previous = sessionsByHost()[rootId];
+  if (previous?.kind !== 'extending' || reason !== 'background') {
+    const pending = pendingRetry(previous);
+    setWindow(rootId, {
+      kind: 'loadingHead',
+      explicit: reason !== 'background' || (previous?.kind === 'loadingHead' && previous.explicit),
+      snapshot: previous?.snapshot,
+      retry: retry ? undefined : pending,
+      extend:
+        (previous?.kind === 'loadingHead' && previous.extend) ||
+        (retry && Boolean(pending?.extension)),
+    });
+  }
+  const filter = sessionFilter();
+  await Promise.all([
+    listSessionPage(rootId, filter)
+      .then(async (page) => {
+        if (!current() || sub.headRequest !== request) return;
+        const watchRevision = request.watchRevision;
+        sub.headRequest = undefined;
+        const generation = sub.connectionGeneration;
+        const applied = receiveCatalogHead(rootId, hostName, { generation, page });
+        // Neither digest orders the two replies. Sample once after both if
+        // they disagree; a subsequent stream delivery supersedes this sample.
+        if (watchRevision !== undefined && watchRevision !== page.revision && !applied) {
+          sub.headRequest = request;
+          const latest = await listSessionPage(rootId, filter);
+          if (current() && sub.headRequest === request) {
+            sub.headRequest = undefined;
+            return receiveCatalogHead(rootId, hostName, { generation, page: latest });
+          }
+        }
+        return applied;
+      })
+      .catch((cause) => {
+        if (!current() || sub.headRequest !== request) return;
+        const window = sessionsByHost()[rootId];
+        if (window?.kind === 'loadingHead') {
+          setWindow(rootId, {
+            kind: 'failed',
+            snapshot: window.snapshot,
+            extension: window.retry?.extension ?? window.extend,
+            error: errorMessage(cause),
+          });
+        } else {
+          console.warn('Could not refresh sessions', cause);
+        }
+      }),
+    hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
+      .then((outbox) => {
+        if (current() && sub.botRequest === request)
+          botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+      })
+      .catch((cause) => {
+        if (current()) console.warn('Bot outbox unavailable', cause);
+      }),
+  ]);
+}
+
+export async function refreshAllSessions(
+  reason: 'background' | 'mutation' | 'retry' = 'background',
+  rootId?: string | null,
+) {
+  if (reason === 'retry') retryDisconnectedHosts(rootId);
+  const hosts = connectedHosts().filter(
+    (entry) => hasAgentEndpoint(entry.connection) && (!rootId || entry.host.rootId === rootId),
+  );
+  await Promise.all(
+    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName, reason)),
+  );
+}
+
+export async function changeSessionArchive(
+  { rootId, hostName, session }: ScopedSession,
+  generation: number | undefined,
+) {
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const pending = pendingHeads()[rootId]?.page.sessions.find((s) => s.id === session.id);
+  if (pending && session.revision !== pending.revision) {
+    showToast(tr('Refresh and try again.'));
+    await refreshHostSessions(rootId, hostName, 'mutation');
+    return;
+  }
+
+  try {
+    const result = await submitSessionChange(rootId, generation, {
+      sessionId: session.id,
+      expectedRevision: session.revision,
+      action: session.archived ? 'restore' : 'archive',
+    });
+    if (result.kind === 'changed') {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('success');
+    } else {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
+      showToast(
+        result.kind === 'revision_conflict'
+          ? tr('Refresh and try again.')
+          : tr('Could not update the conversation.'),
+      );
+      if (result.kind === 'rejected' && result.reason !== 'session_unavailable') return;
+    }
+  } catch (cause) {
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    if (cause instanceof MutationNotSubmitted) return;
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
+}
+
+export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
+  try {
+    const res = await hostMutate<{ kind: string; reason?: unknown }>(
+      'agent',
+      'metadata',
+      {
+        sessionId: item.session.id,
+        expectedRevision: item.session.revision,
+        title: item.session.title,
+        labels: item.session.labels ?? [],
+        pinned: !item.session.pinned,
+      },
+      { rootId, generation },
+    );
+    if (res.kind === 'revision_conflict') {
+      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
+      throw new Error(tr('Refresh and try again.'));
+    }
+    if (res.kind === 'rejected')
+      throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
+    if (activeHostInfo(rootId)?.generation === generation) hapticSelection();
+    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
+    return true;
+  } catch (cause) {
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    return false;
+  }
+}
+
+export async function renameSession(item: ScopedSession, nextTitle: string): Promise<boolean> {
+  const trimmed = nextTitle.trim();
+  if (!trimmed) return false;
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
+  try {
+    const res = await hostMutate<{ kind: string; reason?: unknown }>(
+      'agent',
+      'metadata',
+      {
+        sessionId: item.session.id,
+        expectedRevision: item.session.revision,
+        title: trimmed,
+        labels: item.session.labels ?? [],
+        pinned: item.session.pinned,
+      },
+      { rootId, generation },
+    );
+    if (res.kind === 'revision_conflict') {
+      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
+      throw new Error(tr('Refresh and try again.'));
+    }
+    if (res.kind === 'rejected')
+      throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
+    if (activeHostInfo(rootId)?.generation === generation && trimmed !== item.session.title)
+      hapticNotification('success');
+    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
+    return true;
+  } catch (cause) {
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    return false;
+  }
+}
+
+type SessionChange = ServiceMethods['agent']['changeSession'];
+
+function submitSessionChange(rootId: string, generation: number, input: SessionChange['input']) {
+  return hostMutate<SessionChange['output']>(
+    'agent',
+    'changeSession',
+    { ...input },
+    { rootId, generation },
+  );
+}
+
+function changeRejection(
+  reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason'],
+  deleting: boolean,
+) {
+  switch (reason) {
+    case 'busy':
+      return tr('This conversation is busy. Check pending requests and queued messages.');
+    case 'closed':
+      return tr('Maka is shutting down. Try again after it restarts.');
+    case 'session_unavailable':
+      return tr('This conversation is no longer available.');
+    case 'workspace_unavailable':
+      return tr('The project directory is unavailable.');
+    default:
+      return deleting
+        ? tr('The computer rejected deletion: {reason}', { reason })
+        : tr('Could not update the conversation.') + ' (' + reason + ')';
+  }
+}
+
+export async function deleteSession(
+  item: ScopedSession,
+  confirm: (title: string, computer: string) => Promise<boolean>,
+) {
+  const { rootId, hostName } = item;
+  const generation = activeHostInfo(rootId)?.generation;
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const { id, title, revision } =
+    pendingHeads()[rootId]?.page.sessions.find((s) => s.id === item.session.id) ?? item.session;
+  if (!(await confirm(title, hostName))) return;
+
+  let res: SessionChange['output'] | undefined;
+  try {
+    res = await submitSessionChange(rootId, generation, {
+      sessionId: id,
+      expectedRevision: revision,
+      action: 'remove',
+    });
+  } catch (cause) {
+    if (cause instanceof MutationNotSubmitted) {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
+      showToast(cause.message);
+      return;
+    }
+    console.warn('Could not confirm conversation deletion', cause);
+  }
+  if (activeHostInfo(rootId)?.generation === generation)
+    hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
+  if (res?.kind === 'rejected') {
+    showToast(changeRejection(res.reason, true));
+    if (res.reason !== 'session_unavailable') return;
+  } else if (res?.kind === 'revision_conflict') {
+    showToast(tr('The conversation changed. Review it before deleting.'));
+  } else if (res?.kind !== 'removed') {
+    showToast(tr('Deletion not confirmed. Refresh the conversation list to check.'));
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
+}
+
+type WorkspaceChange = ServiceMethods['agent']['changeSessionWorkspace'];
+
+export async function editCatalogSession(
+  {
+    rootId,
+    generation,
+    session,
+  }: {
+    rootId: string;
+    generation: number;
+    session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
+  },
+  action: SessionChange['input']['action'] | { path: string },
+): Promise<'changed' | 'unchanged'> {
+  const sessionId = session.id;
+  const expectedRevision = session.revision;
+  // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
+  if (session.kind === 'agent') {
+    const head = await hostQuery<BotOutbox>(
+      'agent',
+      'botOutbox',
+      { sessionId, limit: 0 },
+      rootId,
+      generation,
+    );
+    if (head.sessionId === sessionId) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+  }
+  // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
+  if (typeof action !== 'string' && session.workspace.path === action.path) {
+    const { session: live } = await hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId },
+      rootId,
+      generation,
+    );
+    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+      throw new Error(tr('Refresh and try again.'));
+    return 'unchanged';
+  }
+  const deleting = action === 'remove';
+  let result: SessionChange['output'] | WorkspaceChange['output'];
+  try {
+    if (typeof action === 'string') {
+      const lifecycle = await submitSessionChange(rootId, generation, {
+        sessionId,
+        expectedRevision,
+        action,
+      });
+      if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
+        return 'changed';
+      if (
+        lifecycle.kind === 'changed' &&
+        !deleting &&
+        lifecycle.session.id === sessionId &&
+        lifecycle.session.archived === (action === 'archive')
+      )
+        return 'changed';
+      result = lifecycle;
+    } else {
+      result = await hostMutate<WorkspaceChange['output']>(
+        'agent',
+        'changeSessionWorkspace',
+        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { rootId, generation },
+      );
+      if (result.kind === 'changed') return 'changed';
+    }
+  } catch (cause) {
+    if (cause instanceof MutationNotSubmitted) throw cause;
+    throw new Error(
+      tr('Could not confirm the result of “{action}”.', {
+        action: deleting
+          ? tr('Delete')
+          : action === 'archive'
+            ? tr('Archive')
+            : action === 'restore'
+              ? tr('Restore')
+              : tr('Move to Project'),
+      }) +
+        ' ' +
+        errorMessage(cause),
+      { cause },
+    );
+  }
+  if (result.kind === 'rejected')
+    throw new Error(changeRejection(result.reason, deleting), { cause: result });
+  if (result.kind === 'revision_conflict')
+    throw new Error(tr('Refresh and try again.'), { cause: result });
+  throw new Error(tr('Could not update the conversation.'), { cause: result });
+}
+
+export async function listHostProjects(rootId: string, current: () => boolean) {
+  type Page = ServiceMethods['agent']['projects']['output'];
+  const projects: (AgentProject & { path: string })[] = [];
+  let cursor: Extract<Page, { kind: 'projects' }>['next'] = null;
+  do {
+    const page: Page = await hostQuery<Page>('agent', 'projects', { kind: 'list', cursor }, rootId);
+    if (!current()) return [];
+    if (page.kind !== 'projects')
+      throw new Error(tr('Projects are unavailable.'), { cause: page.kind });
+    for (const project of page.projects) {
+      if (!project.archived && project.available !== false && project.path != null)
+        projects.push({ ...project, path: project.path });
+    }
+    cursor = page.next;
+  } while (cursor != null);
+  return projects;
+}
+
+export async function listHostModels(rootId: string, current: () => boolean) {
+  type Page = ServiceMethods['agent']['models']['output'];
+  let input: ServiceMethods['agent']['models']['input'] = { kind: 'start', query: '' };
+  const choices: Extract<Page, { kind: 'ready' }>['choices'] = [];
+  for (;;) {
+    const page: Page = await hostQuery<Page>('agent', 'models', input, rootId);
+    if (!current()) return [];
+    if (page.kind !== 'ready') throw new Error(tr('Could not load models.'), { cause: page.kind });
+    choices.push(...page.choices);
+    if (page.next == null) return choices;
+    input = { kind: 'continue', revision: page.revision, cursor: page.next };
+  }
+}
+
+export async function listHostDirectoryRoots(
+  rootId: string,
+): Promise<{ name: string; path: string }[]> {
+  const page = await hostQuery<ServiceMethods['agent']['directories']['output']>(
+    'agent',
+    'directories',
+    { kind: 'roots' },
+    rootId,
+  );
+  if (page.kind !== 'roots') throw new Error(tr('Unavailable'), { cause: page.kind });
+  return page.roots;
+}
+
+export type RoomState = ServiceMethods['agent']['roomState']['output'];
+export type RoomMember = RoomState['members'][number];
+export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
+
+export function readRoom(rootId: string, sessionId: string) {
+  return hostQuery<RoomState>('agent', 'roomState', { sessionId }, rootId);
+}
+
+export function manageRoom(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  action: RoomAction,
+) {
+  return hostMutate<ServiceMethods['agent']['roomManage']['output']>(
+    'agent',
+    'roomManage',
+    { sessionId, action },
+    { rootId, generation },
+  );
+}
+
+export type RoomMemberAttempt = {
+  role: ServiceMethods['agent']['roles']['output']['roles'][number];
+  operationId: string;
+  sessionId?: string;
+};
+
+export async function spawnRoomMember(
+  room: ScopedSession,
+  generation: number,
+  attempt: RoomMemberAttempt,
+) {
+  if (attempt.sessionId) return attempt.sessionId;
+  const { role, operationId } = attempt;
+  const path = room.session.workspace?.path;
+  try {
+    const created = await createHostSession({
+      rootId: room.rootId,
+      generation,
+      operationId,
+      kind: 'agent',
+      title: role.name,
+      automaticTitle: false,
+      role: role.slug,
+      roleLocation: role.location,
+      workspace:
+        role.workspace === 'worktree' && path
+          ? { kind: 'isolated_git', path }
+          : { kind: 'session', sessionId: room.session.id },
+    });
+    attempt.sessionId = created.session.id;
+    return attempt.sessionId;
+  } catch (cause) {
+    // A rejection is journaled. Only an uncertain outcome must replay the same operation.
+    if (cause instanceof MutationRejected) attempt.operationId = crypto.randomUUID();
+    throw cause;
+  }
+}
+
+export function listHostFiles(
+  rootId: string,
+  input: ServiceMethods['agent']['listFiles']['input'],
+) {
+  return hostQuery<ServiceMethods['agent']['listFiles']['output']>(
+    'agent',
+    'listFiles',
+    { ...input },
+    rootId,
+  );
+}
+
+export async function createHostSession(params: {
+  rootId: string;
+  generation: number;
+  operationId?: string;
+  title: string;
+  kind: 'agent' | 'room';
+  workspace: AgentWorkspaceSelection;
+  automaticTitle: boolean;
+  role?: string | null;
+  roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
+  backend?: AgentBackendPreference | null;
+}): Promise<ScopedSession> {
+  const res = await hostMutate<ServiceMethods['agent']['create']['output']>(
+    'agent',
+    'create',
+    {
+      incognito: false,
+      kind: params.kind,
+      role: params.role ?? null,
+      roleLocation: params.roleLocation ?? null,
+      backend: params.kind === 'room' ? null : (params.backend ?? null),
+      automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
+      tools: null,
+      title: params.title,
+      labels: [],
+      workspace: params.workspace,
+    },
+    { rootId: params.rootId, generation: params.generation, operationId: params.operationId },
+  );
+  if (res.kind === 'rejected')
+    throw new MutationRejected(tr('Could not open the conversation.'), { cause: res.reason });
+  const session = res.session;
+  const hostName = hostById(params.rootId)?.hostName ?? params.rootId;
+  await refreshHostSessions(params.rootId, hostName, 'mutation');
+  return {
+    key: params.rootId + '::' + session.id,
+    rootId: params.rootId,
+    hostName,
+    session,
+  };
+}
+
+function pruneForgottenHosts<T>(
+  cache: { update: (update: (previous: Record<string, T>) => Record<string, T>) => void },
+  saved: Set<string>,
+) {
+  cache.update((previous) => {
+    const removed = Object.keys(previous).filter((rootId) => !saved.has(rootId));
+    if (removed.length === 0) return previous;
+    const next = { ...previous };
+    for (const rootId of removed) delete next[rootId];
+    return next;
+  });
+}
+
+export function startSessionsStore() {
+  if (initialized) return;
+  initialized = true;
+
+  let baseline = new Map(liveHeads);
+  let activation = 0;
+  effect(() => {
+    const current = ++activation;
+    const phase = lifecycle();
+    if (phase === 'background') baseline = new Map(liveHeads);
+    if (phase !== 'active' || !isBootstrapped()) return;
+    void takeSessionHead()
+      .then((heads) => {
+        if (current !== activation || showArchived()) return;
+        for (const { rootId, peerId, generation, page } of heads) {
+          if ((baseline.get(rootId) ?? 0) !== (liveHeads.get(rootId) ?? 0)) continue;
+          const host = hostById(rootId);
+          if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) continue;
+          if ((activeHostInfo(rootId)?.generation ?? null) !== generation) continue;
+          const window = sessionsByHost()[rootId];
+          if (window?.kind === 'extending') continue;
+          if (window?.kind === 'loadingHead') {
+            if (window.explicit || window.snapshot) continue;
+            try {
+              setWindow(rootId, {
+                ...window,
+                snapshot: sessionSnapshot(
+                  rootId,
+                  host.hostName,
+                  generation ?? 0,
+                  catalogHead(page),
+                ),
+              });
+            } catch (cause) {
+              console.warn('Invalid refreshed session head', cause);
+            }
+          } else {
+            receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+          }
+        }
+      })
+      .catch((cause) => console.warn('Could not read refreshed session heads', cause));
+  });
+
+  onWatchAvailability((available) => {
+    for (const sub of activeSubscriptions.values()) {
+      sub.stopCatalog?.setAvailable(available);
+      sub.stopBot.setAvailable(available);
+    }
+  });
+
+  effect(() => {
+    const current = connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
+    const roots = new Map(
+      current.map(({ host, connection }) => [host.rootId, connection.generation]),
+    );
+    for (const [rootId, sub] of activeSubscriptions) {
+      if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
+      activeSubscriptions.delete(rootId);
+      sub.stopCatalog?.();
+      sub.stopBot();
+      const window = untracked(() => sessionsByHost()[rootId]);
+      if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
+        setWindow(rootId, {
+          ...(window.kind === 'loadingHead' && window.retry
+            ? window.retry
+            : { kind: 'interrupted', extension: window.kind === 'extending' || window.extend }),
+          snapshot: window.snapshot,
+        });
+      }
+    }
+    // Keep the last catalog visible across transport loss; only unpairing forgets it.
+    const saved = new Set(savedHosts().map(({ rootId }) => rootId));
+    pruneForgottenHosts(pendingHeads, saved);
+    pruneForgottenHosts(sessionsByHost, saved);
+    pruneForgottenHosts(botsByHost, saved);
+    for (const {
+      host: { rootId, hostName },
+      connection: { generation },
+    } of current) {
+      if (activeSubscriptions.has(rootId)) continue;
+      const sub: SessionSubscription = {
+        connectionGeneration: generation,
+        catalogWatchError: signal<string | null>(null),
+        stopBot: watchHost<BotOutbox>(
+          rootId,
+          generation,
+          'bot:' + rootId + ':' + ++subSeq,
+          'watchBotOutbox',
+          { limit: 0 },
+          (outbox) => {
+            sub.botRequest = undefined;
+            botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+          },
+          (cause) => console.warn('Could not watch Bot outbox', cause),
+        ),
+      };
+      activeSubscriptions.set(rootId, sub);
+      watchSessionCatalog(rootId, hostName, sub);
+      untracked(() => void refreshHostSessions(rootId, hostName));
+    }
+  });
+}

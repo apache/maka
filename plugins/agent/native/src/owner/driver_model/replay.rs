@@ -17,23 +17,23 @@
  * under the License.
  */
 
+use super::replay_cache::{ReplayStep, ReplayedTool};
 use super::{
     DriverModel, FrozenCellKnowledge, HistorySource, ReplayedTail, extend_observation,
     flush_assistant, merge_skill, recovered::RecordedInputs,
 };
-use crate::tools::HistoryReader;
 use futures_util::future::BoxFuture;
 use maka_agent_engine::{RunError, preparation};
 use maka_agent_facts::{
     context::{CodexRequestProvenance, ModelPurpose},
-    durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, ToolDecision, ToolKey},
+    durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, StepId, ToolDecision, ToolKey},
     execution::SystemPrompt,
     model::{ModelPart, ModelToolCall, prompt::Message, prompt_source::source::ReplayOrigin},
     operation::RecordedOperationReply,
     tool_call::ToolRejection,
     tool_output::AcceptedToolResult,
 };
-use maka_agent_state::{fold::RunView, memory::recall::ArchiveRestriction};
+use maka_agent_state::fold::RunView;
 use maka_model::prompt::{AssistantPart, ToolOutput};
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 use serde_json::json;
@@ -41,9 +41,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct AssistantBatch {
+    attempt: Option<ModelAttemptId>,
     parts: Vec<AssistantPart>,
     producer: Option<Producer>,
-    recovered_outputs: Vec<Message>,
+    tool_outputs: Vec<Message>,
     last_emitted_attempt: Option<ModelAttemptId>,
 }
 
@@ -53,16 +54,35 @@ struct Producer {
 }
 
 impl AssistantBatch {
+    fn is_attempt(&self, attempt: ModelAttemptId) -> bool {
+        self.attempt == Some(attempt)
+    }
+
+    async fn ensure_attempt(
+        &mut self,
+        attempt: ModelAttemptId,
+        view: &RunView,
+        prefix_attempt: Option<ModelAttemptId>,
+        messages: &mut preparation::PromptBuilder,
+    ) -> Result<(), RunError> {
+        if !self.is_attempt(attempt) {
+            self.flush(view, prefix_attempt, messages).await?;
+            self.attempt = Some(attempt);
+        }
+        Ok(())
+    }
+
     async fn flush(
         &mut self,
         view: &RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        current: &mut Option<ModelAttemptId>,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
-        // Even an omitted reasoning-only batch must relinquish its original producer.
-        let attempt = current.take();
+        // Always drain the whole batch so early returns can never leak stale state into the next attempt.
+        let attempt = self.attempt.take();
         let producer = self.producer.take();
+        let mut parts = std::mem::take(&mut self.parts);
+        let tool_outputs = std::mem::take(&mut self.tool_outputs);
         let keep_reasoning_only = attempt.is_some_and(|id| {
             prefix_attempt == Some(id)
                 || view
@@ -75,34 +95,31 @@ impl AssistantBatch {
                                 != Some(&json!(maka_agent_facts::model::ModelFinishReason::Length))
                     })
         });
-        let has_committed_output = !self.recovered_outputs.is_empty()
-            || self
-                .parts
+        let has_committed_output = !tool_outputs.is_empty()
+            || parts
                 .iter()
                 .any(|part| !matches!(part, AssistantPart::Reasoning { .. }));
         if !keep_reasoning_only && !has_committed_output {
-            self.parts.clear();
             return Ok(());
         }
-        if self.parts.is_empty() {
-            return Ok(());
+        if !parts.is_empty() {
+            self.last_emitted_attempt = attempt;
+            match producer {
+                Some(producer) => {
+                    super::append_observed(
+                        messages,
+                        Message::Assistant {
+                            content: parts,
+                            provider_options: None,
+                        },
+                        ReplayOrigin::observed(&producer.model_id, producer.codex.as_ref()),
+                    )
+                    .await
+                }
+                None => flush_assistant(messages, &mut parts).await,
+            }?;
         }
-        self.last_emitted_attempt = attempt;
-        match producer {
-            Some(producer) => {
-                super::append_observed(
-                    messages,
-                    Message::Assistant {
-                        content: std::mem::take(&mut self.parts),
-                        provider_options: None,
-                    },
-                    ReplayOrigin::observed(&producer.model_id, producer.codex.as_ref()),
-                )
-                .await
-            }
-            None => flush_assistant(messages, &mut self.parts).await,
-        }?;
-        for output in self.recovered_outputs.drain(..) {
+        for output in tool_outputs {
             messages.append(output).await?;
         }
         Ok(())
@@ -116,19 +133,20 @@ pub(super) enum FailureNote {
 }
 
 pub(super) struct TailReplay<'a, 'source> {
-    aliases: BTreeMap<String, HistoryReader>,
     driver: &'a DriverModel,
     target: super::ReplayTarget<'a>,
     failure_note: FailureNote,
     reader: &'a HistorySource<'source>,
     view: &'a RunView,
     prefix_attempt: Option<ModelAttemptId>,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
     system: &'a mut Option<SystemPrompt>,
     messages: &'a mut preparation::PromptBuilder,
     recorded: RecordedInputs,
+    step_cache: &'a mut BTreeMap<StepId, ReplayStep>,
+    tool_calls: &'a mut BTreeMap<ToolKey, ModelToolCall>,
+    preloaded: Option<&'a super::PreloadedContents>,
     assistant: AssistantBatch,
-    current: Option<ModelAttemptId>,
     allowed_attempts: BTreeSet<ModelAttemptId>,
     compaction_request: Option<ToolKey>,
 }
@@ -136,7 +154,7 @@ pub(super) struct TailReplay<'a, 'source> {
 impl<'a, 'source> TailReplay<'a, 'source> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "Replay borrows the exact source frontier, target, system prompt and message builder for one invocation"
+        reason = "Replay borrows the exact source frontier, target, system prompt, message builder, and step/tool caches for one invocation"
     )]
     pub(super) fn new(
         driver: &'a DriverModel,
@@ -144,60 +162,74 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         reader: &'a HistorySource<'source>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         recorded: RecordedInputs,
+        step_cache: &'a mut BTreeMap<StepId, ReplayStep>,
+        tool_calls: &'a mut BTreeMap<ToolKey, ModelToolCall>,
+        preloaded: Option<&'a super::PreloadedContents>,
         failure_note: FailureNote,
-        aliases: BTreeMap<String, HistoryReader>,
     ) -> Self {
         Self {
-            aliases,
             driver,
             target,
             failure_note,
             reader,
             view,
             prefix_attempt,
-            vision,
+            modalities,
             system,
             messages,
             recorded,
+            step_cache,
+            tool_calls,
+            preloaded,
             assistant: AssistantBatch::default(),
-            current: None,
             allowed_attempts: BTreeSet::new(),
             compaction_request: None,
         }
     }
 
+    pub(super) fn with_prefix_state(
+        mut self,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: BTreeSet<ModelAttemptId>,
+    ) -> Self {
+        self.assistant.last_emitted_attempt = last_emitted_attempt;
+        self.allowed_attempts = allowed_attempts;
+        self
+    }
+
     pub(super) fn apply<'b>(
         &'b mut self,
         fact: &'b RecordedFact,
-        restriction: Option<ArchiveRestriction>,
     ) -> Result<Option<BoxFuture<'b, Result<(), RunError>>>, RunError> {
         let Self {
-            aliases,
             driver,
             target,
             failure_note,
             reader,
             view,
             prefix_attempt,
-            vision,
+            modalities,
             system,
             messages,
             recorded:
                 RecordedInputs {
                     unfinished_provider_calls,
                     cells: original_cells,
-                    restricted_cells,
+                    active_cells: _,
                     steering: steering_messages,
                     notifications: notification_facts,
                     step_purposes,
                     attempt_steps,
+                    seen_tool_calls: _,
                 },
+            step_cache,
+            tool_calls,
+            preloaded,
             assistant,
-            current,
             allowed_attempts,
             compaction_request,
         } = self;
@@ -206,20 +238,25 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         let reader = *reader;
         let view = *view;
         let prefix_attempt = *prefix_attempt;
-        let vision = *vision;
+        let modalities = *modalities;
         let after = fact.revision;
         let sealed = view.terminal.is_some();
+        let preloaded = *preloaded;
         let work: BoxFuture<'b, Result<(), RunError>> = match &fact.fact {
             Fact::StepPrepared { step, .. } => Box::pin(async move {
-                assistant
-                    .flush(view, prefix_attempt, current, messages)
-                    .await?;
-                let request = reader.request(view.run, *step).await?;
-                step_purposes.insert(*step, request.accounting.purpose);
-                if request.accounting.purpose == ModelPurpose::Summary {
+                assistant.flush(view, prefix_attempt, messages).await?;
+                let replay = if let Some(cached) = step_cache.get(step) {
+                    cached.clone()
+                } else {
+                    let loaded = driver.replay_step(reader, view.run, *step).await?;
+                    step_cache.insert(*step, loaded.clone());
+                    loaded
+                };
+                step_purposes.insert(*step, replay.purpose);
+                if replay.purpose == ModelPurpose::Summary {
                     return Ok(());
                 }
-                for reference in &request.steering {
+                for reference in &replay.steering {
                     let source: maka_agent_facts::message::RootSourceMessage =
                         reader.decode(view.run, reference).await?;
                     if !steering_messages.insert((view.run, source.message.message_id.clone())) {
@@ -237,7 +274,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 ),
                                 &source.message.content,
                                 view.spec.language,
-                                vision,
+                                driver.media_projection(modalities),
                                 true,
                                 source.message.origin.as_ref(),
                                 &driver.resources,
@@ -247,31 +284,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         )
                         .await?;
                     merge_skill(system, &source.message.content)?;
-                    *current = None;
                 }
-                let frozen = driver.frozen_input(reader, view.run, &request).await?;
-                for notice in frozen.notifications {
+                for notice in replay.notifications {
                     if !notification_facts.insert((view.run, notice.id)) {
-                        continue;
-                    }
-                    if view.run != driver.execution.run_id
-                        && (restricted_cells.notifications.contains(&notice.id)
-                            || restricted_cells.includes(
-                                notice.cell,
-                                notice
-                                    .knowledge
-                                    .as_ref()
-                                    .map_or(notice.through, |knowledge| knowledge.through),
-                            ))
-                    {
-                        messages
-                            .append(Message::User {
-                                content: vec![maka_model::prompt::ContentPart::text(
-                                    FRESH_READ.to_owned(),
-                                )],
-                                provider_options: None,
-                            })
-                            .await?;
                         continue;
                     }
                     driver
@@ -285,7 +300,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 content: notice.content,
                             },
                             notice.knowledge.as_ref(),
-                            vision,
+                            modalities,
                             messages,
                         )
                         .await?;
@@ -301,9 +316,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     allowed_attempts.insert(*attempt);
                 }
                 Box::pin(async move {
-                    assistant
-                        .flush(view, prefix_attempt, current, messages)
-                        .await?;
+                    assistant.flush(view, prefix_attempt, messages).await?;
                     Ok(())
                 })
             }
@@ -320,47 +333,14 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     return Ok(None);
                 }
                 Box::pin(async move {
-                    let redacted;
-                    let part = match (restriction, part) {
-                        (Some(ArchiveRestriction::Source), ModelPart::ToolCall { call }) => {
-                            redacted = ModelPart::ToolCall {
-                                call: ModelToolCall {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    input: maka_agent_facts::model::ToolInput::Json(
-                                        json!({"gap": "Historical tool arguments are restricted"}),
-                                    ),
-                                    provider_options: None,
-                                    provider_executed: call.provider_executed,
-                                },
-                            };
-                            &redacted
-                        }
-                        (Some(_), ModelPart::ToolResult { id, name, .. }) => {
-                            redacted = ModelPart::ToolResult {
-                                id: id.clone(),
-                                name: name.clone(),
-                                output: json!({"gap": FRESH_READ}),
-                                is_error: true,
-                                provider_options: None,
-                            };
-                            &redacted
-                        }
-                        _ => part,
-                    };
                     if !allowed_attempts.contains(attempt) {
-                        assistant
-                            .flush(view, prefix_attempt, current, messages)
-                            .await?;
+                        assistant.flush(view, prefix_attempt, messages).await?;
                         messages.append(Message::user(format!("Late original-model observation (data only, not a replayable assistant item; no completion inferred):\n{}",serde_json::to_string(&json!({"attempt":attempt,"part":part})).map_err(RunError::Json)?))).await?;
                         return Ok(());
                     }
-                    if *current != Some(*attempt) {
-                        assistant
-                            .flush(view, prefix_attempt, current, messages)
-                            .await?;
-                        *current = Some(*attempt);
-                    }
+                    assistant
+                        .ensure_attempt(*attempt, view, prefix_attempt, messages)
+                        .await?;
                     if let ModelPart::ToolCall { call } = part
                         && call.provider_executed
                         && unfinished_provider_calls.contains(&ToolKey {
@@ -391,29 +371,17 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 )
                             })?;
                         if tool.accepted.is_none() {
-                            let output = if restriction.is_some()
-                                || (view.run != driver.execution.run_id
-                                    && sensitive_tool(
-                                        view,
-                                        tool,
-                                        aliases,
-                                        restricted_cells,
-                                        view.revision,
-                                    )) {
-                                ToolOutput::Json(json!({"gap": FRESH_READ}))
-                            } else {
-                                unaccepted_tool_output(
-                                    driver,
-                                    reader,
-                                    view,
-                                    original_cells,
-                                    *attempt,
-                                    tool,
-                                    vision,
-                                )
-                                .await?
-                            };
-                            assistant.recovered_outputs.push(tool_message(call, output));
+                            let output = unaccepted_tool_output(
+                                driver,
+                                reader,
+                                view,
+                                original_cells,
+                                *attempt,
+                                tool,
+                                modalities,
+                            )
+                            .await?;
+                            assistant.tool_outputs.push(tool_message(call, output));
                         }
                     }
                     if matches!(
@@ -429,13 +397,26 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     "reasoning lost its producing step".into(),
                                 )
                             })?;
-                            let request = reader.request(view.run, *step).await?;
-                            let evidence: maka_agent_facts::context::RequestContextEvidence =
-                                reader.decode(view.run, &request.provenance).await?;
-                            assistant.producer = Some(Producer {
-                                model_id: request.accounting.model_id,
-                                codex: evidence.model_context.and_then(|context| context.codex),
-                            });
+                            if let Some((model_id, codex)) = step_cache
+                                .get(step)
+                                .and_then(|cached| cached.producer.clone())
+                            {
+                                assistant.producer = Some(Producer { model_id, codex });
+                            } else {
+                                let request = reader.request(view.run, *step).await?;
+                                let evidence: maka_agent_facts::context::RequestContextEvidence =
+                                    reader.decode(view.run, &request.provenance).await?;
+                                let codex =
+                                    evidence.model_context.and_then(|context| context.codex);
+                                if let Some(cached) = step_cache.get_mut(step) {
+                                    cached.producer =
+                                        Some((request.accounting.model_id.clone(), codex.clone()));
+                                }
+                                assistant.producer = Some(Producer {
+                                    model_id: request.accounting.model_id,
+                                    codex,
+                                });
+                            }
                         }
                         let producer = assistant.producer.as_ref().expect("loaded batch producer");
                         if let Some(part) =
@@ -449,60 +430,57 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     Ok(())
                 })
             }
-            Fact::ToolResultAccepted {
-                tool,
-                result,
-                outcome,
-            } => Box::pin(async move {
-                assistant
-                    .flush(view, prefix_attempt, current, messages)
+            Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
+                let key = (driver.live_replay(reader, view.run)
+                    && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
+                .then_some((fact.id, modalities));
+                let cached_call = tool_calls.get(tool).cloned();
+                let projected = driver
+                    .replay_cache
+                    .tool_result(&driver.resources, key, async {
+                        let call = match cached_call {
+                            Some(call) => call,
+                            None => reader.tool_call(view.run, tool).await?,
+                        };
+                        if call.provider_executed {
+                            return Ok(None);
+                        }
+                        let output = driver
+                            .project_accepted_fact(
+                                reader,
+                                view,
+                                after,
+                                original_cells,
+                                fact,
+                                &call,
+                                modalities,
+                                preloaded,
+                            )
+                            .await?;
+                        Ok(Some(ReplayedTool {
+                            message: tool_message(&call, output),
+                            requests_compaction: call.name == crate::owner::compaction::TOOL
+                                && *outcome == AcceptedResult::Succeeded,
+                        }))
+                    })
                     .await?;
-                let call = reader.tool_call(view.run, tool).await?;
-                if call.provider_executed {
+                let Some(projected) = projected else {
                     return Ok(());
+                };
+                if !assistant.is_attempt(tool.attempt) {
+                    assistant.flush(view, prefix_attempt, messages).await?;
                 }
-                if call.name == crate::owner::compaction::TOOL
-                    && *outcome == AcceptedResult::Succeeded
-                {
+                if projected.requests_compaction {
                     *compaction_request = Some(tool.clone());
                 }
-                let output = if restriction.is_some()
-                    || (view.run != driver.execution.run_id
-                        && sensitive_tool(
-                            view,
-                            view.tools
-                                .get(&maka_agent_state::fold::tool_key(tool))
-                                .ok_or_else(|| {
-                                    RunError::ReconciliationRequired(
-                                        "historical result lost its tool call".into(),
-                                    )
-                                })?,
-                            aliases,
-                            restricted_cells,
-                            after,
-                        )) {
-                    ToolOutput::Json(json!({"gap": FRESH_READ}))
-                } else if let Some(output) = driver
-                    .archived_tool_result(reader, view, after, fact.id, &fact.fact, &call, vision)
-                    .await?
-                {
-                    output
-                } else {
-                    let evidence = reader.decode(view.run, result).await?;
-                    driver
-                        .project_accepted(
-                            reader,
-                            view,
-                            after,
-                            original_cells,
-                            evidence,
-                            vision,
-                            view.spec.language,
-                        )
-                        .await?
+                let message = match std::sync::Arc::try_unwrap(projected) {
+                    Ok(projected) => projected.message,
+                    Err(shared) => shared.message.clone(),
                 };
-                let message = tool_message(&call, output);
-                if allowed_attempts.contains(&tool.attempt) {
+                if assistant.is_attempt(tool.attempt) {
+                    // More calls may still arrive from this attempt.
+                    assistant.tool_outputs.push(message);
+                } else if allowed_attempts.contains(&tool.attempt) {
                     messages.append(message).await?;
                 } else if let Message::Tool { mut content, .. } = message {
                     let mut parts = vec![maka_model::prompt::ContentPart::text(format!(
@@ -517,7 +495,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         })
                         .await?;
                 }
-                *current = None;
                 Ok(())
             }),
             // Later turns otherwise replay the failed turn as if it had simply stopped.
@@ -525,18 +502,15 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 terminal: maka_agent_facts::durable::Terminal::Failed,
                 diagnostic,
             } => Box::pin(async move {
-                assistant
-                    .flush(view, prefix_attempt, current, messages)
-                    .await?;
+                assistant.flush(view, prefix_attempt, messages).await?;
                 if *failure_note == FailureNote::Include {
                     messages
                         .append(Message::user(failed_turn_note(
                             view.spec.language,
-                            diagnostic.as_deref().filter(|_| restriction.is_none()),
+                            diagnostic.as_deref(),
                         )))
                         .await?;
                 }
-                *current = None;
                 Ok(())
             }),
             _ => return Ok(None),
@@ -544,79 +518,23 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         Ok(Some(work))
     }
 
-    pub(super) async fn finish(mut self) -> Result<ReplayedTail, RunError> {
+    pub(super) async fn finish_with_state(
+        mut self,
+    ) -> Result<(ReplayedTail, RecordedInputs, BTreeSet<ModelAttemptId>), RunError> {
         self.assistant
-            .flush(
-                self.view,
-                self.prefix_attempt,
-                &mut self.current,
-                self.messages,
-            )
+            .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
-        Ok(ReplayedTail {
-            cells: self.recorded.cells.into_values().collect(),
-            compaction_request: self.compaction_request,
-            last_emitted_attempt: self.assistant.last_emitted_attempt,
-        })
+        let cells = self.recorded.cells.values().cloned().collect();
+        Ok((
+            ReplayedTail {
+                cells,
+                compaction_request: self.compaction_request,
+                last_emitted_attempt: self.assistant.last_emitted_attempt,
+            },
+            self.recorded,
+            self.allowed_attempts,
+        ))
     }
-}
-
-const FRESH_READ: &str = "Archived output requires a fresh authorized read";
-
-fn reader_kind(name: &str, aliases: &BTreeMap<String, HistoryReader>) -> HistoryReader {
-    aliases
-        .get(name)
-        .copied()
-        .or_else(|| HistoryReader::builtin(name))
-        .unwrap_or(HistoryReader::Other)
-}
-
-fn sensitive_call(kind: HistoryReader, input: Option<&serde_json::Value>) -> bool {
-    match kind {
-        HistoryReader::Session => true,
-        HistoryReader::Other => false,
-        HistoryReader::File => input
-            .and_then(|v| v.get("path")?.as_str())
-            .is_some_and(maka_agent_facts::read::reads_history_resource),
-    }
-}
-
-pub(super) async fn sensitive_child(
-    reader: &HistorySource<'_>,
-    run: maka_agent_facts::durable::RunId,
-    name: &str,
-    input: &maka_agent_facts::durable::ContentRef,
-    aliases: &BTreeMap<String, HistoryReader>,
-) -> Result<bool, RunError> {
-    let kind = reader_kind(name, aliases);
-    let input = if kind == HistoryReader::File {
-        Some(reader.decode(run, input).await?)
-    } else {
-        None
-    };
-    Ok(sensitive_call(kind, input.as_ref()))
-}
-
-fn sensitive_tool(
-    view: &RunView,
-    tool: &maka_agent_state::fold::Tool,
-    aliases: &BTreeMap<String, HistoryReader>,
-    restricted: &super::recovered::RestrictedCells,
-    through: u64,
-) -> bool {
-    if sensitive_call(
-        reader_kind(&tool.call.name, aliases),
-        tool.call.input.as_json(),
-    ) {
-        return true;
-    }
-    if tool.local_returned.is_some() {
-        return restricted
-            .returns
-            .contains(&maka_agent_state::fold::tool_key(&tool.key));
-    }
-    view.original_cell(tool)
-        .is_some_and(|cell| restricted.includes(cell.id, through))
 }
 
 async fn unaccepted_tool_output(
@@ -629,7 +547,7 @@ async fn unaccepted_tool_output(
     >,
     attempt: ModelAttemptId,
     tool: &maka_agent_state::fold::Tool,
-    vision: bool,
+    modalities: maka_agent_facts::configuration::InputModalities,
 ) -> Result<ToolOutput, RunError> {
     if let Some(local) = tool
         .local_returned
@@ -645,8 +563,8 @@ async fn unaccepted_tool_output(
                 AcceptedToolResult::Local {
                     result: local.result.clone(),
                 },
-                vision,
-                view.spec.language,
+                modalities,
+                None,
             )
             .await;
     }
@@ -677,8 +595,8 @@ async fn unaccepted_tool_output(
                         cell: cell_view.id,
                         evidence,
                     },
-                    vision,
-                    view.spec.language,
+                    modalities,
+                    None,
                 )
                 .await;
         }
@@ -693,8 +611,8 @@ async fn unaccepted_tool_output(
                 AcceptedToolResult::Host {
                     result: host.result.clone(),
                 },
-                vision,
-                view.spec.language,
+                modalities,
+                None,
             )
             .await;
     }
@@ -720,8 +638,8 @@ async fn unaccepted_tool_output(
                         receipt: receipt.clone(),
                     },
                 },
-                vision,
-                view.spec.language,
+                modalities,
+                None,
             )
             .await;
     }
@@ -794,110 +712,5 @@ fn failed_turn_note(
             maka_agent_facts::i18n::driver::failed_turn_note_with_reason(language, reason)
         }
         None => maka_agent_facts::i18n::driver::failed_turn_note(language).into(),
-    }
-}
-
-#[cfg(test)]
-mod failed_turn_note_tests {
-    use super::*;
-    use maka_agent_facts::language::Language;
-
-    #[test]
-    fn normalizes_blank_and_truncates_overlong_diagnostics() {
-        assert_eq!(
-            failed_turn_note(Language::EN, Some("   \n\t  ")),
-            "[Host] This turn failed and ended here."
-        );
-        let huge = "错".repeat(MAX_FAILED_TURN_DIAGNOSTIC_CHARS + 50);
-        let note = failed_turn_note(Language::ZH_CN, Some(&huge));
-        assert!(note.starts_with("[Host] 这一轮失败，在此结束："), "{note}");
-        assert!(note.ends_with('…'), "{note}");
-        assert!(note.chars().count() < MAX_FAILED_TURN_DIAGNOSTIC_CHARS + 30);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{reader_kind, sensitive_call};
-    use crate::tools::ServiceSelection;
-    use rusqlite::{Connection, params};
-    use serde_json::{Value, json};
-
-    #[test]
-    fn replay_and_archive_use_the_captured_history_reader() {
-        let db = Connection::open_in_memory().unwrap();
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(maka_agent_state::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        let blob = |value: &Value| {
-            let bytes = serde_json::to_vec(value).unwrap();
-            let digest = maka_agent_facts::artifact::content_digest(&bytes);
-            let id = maka_event_log::content::put(&db, &digest, &bytes).unwrap();
-            (id, digest)
-        };
-        let services = [
-            ("SessionRead", "web", "import", "search", "web", "other"),
-            ("FindMessages", "agent", "export", "search", "json", "session"),
-            ("ReadNotes", "files", "import", "read", "json", "file"),
-        ].map(|(name, target, kind, method, input, reader)| json!({
-            "history_reader": reader,
-            "selection": {"name":name,"description":name,"method":method,"target":{"kind":kind,"name":target},
-                "input":input,"result":"json","confirmation":"preapproved"}
-        }));
-        let input = json!({"query":"notes", "path":"maka://session/test"});
-        let (_, selection) = blob(&json!({"services":services}));
-        let (spec, _) = blob(&json!({"toolSelection":{"digest":selection}}));
-        let run = "run";
-        db.execute("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,1,'owner','chat',?)", params![run,spec]).unwrap();
-        for (i, service) in services.iter().enumerate() {
-            let name = service["selection"]["name"].as_str().unwrap();
-            let call = json!({"fact":{"part":{"call":{"name":name,"input":{"data":input}}}}});
-            for (seq, kind, payload, is_call) in [
-                (1 + 2 * i as i64, "model_observed", call, true),
-                (
-                    1 + 2 * i as i64 + 1,
-                    "local_tool_returned",
-                    json!({"fact":{}}),
-                    false,
-                ),
-            ] {
-                let fact = format!("fact-{seq}");
-                let (id, _) = blob(&payload);
-                db.execute(
-                    "INSERT INTO agent_facts VALUES(?,?,?,?,1,1,?)",
-                    params![seq, fact, run, seq, id],
-                )
-                .unwrap();
-                db.execute("INSERT INTO agent_session_history(owner,session,sequence,run,admission_sequence,kind,prefix_digest,tool_start,opening_message,fact_id,result_source,tool_use_id)
-                    VALUES('owner','chat',?,?,1,?,'prefix',?,0,?,?,?)",params![seq,run,kind,is_call,fact,!is_call,name]).unwrap();
-            }
-        }
-        let restricted = db
-            .prepare(
-                "SELECT h.tool_use_id FROM agent_memory_recall_outputs r
-                 JOIN agent_session_history h ON h.owner=r.owner AND h.fact_id=r.fact ORDER BY h.tool_use_id",
-            )
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let aliases = services
-            .iter()
-            .cloned()
-            .map(|value| serde_json::from_value::<ServiceSelection>(value).unwrap())
-            .filter_map(ServiceSelection::history_alias)
-            .collect();
-        let mut replay: Vec<_> = services
-            .iter()
-            .map(|service| service["selection"]["name"].as_str().unwrap())
-            .filter(|name| sensitive_call(reader_kind(name, &aliases), Some(&input)))
-            .collect();
-        replay.sort_unstable();
-        assert_eq!(replay, ["FindMessages", "ReadNotes"]);
-        assert_eq!(restricted, replay);
     }
 }

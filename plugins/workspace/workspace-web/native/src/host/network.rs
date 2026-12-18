@@ -302,6 +302,7 @@ impl Access {
             .await
             .map_err(|e| Error::Failed(e.to_string()))?;
         maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
             .map_err(|e| Error::Failed(e.to_string()))
     }
 }
@@ -460,6 +461,7 @@ impl Authority for CredentialCheck {
                 .await
                 .map_err(|e| Error::Failed(e.to_string()))?;
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
                 .map_err(|e| Error::Failed(e.to_string()))
         })
     }

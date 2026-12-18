@@ -135,6 +135,12 @@ pub enum Align {
     End,
 }
 
+/// The distance overlays keep from the edges of the window's safe area
+/// unless they set a `margin` or the app changes it
+/// ([`crate::element::set_snap_to_window_margin`]): a menu, popover or tooltip
+/// opened near an edge, or too long for the window, never touches it.
+pub const DEFAULT_SNAP_TO_WINDOW_MARGIN: Points = Points(8.0);
+
 /// How an overlay is placed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
@@ -147,7 +153,9 @@ pub struct OverlayConfig {
     pub align: Align,
     /// The gap between the anchor and the overlay.
     pub offset: Points,
-    /// The distance it keeps from the edges of the root view's safe area.
+    /// The distance it keeps from the edges of the root view's safe area,
+    /// once set; until then the app's overlay margin
+    /// ([`DEFAULT_SNAP_TO_WINDOW_MARGIN`], [`crate::element::set_snap_to_window_margin`]).
     pub margin: Points,
     /// A hint (a tooltip), shown after the pointer rested on the anchor
     /// this long: placed against its parent when it has no anchor, shown

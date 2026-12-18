@@ -13,3 +13,38 @@ tap id:backdrop-set
 prop id:backdrop-surface windows.backdrop material=blur
 covers [props] windows
 covers [props] windows.backdrop
+# mod-keymap-over-focused-pointer
+tap id:case-mod-keymap-over-focused-pointer
+# Chosen with the pointer, the trigger has the focus back: Space plays.
+tap id:quality
+expect HD
+tap text:HD
+absent SD
+key space
+expect Plays: 1
+absent SD
+covers [nsh] keymap
+# menu-bar
+tap id:case-menu-bar
+# The bar shows the app's menu, each title in the app's look.
+expect Tools
+style parent:text:Tools backgroundColor #110000ff
+frame parent:text:Tools 0 0 39 28
+# A title opens its menu: the popup, the rows, a shortcut, the check
+# mark and the line between groups, each in the app's look.
+tap text:Tools
+expect Run
+style parent:parent:parent:parent:text:Run backgroundColor #220000ff
+style parent:parent:text:Run backgroundColor #330000ff
+frame parent:parent:text:Run 0 0 70 26
+style text:Ctrl+R color #440000ff
+style text:✓ color #550000ff
+style below:parent:parent:text:Watch backgroundColor #660000ff
+frame below:parent:parent:text:Watch 0 26 70 3
+covers [nsh/base] MenuBar
+covers [props] MenuBar.titleClass
+covers [props] MenuBar.popupClass
+covers [props] MenuBar.itemClass
+covers [props] MenuBar.shortcutClass
+covers [props] MenuBar.checkClass
+covers [props] MenuBar.separatorClass

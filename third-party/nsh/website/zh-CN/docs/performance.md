@@ -149,7 +149,7 @@ let scroll_y = animated_value(0.0);
 view()
     .bind_opacity(&scroll_y.interpolate(&[0.0, 120.0], &[1.0, 0.35]))
     .bind_translate_y(&scroll_y.interpolate(&[0.0, 120.0], &[0.0, -6.0]));
-virtual_list(move || photos.with(Vec::len), move |at| photo_row(photos, at))
+list(move || photos.with(Vec::len), move |at| photo_row(photos, at))
     .scroll_value(&scroll_y)
     .estimated_item_size(px(64.0))
     .flex_1();
@@ -246,7 +246,7 @@ gallery 侧边栏的菜单里有对应的开关。
 
 - 语言：用 Rust 编写应用，或至少编写它最常用的部分（[用 Rust 开发](./rust.md)）；TSX 留给经常变化或在运行时下发的部分。
 - 交互：一次点击只改变少量 mount item，而不是几十个。
-- 列表：长列表一律用虚拟列表（`virtual_list`、`List`），并设置估计的行高；每个条目的状态放在数据里。
+- 列表：长列表一律用虚拟列表（`list`、`List`），并设置估计的行高；每个条目的状态放在数据里。
 - 动画：使用动画值，而不是每帧写入的 signal。
 - 滚动效果：使用 `scroll_value`（`scrollValue`），而不是滚动监听。
 - 处理函数：不在每次按键或每个滚动事件中做繁重工作；用 `computed` 缓存。

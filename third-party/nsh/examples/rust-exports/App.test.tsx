@@ -7,6 +7,8 @@ test("the module returns values at once and promises", async () => {
   expect(app.shows("Formatted at once: $1,234.50")).toBe(true);
   await app.press("Copy statement");
   await app.waitFor("Copied 32 characters");
+  // Rust counted the copy; the accessor TSX holds updated the line.
+  await app.waitFor("Copies so far: 1");
   await app.press("Fetch rate");
   await app.waitFor("Rate: 5%");
 });
@@ -21,4 +23,13 @@ test("the class keeps its state in Rust", async () => {
   await app.press("Accrue");
   await app.waitFor("Accrued: $116.15");
   expect(app.texts()).toContain("Savings: $116.15");
+});
+
+test("a Rust component reads string children and their updates", async () => {
+  const app = await open("./TextChild.tsx");
+  expect(app.shows("**Literal**")).toBe(true);
+  expect(app.shows("**First**")).toBe(true);
+  await app.press("Update child");
+  await app.waitFor("**Second**");
+  expect(app.shows("**First**")).toBe(false);
 });

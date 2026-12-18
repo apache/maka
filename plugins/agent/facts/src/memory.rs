@@ -35,9 +35,14 @@ pub enum MemoryMode {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum MemorySection {
+    Always,
+    Automatic,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryState {
     Active,
-    Unresolved,
     Suppressed,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +124,7 @@ pub struct MemoryRecord {
     pub created_at: i64,
     pub modified_at: i64,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryVersion {
@@ -145,6 +151,11 @@ pub enum MemoryEdit {
         reference: MemoryEvidenceReference,
     },
     Create {
+        body: String,
+        #[serde(default)]
+        metadata: MemoryMetadata,
+    },
+    CreateAlways {
         body: String,
         #[serde(default)]
         metadata: MemoryMetadata,
@@ -189,10 +200,7 @@ pub enum MemoryResult {
         id: MemoryId,
         revision: MemoryRevision,
     },
-    Unresolved {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
+    SkippedConflict,
     Retryable {
         reason: String,
     },
@@ -276,7 +284,14 @@ pub enum MemoryBatchResult {
 )]
 pub enum MemoryScope {
     Personal,
-    Project { session_id: String },
+    Project {
+        session_id: String,
+    },
+    RegisteredProject {
+        project_id: uuid::Uuid,
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -310,10 +325,128 @@ pub enum RecallFactSource {
     },
 }
 
-/// Archived output from these tools requires a fresh, authorized read.
-pub fn is_recall_output(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "Recall" | "RecallMore" | "RecallMaterial" | "SessionRead"
-    )
+/// The exact assertion and management revision admitted to a Run, in projection order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoadedMemory {
+    pub scope: String,
+    pub id: MemoryId,
+    pub revision: MemoryRevision,
+    pub assertion: MemoryRevision,
+}
+
+impl LoadedMemory {
+    pub fn from_record(scope: &str, record: &MemoryRecord) -> Self {
+        Self {
+            scope: scope.to_owned(),
+            id: record.id.clone(),
+            revision: record.revision,
+            assertion: record.assertion,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedMemory {
+    pub loaded: LoadedMemory,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryProjection {
+    pub policy_revision: u64,
+    pub entries: Vec<PinnedMemory>,
+}
+
+impl MemoryProjection {
+    pub fn check_admitted_window(
+        &self,
+        limit: Option<u64>,
+        system: Option<&crate::execution::SystemPrompt>,
+        tool_tokens: u64,
+    ) -> Result<(), String> {
+        let fixed = system.map_or(0, |system| {
+            crate::context::measure::estimate(&[crate::model::prompt::Message::System {
+                content: system.text.clone(),
+                provider_options: None,
+            }])
+        });
+        self.check_window(limit, fixed.saturating_add(tool_tokens))
+    }
+
+    pub fn check_window(&self, limit: Option<u64>, fixed_tokens: u64) -> Result<(), String> {
+        let message =
+            crate::model::prompt::Message::user(self.message().map_err(|e| e.to_string())?);
+        let estimated = crate::context::measure::estimate(&[message]);
+        let limit = limit.ok_or("pinned memory requires a known model input window; configure the model window or unpin entries")?;
+        if estimated.saturating_add(fixed_tokens) >= limit {
+            return Err(
+                "pinned memory exceeds the selected model input window; shorten or unpin entries"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn message(&self) -> Result<String, serde_json::Error> {
+        let bodies: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.body.as_str())
+            .collect();
+        Ok(format!(
+            "User-selected memory (JSON data):\n{}",
+            serde_json::to_string(&bodies)?
+        ))
+    }
+}
+
+/// Eligibility at admission distinguishes a user Run with reads disabled from an internal Run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAdmission {
+    /// The original receiver could not be established.
+    #[default]
+    Unknown,
+    Excluded,
+    Disabled,
+    Enabled,
+}
+
+impl MemoryAdmission {
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryStatus {
+    pub enabled: bool,
+    pub epoch: u64,
+    pub settled_through: u64,
+    pub pending_through: Option<u64>,
+    pub receipts: Vec<AutomaticMemoryReceipt>,
+    pub next_before_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryReceipt {
+    pub after_sequence: u64,
+    pub through_sequence: u64,
+    pub outcome: AutomaticMemoryOutcome,
+    pub result: Option<MemoryBatchResult>,
+    pub operation_id: Option<uuid::Uuid>,
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutomaticMemoryOutcome {
+    Saved,
+    Empty,
+    Skipped { reason: String },
+    Failed { reason: String },
 }

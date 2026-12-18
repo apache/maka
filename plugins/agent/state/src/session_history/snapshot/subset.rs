@@ -47,6 +47,11 @@ pub struct ForkSnapshot {
     baseline: Option<RunId>,
 }
 impl ForkSnapshot {
+    async fn prepare(&self, stop: tokio_util::sync::CancellationToken) -> Result<(), StoreError> {
+        let live = self.baseline.is_none().then_some(&self.guard_cut);
+        self.snapshot.ensure_indexes(live, stop).await
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -118,20 +123,21 @@ impl SessionHistory {
             .await?
         {
             let captured = open(self, receipt, manifest);
-            captured.snapshot.ensure_navigation(stop).await?;
+            captured.prepare(stop).await?;
             return Ok(captured);
         }
         if stop.is_cancelled() {
             return Err(invalid("fork snapshot capture cancelled"));
         }
-        let live = self.capture().await?;
         let selected = match &position {
             ForkPosition::Start => Selected::Live(self.capture_at(0).await?),
-            ForkPosition::End => Selected::Live(self.fork_cut(position.clone()).await?),
+            ForkPosition::End => Selected::Live(self.capture().await?),
             ForkPosition::BeforeTurn { .. }
             | ForkPosition::ThroughTurn { .. }
             | ForkPosition::BeforeSourceTurn { .. }
-            | ForkPosition::ThroughSourceTurn { .. } => select(self, &live, &position).await?,
+            | ForkPosition::ThroughSourceTurn { .. } => {
+                select(self, &self.capture().await?, &position).await?
+            }
         };
         let (guard_cut, baseline) = match &selected {
             Selected::Live(cut) => (cut.clone(), None),
@@ -155,7 +161,7 @@ impl SessionHistory {
             })
             .await?;
         let captured = open(self, receipt, manifest);
-        captured.snapshot.ensure_navigation(stop).await?;
+        captured.prepare(stop).await?;
         Ok(captured)
     }
 }
@@ -349,7 +355,7 @@ async fn select(
         }
         ForkPosition::BeforeSourceTurn { position: address }
         | ForkPosition::ThroughSourceTurn { position: address } => {
-            let index = tree.validate_address(address).await?;
+            let (index, _) = tree.validate_address(address).await?;
             let source = &tree.sections()[index].source;
             let turn = match (source, address) {
                 (
@@ -466,15 +472,18 @@ impl Query for AddressRun {
     type Output = RunId;
     fn execute(self, c: &Connection) -> Result<RunId, StoreError> {
         let run: String = match self {
-            Self::Live(history, sequence) => c.query_row(
-                "SELECT run FROM agent_session_history WHERE owner=? AND session=? AND sequence=?",
-                params![
-                    serde_json::to_string(&history.owner)?,
-                    history.session,
-                    bind_u64(sequence)?
-                ],
-                |row| row.get(0),
-            )?,
+            Self::Live(history, sequence) => {
+                let Some(namespace_id) =
+                    crate::namespace::find_owner_id(c, &history.owner, &history.session)?
+                else {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                };
+                c.query_row(
+                    "SELECT run FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+                    params![namespace_id, bind_u64(sequence)?],
+                    |row| row.get(0),
+                )?
+            }
             Self::Snapshot(parent, sequence) => {
                 read::authorize(c, &parent)?;
                 c.query_row("SELECT run FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND sequence=?",params![parent.id.to_string(),bind_u64(sequence)?],|row|row.get(0))?
@@ -560,8 +569,17 @@ impl Query for LiveCut {
         } else {
             self.1
         };
-        let through = c.query_row("SELECT sequence FROM agent_session_history WHERE owner=? AND session=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-            params![serde_json::to_string(&self.0.owner)?,self.0.session,bind_u64(limit)?],|row|read_u64(row,0)).optional()?.unwrap_or(0);
+        let through = match crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)? {
+            Some(namespace_id) => c
+                .query_row(
+                    "SELECT sequence FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+                    params![namespace_id, bind_u64(limit)?],
+                    |row| read_u64(row, 0),
+                )
+                .optional()?
+                .unwrap_or(0),
+            None => 0,
+        };
         super::super::sql::capture_at(c, &self.0.owner, &self.0.session, Some(through))
     }
 }
@@ -569,14 +587,16 @@ struct MarkerCut(HistoryNamespace, RunId);
 impl Query for MarkerCut {
     type Output = HistoryCut;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(namespace_id) =
+            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        else {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        };
         let through = c.query_row(
-            "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE owner=? AND session=? AND run=? ORDER BY sequence DESC LIMIT 1",
-            params![
-                serde_json::to_string(&self.0.owner)?,
-                self.0.session,
-                self.1.to_string()
-            ],
+            "SELECT h.sequence FROM agent_facts f INDEXED BY agent_facts_run_sequence
+             JOIN agent_session_history h ON h.sequence=f.sequence
+             WHERE f.run=? AND h.namespace_id=? ORDER BY f.sequence DESC LIMIT 1",
+            params![self.1.to_string(), namespace_id],
             |row| read_u64(row, 0),
         )?;
         let cut = super::super::sql::capture_at(c, &self.0.owner, &self.0.session, Some(through))?;
@@ -637,7 +657,7 @@ struct CaptureFork {
 impl Statement for CaptureFork {
     type Value = (Receipt, ContentRef);
     type Output = Self::Value;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(original) = original(c, &self.history, self.id, &self.position)? {
             return Ok(Prepared {
                 value: original,
@@ -646,27 +666,33 @@ impl Statement for CaptureFork {
             });
         }
         self.guard.validate(c)?;
+        let owner_json = serde_json::to_string(&self.history.owner)?;
+        crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &self.history.session)?;
         if let Some(marker) = self.baseline {
             fork::validate_baseline(c, &self.history, &self.guard_cut, marker)?;
         } else {
             fork::validate_current(c, &self.history, &self.guard_cut)?;
         }
-        let (parent, source, footer) = match self.selected {
+        let (parent, source, footer) = match &self.selected {
             Selected::Live(cut) => {
-                let source = super::super::sql::latest(c, &self.history, &cut)?
+                let source = super::super::sql::latest(c, &self.history, cut)?
                     .map_or(ForkSnapshotSource::Empty, |run| {
                         ForkSnapshotSource::Canonical { run: run.run }
                     });
                 let prepared = capture::Capture(
                     self.history.clone(),
-                    CaptureRequest { id: self.id, cut },
+                    CaptureRequest {
+                        id: self.id,
+                        cut: cut.clone(),
+                    },
+                    None,
                     None,
                 )
                 .execute(c)?;
                 (None, source, prepared.value)
             }
             Selected::Snapshot { parent, cut, .. } => {
-                read::authorize(c, &parent)?;
+                read::authorize(c, parent)?;
                 let (owner, session) = match &parent.access {
                     Access::Captured { owner, session }
                     | Access::Adopted { owner, session, .. }
@@ -677,9 +703,9 @@ impl Statement for CaptureFork {
                         "subset creator is not its actual parent Snapshot scope",
                     ));
                 }
-                let (source, footer) = match &cut {
+                let (source, footer) = match cut {
                     SelectionCut::Canonical { cut } => {
-                        (latest(c, &parent, cut)?, copy(c, &parent, self.id, cut)?)
+                        (latest(c, parent, cut)?, copy(c, parent, self.id, cut)?)
                     }
                     SelectionCut::Imported { through_message } => (
                         if through_message.is_some() {
@@ -687,15 +713,15 @@ impl Statement for CaptureFork {
                         } else {
                             ForkSnapshotSource::Empty
                         },
-                        imported::copy(c, &parent, self.id, *through_message)?,
+                        imported::copy(c, parent, self.id, *through_message)?,
                     ),
                 };
                 c.execute(
                     "INSERT INTO agent_history_snapshots VALUES(?,?,?,?,?)",
                     params![
                         self.id.to_string(),
-                        serde_json::to_string(&self.history.owner)?,
-                        self.history.session,
+                        &owner_json,
+                        &self.history.session,
                         "{}",
                         content_id(c, &footer)?
                     ],
@@ -703,8 +729,8 @@ impl Statement for CaptureFork {
                 (
                     Some(Parent {
                         id: parent.id,
-                        manifest: parent.manifest,
-                        cut,
+                        manifest: parent.manifest.clone(),
+                        cut: cut.clone(),
                     }),
                     source,
                     footer,
@@ -714,9 +740,9 @@ impl Statement for CaptureFork {
         let receipt = Receipt {
             kind: ReceiptKind::ForkSnapshot,
             id: self.id,
-            position: self.position,
+            position: self.position.clone(),
             parent,
-            guard_cut: self.guard_cut,
+            guard_cut: self.guard_cut.clone(),
             baseline: self.baseline,
             source,
         };
@@ -767,7 +793,7 @@ fn copy(
 ) -> Result<ContentRef, StoreError> {
     let mut builder = capture::Builder::new(c, id);
     let mut statement = c.prepare_cached(
-        "SELECT b.payload FROM agent_history_snapshot_inventory_pages p JOIN contents b ON b.id=p.content_id WHERE p.snapshot=? ORDER BY p.first_ordinal",
+        "SELECT maka_content_bytes(b.payload,b.encoding) FROM agent_history_snapshot_inventory_pages p JOIN contents b ON b.id=p.content_id WHERE p.snapshot=? ORDER BY p.first_ordinal",
     )?;
     let mut rows = statement.query([parent.id.to_string()])?;
     while let Some(row) = rows.next()? {
@@ -790,6 +816,7 @@ fn copy(
                 } => *sequence <= cut.through_sequence,
                 Entry::Position {
                     row: SnapshotPosition::Canonical { sequence, .. },
+                    ..
                 } => *sequence <= cut.through_sequence,
                 _ => false,
             };

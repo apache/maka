@@ -218,13 +218,9 @@ impl Owner {
         {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &source.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&source.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return Ok(rejected(Rejection::WorkspaceUnavailable));
         }
@@ -288,25 +284,53 @@ impl Owner {
             let floor = self.capture_sandbox(&parent, scope.sandbox_floor()).await?;
             self.mcp_projects.capture(&parent.workspace, &floor).await?
         } else {
-            self.mcp_projects.base.clone()
+            self.mcp_projects.base_ready().await
         };
-        let policy = self.creation_policy(scope).await?;
-        let tools = intersect_tools(parent.tools, policy.tools).map(|names| {
+        let caller = self.agent_caller(scope).await?;
+        let checkpoint_managed = self.store.checkpoint_execution().is_some();
+        let ceiling = if checkpoint_managed {
+            HostCapabilities::default()
+        } else {
+            let base = parent
+                .host_capability_ceiling
+                .unwrap_or(HostCapabilities::ALL);
+            caller.as_ref().map_or(base, |caller| {
+                base.intersect(parent.host_capabilities)
+                    .intersect(caller.host_capabilities)
+            })
+        };
+        let inherited_host_capabilities = if caller.is_some() {
+            ceiling
+        } else {
+            parent.host_capabilities.intersect(ceiling)
+        };
+        let fork_host_ceiling = if caller.is_some() || checkpoint_managed {
+            Some(ceiling)
+        } else {
+            parent.host_capability_ceiling
+        };
+        let (incognito, parent_session_id, tools, permissions, caller_fence) = match caller {
+            None => (
+                parent.incognito,
+                None,
+                parent.tools,
+                parent.permissions,
+                None,
+            ),
+            Some(caller) => (
+                parent.incognito || caller.incognito,
+                Some(caller.session_id),
+                intersect_tools(parent.tools, caller.tools),
+                cap_permissions(parent.permissions, &caller.permissions),
+                Some(caller.fence),
+            ),
+        };
+        let tools = tools.map(|names| {
             names
                 .into_iter()
                 .filter(|name| catalog.tools.contains(name))
                 .collect()
         });
-        let ceiling = policy.permissions;
-        let access = match (parent.permissions.access, ceiling.access) {
-            (WorkspaceAccess::ReadOnly, _) | (_, WorkspaceAccess::ReadOnly) => {
-                WorkspaceAccess::ReadOnly
-            }
-            (WorkspaceAccess::WorkspaceWrite, _) | (_, WorkspaceAccess::WorkspaceWrite) => {
-                WorkspaceAccess::WorkspaceWrite
-            }
-            _ => WorkspaceAccess::DangerFullAccess,
-        };
         let (candidate, workspace_statement) = self
             .store
             .prepare_creation_workspace(&self.prefix, |_| &parent.workspace, None, &writer)
@@ -314,15 +338,23 @@ impl Owner {
             .map_err(fork_failure)?;
         let workspace = candidate.reference();
         let stamp = candidate.stamp();
+        let native_access_before_external = parent_session_id
+            .is_none()
+            .then_some(parent.native_access_before_external)
+            .flatten();
+        let backend = match parent.backend {
+            Some(backend) => Some(backend),
+            None => {
+                resolve_inherited_backend(None, self.remembered_backend(&input.session_id).await)?
+            }
+        };
         let configuration = StoredSessionConfiguration {
-            incognito: parent.incognito || policy.incognito,
-            parent_session_id: scope
-                .identity
-                .agent()
-                .map(|source| source.session_id.clone()),
-            backend: parent.backend,
-            applied_preset: parent.applied_preset,
+            incognito,
+            parent_session_id,
+            backend,
+            applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
+            system_prompt: parent.system_prompt,
             collaboration_mode: CollaborationMode::Agent,
             tools,
             title: input.title,
@@ -330,11 +362,12 @@ impl Owner {
             pinned: false,
             labels: input.labels,
             workspace,
-            permissions: WorkspacePermissions {
-                access,
-                request_permissions: parent.permissions.request_permissions
-                    && ceiling.request_permissions,
-            },
+            permissions,
+            host_capabilities: input
+                .host_capabilities
+                .intersect(inherited_host_capabilities),
+            host_capability_ceiling: fork_host_ceiling,
+            native_access_before_external,
             boundary_revision: 0,
         };
 
@@ -350,7 +383,9 @@ impl Owner {
             .map_err(fork_failure)?;
         let at = now();
         let recorded_at = UnixMillis(at.try_into().map_err(|_| "agent_clock_invalid")?);
-        let catalog = self.canonical_catalog()?;
+        let catalog = self
+            .canonical_catalog()?
+            .with_cancellation(scope.cancellation.clone());
         let control = catalog.control_statement(
             claim.session_id.clone(),
             ControlCommand {
@@ -403,7 +438,7 @@ impl Owner {
                             statement,
                             planned,
                             source: self.data_source.clone(),
-                            caller: policy.caller,
+                            caller: caller_fence,
                             session_create_tool,
                         })
                     })
@@ -463,7 +498,7 @@ impl Owner {
                             statement,
                             planned,
                             source: self.data_source.clone(),
-                            caller: policy.caller,
+                            caller: caller_fence,
                             session_create_tool,
                         })
                     })
@@ -525,6 +560,9 @@ where
     type Output = (Value, Option<S::Output>);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
@@ -535,7 +573,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let session_create_tool = self.session_create_tool;
@@ -641,7 +679,7 @@ struct EmptyHistory;
 impl Statement for EmptyHistory {
     type Value = ();
     type Output = ();
-    fn execute(self, _: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, _: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
         Ok(Prepared {
             value: (),
             changed: false,
@@ -698,4 +736,61 @@ fn fork_failure(error: StoreError) -> String {
         _ => "agent_fork_failed",
     }
     .into()
+}
+
+fn resolve_inherited_backend(
+    parent: Option<BackendPreference>,
+    remembered: Result<Option<BackendPreference>, String>,
+) -> Result<Option<BackendPreference>, String> {
+    if let Some(backend) = parent {
+        return Ok(Some(backend));
+    }
+    match remembered {
+        Ok(backend) => Ok(backend),
+        Err(error) if error == "agent_message_backend_unavailable" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_backend(model: &str) -> BackendPreference {
+        BackendPreference::Model {
+            host_root_id: None,
+            connection_id: "conn-1".into(),
+            model_id: model.into(),
+            service_tier: None,
+            thinking_level: None,
+        }
+    }
+
+    #[test]
+    fn inherited_backend_maps_historical_unavailable_to_none_and_propagates_real_errors() {
+        let explicit = sample_backend("gpt-4.1");
+        assert_eq!(
+            resolve_inherited_backend(Some(explicit.clone()), Err("unused".into())),
+            Ok(Some(explicit))
+        );
+
+        let remembered = sample_backend("gpt-4.1-mini");
+        assert_eq!(
+            resolve_inherited_backend(None, Ok(Some(remembered.clone()))),
+            Ok(Some(remembered))
+        );
+        assert_eq!(resolve_inherited_backend(None, Ok(None)), Ok(None));
+        assert_eq!(
+            resolve_inherited_backend(None, Err("agent_message_backend_unavailable".into())),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_inherited_backend(None, Err("database disk image is malformed".into())),
+            Err("database disk image is malformed".into())
+        );
+        assert_eq!(
+            resolve_inherited_backend(None, Err("agent_executor_descriptor_changed".into())),
+            Err("agent_executor_descriptor_changed".into())
+        );
+    }
 }

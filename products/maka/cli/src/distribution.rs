@@ -350,12 +350,11 @@ pub(crate) fn validate_windows_service(path: &Path) -> Result<(), HostError> {
     Target::Win32X64.validate_binary(&mut regular_file(path)?, true)
 }
 
-/// Resolve the preview channel once; subsequent retries use this exact version.
-pub(crate) async fn preview_version() -> Result<Version, HostError> {
+/// Resolve the nightly channel once; subsequent retries use this exact version.
+pub(crate) async fn nightly_version() -> Result<Version, HostError> {
     #[derive(Deserialize)]
     struct Tags {
-        #[serde(rename = "rust-preview")]
-        preview: String,
+        nightly: String,
     }
     let name = Target::current()?.package_name().replace('/', "%2f");
     let mut response = client()?
@@ -372,9 +371,9 @@ pub(crate) async fn preview_version() -> Result<Version, HostError> {
         bytes.extend_from_slice(&chunk);
     }
     let tags: Tags = serde_json::from_slice(&bytes)?;
-    let version = Version::parse(&tags.preview)?;
-    if !version.pre.as_str().starts_with("rust-preview.") || !version.build.is_empty() {
-        return Err("rust-preview points outside the native preview channel".into());
+    let version = Version::parse(&tags.nightly)?;
+    if !version.pre.as_str().starts_with("nightly.") || !version.build.is_empty() {
+        return Err("nightly points outside the native nightly channel".into());
     }
     Ok(version)
 }
@@ -594,6 +593,10 @@ mod tests {
             append(
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Info.plist",
                 b"<plist version=\"1.0\"/>\n",
+            );
+            append(
+                "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns",
+                b"icns",
             );
             append(target.host_shell().unwrap(), &binary);
             for name in [
@@ -930,7 +933,7 @@ mod tests {
                 false,
                 Some("bin/Maka.app/Contents/Resources/DISCLAIMER"),
             ),
-            // A package has no optional files.
+            // Unlisted bundle files are rejected.
             (
                 macos,
                 Some("bin/Maka.app/Contents/Resources/extra"),
@@ -1017,5 +1020,52 @@ mod tests {
             assert!(!destination.exists());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn accepts_macos_packages_with_or_without_optional_host_icon() {
+        let target = Target::DarwinArm64;
+        let host_icon = "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns";
+        let host_resources_dir = "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/";
+        let client = Client::builder().no_proxy().build().unwrap();
+        let offline = Url::parse("http://127.0.0.1:1/").unwrap();
+
+        // Package carrying an explicit Resources/ directory entry and Maka.icns.
+        let with_icon_root = tempfile::tempdir().unwrap();
+        let with_icon = package(target, Some(host_resources_dir), Some(true), None);
+        let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&with_icon)));
+        let origin = registry(target, with_icon, integrity).await;
+        let artifact = request(target, with_icon_root.path())
+            .resolve(client.clone(), origin)
+            .await
+            .unwrap();
+        assert!(artifact.directory.join(host_icon).is_file());
+
+        // Older macOS package omitting Maka Host.app's optional icon resource.
+        let without_icon_root = tempfile::tempdir().unwrap();
+        let without_icon = package(target, None, Some(true), Some(host_icon));
+        let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&without_icon)));
+        let origin = registry(target, without_icon, integrity).await;
+        let artifact = request(target, without_icon_root.path())
+            .resolve(client.clone(), origin)
+            .await
+            .unwrap();
+        assert!(!artifact.directory.join(host_icon).exists());
+        let reused = request(target, without_icon_root.path())
+            .resolve(client.clone(), offline.clone())
+            .await
+            .unwrap();
+        assert_eq!(artifact.directory, reused.directory);
+
+        // Planting an unrecorded icon file into a cached older package must fail cache verification.
+        let planted = artifact.directory.join(host_icon);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, b"unrecorded").unwrap();
+        assert!(
+            request(target, without_icon_root.path())
+                .resolve(client, offline)
+                .await
+                .is_err()
+        );
     }
 }

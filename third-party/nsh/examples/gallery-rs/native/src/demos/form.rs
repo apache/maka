@@ -881,7 +881,7 @@ pub(crate) fn Form() -> impl IntoElement {
 
 /// The sheet of inputs (`open` while it shows), its fields animated by
 /// `fx`.
-fn sheet_view(open: Signal<bool>, fx: &[FieldFx]) -> Modal {
+fn sheet_view(open: Signal<bool>, fx: &[FieldFx]) -> Dialog {
     let close = move |_: &()| open.set(false);
     let fields = SHEET_FIELDS
         .iter()

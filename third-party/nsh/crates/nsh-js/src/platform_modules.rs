@@ -2,7 +2,7 @@
 //! (`isAvailable`, `BackHandler.on("press" | "progress", …)` over the
 //! registry's module),
 //! `nsh/ios` (`isAvailable`, `InputAccessoryView`), `nsh/mobile`
-//! (`isAvailable`, with the registry's `TabBar`), `nsh`'s `WebView` and
+//! (`isAvailable`, `hasLiquidGlass`, `TabBar` and `TabView`), `nsh`'s `WebView` and
 //! `Video` (their host elements as components, which the compiler makes
 //! in place for their tags), `nsh/native` (`nativeComponent`: the
 //! JS face of components the embedding app registers natively;
@@ -566,18 +566,72 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 )];
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
-/// `TabBar`).
-pub(crate) const MOBILE_EXPORTS: &[Item] = &[(
-    "isAvailable",
-    Export::Value(|cx| {
-        let env = crate::env::current(cx);
-        boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
-    }),
-    Ts::value(
-        "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
-        "boolean",
+/// `TabBar` and `TabView`).
+pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "hasLiquidGlass",
+        Export::Value(|cx| boolean(crate::env::current(cx).liquid_glass)),
+        Ts::value("Whether UIKit provides native Liquid Glass.", "boolean"),
     ),
-)];
+    (
+        "isAvailable",
+        Export::Value(|cx| {
+            let env = crate::env::current(cx);
+            boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
+        }),
+        Ts::value(
+            "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
+            "boolean",
+        ),
+    ),
+    (
+        "Icon",
+        Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
+        Ts::function(
+            "A `TabBar` tab's icon (its `icon` or `selectedIcon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
+            &[
+                "(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): TabIcon",
+            ],
+        ),
+    ),
+];
+
+/// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg?, symbol? }`
+/// read from the props once (a JSX call passes getters).
+unsafe extern "C" fn icon(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let props = arg(argc, argv, 0);
+    // SAFETY: a new object and borrowed props; each value read is owned and
+    // either moved into the object or freed.
+    unsafe {
+        let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(out) {
+            return out;
+        }
+        if qjs::JS_IsObject(props) {
+            for key in [c"svg", c"symbol"] {
+                let value = qjs::JS_GetPropertyStr(cx, props, key.as_ptr());
+                if qjs::JS_IsException(value) {
+                    qjs::JS_FreeValue(cx, out);
+                    return value;
+                }
+                if qjs::JS_IsString(value) {
+                    if qjs::JS_SetPropertyStr(cx, out, key.as_ptr(), value) < 0 {
+                        qjs::JS_FreeValue(cx, out);
+                        return qjs::JS_EXCEPTION;
+                    }
+                } else {
+                    qjs::JS_FreeValue(cx, value);
+                }
+            }
+        }
+        out
+    }
+}
 
 /// `nsh/ios`.
 pub(crate) const IOS_EXPORTS: &[Item] = &[(
@@ -642,7 +696,7 @@ pub(crate) const VIDEO_EXPORTS: &[Item] = &[(
     "Video",
     Export::Value(|cx| dom::host_component(cx, "video", false)),
     Ts::value(
-        "A video player (AVPlayer / MediaPlayer); its `ref` has `seek(seconds)`.",
+        "A video player (AVPlayer / MediaPlayer); its `ref` has `seek(seconds)` and `captureFrame(options?)`.",
         "(props: VideoProps) => JSX.Element",
     ),
 )];
@@ -665,7 +719,20 @@ unsafe extern "C" fn native_component(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_FALSE];
+    native(cx, render_native, 1, &mut data)
+}
+
+/// `gpuView(name, { props, events })`: the component of the GPU views
+/// drawn by the renderer a UI set registered as `name`: a native
+/// component's props and events, and children over what it draws.
+unsafe extern "C" fn gpu_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_TRUE];
     native(cx, render_native, 1, &mut data)
 }
 
@@ -714,8 +781,8 @@ unsafe extern "C" fn render_native(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (name, spec).
-    let (name, spec) = unsafe { (*data, *data.add(1)) };
+    // SAFETY: three data values (name, spec, whether it is a GPU view).
+    let (name, spec, gpu) = unsafe { (*data, *data.add(1), qjs::JS_ToBool(cx, *data.add(2)) == 1) };
     let props = arg(argc, argv, 0);
     let Some(own) = names(cx, spec, c"props") else {
         return qjs::JS_EXCEPTION;
@@ -723,7 +790,8 @@ unsafe extern "C" fn render_native(
     let Some(events) = names(cx, spec, c"events") else {
         return qjs::JS_EXCEPTION;
     };
-    let node = match dom::create_element(cx, Tag::Native) {
+    let tag = if gpu { Tag::GpuView } else { Tag::Native };
+    let node = match dom::create_element(cx, tag) {
         Ok(node) => node,
         Err(e) => return e,
     };
@@ -734,6 +802,14 @@ unsafe extern "C" fn render_native(
         skip.push("children".into());
         let skip_refs: Vec<&str> = skip.iter().map(String::as_str).collect();
         dom::spread_except(cx, node, props, &skip_refs)?;
+        // A GPU view's children show over what it draws.
+        if gpu {
+            let reader = dom::prop_reader(cx, props, "children");
+            let r = dom::insert_value_at(cx, node, reader, None);
+            // SAFETY: ours.
+            unsafe { qjs::JS_FreeValue(cx, reader) };
+            r?;
+        }
         // Its own props, as the component's (`$name`), followed.
         for key in &own {
             let get = dom::prop_reader(cx, props, key);
@@ -840,6 +916,16 @@ pub(crate) const NATIVE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "gpuView",
+        Export::Function(gpu_view, 2),
+        Ts::function(
+            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.",
+            &[
+                "<P extends object = {}, E extends object = {}>(name: string, spec: NativeComponentSpec<P, E>): (props: GpuViewProps<P, E>) => JSX.Element",
+            ],
+        ),
+    ),
+    (
         "nativeModule",
         Export::Function(native_module, 1),
         Ts::function(
@@ -859,6 +945,12 @@ export type NativeEventHandlers<E> = { [K in keyof E & string as `on${Capitalize
  * platform then pushes its value (a number or a color) to the component
  * on every frame it changes, without JS. */
 export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & { ref?: NativeComponentRef | ((node: NativeComponentRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
+
+/** The props of a GPU view (`gpuView`): a view's, with its children over
+ * what the renderer draws, the renderer's own props `P` (numbers and
+ * colors may be animated values, which reach it without JS) and handlers
+ * of its events `E`. */
+export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
 
 /** What a native component takes and emits. */
 export interface NativeComponentSpec<P, E> {

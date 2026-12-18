@@ -31,7 +31,9 @@ nsh run App.tsx --target ios                          # a TSX app
 `nsh` uses a booted simulator, or boots the newest iPhone. For a Rust app it builds the app's own runner with your
 crate, installs it and shows its logs in the terminal; a change to the crate's Rust code builds it again and restarts
 the app. For a TSX app it installs the development host and keeps the app up to date as you save, with logs in the
-terminal. `--device` picks a simulator by name or UDID. The simulator is where to check an app
+terminal. The host is installed as the app, under its `nsh.json` `id`, with its `name` and iOS `icon` on the home
+screen, so its keychain items and data are the app's own
+([Development hosts](./dev-server-and-debugging.md#nsh-run)). `--device` picks a simulator by name or UDID. The simulator is where to check an app
 as an iPhone shows it; [Mac Catalyst](./getting-started.md#mac-catalyst) (`--target catalyst`) is for
 Catalyst-specific work.
 
@@ -425,8 +427,10 @@ replaced or removed (`nil`). Desktop and web apps are not embedded, so they have
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Give a token its dark-mode value under `dark`
-(one set only under `light` or `theme` is that color in both modes):
+over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
+tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
+tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+modes; one set only under `dark` keeps the app's light-mode value):
 
 ```swift
 try app.setThemeOverrides("""
@@ -464,9 +468,12 @@ app.onOpenURL = { url in
 
 Rust code that shows a system view controller (the camera, a share sheet) presents it over the surface whose code
 asked. In a main-thread task (`run_on_main_thread`), `nsh_platform_ios::presenting_controller(mtm)` is the top view
-controller of that surface's window, else of the app's key window. `prepare_image(bytes, name, &request)` prepares
-image bytes as `Picker.pickImages` does: upright, scaled and encoded as the request says. `nsh-extra`'s camera
-(`crates/nsh-extra/src/camera/ios.rs`) uses both.
+controller of that surface's window, else of the app's key window. `native_view(mtm, node)` is the `UIView` of an
+element of that surface (the node of its `ref`, a `NodeRef` argument of a module function; `ROOT_ID` for the
+surface's root view), in the surface or one of its modals: the source view of a popover that belongs to the element,
+as a share sheet points at its button on an iPad. Take both while the task runs. They are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or removes a view NSH owns. `prepare_image(bytes, name, &request)`
+prepares image bytes as `Picker.pickImages` does: upright, scaled and encoded as the request says. `nsh-extra`'s
+camera (`crates/nsh-extra/src/camera/ios.rs`) uses `presenting_controller` and `prepare_image`.
 
 ## Limits
 

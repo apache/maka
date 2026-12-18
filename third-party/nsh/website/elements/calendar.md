@@ -120,7 +120,47 @@ The value is an ISO date, `"2026-10-28"`, as an HTML `<input type="date">`'s; wi
 - Without `range`, a press on a day picks it.
 - With `range`, the first press starts the range and the second ends it, the days between them in the range (each
   `selected`, its ends included, see [Items](#items)). A second press on an earlier day starts the range over from it,
-  as does a press once the range is complete. A half range shows until it is complete and only then is reported.
+  as does a press once the range is complete. A half range shows until it is complete, and `onChange` reports the
+  range only then.
+
+With `range`, `onChangeStart({ value })` reports each range the user starts, as `[start, null]`. Use it when the range
+also shows outside the grid: start and end fields above it, a summary line, or an Apply button that waits for the end.
+`onChange` still reports complete ranges only.
+
+To keep the start in your own state, set `value` to it. The calendar shows the value you set, so the next value you set
+replaces the start: a Cancel that puts back the applied range drops the half range, and the next press starts a new
+one.
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { Button, Calendar, type CalendarValue } from "nsh/base";
+
+function TripDates() {
+  const applied = signal<CalendarValue>(["2026-10-05", "2026-10-07"]);
+  const draft = signal<CalendarValue>(applied());
+  const ends = () => {
+    const value = draft();
+    return Array.isArray(value) ? value : [null, null];
+  };
+  return (
+    <View class="gap-2">
+      <Text>{`${ends()[0] ?? "Start"} – ${ends()[1] ?? "End"}`}</Text>
+      <Calendar
+        range
+        value={draft()}
+        onChangeStart={({ value }) => draft.set(value)}
+        onChange={({ value }) => draft.set(value)}
+      />
+      <Button onPress={() => draft.set(applied())}>
+        <Text>Cancel</Text>
+      </Button>
+      <Button disabled={ends()[1] === null} onPress={() => applied.set(draft())}>
+        <Text>Apply</Text>
+      </Button>
+    </View>
+  );
+}
+```
 
 The calendar opens on the month of the value (a range's start), else today's.
 
@@ -226,6 +266,7 @@ language.
 |---|---|---|---|---|
 | `value` | `.value(..)` | `CalendarValue` | none | The value, owned by the app. |
 | `defaultValue` | `.default_value(..)` | `CalendarValue` | `null` | The value at first, without `value`. |
+| `defaultMonth` | `.default_month(..)` | `string` | today's month | The month shown at first while there is no value, as an ISO date in it (`"2026-12-01"`). A value's month comes first. |
 | `range` | `.range(..)` | `boolean` | `false` | Pick a range: the first press starts it, the second ends it. |
 | `numberOfMonths` | `.number_of_months(..)` | `number` | `1` | How many months show side by side. |
 | `firstDayOfWeek` | `.first_day_of_week(..)` | `number` | `0` | The day the weeks start on, `0` Sunday to `6` Saturday. |
@@ -246,6 +287,7 @@ language.
 | Event | Rust | Description |
 |---|---|---|
 | `onChange` | `.on_change(\|value\| ..)` | The user picked a complete value: `{ value }`, a day or a range. Set `value` to follow it. A `value` the app passes is never reported. |
+| `onChangeStart` | `.on_change_start(\|value\| ..)` | With `range`, the user started a range: `{ value }`, `[start, null]`. `onChange` reports it once the second press ends it. Set `value` to it to keep the start as your own ([Value](#value)). |
 
 ## Parts
 
@@ -277,6 +319,19 @@ keep the weeks. A key that reaches a disabled day goes on to the next day that i
 and End back toward the day they left). Moving past the shown months turns them. Previous, the toggles, Next, the months and the years take
 presses.
 `gpui-base`'s days take presses only; the keys are NSH's, after the WAI-ARIA date picker dialog.
+
+The month and the year views are one stop of Tab each as well: it lands on the shown month or year, else (a page of
+years without it) the page's first year. Then:
+
+| Key | Action |
+|---|---|
+| Left / Right | The month or year before or after. |
+| Up / Down | The month or year a row above or below. |
+| Home / End | The first or last of the row. |
+| Page Up / Page Down | The year view: the year a page (twenty years) before or after, within `yearRange`. |
+| Return, Space | Picks it: the view goes back to the days, the keyboard on the days' stop. |
+
+Left and Right trade places in a right-to-left layout, as with the days. A move past the shown page of years turns it.
 
 ## Accessibility
 

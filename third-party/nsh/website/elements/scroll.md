@@ -67,7 +67,7 @@ are methods of the `Scrollable` trait, which lists share.
 | `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging dismisses the keyboard. |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | Whether a tap dismisses the keyboard: `never` (the tap only dismisses it), `always` (it stays up), `handled` (it stays up when something handles the tap). |
 | `scrollValue` | `.scroll_value(&value)` | `AnimatedValue` | | An animated value fed with the scroll offset (main axis), for scroll-linked animations. |
-| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | Minimum milliseconds between `onScroll` events (at most one per frame anyway). |
+| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | Minimum milliseconds between `onScroll` events within a phase. Before a subscribed drag, momentum or scroll-end event, the view reports any pending movement. |
 
 ### Pull to refresh
 
@@ -149,7 +149,7 @@ scroll()
 
 | Event | Rust | Payload | When |
 |---|---|---|---|
-| `onScroll` | `.on_scroll` | `ScrollEvent` | The offset changed (at most once per frame, and no more often than `scrollEventThrottle`). |
+| `onScroll` | `.on_scroll` | `ScrollEvent` | The offset changed (coalesced within a phase according to `scrollEventThrottle`). |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` (`Point<Points>`) | The user started / stopped dragging. |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | A glide after the drag started / stopped. A glide caught by a new drag still ends with `onMomentumEnd`. |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | Scrolling came to rest. |
@@ -168,7 +168,7 @@ zooms).
 
 | Method | Rust | Description |
 |---|---|---|
-| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | Scrolls to an offset. |
+| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | Scrolls to an offset. While an animated command moves a snapping scroll view, it travels through the intermediate offsets before snapping resumes. |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, Some(point(x, y)), animated)` | Zooms to `scale` (clamped to the limits) with the content point (`x`, `y`, unzoomed points) in the middle of the viewport, or around the middle. E.g. a double tap zooming in on the tapped point. |
 
 ```tsx tabs

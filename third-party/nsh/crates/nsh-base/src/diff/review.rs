@@ -41,8 +41,11 @@ pub(crate) struct LineDrag {
 pub(crate) struct Nav {
     /// The change.
     hunk: usize,
-    /// Where the view scrolls to.
+    /// Where the view scrolls to, in content coordinates.
     y: Points,
+    /// Top inset when the navigation started; an inset change shifts hunks
+    /// relative to the viewport, invalidating this cached target.
+    inset_top: Points,
     /// The view got there.
     reached: bool,
 }
@@ -100,12 +103,21 @@ pub(crate) fn hunk_spans(rows: &[Row], geometry: &Geometry) -> Vec<(usize, Point
 }
 
 /// The box of each change's rows in `rows`, as wide as `width`.
-pub(crate) fn hunk_bounds(rows: &[Row], geometry: &Geometry, width: Points) -> Vec<DiffHunkBounds> {
+pub(crate) fn hunk_bounds(
+    rows: &[Row],
+    geometry: &Geometry,
+    width: Points,
+    inset: EdgeInsets,
+) -> Vec<DiffHunkBounds> {
+    let inner_width = (width - inset.left - inset.right).max(Points::ZERO);
     hunk_spans(rows, geometry)
         .into_iter()
         .map(|(hunk, top, bottom)| DiffHunkBounds {
             index: hunk as u32,
-            bounds: bounds(point(px(0.0), top), size(width, bottom - top)),
+            bounds: bounds(
+                point(inset.left, top + inset.top),
+                size(inner_width, bottom - top),
+            ),
         })
         .collect()
 }
@@ -191,7 +203,7 @@ impl Dv {
                 anchor,
                 head: line,
                 shift: at.y - page.y,
-                scroll: self.scroll_y.get_untracked(),
+                scroll: self.row_scroll_y(),
                 moved: false,
                 extended: shift,
             }));
@@ -222,7 +234,7 @@ impl Dv {
         let Some(mut drag) = self.line_drag.get() else {
             return;
         };
-        let y = page.y + drag.shift + (self.scroll_y.get_untracked() - drag.scroll);
+        let y = page.y + drag.shift + (self.row_scroll_y() - drag.scroll);
         let line = {
             let st = self.st.borrow();
             let row = st.geometry.row_at(y);
@@ -320,11 +332,26 @@ impl Dv {
             .is_some_and(|l| selection.start as usize <= l && l <= selection.end as usize)
     }
 
-    fn line_number_press(&self, side: DiffSide, line: usize) {
-        self.emit(DiffViewEvent::LineNumberPress(DiffLine {
+    /// Line `line` of `side` with its number and file, `None` past the
+    /// side's last line.
+    pub(crate) fn line_info(&self, side: DiffSide, line: usize) -> Option<DiffLine> {
+        let st = self.st.borrow();
+        let text = match side {
+            DiffSide::Old => &st.old,
+            DiffSide::New => &st.new,
+        };
+        (line < text.lines()).then(|| DiffLine {
             side,
             line: line as u32,
-        }));
+            number: text.number(line) as u64,
+            file: st.files.file_of(side, line).map(|file| file as u32),
+        })
+    }
+
+    fn line_number_press(&self, side: DiffSide, line: usize) {
+        if let Some(info) = self.line_info(side, line) {
+            self.emit(DiffViewEvent::LineNumberPress(info));
+        }
     }
 
     // Hover and the add control.
@@ -452,43 +479,55 @@ impl Dv {
 
     /// Annotation `id` laid out `height` tall: the rows below it move.
     pub(crate) fn annotation_laid_out(&self, id: &SharedString, height: Points) {
-        {
-            let mut st = self.st.borrow_mut();
-            let known = st.annotation_heights.get(id).copied();
-            if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
-                return;
-            }
-            st.annotation_heights.insert(id.clone(), height);
-            st.place();
+        if !self.st.borrow_mut().update_annotation_height(id, height) {
+            return;
         }
-        self.geo.update(|g| *g += 1);
+        // Coalesce bursts of `on_layout` callbacks from one layout pass into
+        // one reactive geometry bump instead of cascading across every
+        // annotation on each callback.
+        if !self.geo_pending.replace(true) {
+            let dv = self.clone();
+            self.spawn(async move {
+                if dv.geo_pending.replace(false) {
+                    dv.geo.update(|g| *g += 1);
+                }
+            });
+        }
     }
 
     /// The top of annotation `id`, `None` while it does not show.
     pub(crate) fn annotation_top(&self, id: &SharedString) -> Option<Points> {
         self.rev.get();
         self.geo.get();
-        let st = self.st.borrow();
-        let index = st.annotations.iter().position(|a| a.id == *id)?;
-        st.placed.get(index).copied().flatten().map(|(_, top)| top)
+        self.st.borrow().annotation_top(id)
     }
 
     // Scrolling.
 
-    /// Scrolls `y` to the top of the view (as far as the rows go), with
-    /// an animation: to change `hunk`, which navigation goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>) {
-        let max = {
-            let st = self.st.borrow();
-            (st.geometry.height() - self.viewport.get_untracked().height).max(Points::ZERO)
-        };
-        let y = y.min(max).max(Points::ZERO);
+    fn row_scroll_y(&self) -> Points {
+        self.content_scroll_y.get_untracked() - self.content_inset_untracked().top
+    }
+
+    fn scroll_range_end(&self) -> Points {
+        let inset = self.content_inset_untracked();
+        (self.st.borrow().geometry.height() + inset.top + inset.bottom
+            - self.viewport.get_untracked().height)
+            .max(Points::ZERO)
+    }
+
+    /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
+    /// content goes), with an animation: to change `hunk`, which navigation
+    /// goes on from.
+    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
+        let top = self.content_inset_untracked().top;
+        let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
         self.nav.set(hunk.map(|hunk| Nav {
             hunk,
-            y,
-            reached: (self.scroll_y.get_untracked() - y).abs() < px(1.0),
+            y: offset,
+            inset_top: top,
+            reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
         }));
-        self.vscroll.scroll_to(point(px(0.0), y), true);
+        self.vscroll.scroll_to(point(px(0.0), offset), animated);
     }
 
     /// The view scrolled to `y`: a navigation got there, or the user
@@ -497,6 +536,10 @@ impl Dv {
         let Some(mut nav) = self.nav.get() else {
             return;
         };
+        if nav.inset_top != self.content_inset_untracked().top {
+            self.nav.set(None);
+            return;
+        }
         let off = (nav.y - y).abs();
         if off < px(1.0) {
             nav.reached = true;
@@ -513,9 +556,10 @@ impl Dv {
         let dv = self.clone();
         let reported = std::cell::Cell::<Option<Scrolled>>::new(None);
         effect(move || {
-            let offset = point(px(0.0), dv.scroll_y.get());
+            let inset = dv.content_inset();
+            let offset = point(px(0.0), dv.content_scroll_y.get());
             let viewport = dv.viewport.get();
-            let content = size(viewport.width, dv.rows_height());
+            let content = size(viewport.width, dv.rows_height() + inset.top + inset.bottom);
             if viewport == Size::default() {
                 return;
             }
@@ -545,7 +589,7 @@ impl Dv {
             }
             let now = {
                 let st = dv.st.borrow();
-                hunk_bounds(&st.rows, &st.geometry, width)
+                hunk_bounds(&st.rows, &st.geometry, width, dv.content_inset())
             };
             if reported.borrow().as_ref() == Some(&now) {
                 return;
@@ -555,27 +599,30 @@ impl Dv {
         });
     }
 
-    /// Scrolls `y` to the top of the view (as far as the rows go) at once.
+    /// Scrolls `y` to the top of the view (as far as the content goes) at once.
     pub(crate) fn set_scroll_offset(&self, y: Points) {
-        let max = {
-            let st = self.st.borrow();
-            (st.geometry.height() - self.viewport.get_untracked().height).max(Points::ZERO)
-        };
-        let y = y.min(max).max(Points::ZERO);
+        // The last scroll asked for wins over a jump still waiting.
+        self.drop_pending_jump();
+        let y = y.clamp(Points::ZERO, self.scroll_range_end());
         // The rows in view follow now; the scroll view reports `y` back.
-        self.scroll_y.set(y);
+        self.content_scroll_y.set(y);
         self.vscroll.scroll_to(point(px(0.0), y), false);
     }
 
-    /// How far the rows are scrolled.
+    /// How far the content is scrolled.
     pub(crate) fn scroll_offset(&self) -> Point<Points> {
-        point(px(0.0), self.scroll_y.get_untracked())
+        point(px(0.0), self.content_scroll_y.get_untracked())
     }
 
     pub(crate) fn hunk_bounds(&self) -> Vec<DiffHunkBounds> {
         let width = self.viewport.get_untracked().width;
         let st = self.st.borrow();
-        hunk_bounds(&st.rows, &st.geometry, width)
+        hunk_bounds(
+            &st.rows,
+            &st.geometry,
+            width,
+            self.content_inset_untracked(),
+        )
     }
 
     fn spans(&self) -> Vec<(usize, Points, Points)> {
@@ -587,6 +634,10 @@ impl Dv {
     /// navigated to, while the view is still there.
     fn nav_from(&self, spans: &[(usize, Points, Points)], by: isize) -> Option<usize> {
         let nav = self.nav.get()?;
+        if nav.inset_top != self.content_inset_untracked().top {
+            self.nav.set(None);
+            return None;
+        }
         let at = spans.iter().position(|(hunk, ..)| *hunk == nav.hunk)?;
         let len = spans.len() as isize;
         Some(spans[(at as isize + by).rem_euclid(len) as usize].0)
@@ -596,7 +647,7 @@ impl Dv {
         let spans = self.spans();
         let hunk = self
             .nav_from(&spans, 1)
-            .or_else(|| next_of(&spans, self.scroll_y.get_untracked()))?;
+            .or_else(|| next_of(&spans, self.row_scroll_y()))?;
         self.go_to_hunk(hunk);
         Some(hunk)
     }
@@ -605,7 +656,7 @@ impl Dv {
         let spans = self.spans();
         let hunk = self
             .nav_from(&spans, -1)
-            .or_else(|| previous_of(&spans, self.scroll_y.get_untracked()))?;
+            .or_else(|| previous_of(&spans, self.row_scroll_y()))?;
         self.go_to_hunk(hunk);
         Some(hunk)
     }
@@ -614,7 +665,7 @@ impl Dv {
         let spans = self.spans();
         self.nav_from(&spans, 0).or_else(|| {
             let height = self.viewport.get_untracked().height;
-            current_of(&spans, self.scroll_y.get_untracked(), height)
+            current_of(&spans, self.row_scroll_y(), height)
         })
     }
 
@@ -706,7 +757,7 @@ mod tests {
         let mut extra = vec![Points::ZERO; 6];
         extra[5] = px(15.0);
         let geometry = Geometry::new(&[1, 1, 3, 1, 1, 1], &extra, px(10.0));
-        let marks = hunk_bounds(&rows, &geometry, px(300.0));
+        let marks = hunk_bounds(&rows, &geometry, px(300.0), EdgeInsets::default());
         let got: Vec<_> = marks.iter().map(|m| (m.index, m.bounds)).collect();
         assert_eq!(
             got,
@@ -722,8 +773,34 @@ mod tests {
             ]
         );
         assert_eq!(
-            hunk_bounds(&[], &Geometry::default(), px(300.0)),
+            hunk_bounds(&[], &Geometry::default(), px(300.0), EdgeInsets::default()),
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn hunk_bounds_use_the_inset_scroll_content_coordinates() {
+        let geometry = Geometry::new(&[1; 6], &[], px(10.0));
+        let inset = EdgeInsets {
+            top: px(90.0),
+            right: px(16.0),
+            bottom: px(40.0),
+            left: px(12.0),
+        };
+        let content_height = geometry.height() + inset.top + inset.bottom;
+        let marks = hunk_bounds(&rows(), &geometry, px(300.0), inset);
+        assert_eq!(
+            marks[0].bounds.origin,
+            point(inset.left, inset.top + px(10.0))
+        );
+        assert_eq!(
+            marks[0].bounds.size.width,
+            px(300.0) - inset.left - inset.right
+        );
+        let last = marks.last().unwrap().bounds;
+        assert_eq!(
+            last.origin.y + last.size.height + inset.bottom,
+            content_height
         );
     }
 

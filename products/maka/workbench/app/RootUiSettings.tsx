@@ -18,23 +18,26 @@
  */
 
 import { inputAction, List, platform, signal, Text, View, windowSize } from 'nsh';
-import { SettingsRow } from './SettingsPage';
-import { Button, Input, Popover } from 'nsh/base';
+import { cardRaisedActiveStyle, cardRaisedHoverStyle, SettingsRow } from './SettingsPage';
+import { Input, Popover } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { rootUiTitle, type RootUiSettingsOwner } from './rootUiSettingsState';
 import {
+  Button,
   bodyTextStyle,
+  C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
   controlStyle,
+  floatingStyle,
   inputBorderRadius,
   inputTextStyle,
-  C,
-  floatingStyle,
   menuRowHoverStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
 } from './ui';
 
 export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
@@ -77,17 +80,18 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 minHeight: platform.idiom === 'terminal' ? 16 : 28,
                 paddingLeft: platform.idiom === 'terminal' ? 0 : 10,
                 paddingRight: platform.idiom === 'terminal' ? 0 : 6,
-                borderRadius: 8,
-                backgroundColor: platform.idiom === 'terminal' ? undefined : C.raised,
+                borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
+                backgroundColor: platform.idiom === 'terminal' ? undefined : C.cardRaised,
                 flexDirection: 'row',
                 gap: 6,
                 alignItems: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.line }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={cardRaisedHoverStyle()}
+              activeStyle={cardRaisedActiveStyle()}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, lineHeight: 20, color: C.text }}>{title()}</Text>
+              <Text style={{ ...captionTextStyle, color: C.text }}>{title()}</Text>
               <Icon name="down" color={C.muted} size={14} />
             </Button>
           }
@@ -95,7 +99,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           <If when={open()}>
             <Input
               accessibilityLabel={tr('Search interfaces')}
-              autoFocus
+              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               value={owner.query()}
               onChange={({ value }) => owner.query.set(value)}
               placeholder={tr('Search interfaces…')}
@@ -106,7 +110,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 backgroundColor: C.background,
                 height: 40,
                 paddingHorizontal: 12,
-                borderRadius: inputBorderRadius,
+                borderRadius: inputBorderRadius(),
               }}
             />
             <List
@@ -134,14 +138,13 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     return owner.choose(request);
                   }, owner.action(choice()))}
                   style={{
-                    ...controlStyle,
+                    ...controlStyle(),
                     height: 56,
                     flexDirection: 'row',
                     gap: 8,
                     alignItems: 'center',
                   }}
                   selectedStyle={menuRowHoverStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

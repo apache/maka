@@ -53,8 +53,8 @@ pub struct OutputDetails {
     pub extensions: BTreeMap<String, Value>,
 }
 impl Usage {
-    pub fn normalized(&self, raw: Value) -> output::Usage {
-        let output = self.completion_tokens.unwrap_or(0);
+    pub fn normalized(&self) -> output::Usage {
+        let output = self.completion_tokens;
         let cache = self
             .prompt_tokens_details
             .as_ref()
@@ -71,8 +71,7 @@ impl Usage {
         let reasoning = self
             .completion_tokens_details
             .as_ref()
-            .and_then(|v| v.reasoning_tokens)
-            .unwrap_or(0);
+            .and_then(|v| v.reasoning_tokens);
         output::Usage {
             input: self.prompt_tokens,
             uncached_input: self.prompt_tokens.zip(cache).map(|(input, cache)| {
@@ -80,18 +79,19 @@ impl Usage {
             }),
             cache_read: cache,
             cache_write,
-            output: Some(output),
-            reasoning: Some(reasoning),
-            text: Some(i128::from(output.saturating_sub(reasoning))),
-            raw: Some(raw),
+            output,
+            reasoning,
+            text: output
+                .zip(reasoning)
+                .map(|(total, reasoning)| i128::from(total.saturating_sub(reasoning))),
         }
     }
 }
 pub fn usage(bytes: &[u8]) -> Result<Option<output::Usage>> {
     let raw: Value = serde_json::from_slice(bytes)
         .map_err(|e| Error::json(&String::from_utf8_lossy(bytes), e))?;
-    let parsed: Option<Usage> = decode(raw.clone())?;
-    Ok(parsed.map(|v| v.normalized(raw)))
+    let parsed: Option<Usage> = decode(raw)?;
+    Ok(parsed.map(|v| v.normalized()))
 }
 pub(super) fn extensions(usage: Option<&Usage>, namespace: &str) -> Extensions {
     let mut counters = serde_json::Map::new();
@@ -524,13 +524,11 @@ pub fn generate(
             extensions,
         }));
     }
+    let reason = stop(choice.finish_reason.as_deref());
     let finish = output::Finish {
-        reason: stop(choice.finish_reason.as_deref()),
+        reason,
         raw_reason: choice.finish_reason,
-        usage: envelope
-            .usage
-            .as_ref()
-            .map(|v| v.normalized(raw["usage"].clone())),
+        usage: envelope.usage.as_ref().map(Usage::normalized),
         extensions: extensions(envelope.usage.as_ref(), namespace),
     };
     Ok(output::Response {

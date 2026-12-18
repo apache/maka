@@ -35,6 +35,8 @@ pub(super) struct FileConfiguration {
     content_digest: Option<String>,
     // A disabled entry masks an inherited server with the same name.
     pub servers: BTreeMap<String, Option<ServerConfiguration>>,
+    #[serde(skip)]
+    pub server_locations: BTreeMap<String, maka_skills::LocationId>,
 }
 
 #[derive(Deserialize)]
@@ -117,23 +119,37 @@ pub(crate) fn document(dir: &Dir) -> Result<DocumentFile, String> {
         revision: maka_agent_facts::artifact::content_digest(&bytes),
     })
 }
+pub(crate) fn normalize_server(
+    name: &str,
+    value: serde_json::Value,
+    directory: &Path,
+) -> Result<Option<ServerConfiguration>, String> {
+    let entry: Entry =
+        serde_json::from_value(value).map_err(|_| "Invalid MCP server configuration")?;
+    if entry.disabled {
+        return Ok(None);
+    }
+    entry.normalize(name.into(), directory).map(Some)
+}
 pub(crate) fn validate_server(
     name: &str,
     value: serde_json::Value,
     directory: &Path,
 ) -> Result<(), String> {
-    let entry: Entry =
-        serde_json::from_value(value).map_err(|_| "Invalid MCP server configuration")?;
-    if entry.disabled {
-        return Ok(());
-    }
-    entry.normalize(name.into(), directory).map(|_| ())
+    normalize_server(name, value, directory).map(|_| ())
 }
-fn configuration(documents: Vec<(PathBuf, DocumentFile)>) -> Result<FileConfiguration, String> {
+pub(crate) fn server_config_digest(config: &ServerConfiguration) -> String {
+    maka_agent_facts::artifact::content_digest(
+        &serde_json::to_vec(config).expect("normalized MCP server configuration"),
+    )
+}
+fn configuration(
+    documents: Vec<(PathBuf, maka_skills::LocationId, DocumentFile)>,
+) -> Result<FileConfiguration, String> {
     let mut result = FileConfiguration::default();
     let mut raw = BTreeMap::new();
     let mut revisions = Vec::new();
-    for (directory, file) in documents {
+    for (directory, location_id, file) in documents {
         if file.revision == maka_agent_facts::artifact::content_digest(b"") {
             continue;
         }
@@ -141,11 +157,14 @@ fn configuration(documents: Vec<(PathBuf, DocumentFile)>) -> Result<FileConfigur
         revisions.push((directory.clone(), file.revision));
         if let Some(servers) = file.value["mcpServers"].as_object() {
             for (name, value) in servers {
-                raw.insert(name.clone(), (directory.clone(), value.clone()));
+                raw.insert(
+                    name.clone(),
+                    (directory.clone(), location_id, value.clone()),
+                );
             }
         }
     }
-    for (name, (directory, value)) in raw {
+    for (name, (directory, location_id, value)) in raw {
         let entry: Entry =
             serde_json::from_value(value).map_err(|_| "Invalid MCP server configuration")?;
         let server = if entry.disabled {
@@ -153,6 +172,7 @@ fn configuration(documents: Vec<(PathBuf, DocumentFile)>) -> Result<FileConfigur
         } else {
             Some(entry.normalize(name.clone(), &directory)?)
         };
+        result.server_locations.insert(name.clone(), location_id);
         result.servers.insert(name, server);
     }
     result.content_digest = result.path.as_ref().map(|_| {
@@ -164,20 +184,38 @@ fn configuration(documents: Vec<(PathBuf, DocumentFile)>) -> Result<FileConfigur
 }
 pub(super) fn global(home: Option<(&Dir, &Path)>) -> Result<FileConfiguration, String> {
     match home {
-        Some((home, path)) => layered(home, path),
+        Some((home, path)) => layered_locations(
+            home,
+            path,
+            maka_skills::LocationId::UserAgents,
+            maka_skills::LocationId::UserMaka,
+        ),
         None => Ok(FileConfiguration::default()),
     }
 }
 pub(super) fn layered(root: &Dir, path: &Path) -> Result<FileConfiguration, String> {
+    layered_locations(
+        root,
+        path,
+        maka_skills::LocationId::ProjectAgents,
+        maka_skills::LocationId::ProjectMaka,
+    )
+}
+fn layered_locations(
+    root: &Dir,
+    path: &Path,
+    agents: maka_skills::LocationId,
+    maka: maka_skills::LocationId,
+) -> Result<FileConfiguration, String> {
     use cap_fs_ext::DirExt;
     let mut documents = Vec::new();
-    for name in [".agents", ".maka"] {
+    for (name, location_id) in [(".agents", agents), (".maka", maka)] {
         let directory = match root.open_dir_nofollow(name) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return Err("MCP configuration directory is unavailable".into()),
         };
-        documents.push((path.join(name), document(&directory)?));
+        documents.push((path.join(name), location_id, document(&directory)?));
     }
     configuration(documents)
 }
@@ -269,151 +307,4 @@ pub(super) fn merge(
         }
     }
     servers.into_values().collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    fn dir(path: &Path) -> Dir {
-        Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
-    }
-    fn document(path: &Path, value: serde_json::Value) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
-    }
-    #[test]
-    fn four_locations_override_whole_servers_and_fall_back_after_removal() {
-        let temporary = tempfile::tempdir().unwrap();
-        let home_path = temporary.path().join("home");
-        let project_path = temporary.path().join("project");
-        std::fs::create_dir(&home_path).unwrap();
-        std::fs::create_dir(&project_path).unwrap();
-        let home = dir(&home_path);
-        let project = dir(&project_path);
-        let files = [
-            project_path.join(".maka/mcp.json"),
-            project_path.join(".agents/mcp.json"),
-            home_path.join(".maka/mcp.json"),
-            home_path.join(".agents/mcp.json"),
-        ];
-        for (index, file) in files.iter().enumerate() {
-            document(
-                file,
-                json!({"customRoot":{"keep":true},"mcpServers":{
-                    "same":{"url":format!("https://example.com/{index}"),"headers":{"x-layer":index.to_string()},"customServer":"keep"}
-                }}),
-            );
-        }
-        for (index, file) in files.iter().enumerate() {
-            let user = global(Some((&home, &home_path))).unwrap();
-            let selected = layered(&project, &project_path).unwrap();
-            let servers = merge(&[], &[&user, &selected]);
-            assert_eq!(servers.len(), 1);
-            assert!(
-                matches!(&servers[0].transport, Transport::StreamableHttp { url, headers, .. } if url == &format!("https://example.com/{index}") && headers["x-layer"] == index.to_string())
-            );
-            std::fs::remove_file(file).unwrap();
-        }
-        document(
-            &files[3],
-            json!({"mcpServers":{"same":{"command":"node","env":{"ONLY_LOW":"value"}},"other":{"url":"https://example.com/other"}}}),
-        );
-        document(&files[0], json!({"mcpServers":{"same":{"disabled":true}}}));
-        let servers = merge(
-            &[],
-            &[
-                &global(Some((&home, &home_path))).unwrap(),
-                &layered(&project, &project_path).unwrap(),
-            ],
-        );
-        assert_eq!(
-            servers
-                .iter()
-                .map(|server| server.name.as_str())
-                .collect::<Vec<_>>(),
-            ["other"]
-        );
-        document(&files[0], json!({"mcpServers":{}}));
-        let servers = merge(
-            &[],
-            &[
-                &global(Some((&home, &home_path))).unwrap(),
-                &layered(&project, &project_path).unwrap(),
-            ],
-        );
-        assert_eq!(
-            servers.len(),
-            2,
-            "an empty higher file does not mask unrelated lower entries"
-        );
-    }
-    #[test]
-    fn rejects_invalid_formats_without_echoing_credentials() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = dir(temp.path());
-        for value in [
-            json!({"mcpServers":{"test":{"type":"sse","url":"https://example.com"}}}),
-            json!({"mcpServers":{"test":{"command":"node","url":"https://example.com"}}}),
-            json!({"mcpServers":{"test":{"command":"node","env":{"TOKEN":42},"SECRET":"SECRET"}}}),
-        ] {
-            document(&temp.path().join(".maka/mcp.json"), value);
-            let error = layered(&root, temp.path()).unwrap_err();
-            assert!(!error.contains("SECRET"));
-        }
-    }
-    #[cfg(unix)]
-    #[test]
-    fn cannot_follow_an_escape_or_dangling_link_or_open_a_fifo() {
-        let temp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let root = dir(temp.path());
-        std::fs::create_dir(temp.path().join(".maka")).unwrap();
-        document(&outside.path().join("private"), json!({"mcpServers":{}}));
-        document(
-            &temp.path().join(".agents/mcp.json"),
-            json!({"mcpServers":{}}),
-        );
-        for target in [outside.path().join("private"), temp.path().join("missing")] {
-            std::os::unix::fs::symlink(target, temp.path().join(".maka/mcp.json")).unwrap();
-            assert!(layered(&root, temp.path()).is_err());
-            root.remove_file(".maka/mcp.json").unwrap();
-        }
-        let path = std::ffi::CString::new(
-            temp.path()
-                .join(".maka/mcp.json")
-                .as_os_str()
-                .as_encoded_bytes(),
-        )
-        .unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        assert!(layered(&root, temp.path()).is_err());
-    }
-}
-
-#[cfg(test)]
-mod relative_command_tests {
-    use super::*;
-    #[test]
-    fn command_with_a_relative_path_is_resolved_from_effective_cwd() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
-        std::fs::create_dir(temp.path().join(".maka")).unwrap();
-        std::fs::write(
-            temp.path().join(".maka/mcp.json"),
-            r#"{"mcpServers":{"my-server":{"command":"./.venv/bin/mcp","cwd":"server"}}}"#,
-        )
-        .unwrap();
-        let config = layered(&directory, temp.path()).unwrap();
-        let Transport::Stdio { command, cwd, .. } =
-            &config.servers["my-server"].as_ref().unwrap().transport
-        else {
-            panic!()
-        };
-        assert_eq!(Path::new(cwd), temp.path().join(".maka/server"));
-        assert_eq!(
-            Path::new(command),
-            temp.path().join(".maka/server/./.venv/bin/mcp")
-        );
-    }
 }

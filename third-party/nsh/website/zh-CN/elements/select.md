@@ -15,9 +15,10 @@ demo: el-select
 选择框负责行为：值（应用持有的，或它自己保存的）、打开状态、键盘、输入跳转、搜索、分组、高亮的行以及屏幕阅读器听到的内容。外观由应用决定：应用为触发元素、弹出层、列表、行、分组标题和搜索框设置样式，或者自己绘制行。
 
 ```tsx tabs
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";
+import chevronDown from "./icons/chevron-down.svg"; // Lucide chevron-down
 
 const FRUITS = [
   { value: "apple", title: "苹果" },
@@ -43,7 +44,7 @@ function App() {
       trigger={
         <View class="h-9 w-48 flex-row items-center justify-between rounded-md border border-input px-3 hover:bg-accent active:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
           <Text class={fruit() ? "text-foreground" : "text-muted-foreground"}>{title() ?? "选择水果"}</Text>
-          <Text class="text-muted-foreground">▾</Text>
+          <Image src={chevronDown} class="size-4 tint-muted-foreground" />
         </View>
       }
     />
@@ -60,6 +61,9 @@ mount(() => (
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, select, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-down, in the crate's assets/icons.
+const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
 
 const FRUITS: [(&str, &str); 5] = [
     ("apple", "苹果"),
@@ -113,7 +117,11 @@ fn fruit_select() -> impl IntoElement {
                 .border_color(move || theme().input)
                 .hover(|s| s.bg(move || theme().accent))
                 .child(text(title))
-                .child(text("▾").text_color(move || theme().muted_foreground)),
+                .child(
+                    image(CHEVRON_DOWN)
+                        .size(px(16.0))
+                        .tint_color(move || theme().muted_foreground),
+                ),
         )
         .render_item(|item: &SelectEntry| {
             view()
@@ -212,7 +220,40 @@ fn fruit_select() -> impl IntoElement {
 />
 ```
 
-在桌面平台上，列表打开时搜索框就获得键盘焦点；在触摸屏上，按下搜索框时键盘才弹出。每次打开时搜索都从空白开始。
+在桌面平台上，列表打开时搜索框就获得键盘焦点；在触摸屏上，按下搜索框时键盘才弹出。
+
+搜索词默认属于搜索框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告在搜索框中输入的内容，应用把 `query` 设为它以跟随。应用持有的搜索词在多次打开之间保持不变，直到应用修改它；`renderItem` 绘制的行可以标出匹配的部分。下面的选择框在列表消失后（`onClose`）清空搜索词，这样列表离开时仍显示原来的行；应在这里清空，而不是在 `onOpen` 中：那时列表已经打开，搜索词的变化会像输入的一样，把高亮移到第一个匹配项：
+
+```tsx
+const query = signal("");
+// 标题按搜索词的第一个匹配分成三段：之前、匹配、之后。
+const split = (title: string, q: string) => {
+  const at = q ? title.toLowerCase().indexOf(q.toLowerCase()) : -1;
+  if (at < 0) return [title, "", ""];
+  return [title.slice(0, at), title.slice(at, at + q.length), title.slice(at + q.length)];
+};
+
+<Select
+  items={zones}
+  searchable
+  query={query()}
+  onQueryChange={({ query: q }) => query.set(q)}
+  onClose={() => query.set("")}
+  renderItem={(item) => {
+    const parts = computed(() => split(item.title, query()));
+    return (
+      <Text class="px-2 py-1.5 text-sm">
+        {parts()[0]}
+        <Text class="font-semibold">{parts()[1]}</Text>
+        {parts()[2]}
+      </Text>
+    );
+  }}
+  trigger={trigger}
+/>
+```
+
+没有 `searchable` 时没有搜索框，也不会有搜索词筛选条目。
 
 <a id="rows-the-app-draws"></a>
 
@@ -251,9 +292,12 @@ fn fruit_select() -> impl IntoElement {
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | 无 | 搜索框的占位文字。 |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对搜索框的称呼：它搜索的是什么。 |
 | `searchTestID` | `.search_test_id(..)` | `string` | 无 | UI 测试查找搜索框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向选择框自己的视图一样。 |
+| `query` | `.query(..)` | `string` | 无 | 搜索词，由应用持有（需要 `searchable`）。 |
+| `defaultQuery` | `.default_query(..)` | `string` | 无 | 没有 `query` 时每次打开的初始搜索词。 |
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有选中条目时显示清除按钮；按下会清空值（`onChange({ value: null })`）。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭：触发元素不接受按压和键盘焦点，并应用 `disabled:` 样式。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对它的称呼：这次选择是关于什么的。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），每次聚焦触发器时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 桌面：列表位于触发元素的哪一侧；只有另一侧放得下时放在另一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 桌面：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 桌面：触发元素与列表之间的间距。 |
@@ -283,6 +327,7 @@ fn fruit_select() -> impl IntoElement {
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|value\| ..)` | 用户选中了另一个条目（按压、Return 或 Space、在触发元素上输入跳转）：它的 `value`；清除按钮清空时为 `null`。设置 `value` 以跟随它。 |
+| `onQueryChange` | `.on_query_change(\|query\| ..)` | 用户在搜索框中输入了内容：`{ query }`。设置 `query` 以跟随它。 |
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | 列表打开或关闭了，附带原因。设置 `open` 以跟随它。 |
 | `onOpen` | `.on_open(\|\| ..)` | 列表已显示；作为 sheet 时，在它完全进入之后。 |
 | `onClose` | `.on_close(\|\| ..)` | 列表已消失；作为 sheet 时，在它完全离开之后。应用关闭它时也会触发。 |
@@ -324,7 +369,7 @@ fn fruit_select() -> impl IntoElement {
 
 ## 键盘
 
-在桌面平台上，Tab 可以到达未 `disabled` 的选择框的触发元素。列表关闭时，Down、Up、Return 和 Space 会打开它并高亮选中的条目（没有选中时，Up 高亮最后一个可用条目，其他键高亮第一个），字母和数字会选中标题以已输入内容开头的条目，与原生选择框一样。列表打开时：
+在桌面平台上，Tab 可以到达未 `disabled` 的选择框的触发元素。列表关闭时，Down、Up、Return 和 Space 会打开它并高亮选中的条目（没有选中时，Up 高亮最后一个可用条目，其他键高亮第一个），字母和数字会选中标题以已输入内容开头的条目，与原生选择框一样；大写字母按对应的字母匹配，快速连续输入字母时，中间的 Space 接在已输入内容后面（`new z`），而不会打开列表。列表打开时：
 
 | 按键 | 作用 |
 |---|---|
@@ -332,12 +377,12 @@ fn fruit_select() -> impl IntoElement {
 | Home、End | 第一个或最后一个可用条目（搜索框有键盘焦点时归搜索框使用）。 |
 | Page Down、Page Up | 向后或向前一页。 |
 | Return | 选中高亮的条目并关闭列表。 |
-| Space | 选中高亮的条目（没有搜索框时）。 |
+| Space | 选中高亮的条目（没有搜索框时）；正在连续输入字母时，接在已输入内容后面。 |
 | 字母、数字 | 下一个标题以最近一秒内输入内容开头的条目（没有搜索框时）。 |
 | Escape | 不选择，关闭列表。 |
 | Tab、Shift+Tab | 关闭列表（`reason: "focus"`），焦点移到下一个或上一个控件。 |
 
-列表关闭后，键盘焦点回到触发元素，除非一次外部按压、Tab 或选择的 `onChange` 把它带到了别处。在 macOS 和 iOS 上，由指针打开的列表则把焦点还回打开之前的位置：像 AppKit 和 UIKit 一样，那里的按压不移动焦点，触发元素从未获得焦点，所以 Space 和 Return 会交给应用的快捷键，而不会再次打开列表。指针移过的行会被高亮；按键移动到的高亮行会滚动到可见位置。
+列表关闭后，键盘焦点回到触发元素，除非一次外部按压、Tab 或选择的 `onChange` 把它带到了别处。在 macOS 和 iOS 上，由指针打开的列表则把焦点还回打开之前的位置：像 AppKit 和 UIKit 一样，那里的按压不移动焦点，触发元素从未获得焦点，所以 Space 和 Return 会交给应用的快捷键，而不会再次打开列表。指针移过的行会被高亮，指针离开时高亮随之消失；按键给出的高亮则保留。按键移动到的高亮行会滚动到可见位置。
 
 <a id="on-each-device"></a>
 

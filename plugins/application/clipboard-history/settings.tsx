@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { signal, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
@@ -28,46 +29,63 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { LIMITS, type HistoryEntry, type Limit } from './history';
+import { isPinned, LIMITS, type HistoryEntry, type Limit } from './history';
 
 export type History = {
   entries: Signal<readonly HistoryEntry[]>;
   limit: Signal<Limit>;
-  failure: Signal<unknown>;
+  failure(): unknown;
+  setWatcherFailure(reason: unknown): void;
+  rememberEntry(entry: HistoryEntry): void;
   setLimit(limit: Limit): void;
+  togglePin(id: string, onError?: (reason: unknown) => void): void;
+  remove(id: string): void;
   clear(): void;
 };
 
 export function HistorySettings(props: { history: History }): JSX.Element {
   const { history } = props;
   const armed = signal(false);
+  const pinnedCount = () => history.entries().filter(isPinned).length;
+  const unpinnedCount = () => history.entries().length - pinnedCount();
+  const clearDescription = () => {
+    const base = tr('{count} entries', { count: unpinnedCount() });
+    const pinned = pinnedCount();
+    return pinned > 0 ? `${base} · ${tr('{count} pinned', { count: pinned })}` : base;
+  };
   return (
     <SettingsBody>
       <SettingsSection
-        note={tr('History stays in memory until Maka quits. Copies marked private are skipped.')}
+        note={tr(
+          'Unpinned history stays in memory until Maka quits. Pinned items are saved locally. Copies marked private are skipped.',
+        )}
       >
-        <SettingsSegmented
-          label={tr('Entries kept')}
-          value={String(history.limit())}
-          choices={LIMITS.map((limit) => ({ value: String(limit), title: String(limit) }))}
-          change={(value) => history.setLimit(Number(value) as Limit)}
-        />
-        <SettingsRow
-          label={tr('Clear history')}
-          description={tr('{count} entries', { count: history.entries().length })}
-          trailing={
-            <SettingsButton
-              label={armed() ? tr('Confirm clear') : tr('Clear')}
-              tone={armed() ? 'danger' : undefined}
-              disabled={history.entries().length === 0}
-              onPress={() => {
-                if (!armed()) return armed.set(true);
-                armed.set(false);
-                history.clear();
-              }}
-            />
-          }
-        />
+        <SettingsAnchor id="entries-kept">
+          <SettingsSegmented
+            label={tr('Entries kept')}
+            value={String(history.limit())}
+            choices={LIMITS.map((limit) => ({ value: String(limit), title: String(limit) }))}
+            change={(value) => history.setLimit(Number(value) as Limit)}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="clear-history">
+          <SettingsRow
+            label={tr('Clear history')}
+            description={clearDescription()}
+            trailing={
+              <SettingsButton
+                label={armed() ? tr('Confirm clear') : tr('Clear')}
+                tone={armed() ? 'danger' : undefined}
+                disabled={unpinnedCount() === 0}
+                onPress={() => {
+                  if (!armed()) return armed.set(true);
+                  armed.set(false);
+                  history.clear();
+                }}
+              />
+            }
+          />
+        </SettingsAnchor>
       </SettingsSection>
       <If when={history.failure() !== null}>
         <SettingsProblem

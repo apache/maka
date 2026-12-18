@@ -26,6 +26,7 @@ use crate::checkpoints::{
 };
 use std::future::Future;
 pub(crate) mod authority;
+pub mod handoff;
 mod journal;
 pub(in crate::root_store) mod load;
 mod local;
@@ -391,6 +392,7 @@ async fn cleanup(
 
 struct PhysicalWork {
     custody: Option<Arc<EventLog>>,
+    _checkpoint_pin: gates::SharedPins,
     gates: Arc<gates::Gates>,
     root: Arc<root::RootOwner>,
     complete: bool,
@@ -451,11 +453,13 @@ where
         .ok_or_else(|| invalid("checkpoint authority is not configured"))?
         .storage()
         .cloned();
+    let checkpoint_pin = gates.read([gates::Key::CheckpointStorage]).await?;
     gates.start_work()?;
     let custody = Arc::new(log);
     let log = custody.scoped(custody.clone());
     let mut work = PhysicalWork {
         custody: Some(custody),
+        _checkpoint_pin: checkpoint_pin,
         gates,
         root: root.clone(),
         complete: true,

@@ -133,6 +133,22 @@ impl Endpoint {
         tools: tools::Tools,
         directory: PathBuf,
     ) -> Result<Arc<Bridge>, Error> {
+        self.bind_backend(tools::ToolBackend::Local(tools), directory)
+    }
+
+    pub fn bind_remote(
+        self: &Arc<Self>,
+        proxy: tools::RemoteToolProxy,
+        directory: PathBuf,
+    ) -> Result<Arc<Bridge>, Error> {
+        self.bind_backend(tools::ToolBackend::Remote(proxy), directory)
+    }
+
+    fn bind_backend(
+        self: &Arc<Self>,
+        tools: tools::ToolBackend,
+        directory: PathBuf,
+    ) -> Result<Arc<Bridge>, Error> {
         let definitions = tools.definitions();
         let mut state = self.state.lock().expect("MCP endpoint lock poisoned");
         if state.retired || self.server_stop.is_cancelled() {
@@ -282,7 +298,7 @@ impl Drop for RequestGuard {
     }
 }
 pub(super) struct Bridge {
-    tools: tools::Tools,
+    tools: tools::ToolBackend,
     endpoint: Weak<Endpoint>,
     catalog: Vec<Value>,
     state: Mutex<Admission>,
@@ -337,6 +353,9 @@ impl Bridge {
     }
     pub fn definitions(&self) -> &[Value] {
         &self.catalog
+    }
+    pub fn history_delivery(&self) -> history::HistoryDelivery {
+        self.tools.history_delivery()
     }
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
@@ -527,9 +546,7 @@ impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.instructions = Some(
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools.".into(),
-        );
+        info.instructions = Some(server_instructions(self.0.history_delivery()).into());
         info
     }
     async fn list_tools(
@@ -550,5 +567,16 @@ impl ServerHandler for Handler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         self.0.call(request, context.ct).await
+    }
+}
+
+fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
+    match delivery {
+        history::HistoryDelivery::File => {
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools."
+        }
+        history::HistoryDelivery::Inline => {
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Use available `Session*` or `Recall` tools to inspect `maka://` sessions and earlier history."
+        }
     }
 }

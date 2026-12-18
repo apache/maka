@@ -193,14 +193,9 @@ impl Processes {
         }
         cancelled(cancellation)?;
         if !input.run_in_background {
-            let mut process = command.observe(input.timeout_ms, cancellation.clone())?;
-            let mut events_open = true;
-            let output = loop {
-                tokio::select! {
-                    event = process.events.recv(), if events_open => { if event.is_none() { events_open = false; } },
-                    output = &mut process.completion => break output?,
-                }
-            };
+            let output = command
+                .run_shell(input.timeout_ms, cancellation.clone())
+                .await?;
             return Ok(output.into_output(captured.executor.cwd().to_owned(), input.command));
         }
         let size = TerminalSize::new(80, 24).expect("terminal size");
@@ -352,19 +347,34 @@ impl Processes {
                 ));
             }
         }
+        let sandbox = sandbox.intersect(floor).map_err(failed)?;
+        captured.executor =
+            launch_executor(captured.executor, sandbox, self.capture_network_route()).await?;
+        Ok(captured)
+    }
+
+    pub(super) async fn capture_network_route(&self) -> Result<maka_network::Policy, ToolError> {
         let network = self
             .configuration
             .network_configuration()
             .await
             .map_err(|_| failed("Process network configuration unavailable"))?;
-        let route =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| failed("Process network route unavailable"))?;
-        captured.executor = captured
-            .executor
-            .with_sandbox(sandbox.intersect(floor).map_err(failed)?)
-            .with_network_route(route);
-        Ok(captured)
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
+            .map_err(|_| failed("Process network route unavailable"))
+    }
+}
+
+pub(super) async fn launch_executor(
+    executor: maka_process::ShellExecutor,
+    sandbox: Sandbox,
+    route: impl Future<Output = Result<maka_network::Policy, ToolError>>,
+) -> Result<maka_process::ShellExecutor, ToolError> {
+    let executor = executor.with_sandbox(sandbox);
+    if executor.sandbox().uses_network_route() {
+        Ok(executor.with_network_route(route.await?))
+    } else {
+        Ok(executor)
     }
 }
 
@@ -372,6 +382,55 @@ impl Processes {
 mod tests {
     use super::*;
     use maka_agent_facts::configuration::policy::{ShellPolicy, ShellPreference};
+
+    #[tokio::test]
+    async fn disabled_launch_runs_without_reading_network_configuration() {
+        let executor =
+            maka_process::ShellExecutor::new(std::env::current_dir().unwrap(), Sandbox::Disabled)
+                .unwrap()
+                .with_login_shell(false);
+        let mut reads = 0;
+        let executor =
+            launch_executor(executor, Sandbox::Disabled, unavailable_network(&mut reads))
+                .await
+                .unwrap();
+        #[cfg(unix)]
+        let script = "printf proxy-not-needed";
+        #[cfg(windows)]
+        let script = "echo proxy-not-needed";
+        let result = executor
+            .command_pipes(script)
+            .unwrap()
+            .run_with_input(Vec::new(), 1024, 10_000, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.stdout.trim(), "proxy-not-needed");
+        assert_eq!(reads, 0);
+    }
+
+    #[tokio::test]
+    async fn restricted_launch_is_blocked_if_network_configuration_is_unavailable() {
+        let executor =
+            maka_process::ShellExecutor::new(std::env::current_dir().unwrap(), Sandbox::Disabled)
+                .unwrap();
+        let sandbox = Sandbox::Managed {
+            filesystem: Policy::uniform(Access::Read),
+            network: Network::Restricted {
+                destinations: Default::default(),
+            },
+        };
+        let mut reads = 0;
+        let result = launch_executor(executor, sandbox, unavailable_network(&mut reads)).await;
+        assert!(
+            matches!(result, Err(ToolError::Failed(message)) if message == "Process network configuration unavailable")
+        );
+        assert_eq!(reads, 1);
+    }
+
+    async fn unavailable_network(reads: &mut usize) -> Result<maka_network::Policy, ToolError> {
+        *reads += 1;
+        Err(failed("Process network configuration unavailable"))
+    }
 
     #[cfg(windows)]
     #[test]

@@ -321,7 +321,10 @@ impl ProfileBroker {
             .await
             .map_err(persistence)??;
         }
-        let capture = task.home_capture();
+        let capture = task
+            .home_capture()
+            .cloned()
+            .ok_or_else(|| Error::Invalid("setup task has no private HOME".into()))?;
         Ok((
             task,
             SeededProfile {
@@ -396,7 +399,7 @@ impl Statement for PublishProfile {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![self.prepared.body.clone()]
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
         self.publish(connection).map_err(|cause| match cause {
             cause @ (StoreError::RevisionConflict { .. } | StoreError::InvalidTransition(_)) => {
                 StoreError::CompletionUnresolved {
@@ -413,8 +416,8 @@ impl Statement for PublishProfile {
     }
 }
 impl PublishProfile {
-    fn publish(self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
-        let prepared = self.prepared;
+    fn publish(&self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
+        let prepared = &self.prepared;
         let actual = &prepared.actual;
         let current =
             EventLog::read_plugin_data_in_transaction(connection, &actual.namespace, &actual.key)?;
@@ -648,7 +651,7 @@ fn copy_content(
     reference.validate().map_err(invalid)?;
     let row: Option<(i64, i64)> = connection
         .query_row(
-            "SELECT id,length(payload) FROM contents WHERE content_sha256=?1",
+            "SELECT id,COALESCE(logical_bytes, length(payload)) FROM contents WHERE content_sha256=?1",
             [&reference.digest],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -658,7 +661,7 @@ fn copy_content(
     if u64::try_from(length).ok() != Some(reference.bytes) {
         return Err(invalid("current profile content length differs"));
     }
-    let mut blob = connection.blob_open("main", "contents", "payload", id, true)?;
+    let mut blob = maka_event_log::content::open_by_id(connection, id)?;
     let result = (|| {
         let mut buffer = [0; BUFFER];
         let mut digest = Sha256::new();

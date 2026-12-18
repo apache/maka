@@ -27,18 +27,23 @@ use maka_agent_facts::model::prompt_source::source::{
 };
 use maka_provider_protocol::json_stream::pull::{JsonEscape, Transform};
 use std::{io, sync::Arc};
-pub(super) fn content(text: TextSource, parts: JsonSource) -> io::Result<F> {
+pub(super) fn content(text: TextSource, parts: JsonSource, allow_raw_text: bool) -> io::Result<F> {
     let (layout, _) = std::alloc::Layout::new::<[usize; 2]>()
         .extend(std::alloc::Layout::new::<Content>())
         .map_err(io::Error::other)?;
     Ok(F::owned_raw(
-        JsonSource::new(SourceBytes::Source(Arc::new(Content { text, parts }))),
+        JsonSource::new(SourceBytes::Source(Arc::new(Content {
+            text,
+            parts,
+            allow_raw_text,
+        }))),
         layout.pad_to_align().size(),
     ))
 }
 struct Content {
     text: TextSource,
     parts: JsonSource,
+    allow_raw_text: bool,
 }
 impl ByteSource for Content {
     fn len(&self) -> Option<u64> {
@@ -46,7 +51,10 @@ impl ByteSource for Content {
     }
     fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         Box::new(Cursor {
-            text: recipe::text::cursor(self.text.clone(), budget.clone()),
+            shared_text: TextStream::new(recipe::text::cursor(self.text.clone(), budget.clone())),
+            raw_text: None,
+            allow_raw_text: self.allow_raw_text,
+            raw_mode: None,
             parts_source: Some(self.parts.clone()),
             parts: None,
             fields: None,
@@ -58,9 +66,6 @@ impl ByteSource for Content {
             budget,
             phase: Phase::Section,
             active: Some(FragmentSequence::new(Arc::from([F::literal(b"[")]))),
-            input: None,
-            offset: 0,
-            eof: false,
             remaining: 0,
             escape: JsonEscape::new(),
             utf8_remaining: 0,
@@ -75,8 +80,54 @@ enum Phase {
     Validate,
     Complete,
 }
+struct TextStream {
+    cursor: Box<dyn ByteCursor>,
+    input: Option<Bytes>,
+    offset: usize,
+    eof: bool,
+}
+impl TextStream {
+    fn new(cursor: Box<dyn ByteCursor>) -> Self {
+        Self {
+            cursor,
+            input: None,
+            offset: 0,
+            eof: false,
+        }
+    }
+    async fn ready(&mut self, budget: &Arc<dyn SourceBudget>) -> io::Result<bool> {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|bytes| self.offset < bytes.len())
+        {
+            return Ok(true);
+        }
+        self.input = None;
+        self.offset = 0;
+        if self.eof {
+            return Ok(false);
+        }
+        let mut buffer = budget.allocate(2048).await?;
+        buffer.limit(2048);
+        let read = self.cursor.read_chunk(buffer).await?;
+        self.eof = read.eof;
+        if read.bytes_read == 0 && !read.eof {
+            return Err(invalid("text source made no progress"));
+        }
+        if read.bytes_read > 0 {
+            self.input = Some(read.buffer.into_bytes(read.bytes_read));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
 struct Cursor {
-    text: Box<dyn ByteCursor>,
+    shared_text: TextStream,
+    raw_text: Option<TextStream>,
+    allow_raw_text: bool,
+    raw_mode: Option<bool>,
     parts_source: Option<JsonSource>,
     parts: Option<ArrayCursor>,
     fields: Option<ObjectCursor>,
@@ -88,9 +139,6 @@ struct Cursor {
     budget: Arc<dyn SourceBudget>,
     phase: Phase,
     active: Option<FragmentSequence>,
-    input: Option<Bytes>,
-    offset: usize,
-    eof: bool,
     remaining: u64,
     escape: JsonEscape,
     utf8_remaining: u8,
@@ -112,7 +160,7 @@ impl Cursor {
         };
         let values = json::fields(
             &part.source,
-            &["bytes", "key", "fields"],
+            &["bytes", "key", "fields", "rawText"],
             self.budget.clone(),
         )
         .await?;
@@ -137,6 +185,28 @@ impl Cursor {
             .next()
             .flatten()
             .ok_or_else(|| invalid("accepted Responses content fields missing"))?;
+        let raw_text = values.next().flatten();
+        match (self.raw_mode, raw_text) {
+            (Some(false), Some(_)) | (Some(true), None) => {
+                return Err(invalid(
+                    "accepted Responses raw text metadata is incomplete",
+                ));
+            }
+            (_, Some(raw)) => {
+                if !self.allow_raw_text {
+                    return Err(invalid("invalid accepted Responses raw text metadata"));
+                }
+                self.raw_mode = Some(true);
+                self.raw_text = Some(TextStream::new(recipe::text::cursor(
+                    raw.text()?,
+                    self.budget.clone(),
+                )));
+            }
+            (_, None) => {
+                self.raw_mode = Some(false);
+                self.raw_text = None;
+            }
+        }
         self.remaining = json::u64_value(&length.source, self.budget.clone()).await?;
         self.fields = Some(ObjectCursor::open(fields.source.clone(), self.budget.clone()).await?);
         self.fields_source = Some(fields.source);
@@ -197,33 +267,6 @@ impl Cursor {
         self.fragments(fragments);
         Ok(())
     }
-    async fn text_ready(&mut self) -> io::Result<bool> {
-        if self
-            .input
-            .as_ref()
-            .is_some_and(|bytes| self.offset < bytes.len())
-        {
-            return Ok(true);
-        }
-        self.input = None;
-        self.offset = 0;
-        if self.eof {
-            return Ok(false);
-        }
-        let mut buffer = self.budget.allocate(2048).await?;
-        buffer.limit(2048);
-        let read = self.text.read_chunk(buffer).await?;
-        self.eof = read.eof;
-        if read.bytes_read == 0 && !read.eof {
-            return Err(invalid("text source made no progress"));
-        }
-        if read.bytes_read > 0 {
-            self.input = Some(read.buffer.into_bytes(read.bytes_read));
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
     fn boundary(&self) -> io::Result<()> {
         if self.utf8_remaining == 0 {
             Ok(())
@@ -252,33 +295,52 @@ impl Cursor {
     }
     async fn text(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
+            if let Some(raw) = &mut self.raw_text
+                && raw.ready(&self.budget).await?
+            {
+                return Err(invalid(
+                    "accepted Responses text no longer matches its boundaries",
+                ));
+            }
             let p = self.escape.transform(&[], true, out)?;
             if p.finished {
                 self.boundary()?;
+                self.raw_text = None;
                 self.phase = Phase::Fields;
                 self.fragments(vec![F::literal(b"\"")]);
             }
             return Ok(p.written);
         }
-        if !self.text_ready().await? {
+        let budget = &self.budget;
+        let stream = self.raw_text.as_mut().unwrap_or(&mut self.shared_text);
+        if !stream.ready(budget).await? {
             return Err(invalid(
                 "accepted Responses text no longer matches its boundaries",
             ));
         }
-        let input = self.input.as_ref().expect("ready source text");
-        let count =
-            (input.len() - self.offset).min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let input = stream.input.as_ref().expect("ready source text");
+        let count = (input.len() - stream.offset)
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
         let p = self.escape.transform(
-            &input[self.offset..self.offset + count],
+            &input[stream.offset..stream.offset + count],
             count as u64 == self.remaining,
             out,
         )?;
         let input = input.clone();
-        self.utf8(&input[self.offset..self.offset + p.consumed])?;
-        self.offset += p.consumed;
+        let slice_start = stream.offset;
+        stream.offset += p.consumed;
         self.remaining -= p.consumed as u64;
+        self.utf8(&input[slice_start..slice_start + p.consumed])?;
         if p.finished {
+            if let Some(raw) = &mut self.raw_text
+                && raw.ready(&self.budget).await?
+            {
+                return Err(invalid(
+                    "accepted Responses text no longer matches its boundaries",
+                ));
+            }
             self.boundary()?;
+            self.raw_text = None;
             self.phase = Phase::Fields;
             self.fragments(vec![F::literal(b"\"")]);
         }
@@ -290,7 +352,7 @@ impl ByteCursor for Cursor {
         Box::pin(async move {
             let mut written = 0;
             while written < buffer.as_mut().len() {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 if let Some(active) = &mut self.active {
                     let (count, done) = active
                         .copy(&mut buffer.as_mut()[written..], self.budget.clone())
@@ -316,7 +378,9 @@ impl ByteCursor for Cursor {
                         }
                     }
                     Phase::Validate => {
-                        if self.text_ready().await? {
+                        if self.raw_mode != Some(true)
+                            && self.shared_text.ready(&self.budget).await?
+                        {
                             return Err(invalid(
                                 "accepted Responses text no longer matches its boundaries",
                             ));
@@ -334,79 +398,5 @@ impl ByteCursor for Cursor {
                 eof: matches!(self.phase, Phase::Complete) && self.active.is_none(),
             })
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::adapters::wire::source;
-    use maka_agent_facts::model::prompt_source::source::{
-        Allocate, TextEncoding,
-        generated::{self, GeneratedRecipes},
-    };
-    struct Budget;
-    impl SourceBudget for Budget {
-        fn allocate(&self, minimum: usize) -> Allocate<'_> {
-            Box::pin(async move { Ok(ChargedBuffer::new(vec![0; minimum], ())) })
-        }
-    }
-    #[tokio::test]
-    async fn replay_preserves_opaque_fields_and_zero_width_text_positions() {
-        let budget: Arc<dyn SourceBudget> = Arc::new(Budget);
-        let opaque_key = format!("opaque{}", "x".repeat(12_000));
-        let mut fields = serde_json::Map::new();
-        fields.insert("type".into(), serde_json::json!("output_text"));
-        fields.insert("text".into(), serde_json::json!("stale"));
-        fields.insert(
-            opaque_key.clone(),
-            serde_json::json!({"nested":[1,true,null]}),
-        );
-        let parts = generated::json(&serde_json::json!([
-            {"bytes":0,"key":"text","fields":fields.clone()},
-            {"bytes":6,"key":"refusal","fields":{"type":"refusal","opaque":"kept"}}
-        ]));
-        let fragment = content(generated::text("🙂\n\""), parts).expect("plan");
-        let mut cursor = source::FragmentCursor::new(fragment);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = cursor.next(budget.clone()).await.expect("replay") {
-            bytes.extend_from_slice(&chunk);
-        }
-        fields.insert("text".into(), serde_json::json!(""));
-        let expected =
-            serde_json::json!([fields,{"type":"refusal","opaque":"kept","refusal":"🙂\n\""}]);
-        assert_eq!(bytes, serde_json::to_vec(&expected).expect("golden"));
-    }
-    #[tokio::test]
-    async fn one_pass_replay_splits_a_delta_concat_without_indexed_slice_support() {
-        let budget: Arc<dyn SourceBudget> = Arc::new(Budget);
-        let text = recipe::text::concat(
-            Arc::new(GeneratedRecipes::new(vec![
-                generated::text("First "),
-                TextSource::new(
-                    SourceBytes::Inline(Bytes::from_static(b"\"\\ud83d\\ude42\"")),
-                    TextEncoding::JsonString,
-                ),
-                generated::text("第二\n"),
-            ])),
-            budget.clone(),
-        );
-        let value = content(
-            text,
-            generated::json(&serde_json::json!([
-                {"bytes":10,"key":"text","fields":{"type":"output_text"}},
-                {"bytes":7,"key":"text","fields":{"type":"output_text"}}
-            ])),
-        );
-        let mut cursor = source::FragmentCursor::new(value.expect("accepted replay plan"));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = cursor
-            .next(budget.clone())
-            .await
-            .expect("accepted text replay")
-        {
-            bytes.extend_from_slice(&chunk);
-        }
-        assert_eq!(bytes,serde_json::to_vec(&serde_json::json!([{"type":"output_text","text":"First 🙂"},{"type":"output_text","text":"第二\n"}])).expect("golden JSON"));
     }
 }

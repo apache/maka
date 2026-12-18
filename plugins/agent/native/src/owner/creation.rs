@@ -40,10 +40,32 @@ pub(super) enum Purpose {
     Room {
         session_create_tool: bool,
     },
+    CrossRoot {
+        kind: SessionKind,
+        relay: Relay,
+    },
     Bot {
         guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
         mutations: Vec<Mutation>,
     },
+}
+
+impl Purpose {
+    pub(super) fn is_room(&self) -> bool {
+        matches!(
+            self,
+            Self::Room { .. }
+                | Self::CrossRoot {
+                    kind: SessionKind::Room,
+                    ..
+                }
+        )
+    }
+}
+
+pub(super) struct Relay {
+    pub inbox: maka_agent_state::cross_root::Inbox,
+    pub material: Value,
 }
 
 pub(super) enum PreparedCreation {
@@ -88,15 +110,15 @@ impl Owner {
         project: Option<maka_event_log::root_store::ProjectWorkspacePlan>,
         scope: &maka_capabilities::call::Scope,
         caller: Option<maka_agent_state::CallerFence>,
+        worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
         purpose: Purpose,
-        preset: Option<presets::CreationFence>,
         configuration: F,
     ) -> Result<PreparedCreation, String>
     where
-        F: FnOnce(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
+        F: Fn(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
     {
-        let is_room = matches!(purpose, Purpose::Room { .. });
-        let (reply_format, guard, mutations) = match purpose {
+        let is_room = purpose.is_room();
+        let (reply_format, guard, mutations, relay) = match purpose {
             Purpose::Session {
                 session_create_tool,
             } => (
@@ -107,6 +129,7 @@ impl Owner {
                 },
                 None,
                 self.prepare_bot_watch(scope, id).await?,
+                None,
             ),
             Purpose::Room {
                 session_create_tool,
@@ -118,8 +141,12 @@ impl Owner {
                 },
                 None,
                 Vec::new(),
+                None,
             ),
-            Purpose::Bot { guard, mutations } => (ReplyFormat::Bot, Some(guard), mutations),
+            Purpose::CrossRoot { relay, .. } => {
+                (ReplyFormat::SessionCreate, None, Vec::new(), Some(relay))
+            }
+            Purpose::Bot { guard, mutations } => (ReplyFormat::Bot, Some(guard), mutations, None),
         };
         let writer = match scope.identity.agent() {
             Some(execution) => {
@@ -181,12 +208,13 @@ impl Owner {
                 Ok(Creation {
                     creation,
                     room,
-                    preset,
                     extra,
                     planned,
                     source,
                     reply_format,
+                    relay,
                     guard,
+                    _worktree_pin: worktree_pin,
                     caller,
                     bot: self.bot.clone(),
                 })
@@ -199,12 +227,13 @@ impl Owner {
 struct Creation<S, B> {
     creation: S,
     room: Option<maka_agent_state::room::CreateRoom>,
-    preset: Option<presets::CreationFence>,
     extra: Option<(Option<usize>, B)>,
     planned: maka_agent_state::session_catalog::PlannedCatalog,
     source: DataSource,
     reply_format: ReplyFormat,
+    relay: Option<Relay>,
     guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    _worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
     caller: Option<maka_agent_state::CallerFence>,
     bot: Arc<bot::Bot>,
 }
@@ -242,6 +271,17 @@ where
     type Output = (Value, Option<(S::Output, Option<B::Output>)>);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD || B::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.creation.allows_optimistic_batch()
+            && self
+                .room
+                .as_ref()
+                .is_none_or(Statement::allows_optimistic_batch)
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|(_, statement)| statement.allows_optimistic_batch())
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.creation.retain();
         if let Some((_, extra)) = &self.extra {
@@ -263,21 +303,22 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let reply_format = self.reply_format;
-        if let Some(fence) = &self.preset
-            && let Some(reason) = fence.check(connection)?
+        let reply_only = |reply| Prepared {
+            value: CreationResult {
+                reply,
+                success: None,
+            },
+            changed: false,
+            notification: maka_event_log::writeback::Notification::NONE,
+        };
+        if let Some(relay) = &self.relay
+            && let Some(receipt) = relay.inbox.read(connection)?
         {
-            return Ok(Prepared {
-                value: CreationResult {
-                    reply: creation_reply(reply_format, reason)?,
-                    success: None,
-                },
-                changed: false,
-                notification: maka_event_log::writeback::Notification::NONE,
-            });
+            return Ok(reply_only(receipt));
         }
         if let Some(caller) = &self.caller {
             let reason = match caller.status(connection)? {
@@ -305,18 +346,22 @@ where
                 let mut changed = creation.changed;
                 let mut notification = creation.notification;
                 let is_room = self.room.is_some();
-                if let Some(room) = self.room {
+                if let Some(room) = &self.room {
                     let room = room.execute(connection)?;
                     changed |= room.changed;
                     notification = notification.combine(room.notification);
                 }
                 let mut registration = None;
                 let mut extra_value = None;
-                if let Some((index, extra)) = self.extra {
+                if let Some((index, extra)) = &self.extra {
                     let extra = extra.execute(connection)?;
                     changed |= extra.changed;
                     notification = notification.combine(extra.notification);
-                    if let Some(index) = index {
+                    if extra.changed {
+                        notification =
+                            notification.with_topic(maka_event_log::CommitTopic::BotWatches);
+                    }
+                    if let Some(index) = *index {
                         registration =
                             Some(bot::Registration::from_record(extra.value[index].clone())?);
                     }
@@ -354,7 +399,7 @@ where
                         success: Some(CreationCommit {
                             inner: creation.value,
                             extra: extra_value,
-                            bot: self.bot,
+                            bot: self.bot.clone(),
                             registration,
                         }),
                     },
@@ -364,17 +409,17 @@ where
             },
             creation_rejection,
         )?;
-        match written {
-            Ok(success) => Ok(success),
-            Err(reason) => Ok(Prepared {
-                value: CreationResult {
-                    reply: creation_reply(reply_format, reason)?,
-                    success: None,
-                },
-                changed: false,
-                notification: maka_event_log::writeback::Notification::NONE,
-            }),
+        let mut result = match written {
+            Ok(success) => success,
+            Err(reason) => reply_only(creation_reply(reply_format, reason)?),
+        };
+        if let Some(relay) = &self.relay {
+            relay
+                .inbox
+                .record(connection, &result.value.reply, Some(&relay.material))?;
+            result.changed = true;
         }
+        Ok(result)
     }
     fn committed(value: Self::Value) -> Self::Output {
         let converted = value.success.map(|success| {
@@ -389,6 +434,7 @@ where
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(error.underlying(), StoreError::StatementRejected { .. })
+            || maka_agent_state::cross_root::Inbox::is_conflict(error)
             || S::isolated_rejection(error)
             || B::isolated_rejection(error)
     }

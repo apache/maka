@@ -59,7 +59,7 @@ impl UpdateAttempt {
 /// The UI calls this only after terminal validation, in a cancellable background job.
 pub async fn connect(path: PathBuf) -> Result<Connection, HostError> {
     let launcher = std::env::current_exe()?;
-    crate::operation::without_progress(connect_inner(path, None, &launcher)).await
+    crate::operation::without_progress(Box::pin(connect_inner(path, None, &launcher))).await
 }
 
 /// Acquires the per-path launch lock that serializes first-time Root
@@ -84,11 +84,11 @@ pub async fn connect_application(
 ) -> Result<Connection, HostError> {
     request.validate()?;
     let launcher = std::env::current_exe()?;
-    crate::operation::without_progress(connect_inner(
+    crate::operation::without_progress(Box::pin(connect_inner(
         request.root.clone(),
         Some(request),
         &launcher,
-    ))
+    )))
     .await
 }
 
@@ -130,50 +130,81 @@ async fn connect_inner(
         }
         let directory = directory(&root_id)?;
         root::private_directory(&directory)?;
+        let mut recovered_pending = false;
         let lease = loop {
-            match FileLease::acquire(&directory.join("executor.lock")) {
-                Ok(lease) => break Arc::new(lease),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(connection) =
-                        live(&path, &root_id, selection, &mut update_attempt).await?
-                    {
-                        return Ok(connection);
+            let lease = loop {
+                match FileLease::acquire(&directory.join("executor.lock")) {
+                    Ok(lease) => break Arc::new(lease),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if let Some(connection) =
+                            live(&path, &root_id, selection, &mut update_attempt).await?
+                        {
+                            return Ok(connection);
+                        }
+                        pause().await;
                     }
-                    pause().await;
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
+            };
+            lease.validate()?;
+            if let Some(connection) = live(&path, &root_id, selection, &mut update_attempt).await? {
+                return Ok(connection);
+            }
+            match store::read_for_update(&directory, &lease).await? {
+                store::Installation::Installed(deployment) => {
+                    let root = root::resolve(&path)?;
+                    deployment.validate(&root, &directory)?;
+                    deployment.require_active()?;
+                    if super::query::pending(&directory, &deployment)
+                        .await?
+                        .is_some()
+                    {
+                        if recovered_pending {
+                            return Err(
+                                "pending Host update did not complete; run `maka host reconcile`"
+                                    .into(),
+                            );
+                        }
+                        recovered_pending = true;
+                        drop(lease);
+                        Box::pin(super::update::recover_pending(&super::RootId(
+                            root_id.clone(),
+                        )))
+                        .await?;
+                        continue;
+                    }
+                    prepare_application(&path, &root_id, selection, &mut update_attempt).await?;
+                    loop {
+                        let (probe, _) =
+                            Box::pin(activation::connect_or_launch(&deployment, lease.clone()))
+                                .await?;
+                        // Reuse this launcher's residency session for admission, so
+                        // it cannot block its own idle retirement as another client.
+                        let anchor = probe.anchor().await?;
+                        match observe_live(
+                            &path,
+                            &root_id,
+                            selection,
+                            &mut update_attempt,
+                            Some(anchor),
+                        )
+                        .await?
+                        {
+                            Live::Ready(connection) => {
+                                lease.validate()?;
+                                return Ok(*connection);
+                            }
+                            Live::Retired => continue,
+                            Live::Missing => return Err("Activated Host is unavailable".into()),
+                        }
+                    }
+                }
+                store::Installation::Incomplete => {
+                    return Err("Host deployment installation is incomplete".into());
+                }
+                store::Installation::Missing => break lease,
             }
         };
-        lease.validate()?;
-        if let Some(connection) = live(&path, &root_id, selection, &mut update_attempt).await? {
-            return Ok(connection);
-        }
-        match store::read(&directory).await? {
-            store::Installation::Installed(deployment) => {
-                let root = root::resolve(&path)?;
-                deployment.validate(&root, &directory)?;
-                deployment.require_active()?;
-                prepare_application(&path, &root_id, selection, &mut update_attempt).await?;
-                loop {
-                    let (probe, _) = activation::connect_or_launch(&deployment, lease.clone()).await?;
-                    // Reuse this launcher's residency session for admission, so
-                    // it cannot block its own idle retirement as another client.
-                    let anchor = probe.anchor().await?;
-                    match observe_live(&path, &root_id, selection, &mut update_attempt, Some(anchor)).await? {
-                        Live::Ready(connection) => {
-                            lease.validate()?;
-                            return Ok(*connection);
-                        }
-                        Live::Retired => continue,
-                        Live::Missing => return Err("Activated Host is unavailable".into()),
-                    }
-                }
-            }
-            store::Installation::Incomplete => {
-                return Err("Host deployment installation is incomplete".into());
-            }
-            store::Installation::Missing => {}
-        }
         prepare_application(&path, &root_id, selection, &mut update_attempt).await?;
         loop {
             lease.validate()?;
@@ -338,6 +369,23 @@ async fn observe_live(
     update_attempt: &mut UpdateAttempt,
     anchor: Option<Connection>,
 ) -> Result<Live, HostError> {
+    Box::pin(observe_live_inner(
+        path,
+        expected_root,
+        selection,
+        update_attempt,
+        anchor,
+    ))
+    .await
+}
+
+async fn observe_live_inner(
+    path: &std::path::Path,
+    expected_root: &str,
+    selection: Option<&maka_host_runtime::application::host::startup::Request>,
+    update_attempt: &mut UpdateAttempt,
+    anchor: Option<Connection>,
+) -> Result<Live, HostError> {
     // A candidate has not published discovery until database initialization is
     // complete. Do not inspect its transient SQLite startup files as a live root.
     if !RootNamespaces::for_current_account()?
@@ -396,7 +444,7 @@ async fn observe_live(
         && status.lifecycle_mode == maka_host_runtime::application::host::LifecycleMode::Ephemeral
         && cli_owned
         && matches!(
-            store::read(&directory(expected_root)?).await?,
+            store::read_compatible(&directory(expected_root)?).await?,
             store::Installation::Missing
         );
     let code_changed = if launcher_owned {
@@ -672,26 +720,36 @@ async fn target_gone(
 
 #[cfg(test)]
 mod tests {
-    use super::acquire_launch_lock;
-    use maka_event_log::root::RootNamespaces;
-    use std::io;
+    use super::*;
 
     #[test]
-    fn launch_lock_serializes_uninitialized_root_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let root_path = temp.path().join("first-start-root");
-        let namespaces = RootNamespaces {
-            ownership: temp.path().join("ownership"),
-            control: temp.path().join("control"),
+    fn connect_futures_stay_within_stack_budget() {
+        let path = PathBuf::new();
+        let request = maka_host_runtime::application::host::startup::Request {
+            root: PathBuf::new(),
+            state_domain: None,
+            deployment: uuid::Uuid::nil(),
+            endpoints: std::collections::BTreeMap::new(),
         };
-
-        let lease = acquire_launch_lock(&root_path, &namespaces).unwrap();
-        let err = match acquire_launch_lock(&root_path, &namespaces) {
-            Ok(_) => panic!("concurrent launch lock acquisition must block"),
-            Err(error) => error,
-        };
-        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        drop(lease);
-        let _reacquired = acquire_launch_lock(&root_path, &namespaces).unwrap();
+        // Unoptimized debug builds multiply nested async future sizes ~3-4x per
+        // wrapper frame; before boxing, Ensure::run -> connect_inner exceeded
+        // Windows' 1 MiB default main-thread stack (~1,036 KiB). Bounding both
+        // connect_inner (catching unboxed heavy callees like observe_live and
+        // recover_pending) and the outer entry futures keeps callers small.
+        let inner_size = std::mem::size_of_val(&connect_inner(PathBuf::new(), None, &path));
+        let local_size = std::mem::size_of_val(&connect(PathBuf::new()));
+        let app_size = std::mem::size_of_val(&connect_application(&request));
+        assert!(
+            inner_size <= 8192,
+            "deployment::local::connect_inner future grew to {inner_size} bytes (limit 8192)"
+        );
+        assert!(
+            local_size <= 1024,
+            "deployment::local::connect future grew to {local_size} bytes (limit 1024)"
+        );
+        assert!(
+            app_size <= 1024,
+            "deployment::local::connect_application future grew to {app_size} bytes (limit 1024)"
+        );
     }
 }

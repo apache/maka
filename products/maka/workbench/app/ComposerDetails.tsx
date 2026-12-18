@@ -28,20 +28,19 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ComposerSession,
   ComposerShelfStatus,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { ComposerShelf, ComposerShelfRow } from './Feedback';
 import { createChecklist } from './Checklist';
-import { createComputerAppControls } from './ComputerAppControls';
 import { createMessagesDock } from './MessagesDock';
 import { createGoalContent, goalStatusLabel } from './GoalDialog';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { C, captionTextStyle, controlStyle, textTooltip } from './ui';
+import { Button, C, captionTextStyle, controlStyle, stateLayer, textTooltip } from './ui';
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -52,7 +51,6 @@ export function ComposerDetails(props: {
     ComposerSession,
     | 'sessionId'
     | 'checklist'
-    | 'computerAccess'
     | 'queue'
     | 'connected'
     | 'goal'
@@ -62,14 +60,15 @@ export function ComposerDetails(props: {
     | 'checkSend'
     | 'dismissSend'
   >;
-  status?(): ComposerShelfStatus | null;
+  statuses?(): readonly ComposerShelfStatus[];
 }) {
   const session = props.session;
   const height = () => windowSize().height / 4;
   const goal = () => session.goal?.view()?.current;
+  const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
+  const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
   const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
-  const computer = createComputerAppControls(session.computerAccess, height);
   const messages = createMessagesDock(session, height);
 
   let alive = true;
@@ -89,7 +88,7 @@ export function ComposerDetails(props: {
       shown: () => !!goal() && !goal()!.dismissed,
       mark: () => (
         <If
-          when={goal()?.status === 'active' || !!goal()?.pending}
+          when={goal()?.status === 'active' || goalPendingBusy()}
           else={
             <Icon
               name={
@@ -138,17 +137,11 @@ export function ComposerDetails(props: {
       dismiss: () => (todo.shown() ? hideTodo : null),
       dismissLabel: () => tr('Hide todo'),
     },
-    computer: {
-      ...computer,
-      mark: () => <Icon name="shield" color={computer.problem() ? C.warning : C.secondary} />,
-      dismiss: () => null as (() => void) | null,
-      dismissLabel: () => '',
-    },
     messages: {
       ...messages,
       mark: () => (
         <If
-          when={session.sends().some((item) => item.busy)}
+          when={sendsBusy()}
           else={<Icon name="queue" color={messages.problem() ? C.warning : C.secondary} />}
         >
           <LoadingIndicator color={C.secondary} />
@@ -157,19 +150,17 @@ export function ComposerDetails(props: {
     },
   };
   type Panel = keyof typeof panels;
-  const keys: Panel[] = ['goal', 'todo', 'computer', 'messages'];
+  const keys: Panel[] = ['goal', 'todo', 'messages'];
   const available = computed(() => keys.filter((key) => panels[key].shown()));
   const selected = signal<Panel | null>(null);
   const labels: Record<Panel, () => string> = {
     goal: () => tr('Goal'),
     todo: () => tr('Todo'),
-    computer: () => tr('Computer access'),
     messages: () => tr('Messages'),
   };
   const accessibilityLabels: Record<Panel, () => string> = {
     goal: () => `${tr('Goal progress')}: ${panels.goal.summary()}`,
     todo: () => tr('Toggle conversation todo'),
-    computer: () => tr('Toggle computer access'),
     messages: () => tr('Messages'),
   };
 
@@ -225,13 +216,11 @@ export function ComposerDetails(props: {
       tooltip={textTooltip(panels[key].dismissLabel)}
       onPress={inputAction(dismiss, key)}
       style={{
-        ...controlStyle,
+        ...controlStyle(),
         paddingHorizontal: 8,
         flexShrink: 0,
         backgroundColor: 'transparent',
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
-      focusStyle={{ backgroundColor: C.line }}
     >
       <Icon name="close" color={C.muted} />
     </Button>
@@ -249,7 +238,7 @@ export function ComposerDetails(props: {
             ...(single() ? { flex: 1, minWidth: 0, gap: 4 } : { flexShrink: 0 }),
             flexDirection: 'row',
             alignItems: 'center',
-            borderRadius: controlStyle.borderRadius,
+            borderRadius: controlStyle().borderRadius,
             backgroundColor: !single() && selected() === key ? C.cardRaised : 'transparent',
           }}
         >
@@ -259,7 +248,7 @@ export function ComposerDetails(props: {
             selected={selected() === key}
             onPress={inputAction(toggle, key)}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               flexDirection: 'row',
               gap: 8,
               alignItems: 'center',
@@ -267,7 +256,8 @@ export function ComposerDetails(props: {
               backgroundColor: single() && selected() === key ? C.cardRaised : 'transparent',
             }}
             hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={{ backgroundColor: C.line }}
+            activeStyle={{ backgroundColor: C.pressed }}
+            focusVisibleStyle={{ backgroundColor: C.pressed }}
           >
             {panels[key].mark()}
             <Text style={{ ...captionTextStyle, color: C.text }}>{labels[key]()}</Text>
@@ -295,8 +285,8 @@ export function ComposerDetails(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: single() && hasDismiss() ? 4 : 0,
-          borderRadius: controlStyle.borderRadius,
-          backgroundColor: !single() && selected() === key ? C.cardRaised : 'transparent',
+          borderRadius: controlStyle().borderRadius,
+          backgroundColor: !single() && selected() === key ? stateLayer('selected') : 'transparent',
         }}
       >
         <Button
@@ -305,15 +295,13 @@ export function ComposerDetails(props: {
           selected={selected() === key}
           onPress={inputAction(toggle, key)}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             ...(stretch() ? { flex: 1, minWidth: 0 } : { flexShrink: 0 }),
             flexDirection: 'row',
             gap: 8,
             alignItems: 'center',
             backgroundColor: 'transparent',
           }}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
-          focusStyle={{ backgroundColor: C.line }}
         >
           {panels[key].mark()}
           {key === 'todo' ? (
@@ -361,7 +349,7 @@ export function ComposerDetails(props: {
             maxHeight: selected() === 'goal' ? windowSize().height / 2 : height(),
             ...(platform.idiom === 'terminal'
               ? { borderTopWidth: 1, borderTopColor: C.line }
-              : { borderBottomWidth: 1, borderBottomColor: C.line }),
+              : { borderBottomWidth: 1, borderBottomColor: C.lineSoft }),
           }}
         >
           {panels[key()].content()}
@@ -369,24 +357,23 @@ export function ComposerDetails(props: {
       )}
     </Each>
   );
-  const status = () => props.status?.() ?? null;
-  const statusRow = () => (
-    <If when={status() !== null}>
-      <ComposerShelfRow
-        tone={status()!.tone}
-        message={status()!.message}
-        detail={status()!.detail}
-        action={status()!.action}
-        secondaryAction={status()!.secondaryAction}
-        onDismiss={status()!.onDismiss}
-        divided={available().length > 0}
-      />
-    </If>
-  );
+  const statuses = () => props.statuses?.() ?? [];
   return (
-    <If when={available().length > 0 || status() !== null}>
+    <If when={available().length > 0 || statuses().length > 0}>
       <ComposerShelf inset={composerCorner} accessibilityLabel={tr('Conversation details')}>
-        {statusRow()}
+        <Each of={statuses()} key="index">
+          {(item, index) => (
+            <ComposerShelfRow
+              tone={item().tone}
+              message={item().message}
+              detail={item().detail}
+              action={item().action}
+              secondaryAction={item().secondaryAction}
+              onDismiss={item().onDismiss}
+              divided={available().length > 0 || index() + 1 < statuses().length}
+            />
+          )}
+        </Each>
         <If when={available().length > 0}>
           {platform.idiom === 'terminal' ? null : detail()}
           {row()}

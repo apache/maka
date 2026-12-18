@@ -200,6 +200,23 @@ the app's own, and the module has the menus (`set_application_menu`,
 
 ## Files and folders
 
+Use `nsh_core::data_dir()` for files you need to keep, such as a SQLite database, and
+`nsh_core::cache_dir()` for files you can regenerate. These functions work in Rust components and in
+synchronous and asynchronous `#[native_module]` calls.
+
+Both paths are scoped to the loaded NSH app. The data path matches `process.dataDir` and
+`nsh_core::prelude::data_dir()` in components. The cache path is the app's directory under the configured cache
+root. On Android the defaults are `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
+
+Handle `None` when a path is unavailable, such as on the web, in headless tests without configured paths,
+or for the cache path when disk caching is off. Create the directory before writing. To use a path in background
+work, read it on the engine thread and pass the returned `PathBuf` to the worker.
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
 the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
 (`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
@@ -239,48 +256,13 @@ fn open_notes() {
 
 ## Signing in on the web
 
-`open_auth_session` opens a provider's sign-in page (an OAuth authorization URL) and
-answers with the callback URL it redirects to: iOS shows it in an
-`ASWebAuthenticationSession` sheet (`.ephemeral(true)` keeps it apart from the user's
-Safari data), Android in a Custom Tab, the macOS, Windows and Linux backends in the
-system browser. Outside iOS the callback comes back as a link of a scheme the app
-claims (`nsh.json` `schemes`); the session takes it, so `next_url_scheme_open` never
-hears it. The answer is `Completed(url)` or `Cancelled` (the user closed the page or
-came back to the app without signing in). A session with nothing to bring its
-callback back fails at once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`: one whose
-scheme the app does not claim, and every one on the web and the GPUI and terminal
-backends, where no link of the app's schemes reaches the app. The page's URL needs
-the `openUrl` capability, as `open_url` does.
+Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
 
-When the app learns the user signed in some other way while the page still shows (a
-device code approved on a page that never redirects back), `close_auth_session()`
-closes it: the session answers `Cancelled`, and iOS and Android take the page away and
-bring the app back. A page in a desktop browser stays open. With no session waiting,
-it does nothing.
-
-```rust
-use nsh_core::{
-    auth_session::{AuthSessionOutcome, AuthSessionRequest},
-    prelude::*,
-};
-
-fn sign_in(authorize_url: String) {
-    let session = open_auth_session(AuthSessionRequest::new(authorize_url, "myapp"));
-    spawn(async move {
-        match session.await {
-            Ok(AuthSessionOutcome::Completed(callback)) => log::info!("signed in: {callback}"),
-            Ok(_) => {} // Cancelled.
-            Err(error) => log::warn!("no sign-in page: {error}"),
-        }
-    });
-}
+```sh
+nsh add github:native-shell/nsh-oauth2
 ```
 
-In tests, `Headless::on_auth_session` gives the platform an in-app session and ends
-each one with the outcome given, and `keep_auth_sessions_open` leaves each one open
-until the app closes it (`screen().auth_session_showing()`); without either the page
-is in `opened_urls()` and `open_with_url` delivers the callback (not in a test run as
-the web, where the session fails at once).
+`nsh_core::element::open_auth_session` and `close_auth_session` were removed from core. Use `nsh_oauth2::open_auth_session` and `nsh_oauth2::close_auth_session`, which take the same `AuthSessionRequest` and answer with the same outcome and error types.
 
 ## Extending a Rust app with TSX
 
@@ -413,7 +395,7 @@ Rust docs:
 /// Taking `cx` makes it an op, run in order with the UI changes TS made before it.
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```
@@ -438,7 +420,13 @@ returning a value gives `Promise<T>`. Arguments and results are typed from the s
 `(value: number) => void` for a `Callback<f64>`, and `#[args(balance)] listener: Callback<f64>` names the argument,
 `(balance: number) => void`). A function that starts listening is named `on(event, listener)` and returns `Stop`
 (`Stop::new(|| …)`), which TSX gets as a function that stops it (`() => void`); it runs once, when TSX calls it or
-when what called `on` goes (a component, or the module's run under hot reload). An event's handler gets one object: a variant's value is its field `value`, which
+when what called `on` goes (a component, or the module's run under hot reload). State the app shares that Rust owns
+(a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
+often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
+reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
+module's functions. High-frequency numeric streams (audio meters, shader uniforms, smooth progress) can bypass JS
+turns entirely with `AnimatedRef` (accepting a TSX `AnimatedValue` and calling `.set(v)` / `.stop()` directly on
+the core from `cx` or `async` tasks) or by returning a Rust `AnimatedValue` from a `cx` or `async` function. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
@@ -448,8 +436,8 @@ updates, Rust edits rebuild and restart the app. The CLI bundles and compiles th
 exports from its description; the development hosts and `nsh test`'s headless runner are built with your crate and
 QuickJS.
 
-`examples/rust-exports` in the repository is the reference for exporting: a small TSX app whose crate exports one
-component (props required, defaulted and optional, an event, children), one module (a function of each kind) and
+`examples/rust-exports` in the repository is the reference for exporting: a small TSX app whose crate exports
+components (required, defaulted and optional props, an event, and node or string children), one module (a function of each kind) and
 one class (a constructor, methods, a getter and a setter, a static, an `async` member, another instance as an
 argument, a callback Rust posts to, `dispose()` and `using`), each with a short doc comment, and tests, in Rust and
 in TypeScript (`App.test.tsx`), that press through the app and check what each one shows.
@@ -457,6 +445,15 @@ in TypeScript (`App.test.tsx`), that press through the app and check what each o
 `examples/gallery-rs` in the repository is a complete Rust app: every demo is Rust, `nsh run examples/gallery-rs
 --target web` (or `ios`, `android`, …) runs its root, `nsh test examples/gallery-rs` runs its tests headless, and
 `cargo run -p gallery-native` starts it on the desktop backend.
+
+### Reading string children
+
+Declare `pub children: Prop<SharedString>` in a Rust component's `#[derive(Props)]` struct to receive the string
+between its JSX tags. The generated TypeScript props include `children: string`. For example, both
+`<TextChild>**bold**</TextChild>` and `<TextChild>{source()}</TextChild>` pass a string to Rust. The string keeps
+characters such as the Markdown asterisks. Read `props.children.get()` in a reactive binding or computation to
+follow changes when `source` is a signal. To place the caller's JSX nodes in the component's view, use a
+`Prop<Children>` slot.
 
 ### Render functions and the app's classes
 
@@ -647,7 +644,11 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
   leaves out is used in both appearances.
 - Values are written as in CSS. Colors are any CSS color (`#7c3aed`, `rgb(…)`, `hsl(…)`, `oklch(…)`, `white`),
   `color-mix(in oklab, var(--primary) 80%, white)`, or another token of the same appearance, `var(--primary)` (with a
-  fallback: `var(--brand, #7c3aed)`). Lengths are `rem` (16 points) or `px` (points). Fonts are font family lists:
+  fallback: `var(--brand, #7c3aed)`). Numbers and lengths are `rem` (16 points), `px` (points), plain numbers,
+  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
+  functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
+  which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
+  (`"font-weight-medium": "500"`). Fonts are font family lists:
   the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
   system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is
@@ -701,6 +702,48 @@ and listed by several apps, and only the crates listed in `"rust"` export to TSX
 name and a specifier of its own; `nsh` reports a repeated one with the two paths that share it. A Rust app's
 `"root"` is a component of the first crate listed. During `nsh run` and `nsh dev`, a change to any of them, or to a
 crate they depend on by path, rebuilds the app and restarts it.
+
+## Only the components the app imports
+
+On the web, a TSX app links only the components of a Rust set that its code imports, so an app that uses one
+component of a large library does not ship the whole library. Nothing changes in how the set is written: each
+statement of the `#[native_module]` function that registers through the registry's own methods (`register`, `module`,
+`setup`, …) gives each component it registers code of its own.
+
+```rust
+#[native_module("acme/ui")]
+fn native(registry: &mut Registry) {
+    registry.tokens_from(read_tokens); // kept whenever the app imports `acme/ui`
+    registry.register::<Button>(); // kept when the app imports `Button`
+    registry
+        .register::<DatePicker>() // each component on its own
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // kept whenever the app imports `acme/ui`
+}
+```
+
+The rest of the function (tokens, setups, files, modules, any other code) is kept whenever the app imports the set,
+even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
+`cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
+never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
+with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
+in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
+
+The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
+from the function as written and from its parts, and links the set whole if they register anything differently
+(components, modules, files, setups, fakes, tokens or renderers). Native runners, tests and
+`registry()` run the function as written. In the web runtime the rest of the function runs before the components
+registered in statements of their own, so code that reads the set while registering (a helper function given the
+registry) sees it without them, and code that only the web target compiles (a helper function that does something
+else under a `cfg`) is not part of the check.
+
+A function that returns early, declares an item other than a `use` (a type, a constant), defines a macro, rebinds its
+parameter, calls a macro in a statement of its own before registering a component (other than `log`'s or the standard
+library's named by its crate, `log::info!`), or names the registry in code under a `cfg` (other than a statement of
+the registry's own methods) is not split, and the app links the whole set. When an app imports only some
+components of such a set, `nsh package --target web` names the set and how many of its components every import
+keeps, and says when the set comes from a library the app cannot change.
 
 ## Browser APIs on the web
 

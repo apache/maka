@@ -409,7 +409,7 @@ fn the_performance_monitor_reports_its_stats_once_a_second() {
     std::fs::write(
         &entry,
         r#"import { mount, perfStats, Text } from "nsh";
-mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"}`}</Text>);
+mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"} ${perfStats()?.memory ?? "none"}`}</Text>);
 "#,
     )
     .unwrap();
@@ -438,10 +438,14 @@ mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"}`}</Text>);
         }
         panic!("the reading never showed");
     };
-    read(&|t| t == "reading none");
-    // The platform installs a monitor and shows frames, one a refresh,
-    // until the reading has them.
+    read(&|t| t == "reading none none");
+    // The platform installs a monitor, samples the process and shows
+    // frames, one a refresh, until the reading has them.
     let monitor = std::sync::Arc::new(nsh_engine::perf::PerfMonitor::new());
+    monitor.set_process(nsh_engine::perf::ProcessSample {
+        memory: Some(42 << 20),
+        ..Default::default()
+    });
     engine.control().set_perf_monitor(Some(monitor.clone()));
     let showing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let frames = {
@@ -456,15 +460,86 @@ mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"}`}</Text>);
     };
     let shown = read(&|t| {
         t.strip_prefix("reading ")
-            .and_then(|n| n.parse::<f32>().ok())
+            .and_then(|r| r.split_once(' '))
+            .and_then(|(fps, _)| fps.parse::<f32>().ok())
             .is_some_and(|fps| fps > 0.0)
     });
     showing.store(false, std::sync::atomic::Ordering::SeqCst);
     frames.join().unwrap();
-    assert!(shown.starts_with("reading "), "{shown}");
+    assert!(shown.ends_with(&format!(" {}", 42u64 << 20)), "{shown}");
     // Removed, it reads none again.
     engine.control().set_perf_monitor(None);
-    read(&|t| t == "reading none");
+    read(&|t| t == "reading none none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn js_reads_the_input_that_caused_an_event() {
+    use nsh_core::platform::InputModality;
+    let dir = std::env::temp_dir().join(format!("nsh-input-modality-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { inputModality, mount, signal, Text, View } from "nsh";
+const pressed = signal("none");
+mount(() => (
+  <View>
+    <Text>{`last ${inputModality() ?? "none"}`}</Text>
+    <Text>{`pressed ${pressed()}`}</Text>
+    <Text onPress={() => pressed.set(inputModality() ?? "none")}>Choose</Text>
+  </View>
+));
+"#,
+    )
+    .unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ui_sets: vec![nsh_base::registry().into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    // `Choose`'s node, and the texts shown until all of `wanted` were.
+    let choose = std::cell::Cell::new(None);
+    let read = |wanted: &[&str]| {
+        let mut shown = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(batch) = rx.recv_deadline(deadline) {
+            for item in batch.items {
+                if let MountItem::Text { id, text, .. } = item {
+                    if text.text == "Choose" {
+                        choose.set(Some(id));
+                    }
+                    shown.push(text.text.to_string());
+                }
+            }
+            if wanted.iter().all(|w| shown.iter().any(|s| s == w)) {
+                return;
+            }
+        }
+        panic!("never showed {wanted:?}: {shown:?}");
+    };
+    // No input yet.
+    read(&["last none", "pressed none", "Choose"]);
+    let choose = choose.get().unwrap();
+    // A pointer presses it: the platform reports the pointer before the
+    // press, so the handler reads it.
+    engine.control().set_input_modality(InputModality::Pointer);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    read(&["last pointer", "pressed pointer"]);
+    // A key presses it: the keyboard's.
+    engine.control().set_input_modality(InputModality::Keyboard);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    read(&["last keyboard", "pressed keyboard"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1013,7 +1088,11 @@ mount(
     <Window id="main">
     <View
       macos={{ backdrop: { material: "sidebar", blending: "behindWindow", state: "inactive" } }}
-      style={{ backdropFilter: "blur(20px)", glassEffect: "regular", glassTintColor: "#ff0000" }}
+      style={{
+        backdropFilter: "blur(20px)",
+        glassEffect: "regular interactive",
+        glassTintColor: "#ff0000",
+      }}
     >
       <View macos={{ backdrop: { material: "popover" } }} />
     </View>
@@ -1089,12 +1168,48 @@ fn macos_props_apply_on_macos_through_the_mount() {
         macos.iter().find_map(|style| style.glass_tint_color),
         Some(Color(0xff00_00ff))
     );
+    assert!(macos.iter().any(|style| style.glass_interactive));
     // Another platform ignores `macos={{…}}`; the style itself is the same.
     let linux = styles(Os::Linux);
     assert!(linux.iter().all(|style| style.macos_backdrop.is_none()));
     assert_eq!(
         linux.iter().find_map(|style| style.glass_tint_color),
         Some(Color(0xff00_00ff))
+    );
+    assert!(linux.iter().any(|style| style.glass_interactive));
+}
+
+const GLASS_APP: &str = r#"import { mount, View } from "nsh";
+
+mount(() => (
+  <View style={{ glassContainerSpacing: 16 }}>
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
+  </View>
+));
+"#;
+
+/// The iOS backend gets each glass's material and whether it reacts to
+/// presses (it then holds the view's children inside the glass).
+#[test]
+fn interactive_glass_reaches_ios_through_the_mount() {
+    use nsh_core::GlassEffect;
+    let styles = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+        .into_iter()
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } => Some(*style),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(styles.iter().any(|s| s.glass_container_spacing.0 == 16.0));
+    let glass = styles
+        .iter()
+        .filter(|style| style.glass_effect != GlassEffect::None)
+        .map(|style| (style.glass_effect, style.glass_interactive))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        glass,
+        [(GlassEffect::Clear, true), (GlassEffect::Regular, false)]
     );
 }
 
@@ -1283,6 +1398,81 @@ mount(() => <Text>{`${horizontalSizeClass()} ${verticalSizeClass()}`}</Text>);
     environment.vertical_size_class = None;
     engine.control().set_environment(environment);
     read("regular compact");
+}
+
+#[test]
+fn reserved_regions_reach_js_as_the_platform_reports_them() {
+    use nsh_core::platform::{ReservedRegion, ReservedRegionKind, ReservedRegions};
+    let dir = std::env::temp_dir().join(format!("nsh-reserved-regions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(
+        &entry,
+        r#"
+import { mount, Text, reservedRegions } from "nsh";
+const show = () =>
+  reservedRegions()
+    .map((r) => `${r.kind} ${r.bounds.origin.x},${r.bounds.origin.y} ${r.bounds.size.width}x${r.bounds.size.height}`)
+    .join("; ");
+mount(() => <Text>{`reserved [${show()}]`}</Text>);
+"#,
+    )
+    .unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut environment = Environment {
+        window: Size::new(px(951.0), px(669.0)),
+        os: Os::Ios,
+        ..Default::default()
+    };
+    let config = EngineConfig {
+        viewport: environment.window,
+        environment,
+        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+    };
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let read =
+        |expected: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                if batch.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected),
+                ) {
+                    return;
+                }
+            }
+            panic!("no text {expected:?}");
+        };
+    read("reserved []");
+    // The device folds partly: its fold divides the display, and a camera
+    // shows through it.
+    environment.reserved_regions = ReservedRegions::new([
+        ReservedRegion::new(
+            ReservedRegionKind::Division,
+            nsh_core::geometry::Bounds::new(
+                nsh_core::geometry::point(px(460.0), px(0.0)),
+                Size::new(px(31.0), px(669.0)),
+            ),
+        ),
+        ReservedRegion::new(
+            ReservedRegionKind::Occlusion,
+            nsh_core::geometry::Bounds::new(
+                nsh_core::geometry::point(px(400.0), px(29.5)),
+                Size::new(px(37.0), px(37.0)),
+            ),
+        ),
+    ]);
+    engine.control().set_environment(environment);
+    read("reserved [division 460,0 31x669; occlusion 400,29.5 37x37]");
+    environment.reserved_regions = ReservedRegions::NONE;
+    engine.control().set_environment(environment);
+    read("reserved []");
 }
 
 const RUST_IN_JS_WINDOWS_APP: &str = r#"import { mount, View } from "nsh";

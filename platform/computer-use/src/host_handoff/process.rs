@@ -25,7 +25,7 @@ use std::{
 };
 
 mod browser;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
 pub(super) use cua_driver_core::browser::host_handoff::NativeHostReceipt as HostProcess;
 
@@ -34,19 +34,22 @@ pub(super) fn find(
     origin: &str,
     browser: BrowserFamily,
 ) -> Result<Vec<HostProcess>, ToolError> {
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always)
-            .with_user(UpdateKind::Always),
-    );
+    let system = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_cmd(UpdateKind::Always)
+                .with_exe(UpdateKind::Always)
+                .with_user(UpdateKind::Always),
+        ),
+    )
+    .map_err(|error| failed(format!("initializing process inspection: {error}")))?;
     let own_pid = Pid::from_u32(std::process::id());
     let user = system
         .process(own_pid)
         .and_then(|process| process.user_id())
         .ok_or_else(|| failed("cannot identify the supervisor's user"))?;
+    let mut matcher = ExecutableMatcher::new(executable);
     let mut targets = Vec::new();
     let mut browsers = HashMap::new();
     for (pid, process) in system.processes() {
@@ -56,8 +59,7 @@ pub(super) fn find(
         let Some(actual) = process.exe() else {
             continue;
         };
-        if actual != executable && std::fs::canonicalize(actual).ok().as_deref() != Some(executable)
-        {
+        if !matcher.matches(actual) {
             continue;
         }
         if process.cmd().is_empty() {
@@ -82,11 +84,14 @@ pub(super) fn find(
 }
 
 pub(super) fn native_browser() -> Result<Option<BrowserFamily>, ToolError> {
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
-    );
+    let system = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_exe(UpdateKind::Always),
+        ),
+    )
+    .map_err(|error| failed(format!("initializing process inspection: {error}")))?;
     let parent = system
         .process(Pid::from_u32(std::process::id()))
         .and_then(|process| process.parent());
@@ -208,6 +213,158 @@ fn stop_windows(host: &HostProcess) -> Result<(), ToolError> {
     }
 }
 
+struct ExecutableMatcher {
+    expected: PathBuf,
+    canonical_expected: Option<PathBuf>,
+    #[cfg(windows)]
+    normalized_targets: Vec<String>,
+    cache: HashMap<PathBuf, bool>,
+}
+
+impl ExecutableMatcher {
+    fn new(executable: &Path) -> Self {
+        let canonical_expected = std::fs::canonicalize(executable).ok();
+        #[cfg(windows)]
+        let mut normalized_targets = Vec::with_capacity(2);
+        #[cfg(windows)]
+        {
+            if let Some(normalized) = normalize_windows_path(executable) {
+                normalized_targets.push(normalized);
+            }
+            if let Some(normalized) = canonical_expected
+                .as_deref()
+                .and_then(normalize_windows_path)
+                && !normalized_targets.contains(&normalized)
+            {
+                normalized_targets.push(normalized);
+            }
+        }
+        Self {
+            expected: executable.to_owned(),
+            canonical_expected,
+            #[cfg(windows)]
+            normalized_targets,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn matches(&mut self, actual: &Path) -> bool {
+        if let Some(&matched) = self.cache.get(actual) {
+            return matched;
+        }
+        let matched = self.matches_path(actual)
+            || std::fs::canonicalize(actual)
+                .ok()
+                .is_some_and(|canonical| self.matches_path(&canonical));
+        self.cache.insert(actual.to_owned(), matched);
+        matched
+    }
+
+    fn matches_path(&self, candidate: &Path) -> bool {
+        let direct =
+            candidate == self.expected || self.canonical_expected.as_deref() == Some(candidate);
+        #[cfg(windows)]
+        {
+            direct
+                || normalize_windows_path(candidate).is_some_and(|normalized| {
+                    self.normalized_targets
+                        .iter()
+                        .any(|target| target == &normalized)
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            direct
+        }
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            let tail = &rest[4..];
+            let mut normalized = String::with_capacity(2 + tail.len());
+            normalized.push_str(r"\\");
+            for ch in tail.chars() {
+                normalized.extend(ch.to_lowercase());
+            }
+            return Some(normalized);
+        }
+        return Some(rest.to_lowercase());
+    }
+    Some(text.to_lowercase())
+}
+
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_matcher_normalizes_verbatim_unc_and_case_without_canonicalize() {
+        let mut disk = ExecutableMatcher::new(Path::new(
+            r"\\?\C:\NonExistent\Program Files\Maka\NativeHost.exe",
+        ));
+        assert!(disk.canonical_expected.is_none());
+        assert!(disk.matches(Path::new(
+            r"c:\nonexistent\program files\maka\nativehost.exe"
+        )));
+        assert!(disk.matches(Path::new(
+            r"\\?\c:\NONEXISTENT\Program Files\Maka\NativeHost.exe"
+        )));
+        assert!(!disk.matches(Path::new(
+            r"c:\nonexistent\program files\maka\otherhost.exe"
+        )));
+
+        let mut unc =
+            ExecutableMatcher::new(Path::new(r"\\?\UNC\Server\Share\Maka\NativeHost.exe"));
+        assert!(unc.canonical_expected.is_none());
+        assert!(unc.matches(Path::new(r"\\server\share\maka\nativehost.exe")));
+        assert!(unc.matches(Path::new(r"\\?\unc\SERVER\Share\Maka\NativeHost.exe")));
+        assert!(!unc.matches(Path::new(r"\\server\share\maka\otherhost.exe")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_matcher_canonicalizes_symlinks_symmetrically() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("native-host");
+        let other = dir.path().join("other-host");
+        let alias = dir.path().join("native-host-link");
+        std::fs::write(&host, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+        std::os::unix::fs::symlink(&host, &alias).unwrap();
+
+        let mut from_target = ExecutableMatcher::new(&host);
+        assert!(from_target.matches(&alias));
+        assert!(!from_target.matches(&other));
+
+        let mut from_alias = ExecutableMatcher::new(&alias);
+        assert!(from_alias.matches(&host));
+        assert!(!from_alias.matches(&other));
+    }
+
+    #[test]
+    fn matcher_caches_checked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("NativeHost.exe");
+        let other = dir.path().join("OtherHost.exe");
+        std::fs::write(&host, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+
+        let mut matcher = ExecutableMatcher::new(&host);
+        assert!(matcher.matches(&host));
+        assert!(!matcher.matches(&other));
+        assert_eq!(matcher.cache.get(&host), Some(&true));
+        assert_eq!(matcher.cache.get(&other), Some(&false));
+    }
 }

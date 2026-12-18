@@ -8,9 +8,9 @@
 //! lists the texts of an area in document order ([`SelectionTexts`]: their
 //! content, frames and hit-testing), feeds the model its gestures (pointer
 //! presses and drags with their click count, a long press, the handles'
-//! drags, select all) and draws what [`SelectionModel::ranges`] says, with
-//! its own highlight, handles and menus; copying takes
-//! [`SelectionModel::text`].
+//! drags, select all, the keys that extend it) and draws what
+//! [`SelectionModel::ranges`] says, with its own highlight, handles and
+//! menus; copying takes [`SelectionModel::text`].
 //!
 //! Offsets are UTF-16 code units, as everywhere text crosses to the
 //! platforms (`TextLine::start`); the model never puts one inside a
@@ -20,11 +20,16 @@
 //! order: a point inside a text's frame is in that text; otherwise, when the
 //! point sits below a text in a closer, horizontally disjoint column than any
 //! text whose row contains the point, it stays in that column (clamping to the
-//! vertically nearer text above or below in the column) so multi-column gaps,
-//! card margins, space beneath a shorter sidebar and unequal-height table
-//! cells do not jump sideways; otherwise, among the texts whose rows (vertical
+//! vertically nearer text above or below in the column, but not one below the
+//! end of the point's row) so multi-column gaps, card margins, space beneath a
+//! shorter sidebar and unequal-height table cells do not jump sideways or into
+//! the next row (a text on one line with the line just above the point's row,
+//! in that row's column, is that line's tail and no column: past the end of a
+//! shorter row the point stays on its row, as a browser hit-tests the row's
+//! line box); otherwise, among the texts whose rows (vertical
 //! extent) contain the point, the horizontally nearest one; above every text,
-//! the first text's start; between rows or below a column, the vertically
+//! the first text's start; below every text and in no text's column, the last
+//! text's end; between rows or below a column, the vertically
 //! nearer text above or below in the point's column (with the text above on a
 //! tie). A point is clamped into the chosen text's frame before
 //! [`SelectionTexts::offset_at`].
@@ -39,9 +44,13 @@
 //! (`foo.`) is still the word alone. A double click selects the word alone, as
 //! desktops and browsers do.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
-use crate::geometry::{Bounds, Point, Points};
+use crate::{
+    AttributedText,
+    geometry::{Bounds, Point, Points, point, size},
+    text::escape_html,
+};
 
 /// A place in the texts of an area: a text (its index in document order)
 /// and a UTF-16 offset in it.
@@ -90,6 +99,17 @@ pub trait SelectionTexts {
             .collect()
     }
 
+    /// Text `i`'s runs, when the backend has them: what
+    /// [`SelectionModel::html`] takes bold, italic and links from. `None` by
+    /// default (a backend whose texts live on the platform's side), and a
+    /// copy is then plain text only. Hidden: only the platforms' copy reads
+    /// it so far.
+    #[doc(hidden)]
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        let _ = i;
+        None
+    }
+
     /// Text `i`'s content box.
     fn frame(&self, i: usize) -> Bounds<Points>;
 
@@ -115,6 +135,16 @@ pub trait SelectionTexts {
     fn continues(&self, i: usize) -> bool {
         let _ = i;
         false
+    }
+
+    /// What a copy puts before text `i` when the selection takes it from
+    /// its start: the generated marker drawn beside it that selection
+    /// leaves out (a list item's `•` or `2.`, `userSelect: "none"`), so a
+    /// copied list keeps its markers as a browser's copy does. `None` by
+    /// default.
+    fn marker(&self, i: usize) -> Option<&str> {
+        let _ = i;
+        None
     }
 
     /// The box around what the characters `range` of text `i` cover, in
@@ -170,6 +200,42 @@ pub enum Handle {
     End,
 }
 
+/// How far a key moves the focus of a selection ([`SelectionModel::extend`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Movement {
+    /// A character (Shift+Left / Right): a cluster of combining marks,
+    /// joined emoji or a flag counts as one; from the end of a text to the
+    /// start of the next, which is a line break of its own.
+    Character,
+    /// To the end of the next word or the start of the previous one
+    /// (Option+Shift+Left / Right on macOS, Ctrl+Shift+Left / Right
+    /// elsewhere), over the spaces and punctuation before it.
+    Word,
+    /// To the line below or above (Shift+Down / Up), keeping to the x the
+    /// first of a run of such moves started from.
+    Line,
+    /// To the end or start of the line the focus is on (Cmd+Shift+Right /
+    /// Left on macOS, Shift+End / Home elsewhere).
+    LineEdge,
+    /// To the end or start of the paragraph (a text and the texts that
+    /// continue it), or of the next or previous one when it is there
+    /// already (Option+Shift+Down / Up on macOS).
+    Paragraph,
+    /// To the end or start of all the texts (Cmd+Shift+Down / Up on macOS,
+    /// Ctrl+Shift+End / Home elsewhere).
+    Document,
+}
+
+/// Which way a key moves the focus of a selection, in document order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Towards the start.
+    Backward,
+    /// Towards the end.
+    Forward,
+}
+
 /// The selection of one area: an anchor where it started and a focus
 /// where it goes, extended by words or paragraphs after a double or triple
 /// click. Methods that change it return whether it changed, so the backend
@@ -185,6 +251,12 @@ pub struct SelectionModel {
     /// The keys of the texts of the anchor, the focus and the anchor unit's
     /// ends ([`SelectionTexts::key`]), as of the last change.
     keys: [Option<u64>; 4],
+    /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
+    goal_x: Option<f32>,
+    /// The focus is at the end of a line rather than at the start of the
+    /// next, which is the same offset where a line wraps: where
+    /// [`Movement::LineEdge`] forward put it.
+    upstream: bool,
 }
 
 impl SelectionModel {
@@ -213,6 +285,7 @@ impl SelectionModel {
         let Some(pos) = hit(texts, point) else {
             return self.clear();
         };
+        self.forget_keys();
         if extend && self.anchor.is_some() {
             self.extend_to(texts, pos);
             self.remember(texts);
@@ -239,6 +312,7 @@ impl SelectionModel {
             return false;
         };
         let before = self.bounds();
+        self.forget_keys();
         self.extend_to(texts, pos);
         self.remember(texts);
         self.bounds() != before
@@ -251,6 +325,7 @@ impl SelectionModel {
         let Some(pos) = hit(texts, point) else {
             return self.clear();
         };
+        self.forget_keys();
         self.select_unit(texts, pos, Unit::Token);
         self.remember(texts);
         self.bounds() != before
@@ -280,6 +355,7 @@ impl SelectionModel {
         self.focus = Some(pos);
         self.granularity = Unit::Character;
         self.anchor_unit = None;
+        self.forget_keys();
         self.remember(texts);
         self.bounds() != Some((start, end))
     }
@@ -301,6 +377,7 @@ impl SelectionModel {
         self.focus = Some(clamp_position(texts, end));
         self.granularity = Unit::Character;
         self.anchor_unit = None;
+        self.forget_keys();
         self.remember(texts);
         self.bounds() != before
     }
@@ -323,6 +400,80 @@ impl SelectionModel {
         let had = self.anchor.is_some();
         *self = Self::default();
         had
+    }
+
+    /// A key extends the selection (Shift with an arrow key, Home or End):
+    /// the focus moves by `movement` towards `direction` and the anchor
+    /// stays, from a press's caret too. A selection of words or paragraphs
+    /// (a double or triple click) has no direction yet: the end `direction`
+    /// points to moves, as in desktop text views. Nothing happens without
+    /// an anchor (nothing pressed in the area) or texts.
+    pub fn extend(
+        &mut self,
+        texts: &impl SelectionTexts,
+        movement: Movement,
+        direction: Direction,
+    ) -> bool {
+        let (Some(anchor), Some(focus)) = (self.anchor, self.focus) else {
+            return false;
+        };
+        if anchor.text >= texts.len() || focus.text >= texts.len() {
+            return false;
+        }
+        let before = self.bounds();
+        let (anchor, focus) = if self.granularity == Unit::Character {
+            (anchor, focus)
+        } else {
+            let (start, end) = (anchor.min(focus), anchor.max(focus));
+            match direction {
+                Direction::Backward => (end, start),
+                Direction::Forward => (start, end),
+            }
+        };
+        let forward = direction == Direction::Forward;
+        let mut goal_x = None;
+        let mut upstream = false;
+        let to = match movement {
+            Movement::Character => step(texts, focus, forward),
+            Movement::Word => word_step(texts, focus, forward),
+            Movement::Line => {
+                let caret = caret(texts, focus, self.upstream);
+                let x = self.goal_x.unwrap_or(caret.left().0);
+                goal_x = Some(x);
+                line_step(texts, focus, caret, x, forward)
+            }
+            Movement::LineEdge => {
+                let caret = caret(texts, focus, self.upstream);
+                upstream = forward;
+                line_edge(texts, focus, caret, forward)
+            }
+            Movement::Paragraph => paragraph_step(texts, focus, forward),
+            Movement::Document => document_edge(texts, forward),
+        };
+        self.anchor = Some(anchor);
+        self.focus = Some(clamp_position(texts, to));
+        self.granularity = Unit::Character;
+        self.anchor_unit = None;
+        self.goal_x = goal_x;
+        self.upstream = upstream;
+        self.remember(texts);
+        self.bounds() != before
+    }
+
+    /// The caret at the selection's focus (a box of no width, line high, in
+    /// the texts' coordinates): where a key that extends the selection
+    /// leaves it, for the backend to scroll into view. `None` without a
+    /// selection.
+    pub fn focus_caret(&self, texts: &impl SelectionTexts) -> Option<Bounds<Points>> {
+        let focus = self.focus.filter(|f| f.text < texts.len())?;
+        Some(caret(texts, focus, self.upstream))
+    }
+
+    /// Forgets what a run of keys kept: the x of line moves, the end of a
+    /// line the focus was put at.
+    fn forget_keys(&mut self) {
+        self.goal_x = None;
+        self.upstream = false;
     }
 
     /// The texts changed (new content, texts added or gone): positions are
@@ -389,6 +540,13 @@ impl SelectionModel {
         ];
     }
 
+    /// Where the selection goes: the end a drag moves (`None` without a
+    /// selection). A selection drag autoscrolls the scroll views around
+    /// its text, innermost first.
+    pub fn focus(&self) -> Option<TextPosition> {
+        self.focus
+    }
+
     /// The start and the end, in document order (`None` without a
     /// selection).
     pub fn bounds(&self) -> Option<(TextPosition, TextPosition)> {
@@ -430,14 +588,95 @@ impl SelectionModel {
     /// a text that continues the one before it
     /// ([`SelectionTexts::continues`]) joined to it with nothing between,
     /// other texts on one row (their frames overlap vertically) joined by a
-    /// tab, the others by a line break; an empty text inside the selection
-    /// counts as a text, so a blank line stays in the copy.
+    /// tab, the others by a line break, or by a blank line when a gap of
+    /// at least [`BLOCK_BREAK`] lies between two single-text rows (two
+    /// paragraphs, two messages; a table's rows stay a line apart); a text taken from its start gets its marker
+    /// ([`SelectionTexts::marker`]) before it. An empty text inside the
+    /// selection counts as a text, so a blank line stays in the copy.
     pub fn text(&self, texts: &impl SelectionTexts) -> String {
+        let rows = self.rows(texts, |i, range, marker| {
+            let mut part = String::new();
+            if let Some(marker) = marker {
+                part.push_str(marker);
+                part.push(' ');
+            }
+            part.push_str(&texts.copied(i, range));
+            part
+        });
         let mut out = String::new();
+        for (n, (gap, cells)) in rows.iter().enumerate() {
+            if n > 0 {
+                out.push('\n');
+                if block_break(&rows, n, *gap) {
+                    out.push('\n');
+                }
+            }
+            out.push_str(&cells.join("\t"));
+        }
+        out
+    }
+
+    /// The selection as an HTML fragment, for the `text/html` flavor of a
+    /// copy beside [`Self::text`]: the same parts, rows and markers, each
+    /// text's part as [`AttributedText::copied_html`] gives it (bold,
+    /// italic and links kept), the rows a blank line apart in [`Self::text`]
+    /// in `<p>`s of their own and the others a `<br>` apart. `None` when
+    /// nothing selected is bold, italic or a link (a plain copy stays
+    /// plain text), or no selected text has runs
+    /// ([`SelectionTexts::attributed`]). Hidden: only the platforms' copy
+    /// reads it so far.
+    #[doc(hidden)]
+    pub fn html(&self, texts: &impl SelectionTexts) -> Option<String> {
+        let mut formatted = false;
+        let rows = self.rows(texts, |i, range, marker| {
+            let mut part = String::new();
+            if let Some(marker) = marker {
+                escape_html(&mut part, marker);
+                part.push(' ');
+            }
+            match texts.attributed(i) {
+                Some(text) => {
+                    let (html, styled) = text.copied_html(range);
+                    formatted |= styled;
+                    part.push_str(&html);
+                }
+                None => escape_html(&mut part, &texts.copied(i, range)),
+            }
+            part
+        });
+        if !formatted {
+            return None;
+        }
+        let mut out = String::from("<meta charset=\"utf-8\"><p>");
+        for (n, (gap, cells)) in rows.iter().enumerate() {
+            if n > 0 {
+                out.push_str(if block_break(&rows, n, *gap) {
+                    "</p><p>"
+                } else {
+                    "<br>"
+                });
+            }
+            out.push_str(&cells.join("\t"));
+        }
+        out.push_str("</p>");
+        Some(out)
+    }
+
+    /// The selection's parts in rows ([`Self::text`]), each row with
+    /// whether a block gap lies above it: `part` gives text `i`'s selected
+    /// `range`, with the marker before it when the selection takes it from
+    /// its start.
+    fn rows(
+        &self,
+        texts: &impl SelectionTexts,
+        mut part: impl FnMut(usize, Range<u32>, Option<&str>) -> String,
+    ) -> Vec<(bool, Vec<String>)> {
+        // Rows of cells, each with whether a block gap lies above it.
+        let mut rows: Vec<(bool, Vec<String>)> = Vec::new();
         let mut previous: Option<(usize, Bounds<Points>)> = None;
         let ranges = self.ranges(texts);
         let (Some(&(first, _)), Some(&(last, _))) = (ranges.first(), ranges.last()) else {
-            return out;
+            return rows;
         };
         let mut ranges = ranges.into_iter().peekable();
         for i in first..=last {
@@ -449,16 +688,33 @@ impl SelectionModel {
                 None => continue,
             };
             let frame = texts.frame(i);
-            if let Some((before, previous)) = previous
-                && (before + 1 != i || !continues(texts, i))
-            {
-                let same_row = previous.top() < frame.bottom() && frame.top() < previous.bottom();
-                out.push(if same_row { '\t' } else { '\n' });
+            let marker = if range.start == 0 && !range.is_empty() {
+                texts.marker(i)
+            } else {
+                None
+            };
+            let part = part(i, range, marker);
+            match previous {
+                Some((before, _)) if before + 1 == i && continues(texts, i) => {
+                    if let Some(cell) = rows.last_mut().and_then(|r| r.1.last_mut()) {
+                        cell.push_str(&part);
+                    }
+                }
+                Some((_, previous))
+                    if previous.top() < frame.bottom() && frame.top() < previous.bottom() =>
+                {
+                    if let Some(row) = rows.last_mut() {
+                        row.1.push(part);
+                    }
+                }
+                Some((_, previous)) => {
+                    rows.push((frame.top() - previous.bottom() >= BLOCK_BREAK, vec![part]))
+                }
+                None => rows.push((false, vec![part])),
             }
             previous = Some((i, frame));
-            out.push_str(&texts.copied(i, range));
         }
-        out
+        rows
     }
 
     /// The box around what is selected in `texts`, in their coordinates:
@@ -476,23 +732,27 @@ impl SelectionModel {
     /// [`Self::text`] gives once everything is selected), in UTF-16 code
     /// units: what maps it back to the document the texts show.
     pub fn start_offset(&self, texts: &impl SelectionTexts) -> u32 {
-        let Some((start, _)) = self.bounds() else {
-            return 0;
-        };
-        if texts.is_empty() || (start.text == 0 && start.offset == 0) {
-            return 0;
+        self.bounds()
+            .map_or(0, |(start, _)| copy_offset(texts, start))
+    }
+
+    /// The anchor and the focus, in the order the user made them (a drag
+    /// upward has its focus first): each as the key of its text
+    /// ([`SelectionTexts::key`], the text's view node) and the UTF-16
+    /// offset in it. `None` while nothing is selected. The core turns them
+    /// into the list items they are in (`onSelectionChange`'s `anchor` and
+    /// `focus`, [`end_fields`]).
+    pub fn ends(&self, texts: &impl SelectionTexts) -> Option<[(u64, u32); 2]> {
+        if self.is_empty() {
+            return None;
         }
-        let before = Self {
-            anchor: Some(TextPosition { text: 0, offset: 0 }),
-            focus: Some(start),
-            ..Self::default()
-        };
-        let mut len = utf16_len(&before.text(texts));
-        // A selection from the start of a text: the break before it.
-        if start.offset == 0 && len > 0 {
-            len += 1;
-        }
-        len
+        let (anchor, focus) = (self.anchor?, self.focus?);
+        (anchor.text < texts.len() && focus.text < texts.len()).then(|| {
+            [
+                (texts.key(anchor.text), anchor.offset),
+                (texts.key(focus.text), focus.offset),
+            ]
+        })
     }
 
     /// Puts the anchor at `pos` and selects the unit of `granularity`
@@ -530,8 +790,284 @@ impl SelectionModel {
     }
 }
 
+/// Where `pos` is in the copy of all of `texts` (what
+/// [`SelectionModel::text`] gives once everything is selected), in UTF-16
+/// code units.
+pub fn copy_offset(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
+    if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
+        return 0;
+    }
+    if pos.offset > 0 || pos.text >= texts.len() {
+        return copied_utf16_len_up_to(texts, pos, true);
+    }
+    // The start of a text: where its part begins in a copy up to its end
+    // (after the break before it, a line, a blank line or a tab, and
+    // before its marker).
+    if !texts.content(pos.text).is_empty() {
+        return copied_utf16_len_up_to(texts, TextPosition::new(pos.text, u32::MAX), false);
+    }
+    // An empty text: a line after what comes before it.
+    match copied_utf16_len_up_to(texts, pos, true) {
+        0 => 0,
+        len => len + 1,
+    }
+}
+
+/// The UTF-16 length of the copy of `texts` from `(0, 0)` up to `to`,
+/// matching `utf16_len(&SelectionModel::text)` without building intermediate
+/// row vectors or strings. When `include_last_part` is false, the last
+/// included text's own part (marker and content) is omitted while keeping
+/// the separator before it and its effect on row cell counts.
+fn copied_utf16_len_up_to(
+    texts: &impl SelectionTexts,
+    to: TextPosition,
+    include_last_part: bool,
+) -> u32 {
+    let last_idx = to.text.min(texts.len() - 1);
+    let Some(last) = (0..=last_idx)
+        .rev()
+        .find(|&i| !texts.content(i).is_empty() && (i != to.text || to.offset > 0))
+    else {
+        return 0;
+    };
+
+    let mut total = 0u32;
+    let mut previous: Option<(usize, Bounds<Points>)> = None;
+    let mut prev_row_cells = 0u32;
+    let mut cur_row_cells = 0u32;
+    let mut cur_row_gap = false;
+
+    for i in 0..=last {
+        let content = texts.content(i);
+        let empty = content.is_empty();
+        if empty && previous.is_none() {
+            continue;
+        }
+        let frame = texts.frame(i);
+        let part_len = if empty || (!include_last_part && i == last) {
+            0
+        } else {
+            let mut len = texts.marker(i).map_or(0, |m| utf16_len(m) + 1);
+            len += match texts.attributed(i) {
+                Some(text) => {
+                    let end = if i == to.text { to.offset } else { u32::MAX };
+                    text.copied_utf16_len(0..end)
+                }
+                None => {
+                    let content_len = utf16_len(content);
+                    let end = if i == to.text {
+                        to.offset.min(content_len)
+                    } else {
+                        content_len
+                    };
+                    utf16_len(&texts.copied(i, 0..end))
+                }
+            };
+            len
+        };
+
+        match previous {
+            Some((before, _)) if before + 1 == i && continues(texts, i) => {
+                total += part_len;
+            }
+            Some((_, prev_frame))
+                if prev_frame.top() < frame.bottom() && frame.top() < prev_frame.bottom() =>
+            {
+                cur_row_cells += 1;
+                total += 1 + part_len;
+            }
+            Some((_, prev_frame)) => {
+                if cur_row_gap && cur_row_cells == 1 && prev_row_cells == 1 {
+                    total += 1;
+                }
+                prev_row_cells = cur_row_cells;
+                cur_row_cells = 1;
+                cur_row_gap = frame.top() - prev_frame.bottom() >= BLOCK_BREAK;
+                total += 1 + part_len;
+            }
+            None => {
+                prev_row_cells = 0;
+                cur_row_cells = 1;
+                cur_row_gap = false;
+                total += part_len;
+            }
+        }
+        previous = Some((i, frame));
+    }
+
+    if cur_row_gap && cur_row_cells == 1 && prev_row_cells == 1 {
+        total += 1;
+    }
+    total
+}
+
+/// The payload keys of a selectable view's `onSelectionChange` that carry
+/// [`SelectionModel::ends`] from a platform to the core: the anchor's and
+/// the focus's text node and the UTF-16 offset in it. The core replaces
+/// them with the list items they are in (`Core::name_selection_ends`).
+/// Hidden: a backend's wire to the core, which [`end_fields`] writes.
+#[doc(hidden)]
+pub const END_FIELDS: [(&str, &str); 2] = [
+    ("anchorNode", "anchorNodeOffset"),
+    ("focusNode", "focusNodeOffset"),
+];
+
+/// [`SelectionModel::ends`] as the fields of a platform's
+/// `onSelectionChange` payload ([`END_FIELDS`]).
+#[doc(hidden)]
+pub fn end_fields(ends: [(u64, u32); 2]) -> [(&'static str, crate::PayloadValue); 4] {
+    let number = |n: u64| crate::PayloadValue::Number(n as f64);
+    let [(anchor, anchor_offset), (focus, focus_offset)] = END_FIELDS;
+    let [(a, a_at), (f, f_at)] = ends;
+    [
+        (anchor, number(a)),
+        (anchor_offset, number(u64::from(a_at))),
+        (focus, number(f)),
+        (focus_offset, number(u64::from(f_at))),
+    ]
+}
+
+/// The payload keys of an end as listeners take it: the item's key and the
+/// offset in the copy of the item
+/// ([`crate::element::TextSelectionEvent::anchor`]). `tests/compat/`
+/// reports events with these keys, so the compatibility record freezes
+/// them as it freezes the keys of the other events.
+#[doc(hidden)]
+pub const ITEM_FIELDS: [(&str, &str); 2] =
+    [("anchorKey", "anchorOffset"), ("focusKey", "focusOffset")];
+
+/// What the app's runtime calls a row of a virtual list: the key a
+/// selection's end names the row's item by (`onSelectionChange`'s `anchor`
+/// and `focus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListItemKey {
+    /// The item's key, as the list names its items (a TSX `List`'s
+    /// `keyExtractor`, else the item's `key` or `id`, else its index).
+    Named(String),
+    /// The list is not the runtime's (a Rust component's `list`):
+    /// a list around it may name the item, else the row goes by its index.
+    NotMine,
+    /// The list is the runtime's but has no key for the row: its
+    /// `keyExtractor` threw (reported as the runtime reports exceptions)
+    /// or gave neither a string nor a number, or the row is past its
+    /// items. The end is left out rather than named by a guess.
+    Failed,
+}
+
 /// U+FFFC, which stands for an attachment in a text's content.
 const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+/// A tree of views a backend lists a selectable view's texts from
+/// ([`list_texts`]): the views the platform shows, or the core's nodes
+/// (the texts of a list item, for `onSelectionChange`'s ends), so both
+/// list them alike.
+pub trait TextTree {
+    /// A view.
+    type View: Clone;
+
+    /// Whether `view` is hidden: it and its subtree take no part.
+    fn hidden(&self, view: &Self::View) -> bool;
+
+    /// `view`'s text, when it draws one: its content and its content box
+    /// in `view`'s coordinates.
+    fn text(&self, view: &Self::View) -> Option<(Arc<AttributedText>, Bounds<Points>)>;
+
+    /// `view`'s children in mount order, each with its frame in `view`'s
+    /// content (before `view` scrolls it).
+    fn children(&self, view: &Self::View, out: &mut Vec<(Self::View, Bounds<Points>)>);
+
+    /// How `view` moves its content: its scroll offset (in the content's
+    /// points) and zoom. None and 1 by default.
+    fn content_offset(&self, view: &Self::View) -> (Point<Points>, f32) {
+        let _ = view;
+        (Point::default(), 1.0)
+    }
+}
+
+/// A text [`list_texts`] listed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ListedText<V> {
+    /// Its view.
+    pub view: V,
+    /// Its content.
+    pub text: Arc<AttributedText>,
+    /// Where its view's top left is in the root.
+    pub origin: Point<Points>,
+    /// The zoom it shows at there (of the scroll views around it).
+    pub zoom: f32,
+    /// Its content box in the root's coordinates ([`SelectionTexts::frame`]).
+    pub frame: Bounds<Points>,
+    /// The list marker beside it ([`marker_of`], [`SelectionTexts::marker`]).
+    pub marker: Option<String>,
+}
+
+/// The texts of `root`'s subtree that take part in a selection, in document
+/// order: the subtree depth first, each view's children in reading order
+/// ([`reading_order`]: a virtual list's recycled cells by their tops);
+/// hidden views with their subtrees and texts kept out (`selectable={false}`)
+/// left out, the latter maybe the marker of the next. Frames are in
+/// `root`'s coordinates, the scroll offsets and zooms of the views between
+/// applied.
+pub fn list_texts<T: TextTree>(tree: &T, root: &T::View) -> Vec<ListedText<T::View>> {
+    fn walk<T: TextTree>(
+        tree: &T,
+        view: &T::View,
+        origin: Point<Points>,
+        zoom: f32,
+        out: &mut Vec<ListedText<T::View>>,
+        chrome: &mut Option<(String, Bounds<Points>)>,
+    ) {
+        if tree.hidden(view) {
+            return;
+        }
+        if let Some((text, content)) = tree.text(view) {
+            let frame = Bounds::new(
+                point(
+                    origin.x + content.origin.x * zoom,
+                    origin.y + content.origin.y * zoom,
+                ),
+                size(content.size.width * zoom, content.size.height * zoom),
+            );
+            if text.selectable == Some(false) {
+                // A list marker, maybe: the next text's copy starts with it.
+                *chrome = Some((text.text.clone(), frame));
+            } else {
+                let marker = marker_of(chrome.take().as_ref(), frame);
+                out.push(ListedText {
+                    view: view.clone(),
+                    text,
+                    origin,
+                    zoom,
+                    frame,
+                    marker,
+                });
+            }
+        }
+        let (offset, own_zoom) = tree.content_offset(view);
+        let inner = zoom * own_zoom;
+        let mut children = Vec::new();
+        tree.children(view, &mut children);
+        let start = out.len();
+        let mut runs = Vec::with_capacity(children.len());
+        for (child, frame) in children {
+            let at = point(
+                origin.x + (frame.origin.x - offset.x) * inner,
+                origin.y + (frame.origin.y - offset.y) * inner,
+            );
+            let from = out.len();
+            walk(tree, &child, at, inner, out, chrome);
+            runs.push((frame, from..out.len()));
+        }
+        if let Some(order) = reading_order(&runs) {
+            reorder(out, start, &order);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, root, Point::default(), 1.0, &mut out, &mut None);
+    out
+}
 
 /// The order of the texts a backend listed child by child, in mount order:
 /// `runs` are the children's frames (in their parent) and the ranges of
@@ -543,14 +1079,61 @@ const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 /// the order stays; else the texts' indices in their new order, from the
 /// first run's start.
 pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usize>> {
-    let runs: Vec<_> = runs.iter().filter(|(_, r)| !r.is_empty()).collect();
-    let stacked = runs.iter().enumerate().all(|(i, (a, _))| {
-        runs[i + 1..]
-            .iter()
-            .all(|(b, _)| a.bottom() <= b.top() || b.bottom() <= a.top())
-    });
-    let mut order: Vec<usize> = (0..runs.len()).collect();
-    if stacked {
+    // Zero-allocation O(N) fast path:
+    // - If two adjacent non-empty runs share a row (overlap vertically),
+    //   they do not stack and mount order stands immediately.
+    // - If every non-empty run has `top <= bottom` and sits at or below the
+    //   previous run's bottom, all pairs are non-overlapping and already in
+    //   reading order.
+    let mut prev: Option<(Points, Points)> = None;
+    let mut non_empty = 0usize;
+    let mut in_order = true;
+    let mut all_valid = true;
+    for (frame, range) in runs {
+        if range.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        let top = frame.top();
+        let bottom = frame.bottom();
+        all_valid &= top <= bottom;
+        if let Some((prev_top, prev_bottom)) = prev {
+            if prev_bottom <= top {
+                // Non-overlapping and already in reading order.
+            } else if bottom <= prev_top {
+                in_order = false;
+            } else {
+                return None;
+            }
+        }
+        prev = Some((top, bottom));
+    }
+    if non_empty <= 1 || (in_order && all_valid) {
+        return None;
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(non_empty);
+    let mut total_texts = 0usize;
+    for (i, (_, r)) in runs.iter().enumerate() {
+        if !r.is_empty() {
+            order.push(i);
+            total_texts += r.len();
+        }
+    }
+
+    if !all_valid {
+        // Degenerate frames (NaN or negative height): fall back to the exact
+        // pairwise check so semantics match unconditionally.
+        let stacked = order.iter().enumerate().all(|(i, &ai)| {
+            let a = runs[ai].0;
+            order[i + 1..].iter().all(|&bi| {
+                let b = runs[bi].0;
+                a.bottom() <= b.top() || b.bottom() <= a.top()
+            })
+        });
+        if !stacked {
+            return None;
+        }
         order.sort_by(|&a, &b| {
             runs[a]
                 .0
@@ -558,11 +1141,49 @@ pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usiz
                 .partial_cmp(&runs[b].0.top())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+    } else {
+        // Stable sort by `top` in O(M log M), then verify in O(M) that no two
+        // runs overlap vertically (at most one positive-height run per `top`,
+        // and each group's max bottom <= the next group's `top`).
+        order.sort_by(|&a, &b| {
+            runs[a]
+                .0
+                .top()
+                .partial_cmp(&runs[b].0.top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let first = runs[order[0]].0;
+        let mut cur_top = first.top();
+        let mut max_bottom = first.bottom();
+        for &idx in &order[1..] {
+            let f = runs[idx].0;
+            let top = f.top();
+            let bottom = f.bottom();
+            if top == cur_top {
+                if bottom > cur_top {
+                    if max_bottom > cur_top {
+                        return None;
+                    }
+                    max_bottom = bottom;
+                }
+            } else {
+                if max_bottom > top {
+                    return None;
+                }
+                cur_top = top;
+                max_bottom = bottom;
+            }
+        }
     }
-    if order.iter().enumerate().all(|(i, &o)| i == o) {
+
+    if order.windows(2).all(|w| w[0] < w[1]) {
         return None;
     }
-    Some(order.into_iter().flat_map(|i| runs[i].1.clone()).collect())
+    let mut out = Vec::with_capacity(total_texts);
+    for i in order {
+        out.extend(runs[i].1.clone());
+    }
+    Some(out)
 }
 
 /// Puts `items[start..]` in `order` ([`reading_order`]'s indices).
@@ -631,6 +1252,11 @@ pub const AUTOSCROLL_MIN: Points = Points(12.0);
 pub const AUTOSCROLL_MAX: Points = Points(64.0);
 /// How far from where it starts it reaches [`AUTOSCROLL_MAX`].
 pub const AUTOSCROLL_RAMP: Points = Points(96.0);
+
+/// How far a text may stand above or below another on the same line (a
+/// smaller or larger font beside it) for [`hit`] to take it as part of
+/// that line.
+const LINE_SLACK: Points = Points(2.0);
 
 /// The position under `point` ([module docs](self): the hit-testing rule),
 /// `None` without texts.
@@ -812,9 +1438,12 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
 
     // 3. The texts on the point's row: the horizontally nearest.
     let mut nearest: Option<(usize, Points)> = None;
+    // Where the row ends: the bottom of its tallest text.
+    let mut row_bottom = Points::ZERO;
     for i in 0..count {
         let frame = texts.frame(i);
         if point.y >= frame.top() && point.y < frame.bottom() {
+            row_bottom = row_bottom.max(frame.bottom());
             let distance = h_dist(frame);
             if nearest.is_none_or(|(_, best)| distance < best) {
                 nearest = Some((i, distance));
@@ -823,6 +1452,31 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     }
     if let Some((i, row_h_dist)) = nearest {
         let row_frame = texts.frame(i);
+        // Whether text `a` is the tail of the line just above the point's
+        // row rather than a column of its own: it sits on one line with a
+        // text above the point that is in the row's column (a key-value
+        // list's `1,891.5 - 3,026  Physical` over a shorter
+        // `105 - 592.5  Lightning`). Past the end of the shorter row, the
+        // point is on that row, as a browser hit-tests the row's line box.
+        let tail_of_line_above = |a: usize| {
+            let af = texts.frame(a);
+            // The bottom of the line above the row, in the row's column.
+            let line_above = (0..count)
+                .map(|q| texts.frame(q))
+                .filter(|qf| h_overlaps(*qf, row_frame) && qf.bottom() <= row_frame.top())
+                .map(|qf| qf.bottom())
+                .reduce(Points::max);
+            line_above.is_some_and(|bottom| {
+                (0..count).any(|p| {
+                    let pf = texts.frame(p);
+                    p != a
+                        && pf.bottom() == bottom
+                        && h_overlaps(pf, row_frame)
+                        && af.top() >= pf.top() - LINE_SLACK
+                        && af.bottom() <= pf.bottom() + LINE_SLACK
+                })
+            })
+        };
         // When `point` sits below a text in a closer, horizontally disjoint
         // column, stay in that column instead of jumping sideways across
         // columns (gaps in a left column, card margins, space below a shorter
@@ -831,10 +1485,16 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         if let Some((a, to_above)) = col_above
             && !h_overlaps(texts.frame(a), row_frame)
             && h_dist(texts.frame(a)) < row_h_dist
+            && !tail_of_line_above(a)
         {
             return Some(match col_below {
+                // A text starting past the row's end is the next row's (a
+                // table row a wrapped cell makes taller): the point is
+                // still on its own row.
                 Some((b, to_below))
-                    if to_below < to_above && h_dist(texts.frame(b)) < row_h_dist =>
+                    if to_below < to_above
+                        && h_dist(texts.frame(b)) < row_h_dist
+                        && texts.frame(b).top() < row_bottom =>
                 {
                     start_of(b)
                 }
@@ -849,6 +1509,11 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         return Some(start_of(0));
     }
     let below_all = (0..count).all(|i| texts.frame(i).bottom() <= point.y);
+    // Below and beside every text, in no text's column: the end, as a
+    // browser's pointer past the end of a page's content selects to its end.
+    if below_all && !any_covering_x {
+        return Some(end_of(count - 1));
+    }
     let v_overlaps =
         |a: Bounds<Points>, b: Bounds<Points>| a.top() < b.bottom() && b.top() < a.bottom();
     match (col_above, col_below) {
@@ -914,15 +1579,39 @@ fn unit_at(
             // copy joins them): a word a wrap cut, or a token whose parts
             // are texts of their own, runs on into the parts around it.
             let (first, last) = line_of(texts, pos.text);
-            let mut line = String::new();
+            if first == last {
+                let mut at = pos.offset;
+                if pos.offset > 0 && pos.offset == utf16_len(content) {
+                    let before = content.chars().next_back().map_or(0, char::len_utf16);
+                    at -= before as u32;
+                }
+                let range = word_range(content, at, granularity == Unit::Token);
+                if range.is_empty() {
+                    return (pos, pos);
+                }
+                return (
+                    TextPosition::new(pos.text, range.start),
+                    TextPosition::new(pos.text, range.end),
+                );
+            }
+            let total_bytes: usize = (first..=last).map(|i| texts.content(i).len()).sum();
+            let mut line = String::with_capacity(total_bytes);
             let mut starts = Vec::with_capacity(last - first + 1);
+            let mut total = 0u32;
+            let mut content_len = 0u32;
             for i in first..=last {
-                starts.push(utf16_len(&line));
-                line.push_str(texts.content(i));
+                starts.push(total);
+                let part = texts.content(i);
+                let part_len = utf16_len(part);
+                if i == pos.text {
+                    content_len = part_len;
+                }
+                total += part_len;
+                line.push_str(part);
             }
             let mut at = starts[pos.text - first] + pos.offset;
             // At a text's end, the character before it, as in a text alone.
-            if pos.offset > 0 && pos.offset == utf16_len(content) {
+            if pos.offset > 0 && pos.offset == content_len {
                 let before = content.chars().next_back().map_or(0, char::len_utf16);
                 at -= before as u32;
             }
@@ -951,6 +1640,36 @@ fn unit_at(
     }
 }
 
+/// The vertical gap between two texts from which a copy puts a blank line
+/// between them, as between two paragraphs: wider than the spacing of a
+/// list's items or a text's lines, narrower than a paragraph's.
+pub const BLOCK_BREAK: Points = Points(8.0);
+
+/// The marker of a text whose frame is `frame`, given the last text that
+/// selection leaves out before it (`chrome`, its content and frame): that
+/// text when it is a short marker drawn on the text's first row, to its
+/// left (a list item's `•`, `2.` or `a)`). A backend listing an area's
+/// texts calls it with the unselectable text it passed last.
+pub fn marker_of(
+    chrome: Option<&(String, Bounds<Points>)>,
+    frame: Bounds<Points>,
+) -> Option<String> {
+    let (text, at) = chrome?;
+    let text = text.trim();
+    let short = !text.is_empty() && text.chars().count() <= 4 && !text.contains('\n');
+    let beside = at.right() <= frame.left() + Points(1.0)
+        && at.top() < frame.top() + Points(24.0)
+        && frame.top() < at.bottom();
+    (short && beside).then(|| text.to_string())
+}
+
+/// Whether row `n` of a copy's [`SelectionModel::rows`] starts a new block
+/// (a blank line before it): a block gap lies above it (`gap`) and it and
+/// the row before are single texts. A table's rows stay a line apart.
+fn block_break(rows: &[(bool, Vec<String>)], n: usize, gap: bool) -> bool {
+    gap && rows[n].1.len() == 1 && rows[n - 1].1.len() == 1
+}
+
 /// Whether text `i` continues the text before it (never the first).
 fn continues(texts: &impl SelectionTexts, i: usize) -> bool {
     i > 0 && i < texts.len() && texts.continues(i)
@@ -968,6 +1687,352 @@ fn line_of(texts: &impl SelectionTexts, i: usize) -> (usize, usize) {
         last += 1;
     }
     (first, last)
+}
+
+/// The offsets of `text` a caret can stop at (UTF-16): between clusters,
+/// not inside a pair of surrogates, before a combining mark, around a
+/// zero-width joiner, before a variation selector, skin tone or tag, or in
+/// a flag's pair of regional indicators. Its start and end included.
+fn caret_stops(text: &str) -> Vec<u32> {
+    let mut stops = vec![0];
+    let mut at = 0u32;
+    let mut previous: Option<char> = None;
+    // Regional indicators in the cluster so far.
+    let mut flags = 0;
+    for c in text.chars() {
+        let regional = matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+        let joins = at > 0
+            && (is_combining_mark(c)
+                || previous == Some('\u{200D}')
+                || matches!(c,
+                    '\u{FE00}'..='\u{FE0F}'
+                    | '\u{1F3FB}'..='\u{1F3FF}'
+                    | '\u{E0020}'..='\u{E007F}'
+                    | '\u{E0100}'..='\u{E01EF}')
+                || (regional && flags == 1)
+                || (c == '\n' && previous == Some('\r')));
+        if !joins && at > 0 {
+            stops.push(at);
+            flags = 0;
+        }
+        if regional {
+            flags += 1;
+        }
+        at += c.len_utf16() as u32;
+        previous = Some(c);
+    }
+    if at > 0 {
+        stops.push(at);
+    }
+    stops
+}
+
+/// The position one character from `pos` towards the end (`forward`) or
+/// the start. From a text's end it goes to the next text's start, a line
+/// break of its own, or one character into it when it continues the text
+/// (where nothing comes between the two).
+fn step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
+    let stops = caret_stops(texts.content(pos.text));
+    let len = stops.last().copied().unwrap_or(0);
+    if forward {
+        if pos.offset < len {
+            let next = stops.iter().copied().find(|&s| s > pos.offset);
+            return TextPosition::new(pos.text, next.unwrap_or(len));
+        }
+        if pos.text + 1 >= texts.len() {
+            return pos;
+        }
+        let next = TextPosition::new(pos.text + 1, 0);
+        if continues(texts, next.text) {
+            step(texts, next, true)
+        } else {
+            next
+        }
+    } else {
+        if pos.offset > 0 {
+            let before = stops.iter().copied().rev().find(|&s| s < pos.offset);
+            return TextPosition::new(pos.text, before.unwrap_or(0));
+        }
+        if pos.text == 0 {
+            return pos;
+        }
+        let end = TextPosition::new(pos.text - 1, utf16_len(texts.content(pos.text - 1)));
+        if continues(texts, pos.text) {
+            step(texts, end, false)
+        } else {
+            end
+        }
+    }
+}
+
+/// The character after `pos` (`forward`) or before it, and the position on
+/// its other side: a line break between two texts unless the second
+/// continues the first. `None` at the end or the start of the texts.
+/// [`word_step`]'s walk before it carried its byte index; the tests
+/// check the walk against it.
+#[cfg(test)]
+fn char_beside(
+    texts: &impl SelectionTexts,
+    pos: TextPosition,
+    forward: bool,
+) -> Option<(char, TextPosition)> {
+    let content = texts.content(pos.text);
+    let len = utf16_len(content);
+    let inside = if forward {
+        pos.offset < len
+    } else {
+        pos.offset > 0
+    };
+    if inside {
+        let at = byte_offset(content, pos.offset);
+        let c = if forward {
+            content[at..].chars().next()
+        } else {
+            content[..at].chars().next_back()
+        }?;
+        let width = c.len_utf16() as u32;
+        let offset = if forward {
+            pos.offset + width
+        } else {
+            pos.offset - width
+        };
+        return Some((c, TextPosition::new(pos.text, offset)));
+    }
+    let to = if forward {
+        (pos.text + 1 < texts.len()).then(|| TextPosition::new(pos.text + 1, 0))?
+    } else {
+        let i = pos.text.checked_sub(1)?;
+        TextPosition::new(i, utf16_len(texts.content(i)))
+    };
+    let joined = continues(texts, if forward { to.text } else { pos.text });
+    if joined {
+        char_beside(texts, to, forward)
+    } else {
+        Some(('\n', to))
+    }
+}
+
+/// The end of the next word after `pos` (`forward`) or the start of the
+/// one before it, over the spaces, punctuation and line breaks between: a
+/// run of letters, digits and `_`, or one ideograph or kana.
+fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
+    let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+    // The walk carries its byte index along, so each step costs the
+    // character it passes, not a scan of the text from its start.
+    let mut at = Walk::new(texts, pos);
+    while let Some((c, next)) = at.beside(texts, forward) {
+        if is_word(c) || is_spaceless_script(c) {
+            break;
+        }
+        at = next;
+    }
+    if let Some((c, next)) = at.beside(texts, forward)
+        && is_spaceless_script(c)
+    {
+        return next.pos;
+    }
+    while let Some((c, next)) = at.beside(texts, forward) {
+        if !is_word(c) {
+            break;
+        }
+        at = next;
+    }
+    at.pos
+}
+
+/// A position with its text's UTF-8 index, for walking character by
+/// character: [`char_beside`] without finding the index again each step.
+#[derive(Clone, Copy)]
+struct Walk {
+    pos: TextPosition,
+    byte: usize,
+}
+
+impl Walk {
+    fn new(texts: &impl SelectionTexts, pos: TextPosition) -> Self {
+        let byte = byte_offset(texts.content(pos.text), pos.offset);
+        Walk { pos, byte }
+    }
+
+    /// As [`char_beside`].
+    fn beside(self, texts: &impl SelectionTexts, forward: bool) -> Option<(char, Walk)> {
+        let content = texts.content(self.pos.text);
+        let c = if forward {
+            content[self.byte..].chars().next()
+        } else {
+            content[..self.byte].chars().next_back()
+        };
+        if let Some(c) = c {
+            let width = c.len_utf16() as u32;
+            let (offset, byte) = if forward {
+                (self.pos.offset + width, self.byte + c.len_utf8())
+            } else {
+                (self.pos.offset - width, self.byte - c.len_utf8())
+            };
+            let pos = TextPosition::new(self.pos.text, offset);
+            return Some((c, Walk { pos, byte }));
+        }
+        let to = if forward {
+            (self.pos.text + 1 < texts.len()).then(|| Walk {
+                pos: TextPosition::new(self.pos.text + 1, 0),
+                byte: 0,
+            })?
+        } else {
+            let i = self.pos.text.checked_sub(1)?;
+            let content = texts.content(i);
+            Walk {
+                pos: TextPosition::new(i, utf16_len(content)),
+                byte: content.len(),
+            }
+        };
+        let joined = continues(texts, if forward { to.pos.text } else { self.pos.text });
+        if joined {
+            to.beside(texts, forward)
+        } else {
+            Some(('\n', to))
+        }
+    }
+}
+
+/// The caret at `pos` (a box of no width, line high, in the texts'
+/// coordinates): at the right edge of the character before it when
+/// `upstream` (the end of a line), else at the left edge of the one after
+/// it; at the left of the text's frame, as high as it, where the texts
+/// cannot place characters ([`SelectionTexts::range_bounds`]).
+fn caret(texts: &impl SelectionTexts, pos: TextPosition, upstream: bool) -> Bounds<Points> {
+    let content = texts.content(pos.text);
+    let stops = caret_stops(content);
+    let at = byte_offset(content, pos.offset);
+    // A line break's box is not on the line of the caret beside it.
+    let breaks =
+        |c: Option<char>| c.is_some_and(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
+    let before = stops
+        .iter()
+        .copied()
+        .rev()
+        .find(|&s| s < pos.offset)
+        .filter(|_| !breaks(content[..at].chars().next_back()))
+        .and_then(|s| texts.range_bounds(pos.text, s..pos.offset))
+        .map(|b| (b.right(), b));
+    let after = stops
+        .iter()
+        .copied()
+        .find(|&s| s > pos.offset)
+        .filter(|_| !breaks(content[at..].chars().next()))
+        .and_then(|s| texts.range_bounds(pos.text, pos.offset..s))
+        .map(|b| (b.left(), b));
+    let edge = if upstream {
+        before.or(after)
+    } else {
+        after.or(before)
+    };
+    match edge {
+        Some((x, b)) => Bounds::new(point(x, b.top()), size(Points(0.0), b.size.height)),
+        None => {
+            let frame = texts.frame(pos.text);
+            Bounds::new(frame.origin, size(Points(0.0), frame.size.height))
+        }
+    }
+}
+
+/// The position on the line below `caret` (`forward`) or above it nearest
+/// `x`: in the focus's text while it has a line there, else in the first
+/// text after it whose top is below the caret's line (the last before it
+/// whose bottom is above), skipping the texts beside it on its row. Past
+/// the last line, the end of the texts; before the first, their start.
+fn line_step(
+    texts: &impl SelectionTexts,
+    pos: TextPosition,
+    caret: Bounds<Points>,
+    x: f32,
+    forward: bool,
+) -> TextPosition {
+    let half = caret.size.height.0 / 2.0;
+    let frame = texts.frame(pos.text);
+    let in_text = |i: usize, y: f32| {
+        let frame = texts.frame(i);
+        let x = x.clamp(frame.left().0, frame.right().0.max(frame.left().0));
+        let y = y.clamp(frame.top().0, frame.bottom().0.max(frame.top().0));
+        TextPosition::new(i, texts.offset_at(i, point(Points(x), Points(y))))
+    };
+    // A little slack: lines and texts placed at fractional points.
+    const SLACK: f32 = 0.5;
+    if forward {
+        let y = caret.bottom().0 + half;
+        if y < frame.bottom().0 {
+            return in_text(pos.text, y);
+        }
+        let below = (pos.text + 1..texts.len())
+            .find(|&i| texts.frame(i).top().0 >= caret.bottom().0 - SLACK);
+        match below {
+            Some(i) => {
+                let top = texts.frame(i).top().0;
+                in_text(i, top + half.min(texts.frame(i).size.height.0 / 2.0))
+            }
+            None => document_edge(texts, true),
+        }
+    } else {
+        let y = caret.top().0 - half;
+        if y > frame.top().0 {
+            return in_text(pos.text, y);
+        }
+        let above = (0..pos.text)
+            .rev()
+            .find(|&i| texts.frame(i).bottom().0 <= caret.top().0 + SLACK);
+        match above {
+            Some(i) => {
+                let bottom = texts.frame(i).bottom().0;
+                in_text(i, bottom - half.min(texts.frame(i).size.height.0 / 2.0))
+            }
+            None => document_edge(texts, false),
+        }
+    }
+}
+
+/// The end (`forward`) or the start of the line `caret` is on, in the
+/// focus's text.
+fn line_edge(
+    texts: &impl SelectionTexts,
+    pos: TextPosition,
+    caret: Bounds<Points>,
+    forward: bool,
+) -> TextPosition {
+    let frame = texts.frame(pos.text);
+    let x = if forward { frame.right() } else { frame.left() };
+    let y = caret.top() + caret.size.height * 0.5;
+    TextPosition::new(pos.text, texts.offset_at(pos.text, point(x, y)))
+}
+
+/// The end (`forward`) or the start of the paragraph `pos` is in (its text
+/// and the texts that continue it), or of the next or previous paragraph
+/// when it is there already.
+fn paragraph_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
+    let (first, last) = line_of(texts, pos.text);
+    if forward {
+        let end = TextPosition::new(last, utf16_len(texts.content(last)));
+        if pos < end || last + 1 >= texts.len() {
+            return end;
+        }
+        let (_, next) = line_of(texts, last + 1);
+        TextPosition::new(next, utf16_len(texts.content(next)))
+    } else {
+        let start = TextPosition::new(first, 0);
+        if pos > start || first == 0 {
+            return start;
+        }
+        let (previous, _) = line_of(texts, first - 1);
+        TextPosition::new(previous, 0)
+    }
+}
+
+/// The end (`forward`) or the start of all the texts.
+fn document_edge(texts: &impl SelectionTexts, forward: bool) -> TextPosition {
+    if forward && !texts.is_empty() {
+        let last = texts.len() - 1;
+        TextPosition::new(last, utf16_len(texts.content(last)))
+    } else {
+        TextPosition::new(0, 0)
+    }
 }
 
 /// What kind of character `c` is, for word boundaries.
@@ -1174,6 +2239,9 @@ fn grow_token(chars: &[(u32, char)], index: usize, query: bool) -> Option<(usize
 
 /// `text`'s length in UTF-16 code units.
 fn utf16_len(text: &str) -> u32 {
+    if text.is_ascii() {
+        return text.len() as u32;
+    }
     text.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
@@ -1214,6 +2282,145 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    /// [`word_step`] as it was, finding each character from its text's
+    /// start: the reference the walk must agree with.
+    fn word_step_by_scan(
+        texts: &impl SelectionTexts,
+        pos: TextPosition,
+        forward: bool,
+    ) -> TextPosition {
+        let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+        let mut at = pos;
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if is_word(c) || is_spaceless_script(c) {
+                break;
+            }
+            at = next;
+        }
+        if let Some((c, next)) = char_beside(texts, at, forward)
+            && is_spaceless_script(c)
+        {
+            return next;
+        }
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if !is_word(c) {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// Mixed scripts, surrogate pairs, punctuation and line breaks over
+    /// texts that join and texts that do not.
+    fn word_texts() -> Fake {
+        let parts = [
+            "hello",
+            " ",
+            "wörld",
+            ", ",
+            "日本語",
+            "😀😀",
+            "foo_bar",
+            "\n",
+            "  ",
+            "a1",
+            "—",
+            "かな",
+            "x",
+            "\u{fffc}",
+            "end.",
+        ];
+        let mut seed = 7u32;
+        let mut texts = Vec::new();
+        for _ in 0..6 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            texts.push(text);
+        }
+        texts.push(String::new());
+        Fake(
+            texts
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Word movement walks with its byte index; it lands where finding
+    /// each character from the text's start did, from every caret stop.
+    #[test]
+    fn word_steps_agree_with_scanning_each_character() {
+        let texts = word_texts();
+        for i in 0..texts.len() {
+            let content = texts.content(i);
+            let stops: Vec<u32> = std::iter::once(0)
+                .chain(content.chars().scan(0u32, |at, c| {
+                    *at += c.len_utf16() as u32;
+                    Some(*at)
+                }))
+                .collect();
+            for &offset in &stops {
+                let pos = TextPosition::new(i, offset);
+                for forward in [true, false] {
+                    assert_eq!(
+                        word_step(&texts, pos, forward),
+                        word_step_by_scan(&texts, pos, forward),
+                        "text {i} offset {offset} forward {forward}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Times a word step across a 10k-character text, the walk against
+    /// the scan: `cargo test -p nsh-core --release word_step_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn word_step_timing() {
+        let frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0)));
+        for (name, word, gap) in [
+            ("ascii", "word", " "),
+            ("ascii punct", "w", " -- ,, .. ;; !! "),
+            ("cjk+latin", "naïve", "。 "),
+        ] {
+            let mut text = String::new();
+            while text.chars().count() < 10_000 {
+                text.push_str(word);
+                text.push_str(gap);
+            }
+            let texts = Fake(vec![(text.clone(), frame)]);
+            let len = utf16_len(&text);
+            let run = |f: &dyn Fn(TextPosition) -> TextPosition| {
+                let start = std::time::Instant::now();
+                let mut steps = 0u32;
+                let mut pos = TextPosition::new(0, 0);
+                while pos.offset < len {
+                    pos = f(pos);
+                    steps += 1;
+                }
+                (start.elapsed(), steps)
+            };
+            let (walk, steps) = run(&|p| word_step(&texts, p, true));
+            let (scan, scan_steps) = run(&|p| word_step_by_scan(&texts, p, true));
+            assert_eq!(steps, scan_steps);
+            println!(
+                "{name}: {steps} word steps over {len} units; per step walk {:?}, scan {:?}",
+                walk / steps,
+                scan / steps
+            );
+        }
+    }
 
     /// Texts set in a monospace font: each character is 8pt wide, lines
     /// break at '\n' and are 20pt high.
@@ -1342,7 +2549,10 @@ mod tests {
             model.ranges(&texts),
             vec![(0, 2..11), (1, 0..21), (2, 0..3)]
         );
-        assert_eq!(model.text(&texts), "llo world\nSecond line\nmore text\nLas");
+        assert_eq!(
+            model.text(&texts),
+            "llo world\n\nSecond line\nmore text\n\nLas"
+        );
         assert!(
             !model.drag(&texts, at(24.0, 105.0)),
             "the same point changes nothing"
@@ -1414,7 +2624,7 @@ mod tests {
         assert_eq!(model.bounds(), Some((pos(0, 0), pos(2, 4))));
         assert_eq!(
             model.text(&texts),
-            "Hello world\nSecond line\nmore text\nLast"
+            "Hello world\n\nSecond line\nmore text\n\nLast"
         );
     }
 
@@ -1477,7 +2687,7 @@ mod tests {
         assert_eq!(model.bounds(), Some((pos(1, 0), pos(1, 21))));
         model.drag(&texts, at(8.0, 105.0));
         assert_eq!(model.bounds(), Some((pos(1, 0), pos(2, 4))));
-        assert_eq!(model.text(&texts), "Second line\nmore text\nLast");
+        assert_eq!(model.text(&texts), "Second line\nmore text\n\nLast");
         model.drag(&texts, at(8.0, 5.0));
         assert_eq!(model.bounds(), Some((pos(0, 0), pos(1, 21))));
     }
@@ -1523,10 +2733,156 @@ mod tests {
         assert_eq!(model.bounds(), Some((pos(0, 0), pos(0, 2))));
         assert!(model.move_handle(&texts, Handle::Start, at(8.0, 45.0)));
         assert_eq!(model.bounds(), Some((pos(0, 2), pos(1, 1))));
-        assert_eq!(model.text(&texts), "llo world\nS");
+        assert_eq!(model.text(&texts), "llo world\n\nS");
         // The start handle passed the end: it is the end now.
         assert!(model.move_handle(&texts, Handle::End, at(24.0, 5.0)));
         assert_eq!(model.bounds(), Some((pos(0, 2), pos(0, 3))));
+    }
+
+    /// Texts with runs ([`SelectionTexts::attributed`]), one per row,
+    /// the rows `.1` apart, with an optional marker each.
+    struct Rich(Vec<(AttributedText, Option<&'static str>)>, f32);
+
+    impl SelectionTexts for Rich {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn content(&self, i: usize) -> &str {
+            &self.0[i].0.text
+        }
+
+        fn copied(&self, i: usize, range: Range<u32>) -> String {
+            self.0[i].0.copied_text(range)
+        }
+
+        fn attributed(&self, i: usize) -> Option<&AttributedText> {
+            Some(&self.0[i].0)
+        }
+
+        fn marker(&self, i: usize) -> Option<&str> {
+            self.0[i].1
+        }
+
+        fn frame(&self, i: usize) -> Bounds<Points> {
+            bounds(
+                point(px(0.0), px(i as f32 * (20.0 + self.1))),
+                size(px(400.0), px(20.0)),
+            )
+        }
+
+        fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
+            0
+        }
+    }
+
+    fn rich(parts: &[(&str, u16, bool, Option<&str>)]) -> AttributedText {
+        let mut t = AttributedText::default();
+        for &(s, weight, italic, href) in parts {
+            let start = t.len_utf16();
+            t.push(
+                s,
+                crate::ResolvedTextStyle {
+                    font_weight: weight,
+                    italic,
+                    ..Default::default()
+                },
+            );
+            if let Some(href) = href {
+                t.link_hrefs
+                    .push(crate::text::LinkHref::new(t.links.len() as u32, href));
+                t.links.push(crate::text::TextLink {
+                    start,
+                    end: t.len_utf16(),
+                    node: 0,
+                    events: Default::default(),
+                    focus_stop: true,
+                });
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn html_keeps_bold_italic_and_links() {
+        let texts = Rich(
+            vec![
+                (rich(&[("Title", 700, false, None)]), None),
+                (
+                    rich(&[
+                        ("See ", 400, false, None),
+                        ("the <docs>", 400, false, Some("https://x.y/?a=1&b=\"2\"")),
+                        (" and ", 400, false, None),
+                        ("this", 600, true, None),
+                    ]),
+                    None,
+                ),
+                (rich(&[("one & two", 400, true, None)]), Some("\u{2022}")),
+            ],
+            12.0,
+        );
+        let mut model = SelectionModel::new();
+        assert!(model.select_all(&texts));
+        assert_eq!(
+            model.text(&texts),
+            "Title\n\nSee the <docs> and this\n\n\u{2022} one & two"
+        );
+        assert_eq!(
+            model.html(&texts).as_deref(),
+            Some(
+                "<meta charset=\"utf-8\"><p><b>Title</b></p><p>See \
+                 <a href=\"https://x.y/?a=1&amp;b=&quot;2&quot;\">the &lt;docs&gt;</a> and \
+                 <b><i>this</i></b></p><p>\u{2022} <i>one &amp; two</i></p>"
+            )
+        );
+    }
+
+    #[test]
+    fn html_of_plain_text_is_none() {
+        let texts = Rich(
+            vec![
+                (rich(&[("one", 400, false, None)]), None),
+                (rich(&[("two\nthree", 400, false, None)]), None),
+            ],
+            0.0,
+        );
+        let mut model = SelectionModel::new();
+        assert!(model.select_all(&texts));
+        assert_eq!(model.text(&texts), "one\ntwo\nthree");
+        assert_eq!(model.html(&texts), None);
+        // Line breaks inside a text and rows without a gap are `<br>`s.
+        let texts = Rich(
+            vec![
+                (rich(&[("one", 700, false, None)]), None),
+                (rich(&[("two\nthree", 400, false, None)]), None),
+            ],
+            0.0,
+        );
+        assert_eq!(
+            model.html(&texts).as_deref(),
+            Some("<meta charset=\"utf-8\"><p><b>one</b><br>two<br>three</p>")
+        );
+    }
+
+    #[test]
+    fn copied_html_skips_hidden_runs_and_uses_copy_texts() {
+        let bold = crate::ResolvedTextStyle {
+            font_weight: 700,
+            ..Default::default()
+        };
+        let mut t = AttributedText::default();
+        t.push("a", bold);
+        t.push("hidden", bold.hide());
+        t.copy_texts
+            .push(crate::AttachmentCopyText::new(t.len_utf16(), "$x<1$"));
+        t.push_attachment(crate::geometry::size_pt(8.0, 8.0), bold);
+        t.push_attachment(crate::geometry::size_pt(8.0, 8.0), bold);
+        let len = t.len_utf16();
+        assert_eq!(
+            t.copied_html(0..len),
+            ("<b>a$x&lt;1$</b>".to_string(), true)
+        );
+        assert_eq!(t.copied_html(1..7), (String::new(), false));
     }
 
     #[test]
@@ -1778,6 +3134,37 @@ mod tests {
     }
 
     #[test]
+    fn the_ends_keep_the_order_the_user_made_them_in() {
+        let texts = Keyed(column(), vec![10, 20, 30]);
+        let mut model = SelectionModel::new();
+        assert_eq!(model.ends(&texts), None);
+        // A drag upward: from "Last" back into "Second line".
+        model.press(&texts, at(16.0, 105.0), 1, false);
+        assert_eq!(model.ends(&texts), None, "a caret has no ends");
+        model.drag(&texts, at(8.0, 45.0));
+        assert_eq!(model.ends(&texts), Some([(30, 2), (20, 1)]));
+        assert_eq!(
+            end_fields([(30, 2), (20, 1)]).map(|(k, _)| k),
+            [
+                "anchorNode",
+                "anchorNodeOffset",
+                "focusNode",
+                "focusNodeOffset"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_offset_counts_the_breaks_a_copy_puts_between_texts() {
+        let texts = column();
+        // "Hello world" and a blank line (a block gap) before "Second".
+        assert_eq!(copy_offset(&texts, pos(0, 0)), 0);
+        assert_eq!(copy_offset(&texts, pos(1, 0)), 13);
+        assert_eq!(copy_offset(&texts, pos(1, 3)), 16);
+        assert_eq!(copy_offset(&texts, pos(2, 0)), 13 + 21 + 2);
+    }
+
+    #[test]
     fn a_selection_follows_its_texts_by_key() {
         let texts = Keyed(column(), vec![10, 20, 30]);
         let mut model = SelectionModel::new();
@@ -1796,7 +3183,7 @@ mod tests {
         );
         assert!(model.texts_changed(&more));
         assert_eq!(model.bounds(), Some((pos(2, 0), pos(3, 2))));
-        assert_eq!(model.text(&more), "Second line\nmore text\nLa");
+        assert_eq!(model.text(&more), "Second line\nmore text\n\nLa");
         // The text of an end goes: the selection goes too.
         let gone = Keyed(
             Fake::new(&[
@@ -1908,6 +3295,236 @@ mod tests {
         let mut model = SelectionModel::new();
         model.select_all(&texts);
         assert_eq!(model.text(&texts), "}\n\nnext");
+    }
+
+    // The keys that extend a selection.
+
+    fn keyed(texts: &impl SelectionTexts, from: TextPosition) -> SelectionModel {
+        let mut model = SelectionModel::new();
+        model.select_range(texts, from, from);
+        model
+    }
+
+    #[test]
+    fn keys_do_nothing_before_a_press() {
+        let texts = column();
+        let mut model = SelectionModel::new();
+        assert!(!model.extend(&texts, Movement::Character, Direction::Forward));
+        assert_eq!(model.bounds(), None);
+    }
+
+    #[test]
+    fn a_character_key_extends_from_a_press_and_crosses_texts() {
+        let texts = column();
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(72.0, 5.0), 1, false);
+        assert_eq!(model.focus(), Some(pos(0, 9)));
+        for _ in 0..2 {
+            assert!(model.extend(&texts, Movement::Character, Direction::Forward));
+        }
+        assert_eq!(model.text(&texts), "ld");
+        // The end of a text, then the next one's start: the break between.
+        assert!(model.extend(&texts, Movement::Character, Direction::Forward));
+        assert_eq!(model.focus(), Some(pos(1, 0)));
+        assert!(model.extend(&texts, Movement::Character, Direction::Forward));
+        assert_eq!(model.text(&texts), "ld\n\nS");
+        // Back past the anchor: the anchor stays.
+        for _ in 0..6 {
+            model.extend(&texts, Movement::Character, Direction::Backward);
+        }
+        assert_eq!(model.bounds(), Some((pos(0, 7), pos(0, 9))));
+        assert_eq!(model.text(&texts), "or");
+        // At the start of the texts, nothing moves.
+        let mut model = keyed(&texts, pos(0, 0));
+        assert!(!model.extend(&texts, Movement::Character, Direction::Backward));
+        let mut model = keyed(&texts, pos(2, 4));
+        assert!(!model.extend(&texts, Movement::Character, Direction::Forward));
+    }
+
+    #[test]
+    fn a_character_key_steps_over_clusters() {
+        let texts = Fake::new(&[("e\u{301}🇩🇪👍🏽\r\nx", (0.0, 0.0, 200.0, 40.0))]);
+        let mut model = keyed(&texts, pos(0, 0));
+        let mut stops = Vec::new();
+        while model.extend(&texts, Movement::Character, Direction::Forward) {
+            stops.push(model.focus().unwrap().offset);
+        }
+        assert_eq!(stops, vec![2, 6, 10, 12, 13]);
+        let mut back = Vec::new();
+        while model.extend(&texts, Movement::Character, Direction::Backward) {
+            back.push(model.focus().unwrap().offset);
+        }
+        assert_eq!(back, vec![12, 10, 6, 2, 0]);
+    }
+
+    #[test]
+    fn a_character_key_runs_on_across_a_wrapped_lines_parts() {
+        let texts = wrapped();
+        let mut model = keyed(&texts, pos(1, 8));
+        model.extend(&texts, Movement::Character, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(1, 9)));
+        // The part after starts where this one ends: one more character.
+        model.extend(&texts, Movement::Character, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(2, 1)));
+        assert_eq!(model.text(&texts), "in");
+        model.extend(&texts, Movement::Character, Direction::Backward);
+        model.extend(&texts, Movement::Character, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(1, 8)));
+    }
+
+    #[test]
+    fn a_word_key_goes_over_spaces_and_punctuation_to_a_words_edge() {
+        let texts = Fake::new(&[
+            ("foo, bar.baz  ", (0.0, 0.0, 200.0, 20.0)),
+            ("  next 日本", (0.0, 20.0, 200.0, 20.0)),
+        ]);
+        let mut model = keyed(&texts, pos(0, 0));
+        let mut stops = Vec::new();
+        while model.extend(&texts, Movement::Word, Direction::Forward) {
+            stops.push(model.focus().unwrap());
+        }
+        assert_eq!(
+            stops,
+            vec![
+                pos(0, 3),
+                pos(0, 8),
+                pos(0, 12),
+                pos(1, 6),
+                pos(1, 8),
+                pos(1, 9)
+            ]
+        );
+        let mut back = Vec::new();
+        while model.extend(&texts, Movement::Word, Direction::Backward) {
+            back.push(model.focus().unwrap());
+        }
+        assert_eq!(
+            back,
+            vec![
+                pos(1, 8),
+                pos(1, 7),
+                pos(1, 2),
+                pos(0, 9),
+                pos(0, 5),
+                pos(0, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_key_keeps_its_x_across_short_lines_and_texts() {
+        let texts = Fake::new(&[
+            (
+                "a long first line\nab\nanother long line",
+                (0.0, 0.0, 200.0, 60.0),
+            ),
+            ("x", (0.0, 70.0, 200.0, 20.0)),
+            ("the last long line", (0.0, 100.0, 200.0, 20.0)),
+        ]);
+        // Column 10 of the first line.
+        let mut model = keyed(&texts, pos(0, 10));
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(0, 20)), "the end of `ab`");
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(0, 31)), "column 10 again");
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(1, 1)), "the end of `x`");
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(2, 10)));
+        // Past the last line: the end.
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(2, 18)));
+        // Another key forgets the x.
+        let mut model = keyed(&texts, pos(2, 10));
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(1, 1)));
+        model.extend(&texts, Movement::Character, Direction::Backward);
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(0, 21)), "column 0 of the last line");
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(0, 0)));
+        // Before the first line: the start.
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(0, 0)));
+    }
+
+    #[test]
+    fn a_line_key_skips_the_texts_beside_on_a_row() {
+        let texts = Fake::new(&[
+            ("name", (0.0, 0.0, 100.0, 20.0)),
+            ("value", (100.0, 0.0, 100.0, 20.0)),
+            ("below the row", (0.0, 30.0, 200.0, 20.0)),
+        ]);
+        let mut model = keyed(&texts, pos(0, 2));
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(2, 2)));
+        model.extend(&texts, Movement::Line, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(1, 0)), "the last text above");
+    }
+
+    #[test]
+    fn a_line_edge_key_goes_to_the_ends_of_the_focus_line() {
+        let texts = Fake::new(&[("first line\nsecond", (0.0, 0.0, 200.0, 40.0))]);
+        let mut model = keyed(&texts, pos(0, 3));
+        model.extend(&texts, Movement::LineEdge, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(0, 10)));
+        // Again: it stays at the end of that line.
+        assert!(!model.extend(&texts, Movement::LineEdge, Direction::Forward));
+        model.extend(&texts, Movement::LineEdge, Direction::Backward);
+        assert_eq!(model.bounds(), Some((pos(0, 0), pos(0, 3))));
+        let mut model = keyed(&texts, pos(0, 14));
+        model.extend(&texts, Movement::LineEdge, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(0, 11)));
+        model.extend(&texts, Movement::LineEdge, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(0, 17)));
+    }
+
+    #[test]
+    fn paragraph_and_document_keys() {
+        let texts = wrapped();
+        let mut model = keyed(&texts, pos(1, 3));
+        model.extend(&texts, Movement::Paragraph, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(2, 10)), "the wrapped line's end");
+        model.extend(&texts, Movement::Paragraph, Direction::Forward);
+        assert_eq!(model.focus(), Some(pos(3, 4)));
+        model.extend(&texts, Movement::Paragraph, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(3, 0)));
+        model.extend(&texts, Movement::Paragraph, Direction::Backward);
+        assert_eq!(model.focus(), Some(pos(1, 0)), "the wrapped line's start");
+        model.extend(&texts, Movement::Document, Direction::Backward);
+        assert_eq!(model.bounds(), Some((pos(0, 0), pos(1, 3))));
+        model.extend(&texts, Movement::Document, Direction::Forward);
+        assert_eq!(model.bounds(), Some((pos(1, 3), pos(3, 4))));
+    }
+
+    #[test]
+    fn a_double_clicked_word_extends_from_the_end_the_key_points_to() {
+        let texts = column();
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(56.0, 5.0), 2, false);
+        assert_eq!(model.text(&texts), "world");
+        model.extend(&texts, Movement::Character, Direction::Backward);
+        assert_eq!(model.text(&texts), " world");
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(56.0, 5.0), 2, false);
+        model.extend(&texts, Movement::Character, Direction::Forward);
+        assert_eq!(model.bounds(), Some((pos(0, 6), pos(1, 0))));
+    }
+
+    #[test]
+    fn the_focus_caret_follows_the_keys() {
+        let texts = column();
+        let mut model = keyed(&texts, pos(1, 3));
+        assert_eq!(
+            model.focus_caret(&texts),
+            Some(bounds(point(px(24.0), px(40.0)), size(px(0.0), px(20.0))))
+        );
+        model.extend(&texts, Movement::Line, Direction::Forward);
+        assert_eq!(
+            model.focus_caret(&texts),
+            Some(bounds(point(px(24.0), px(60.0)), size(px(0.0), px(20.0))))
+        );
     }
 
     fn wrapped() -> Wrapped {
@@ -2049,6 +3666,74 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_wrapped_cell_keeps_a_drag_beside_it_in_its_row() {
+        // A Markdown table laid out as a TextView draws it: each cell's
+        // text as wide as the cell less its padding, the cells of a row
+        // as tall as its tallest, whose last cell wraps onto four lines.
+        let texts = Fake::new(&[
+            ("Name", (12.0, 8.0, 136.0, 20.0)),
+            ("Notes", (172.0, 8.0, 236.0, 20.0)),
+            ("Alpha", (12.0, 44.0, 136.0, 20.0)),
+            ("One\nTwo\nThree\nFour", (172.0, 44.0, 236.0, 80.0)),
+            ("Beta", (12.0, 140.0, 136.0, 20.0)),
+            ("Five", (172.0, 140.0, 236.0, 20.0)),
+        ]);
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(12.0, 50.0), 1, false);
+        // Down the first column through the blank under `Alpha`, still in
+        // its row (the cells end at y=132): the selection keeps to `Alpha`
+        // and does not reach into the next row's `Beta`.
+        for y in [70.0, 90.0, 110.0, 123.0] {
+            model.drag(&texts, at(80.0, y));
+            assert_eq!(model.bounds(), Some((pos(2, 0), pos(2, 5))), "at y={y}");
+            assert_eq!(model.text(&texts), "Alpha", "at y={y}");
+        }
+        // Into the next row, it reaches it.
+        model.drag(&texts, at(36.0, 150.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(4, 3))));
+    }
+
+    #[test]
+    fn past_the_end_of_a_shorter_row_selects_to_its_end() {
+        // A card of key-value rows, each a value and its kind side by
+        // side, the first row wider than the ones under it.
+        let texts = Fake::new(&[
+            ("1,891.5 - 3,026", (0.0, 0.0, 120.0, 20.0)),
+            ("Phys", (128.0, 0.0, 32.0, 20.0)),
+            ("105 - 592.5", (0.0, 30.0, 88.0, 20.0)),
+            ("Ltng", (96.0, 30.0, 32.0, 20.0)),
+            ("190 - 280", (0.0, 60.0, 72.0, 20.0)),
+            ("Cold", (80.0, 60.0, 32.0, 20.0)),
+        ]);
+        // From the second row's start, right past its end (under the wider
+        // first row's kind, and far beyond it): the whole row, as a browser
+        // selects to the end of the line the pointer is beside.
+        for x in [136.0, 150.0, 300.0] {
+            for y in [32.0, 40.0, 49.0] {
+                let mut model = SelectionModel::new();
+                model.press(&texts, at(0.0, 40.0), 1, false);
+                model.drag(&texts, at(x, y));
+                assert_eq!(
+                    model.bounds(),
+                    Some((pos(2, 0), pos(3, 4))),
+                    "at ({x}, {y})"
+                );
+                assert_eq!(model.text(&texts), "105 - 592.5\tLtng", "at ({x}, {y})");
+            }
+        }
+        // Backwards from the row's end, left past its start: the whole row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(128.0, 40.0), 1, false);
+        model.drag(&texts, at(-40.0, 40.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(3, 4))));
+        // Below the last row and right of it: to the end of the last row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(0.0, 40.0), 1, false);
+        model.drag(&texts, at(300.0, 120.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(5, 4))));
+    }
+
+    #[test]
     fn single_column_short_lines_still_hit_their_row_and_bottom() {
         let texts = Fake::new(&[
             ("Hi", (0.0, 0.0, 40.0, 20.0)),
@@ -2176,5 +3861,637 @@ mod tests {
             model.text(&texts),
             "ide section title above two tags\nStatus:\tReady"
         );
+    }
+
+    #[test]
+    fn reading_order_matches_pairwise_reference_across_edge_cases() {
+        fn reference(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usize>> {
+            let runs: Vec<_> = runs.iter().filter(|(_, r)| !r.is_empty()).collect();
+            let stacked = runs.iter().enumerate().all(|(i, (a, _))| {
+                runs[i + 1..]
+                    .iter()
+                    .all(|(b, _)| a.bottom() <= b.top() || b.bottom() <= a.top())
+            });
+            let mut order: Vec<usize> = (0..runs.len()).collect();
+            if stacked {
+                order.sort_by(|&a, &b| {
+                    runs[a]
+                        .0
+                        .top()
+                        .partial_cmp(&runs[b].0.top())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            if order.iter().enumerate().all(|(i, &o)| i == o) {
+                return None;
+            }
+            Some(order.into_iter().flat_map(|i| runs[i].1.clone()).collect())
+        }
+
+        type Run = (Bounds<Points>, Range<usize>);
+        let f = |y: f32, h: f32| bounds(point(px(0.0), px(y)), size(px(100.0), px(h)));
+        let cases: &[(&str, Vec<Run>)] = &[
+            ("empty", vec![]),
+            (
+                "only_empty_ranges",
+                vec![(f(20.0, 10.0), 0..0), (f(0.0, 10.0), 0..0)],
+            ),
+            ("single", vec![(f(10.0, 20.0), 0..3)]),
+            ("single_nan", vec![(f(f32::NAN, 10.0), 0..2)]),
+            (
+                "non_adjacent_overlap",
+                vec![
+                    (f(0.0, 10.0), 0..1),
+                    (f(20.0, 10.0), 1..2),
+                    (f(5.0, 10.0), 2..3),
+                ],
+            ),
+            (
+                "zero_height_after_tall_same_top_in_order",
+                vec![(f(10.0, 10.0), 0..1), (f(10.0, 0.0), 1..2)],
+            ),
+            (
+                "zero_height_before_tall_same_top_in_order",
+                vec![(f(10.0, 0.0), 0..1), (f(10.0, 10.0), 1..2)],
+            ),
+            (
+                "zero_height_after_tall_same_top_reordered_preserves_stability",
+                vec![
+                    (f(10.0, 10.0), 0..2),
+                    (f(10.0, 0.0), 2..3),
+                    (f(0.0, 5.0), 3..4),
+                ],
+            ),
+            (
+                "zero_height_before_tall_same_top_reordered",
+                vec![
+                    (f(10.0, 0.0), 0..1),
+                    (f(10.0, 10.0), 1..3),
+                    (f(0.0, 5.0), 3..4),
+                ],
+            ),
+            (
+                "zero_height_tie_with_overlapping_third",
+                vec![
+                    (f(10.0, 10.0), 0..1),
+                    (f(10.0, 0.0), 1..2),
+                    (f(15.0, 10.0), 2..3),
+                ],
+            ),
+            (
+                "two_tall_same_top_with_earlier_third",
+                vec![
+                    (f(10.0, 10.0), 0..1),
+                    (f(10.0, 5.0), 1..2),
+                    (f(0.0, 5.0), 2..3),
+                ],
+            ),
+            (
+                "neg_zero_and_pos_zero_stability",
+                vec![
+                    (f(0.0, 0.0), 0..1),
+                    (f(-0.0, 10.0), 1..2),
+                    (f(-10.0, 5.0), 2..3),
+                ],
+            ),
+            (
+                "negative_height_degenerate",
+                vec![(f(50.0, -10.0), 0..1), (f(10.0, 10.0), 1..2)],
+            ),
+            (
+                "nan_height_stacked_below",
+                vec![(f(20.0, f32::NAN), 0..1), (f(0.0, 10.0), 1..2)],
+            ),
+            (
+                "nan_top",
+                vec![(f(0.0, 10.0), 0..1), (f(f32::NAN, 10.0), 1..2)],
+            ),
+            (
+                "infinities",
+                vec![(f(10.0, 5.0), 0..1), (f(f32::NEG_INFINITY, 0.0), 1..2)],
+            ),
+        ];
+        for (name, runs) in cases {
+            assert_eq!(reading_order(runs), reference(runs), "case {name}");
+        }
+
+        // Randomized equivalence check across 500 cases.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..500 {
+            let count = (next() % 10) as usize;
+            let mut runs = Vec::with_capacity(count);
+            let mut cursor = 0usize;
+            for _ in 0..count {
+                let len = match next() % 5 {
+                    0 => 0,
+                    1 => 2,
+                    _ => 1,
+                };
+                let top = ((next() % 12) as f32 - 2.0) * 5.0;
+                let h = match next() % 6 {
+                    0 => 0.0,
+                    1 => 5.0,
+                    2 => 10.0,
+                    _ => 4.0,
+                };
+                runs.push((f(top, h), cursor..cursor + len));
+                cursor += len;
+            }
+            assert_eq!(
+                reading_order(&runs),
+                reference(&runs),
+                "random case {case}: {runs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_at_matches_across_continued_segments_and_unicode() {
+        // Single-text fast path: ASCII, CJK, emoji surrogate pairs, line end, empty.
+        let single = Fake::new(&[
+            ("hello 世界 😀world", (0.0, 0.0, 300.0, 20.0)),
+            ("", (0.0, 20.0, 300.0, 20.0)),
+        ]);
+        assert_eq!(
+            unit_at(&single, pos(0, 2), Unit::Word),
+            (pos(0, 0), pos(0, 5))
+        );
+        assert_eq!(
+            unit_at(&single, pos(0, 6), Unit::Word),
+            (pos(0, 6), pos(0, 7))
+        );
+        // Emoji at UTF-16 offset 9..11, "world" at 11..16; end of text selects "world".
+        assert_eq!(
+            unit_at(&single, pos(0, 9), Unit::Word),
+            (pos(0, 9), pos(0, 11))
+        );
+        assert_eq!(
+            unit_at(&single, pos(0, 16), Unit::Word),
+            (pos(0, 11), pos(0, 16))
+        );
+        assert_eq!(
+            unit_at(&single, pos(1, 0), Unit::Word),
+            (pos(1, 0), pos(1, 0))
+        );
+
+        // Multi-segment continued line with emoji and an empty middle segment.
+        let wrapped = Wrapped(
+            Fake::new(&[
+                ("pre https://ex", (0.0, 0.0, 120.0, 20.0)),
+                ("", (0.0, 20.0, 120.0, 20.0)),
+                ("ample.com/a-b 😀tail", (0.0, 40.0, 160.0, 20.0)),
+            ]),
+            vec![false, true, true],
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(0, 13), Unit::Token),
+            (pos(0, 4), pos(2, 13))
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(0, 14), Unit::Word),
+            (pos(0, 12), pos(2, 5))
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(2, 20), Unit::Word),
+            (pos(2, 16), pos(2, 20))
+        );
+    }
+
+    #[test]
+    fn copied_utf16_len_matches_copied_text() {
+        let mut plain_ascii = AttributedText::default();
+        plain_ascii.push("Hello, world! 123", crate::ResolvedTextStyle::default());
+
+        let mut unicode = AttributedText::default();
+        unicode.push("a😀中🚀b", crate::ResolvedTextStyle::default());
+
+        let mut attachments_only = AttributedText::default();
+        attachments_only.push("a\u{FFFC}😀\u{FFFC}b", crate::ResolvedTextStyle::default());
+
+        let mut with_copies_and_hidden = AttributedText::default();
+        let shown = crate::ResolvedTextStyle::default();
+        let hidden = crate::ResolvedTextStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        with_copies_and_hidden.push("a", shown);
+        with_copies_and_hidden.push("\u{FFFC}x", hidden);
+        with_copies_and_hidden.push("😀\u{FFFC}", shown);
+        with_copies_and_hidden.push("\u{FFFC}", shown);
+        with_copies_and_hidden.push("hide", hidden);
+        with_copies_and_hidden.push("z", shown);
+        with_copies_and_hidden.copy_texts = vec![
+            crate::text::AttachmentCopyText {
+                index: 1,
+                text: "hidden_copy".into(),
+            },
+            crate::text::AttachmentCopyText {
+                index: 5,
+                text: "$x^2$🚀".into(),
+            },
+        ];
+
+        for (name, text) in [
+            ("ascii", &plain_ascii),
+            ("unicode", &unicode),
+            ("attachments_only", &attachments_only),
+            ("copies_and_hidden", &with_copies_and_hidden),
+        ] {
+            let max = utf16_len(&text.text) + 2;
+            for start in 0..=max {
+                for end in 0..=max {
+                    let expected = utf16_len(&text.copied_text(start..end));
+                    let actual = text.copied_utf16_len(start..end);
+                    assert_eq!(actual, expected, "{name} range {start}..{end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_offset_matches_model_text_across_layouts_and_rich_texts() {
+        fn reference(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
+            if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
+                return 0;
+            }
+            let copied = |to: TextPosition| {
+                let before = SelectionModel {
+                    anchor: Some(TextPosition { text: 0, offset: 0 }),
+                    focus: Some(to),
+                    ..SelectionModel::default()
+                };
+                utf16_len(&before.text(texts))
+            };
+            if pos.offset > 0 || pos.text >= texts.len() {
+                return copied(pos);
+            }
+            let end = utf16_len(texts.content(pos.text));
+            if end > 0 {
+                let own = SelectionModel {
+                    anchor: Some(pos),
+                    focus: Some(TextPosition::new(pos.text, end)),
+                    ..SelectionModel::default()
+                };
+                return copied(TextPosition::new(pos.text, end)) - utf16_len(&own.text(texts));
+            }
+            match copied(pos) {
+                0 => 0,
+                len => len + 1,
+            }
+        }
+
+        struct ComplexEntry {
+            text: AttributedText,
+            frame: Bounds<Points>,
+            continues: bool,
+            marker: Option<&'static str>,
+        }
+        struct Complex {
+            entries: Vec<ComplexEntry>,
+            expose_attributed: bool,
+        }
+        impl SelectionTexts for Complex {
+            fn len(&self) -> usize {
+                self.entries.len()
+            }
+            fn content(&self, i: usize) -> &str {
+                &self.entries[i].text.text
+            }
+            fn copied(&self, i: usize, range: Range<u32>) -> String {
+                self.entries[i].text.copied_text(range)
+            }
+            fn attributed(&self, i: usize) -> Option<&AttributedText> {
+                self.expose_attributed.then_some(&self.entries[i].text)
+            }
+            fn frame(&self, i: usize) -> Bounds<Points> {
+                self.entries[i].frame
+            }
+            fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
+                0
+            }
+            fn continues(&self, i: usize) -> bool {
+                self.entries[i].continues
+            }
+            fn marker(&self, i: usize) -> Option<&str> {
+                self.entries[i].marker
+            }
+        }
+
+        let plain = |s: &str| {
+            let mut t = AttributedText::default();
+            t.push(s, crate::ResolvedTextStyle::default());
+            t
+        };
+        let mut rich_hidden_attach = AttributedText::default();
+        rich_hidden_attach.push("A", crate::ResolvedTextStyle::default());
+        rich_hidden_attach.push(
+            "secret",
+            crate::ResolvedTextStyle {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        rich_hidden_attach.push("\u{FFFC}😀", crate::ResolvedTextStyle::default());
+        rich_hidden_attach
+            .copy_texts
+            .push(crate::text::AttachmentCopyText {
+                index: 7,
+                text: "[img]".into(),
+            });
+
+        let fr = |x: f32, y: f32, w: f32, h: f32| bounds(point(px(x), px(y)), size(px(w), px(h)));
+        let make_entries = || {
+            vec![
+                // Leading empty text
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 0.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Bullet item with marker
+                ComplexEntry {
+                    text: plain("First item"),
+                    frame: fr(20.0, 30.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("•"),
+                },
+                // Continuation of bullet item
+                ComplexEntry {
+                    text: plain(" continued"),
+                    frame: fr(20.0, 50.0, 200.0, 20.0),
+                    continues: true,
+                    marker: None,
+                },
+                // Empty text between non-empty texts (with block gap)
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 90.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Rich text with hidden span, attachment copy_text, and emoji (block gap above)
+                ComplexEntry {
+                    text: rich_hidden_attach.clone(),
+                    frame: fr(0.0, 130.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("2."),
+                },
+                // Table row with block gap above: cell 1 and cell 2 share a row
+                ComplexEntry {
+                    text: plain("Col1"),
+                    frame: fr(0.0, 170.0, 80.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                ComplexEntry {
+                    text: plain("Col2"),
+                    frame: fr(100.0, 170.0, 80.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Single-cell row with block gap after 2-cell row (no blank line!)
+                ComplexEntry {
+                    text: plain("After table"),
+                    frame: fr(0.0, 210.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Attachment-only non-empty content whose copied() is empty, with marker
+                ComplexEntry {
+                    text: plain("\u{FFFC}"),
+                    frame: fr(0.0, 250.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("-"),
+                },
+                // Trailing empty texts
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 290.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 330.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+            ]
+        };
+
+        for expose_attributed in [true, false] {
+            let texts = Complex {
+                entries: make_entries(),
+                expose_attributed,
+            };
+            for t in 0..=texts.len() {
+                let max_off = if t < texts.len() {
+                    utf16_len(texts.content(t)) + 2
+                } else {
+                    2
+                };
+                for off in 0..=max_off {
+                    let p = pos(t, off);
+                    assert_eq!(
+                        copy_offset(&texts, p),
+                        reference(&texts, p),
+                        "expose_attributed={expose_attributed}, pos={p:?}"
+                    );
+                }
+            }
+        }
+
+        // Edge case: all empty texts, and attachment-only followed by empty text.
+        let all_empty = Fake::new(&[
+            ("", (0.0, 0.0, 100.0, 20.0)),
+            ("", (0.0, 30.0, 100.0, 20.0)),
+        ]);
+        for t in 0..=2 {
+            for off in 0..=2 {
+                let p = pos(t, off);
+                assert_eq!(copy_offset(&all_empty, p), reference(&all_empty, p));
+            }
+        }
+        let attach_then_empty = Fake::new(&[
+            ("\u{FFFC}", (0.0, 0.0, 100.0, 20.0)),
+            ("", (0.0, 30.0, 100.0, 20.0)),
+        ]);
+        for t in 0..=2 {
+            for off in 0..=2 {
+                let p = pos(t, off);
+                assert_eq!(
+                    copy_offset(&attach_then_empty, p),
+                    reference(&attach_then_empty, p)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selection_hot_paths() {
+        use std::{hint::black_box, time::Instant};
+
+        fn bench_us(label: &str, min_iters: usize, mut f: impl FnMut()) {
+            // Warmup once
+            f();
+            let mut samples = Vec::new();
+            let mut batch = 1usize;
+            // Calibrate batch size so each sample takes at least ~5 ms
+            loop {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    f();
+                }
+                let elapsed = start.elapsed();
+                if elapsed.as_micros() >= 5_000 || batch >= 100_000 {
+                    samples.push(elapsed.as_secs_f64() * 1e6 / batch as f64);
+                    break;
+                }
+                batch = (batch * 4).min(100_000);
+            }
+            let target_samples = min_iters.max(7);
+            for _ in 1..target_samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    f();
+                }
+                let elapsed = start.elapsed();
+                samples.push(elapsed.as_secs_f64() * 1e6 / batch as f64);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let median = samples[samples.len() / 2];
+            let min = samples[0];
+            eprintln!(
+                "{label:<46} median={median:>10.3} us  min={min:>10.3} us  (batch={batch}, n={})",
+                samples.len()
+            );
+        }
+
+        let frame = |x: f32, y: f32, h: f32| bounds(point(px(x), px(y)), size(px(300.0), px(h)));
+
+        for &n in &[500usize, 2_000, 5_000, 20_000] {
+            let in_order: Vec<_> = (0..n)
+                .map(|i| (frame(0.0, i as f32 * 24.0, 20.0), i..i + 1))
+                .collect();
+            bench_us(&format!("reading_order/stacked_in_order/{n}"), 7, || {
+                black_box(reading_order(black_box(&in_order)));
+            });
+        }
+
+        for &n in &[500usize, 2_000, 5_000, 20_000] {
+            // Recycled cells: rotated by n/3 so every cell is stacked but out of mount order.
+            let rotated: Vec<_> = (0..n)
+                .map(|i| {
+                    let row = (i + n / 3) % n;
+                    (frame(0.0, row as f32 * 24.0, 20.0), i..i + 1)
+                })
+                .collect();
+            bench_us(&format!("reading_order/stacked_recycled/{n}"), 7, || {
+                black_box(reading_order(black_box(&rotated)));
+            });
+        }
+
+        for &n in &[500usize, 2_000, 20_000] {
+            let row: Vec<_> = (0..n)
+                .map(|i| (frame(i as f32 * 40.0, 0.0, 20.0), i..i + 1))
+                .collect();
+            bench_us(&format!("reading_order/horizontal_row/{n}"), 7, || {
+                black_box(reading_order(black_box(&row)));
+            });
+        }
+
+        // unit_at: single text vs long continued wrapped line
+        let single = Fake::new(&[(
+            "The quick brown fox jumps over the lazy dog in a selectable view paragraph.",
+            (0.0, 0.0, 600.0, 20.0),
+        )]);
+        bench_us("unit_at/single_text_word", 9, || {
+            black_box(unit_at(black_box(&single), pos(0, 22), Unit::Word));
+        });
+
+        for &segs in &[200usize, 1_000, 4_000] {
+            let parts: Vec<(&str, Frame, bool)> = (0..segs)
+                .map(|i| {
+                    (
+                        "segment_word_16 ",
+                        (0.0, i as f32 * 20.0, 200.0, 20.0),
+                        i > 0,
+                    )
+                })
+                .collect();
+            let wrapped = Wrapped(
+                Fake::new(&parts.iter().map(|&(s, f, _)| (s, f)).collect::<Vec<_>>()),
+                parts.iter().map(|&(_, _, c)| c).collect(),
+            );
+            let mid = TextPosition::new(segs / 2, 4);
+            bench_us(&format!("unit_at/continued_segments/{segs}"), 7, || {
+                black_box(unit_at(black_box(&wrapped), mid, Unit::Word));
+            });
+        }
+
+        // copy_offset on Rich (AttributedText, production path on macOS/Linux/Windows/iOS/CellTexts)
+        for &n in &[500usize, 2_000, 5_000] {
+            let items: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = format!("Message #{i}: This is a selectable chat line with text.");
+                    let mut t = AttributedText::default();
+                    t.push(&s, crate::ResolvedTextStyle::default());
+                    (t, if i % 5 == 0 { Some("•") } else { None })
+                })
+                .collect();
+            let rich_texts = Rich(items, 10.0);
+            bench_us(&format!("copy_offset/rich_ascii_start/{n}"), 7, || {
+                black_box(copy_offset(black_box(&rich_texts), pos(n - 1, 0)));
+            });
+            bench_us(&format!("copy_offset/rich_ascii_mid/{n}"), 7, || {
+                black_box(copy_offset(black_box(&rich_texts), pos(n - 1, 15)));
+            });
+        }
+
+        {
+            let n = 2_000usize;
+            let items: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = format!("第{i}条消息：你好世界 😀 这是一段中文和emoji混合的测试文本");
+                    let mut t = AttributedText::default();
+                    t.push(&s, crate::ResolvedTextStyle::default());
+                    (t, None)
+                })
+                .collect();
+            let rich_cjk = Rich(items, 10.0);
+            bench_us("copy_offset/rich_cjk_start/2000", 7, || {
+                black_box(copy_offset(black_box(&rich_cjk), pos(n - 1, 0)));
+            });
+            bench_us("copy_offset/rich_cjk_mid/2000", 7, || {
+                black_box(copy_offset(black_box(&rich_cjk), pos(n - 1, 12)));
+            });
+        }
+
+        {
+            let n = 2_000usize;
+            let owned: Vec<String> = (0..n)
+                .map(|i| format!("Message #{i}: This is a selectable chat line with text."))
+                .collect();
+            let spec: Vec<(&str, Frame)> = owned
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_str(), (0.0, i as f32 * 30.0, 400.0, 20.0)))
+                .collect();
+            let fake_texts = Fake::new(&spec);
+            bench_us("copy_offset/fake_non_attr_start/2000", 7, || {
+                black_box(copy_offset(black_box(&fake_texts), pos(n - 1, 0)));
+            });
+            bench_us("copy_offset/fake_non_attr_mid/2000", 7, || {
+                black_box(copy_offset(black_box(&fake_texts), pos(n - 1, 15)));
+            });
+        }
     }
 }

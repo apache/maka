@@ -4,15 +4,19 @@
 //! engine as a platform reports them. Nothing is drawn: the values only
 //! move, so what waits for an animation's end goes on. Animations that
 //! loop forever (a spinner) run in the background: their values move with
-//! the clock, and nothing waits for them.
+//! the clock, and nothing waits for them. The transforms they drive go to
+//! the screen's views, as a platform's views take them: a pointer finds a
+//! view where it is drawn.
 
 use std::time::Duration;
 
 use nsh_core::{
-    MountItem, NodeId, Point, Points,
+    MAX_TRANSFORMS, MountItem, NodeId, Point, Points,
     animation::{Animator as Bindings, Finished},
     time::{Clock, Instant},
 };
+
+use crate::screen::Screen;
 
 /// A display frame at 60 Hz.
 pub(crate) const FRAME: Duration = Duration::from_micros(16_667);
@@ -27,6 +31,8 @@ pub(crate) struct Animator {
     next: Option<Instant>,
     /// The app's clock, whose time the frames are at.
     clock: Clock,
+    /// The transforms of a write, on their way to the screen (reused).
+    written: Vec<(NodeId, [Option<f32>; MAX_TRANSFORMS])>,
 }
 
 impl Animator {
@@ -37,6 +43,7 @@ impl Animator {
             epoch: clock.now(),
             next: None,
             clock,
+            written: Vec::new(),
         }
     }
 
@@ -49,41 +56,66 @@ impl Animator {
         }
     }
 
+    /// Hands the views of `screen` whose bound values changed their
+    /// transforms' values now, after a batch's items were taken in.
+    pub(crate) fn show(&mut self, screen: &mut Screen) {
+        // The views the screen does not hold yet stay dirty for the next
+        // write, so the lookup only reads it; the values are set after.
+        let written = &mut self.written;
+        self.graph.write_dirty(
+            |id| screen.has_view(id).then_some(id),
+            |id, values, _| written.push((id, values.transform)),
+        );
+        for (id, transform) in self.written.drain(..) {
+            screen.set_animated_transform(id, transform);
+        }
+    }
+
     /// A scroll view moved: feeds its offset's value.
-    pub(crate) fn scrolled(&mut self, id: NodeId, offset: Point<Points>) {
+    pub(crate) fn scrolled(&mut self, id: NodeId, offset: Point<Points>, screen: &mut Screen) {
         if self.graph.scrolled(id, offset) {
             self.wake();
+            self.show(screen);
         }
     }
 
     /// A vertical scroll view is pulled `distance` past its top: feeds its
     /// pull value.
-    pub(crate) fn pulled(&mut self, id: NodeId, distance: Points) {
+    pub(crate) fn pulled(&mut self, id: NodeId, distance: Points, screen: &mut Screen) {
         if self.graph.pulled(id, distance) {
             self.wake();
+            self.show(screen);
         }
     }
 
     /// Scroll view `id` came to rest: the snapping values that follow it
     /// settle.
-    pub(crate) fn scroll_ended(&mut self, id: NodeId) {
+    pub(crate) fn scroll_ended(&mut self, id: NodeId, screen: &mut Screen) {
         if self.graph.scroll_ended(id) {
             self.wake();
+            self.show(screen);
         }
     }
 
     /// A drag of view `id` began: grabbing its animating pan values stops
     /// them where they are.
-    pub(crate) fn pan_began(&mut self, id: NodeId) {
+    pub(crate) fn pan_began(&mut self, id: NodeId, screen: &mut Screen) {
         self.graph.pan_began(id);
         self.wake();
+        self.show(screen);
     }
 
     /// The drag of view `id` moved by `translation` since it began: its pan
     /// values follow.
-    pub(crate) fn pan_moved(&mut self, id: NodeId, translation: Point<Points>) {
+    pub(crate) fn pan_moved(
+        &mut self,
+        id: NodeId,
+        translation: Point<Points>,
+        screen: &mut Screen,
+    ) {
         self.graph.pan_moved(id, translation);
         self.wake();
+        self.show(screen);
     }
 
     /// View `id`'s pan values now, for `onPanStart` / `onPanEnd`.
@@ -122,8 +154,8 @@ impl Animator {
         self.next
     }
 
-    /// Runs the frames that are due.
-    pub(crate) fn tick(&mut self) {
+    /// Runs the frames that are due; `screen`'s views take the values.
+    pub(crate) fn tick(&mut self, screen: &mut Screen) {
         let Some(next) = self.next else {
             return;
         };
@@ -136,6 +168,7 @@ impl Animator {
         // is counted again (`Animator::tick_frame`).
         self.graph.tick((now - self.epoch).as_secs_f64());
         self.next = self.graph.animating().then(|| (next + FRAME).max(now));
+        self.show(screen);
     }
 
     /// The animations that finished since the last call.

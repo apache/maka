@@ -18,6 +18,7 @@
  */
 
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import {
   appendFile,
@@ -27,6 +28,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -35,9 +37,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
-import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
+import { buildCli, rustTarget, signDesktopBundle, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
+import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
 
 const run = promisify(execFile);
@@ -70,52 +74,239 @@ export const NIGHTLY_TARGETS = {
   },
 };
 
+const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+
+export function assertChannel(channel, version) {
+  if (channel !== 'nightly' && channel !== 'release') {
+    throw new Error('Unsupported distribution channel: ' + channel);
+  }
+  if (channel === 'release' && !STABLE_SEMVER.test(version ?? '')) {
+    throw new Error('Release channel requires a stable X.Y.Z SemVer version; got ' + version);
+  }
+}
+
+export function artifactNames(target, channel = 'nightly', version = null) {
+  const info = NIGHTLY_TARGETS[target];
+  if (!info) throw new Error('Unsupported target: ' + target);
+  assertChannel(channel, version);
+  if (channel === 'nightly') {
+    return { archiveName: info.archiveName, installerName: info.installerName };
+  }
+  const replace = (name) => name?.replace(/^Maka-nightly-/, 'Maka-' + version + '-');
+  return {
+    archiveName: replace(info.archiveName),
+    installerName: replace(info.installerName),
+  };
+}
+
 const LEGAL_FILES = ['DISCLAIMER', 'LICENSE', 'NOTICE'];
 
-function localLinuxInstallScript() {
+export function localLinuxInstallScript(channel = 'nightly') {
+  const isRelease = channel === 'release';
   return [
     '#!/usr/bin/env sh',
     'set -eu',
     'SRC_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
     'INSTALL_DIR="${MAKA_INSTALL_DIR:-$HOME/.local/share/maka}"',
-    'BIN_DIR="$HOME/.local/bin"',
     'APP_DIR="$HOME/.local/share/applications"',
     'ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"',
-    'mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR" "$APP_DIR" "$ICON_DIR"',
+    'mkdir -p "$(dirname "$INSTALL_DIR")" "$APP_DIR" "$ICON_DIR"',
     'rm -rf "${INSTALL_DIR}.new"',
     'cp -R "$SRC_DIR" "${INSTALL_DIR}.new"',
     'rm -rf "$INSTALL_DIR"',
     'mv "${INSTALL_DIR}.new" "$INSTALL_DIR"',
-    'ln -sf "$INSTALL_DIR/maka" "$BIN_DIR/maka"',
     'if [ -f "$INSTALL_DIR/maka.png" ]; then cp "$INSTALL_DIR/maka.png" "$ICON_DIR/org.apache.maka.desktop.png"; fi',
     'cat > "$APP_DIR/org.apache.maka.desktop.desktop" <<EOF',
     '[Desktop Entry]',
     'Type=Application',
     'Name=Maka',
-    'Comment=Apache Maka (incubating) Nightly developer build',
+    isRelease
+      ? 'Comment=Apache Maka (incubating)'
+      : 'Comment=Apache Maka (incubating) Nightly developer build',
     'Exec=$INSTALL_DIR/maka-desktop-shell',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
-    'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
-    'echo "CLI symlink: $BIN_DIR/maka"',
+    isRelease
+      ? 'echo "Installed Apache Maka (incubating) to $INSTALL_DIR"'
+      : 'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
+    '"$INSTALL_DIR/maka" install-cli-path',
     '',
   ].join('\n');
 }
 
-export function renderInnoSetupScript({ sourceDir, outputDir, setupBaseName, version, iconPath }) {
+export function renderInstallScript({
+  channel = 'nightly',
+  version = null,
+  tag = null,
+  repo = 'apache/maka',
+} = {}) {
+  assertChannel(channel, version);
+  const isRelease = channel === 'release';
+  if (isRelease && !tag?.trim()) {
+    throw new Error('Release install script requires a release tag');
+  }
+  const defaultTag = isRelease ? tag.trim() : 'nightly';
+  const linuxX64 = artifactNames('linux-x64-gnu', channel, version).archiveName;
+  const linuxArm64 = artifactNames('linux-arm64-gnu', channel, version).archiveName;
+  const macArm64 = artifactNames('darwin-arm64', channel, version).archiveName;
+  return [
+    '#!/usr/bin/env sh',
+    ...licenseLines.map((line) => (line ? '# ' + line : '#')),
+    '',
+    ...(isRelease
+      ? [
+          '# Installs Apache Maka (incubating) convenience binaries on Linux (x64 / arm64) or macOS (arm64).',
+        ]
+      : [
+          '# Installs the unofficial Apache Maka (incubating) Nightly developer build',
+          '# on Linux (x64 / arm64) or macOS (arm64).',
+          '# NOT an official Apache Software Foundation release — for developer testing only.',
+        ]),
+    '',
+    'set -eu',
+    '',
+    'REPO="${MAKA_REPO:-' + repo + '}"',
+    'TAG="${MAKA_TAG:-' + defaultTag + '}"',
+    'BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"',
+    '',
+    'OS="$(uname -s)"',
+    'ARCH="$(uname -m)"',
+    '',
+    'case "${OS}:${ARCH}" in',
+    '  Linux:x86_64)',
+    '    ASSET="' + linuxX64 + '"',
+    '    KIND="linux"',
+    '    ;;',
+    '  Linux:aarch64 | Linux:arm64)',
+    '    ASSET="' + linuxArm64 + '"',
+    '    KIND="linux"',
+    '    ;;',
+    '  Darwin:arm64)',
+    '    ASSET="' + macArm64 + '"',
+    '    KIND="macos"',
+    '    ;;',
+    '  *)',
+    '    echo "Unsupported platform: ${OS} ${ARCH}" >&2',
+    '    exit 1',
+    '    ;;',
+    'esac',
+    '',
+    ...(isRelease
+      ? ['echo "Installing Apache Maka (incubating) (${ASSET})..."']
+      : [
+          'echo "Installing Apache Maka (incubating) Nightly (${ASSET})..."',
+          'echo "NOTE: Unofficial developer nightly build — NOT an Apache Software Foundation release."',
+        ]),
+    '',
+    'TMPDIR_WORK="$(mktemp -d)"',
+    'trap \'rm -rf "${TMPDIR_WORK}"\' EXIT INT TERM',
+    '',
+    'curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMPDIR_WORK}/${ASSET}"',
+    'curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"',
+    '',
+    'EXPECTED="$(awk -v name="${ASSET}" \'$2 == name { print $1; exit }\' "${TMPDIR_WORK}/SHA256SUMS.txt")"',
+    'if [ -z "${EXPECTED}" ]; then',
+    '  echo "Failed to find checksum for ${ASSET} in SHA256SUMS.txt" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'if command -v sha256sum >/dev/null 2>&1; then',
+    '  ACTUAL="$(sha256sum "${TMPDIR_WORK}/${ASSET}" | awk \'{ print $1 }\')"',
+    'elif command -v shasum >/dev/null 2>&1; then',
+    '  ACTUAL="$(shasum -a 256 "${TMPDIR_WORK}/${ASSET}" | awk \'{ print $1 }\')"',
+    'else',
+    '  echo "Neither sha256sum nor shasum found to verify download" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'if [ "${ACTUAL}" != "${EXPECTED}" ]; then',
+    '  echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'tar -xzf "${TMPDIR_WORK}/${ASSET}" -C "${TMPDIR_WORK}"',
+    '',
+    'if [ "${KIND}" = "linux" ]; then',
+    '  INSTALL_DIR="${MAKA_INSTALL_DIR:-${HOME}/.local/share/maka}"',
+    '  APP_DIR="${HOME}/.local/share/applications"',
+    '  ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"',
+    '',
+    '  mkdir -p "$(dirname "${INSTALL_DIR}")" "${APP_DIR}" "${ICON_DIR}"',
+    '  rm -rf "${INSTALL_DIR}.new"',
+    '  mv "${TMPDIR_WORK}/maka" "${INSTALL_DIR}.new"',
+    '  rm -rf "${INSTALL_DIR}"',
+    '  mv "${INSTALL_DIR}.new" "${INSTALL_DIR}"',
+    '',
+    '  if [ -f "${INSTALL_DIR}/maka.png" ]; then',
+    '    cp "${INSTALL_DIR}/maka.png" "${ICON_DIR}/org.apache.maka.desktop.png"',
+    '  fi',
+    '',
+    '  cat > "${APP_DIR}/org.apache.maka.desktop.desktop" <<EOF',
+    '[Desktop Entry]',
+    'Type=Application',
+    'Name=Maka',
+    isRelease
+      ? 'Comment=Apache Maka (incubating)'
+      : 'Comment=Apache Maka (incubating) Nightly developer build',
+    'Exec=${INSTALL_DIR}/maka-desktop-shell',
+    'Icon=org.apache.maka.desktop',
+    'Terminal=false',
+    'Categories=Development;Utility;',
+    'StartupWMClass=org.apache.maka.desktop',
+    'EOF',
+    '',
+    isRelease
+      ? '  echo "Installed Apache Maka (incubating) to ${INSTALL_DIR}"'
+      : '  echo "Installed Maka to ${INSTALL_DIR}"',
+    '  "${INSTALL_DIR}/maka" install-cli-path',
+    'else',
+    '  DEST_APP="${MAKA_APP_PATH:-/Applications/Maka.app}"',
+    '  if [ ! -w "$(dirname "${DEST_APP}")" ]; then',
+    '    DEST_APP="${HOME}/Applications/Maka.app"',
+    '  fi',
+    '  mkdir -p "$(dirname "${DEST_APP}")"',
+    '  rm -rf "${DEST_APP}.new"',
+    '  mv "${TMPDIR_WORK}/Maka.app" "${DEST_APP}.new"',
+    '  rm -rf "${DEST_APP}"',
+    '  mv "${DEST_APP}.new" "${DEST_APP}"',
+    '',
+    isRelease
+      ? '  echo "Installed Apache Maka (incubating) to ${DEST_APP}"'
+      : '  echo "Installed Maka to ${DEST_APP}"',
+    '  "${DEST_APP}/Contents/MacOS/maka" install-cli-path',
+    'fi',
+    '',
+  ].join('\n');
+}
+
+export function renderInnoSetupScript({
+  sourceDir,
+  outputDir,
+  setupBaseName,
+  version,
+  iconPath,
+  wizardSmallImagePath = null,
+  channel = 'nightly',
+}) {
+  assertChannel(channel, version);
+  const isRelease = channel === 'release';
   const esc = (value) => String(value).replaceAll('{', '{{').replaceAll('"', '""');
   const numericVersion = /^[0-9]+\.[0-9]+\.[0-9]+/u.exec(version)?.[0] ?? '0.0.0';
   return [
-    '; Apache Maka (incubating) Nightly per-user installer (Inno Setup 6).',
+    isRelease
+      ? '; Apache Maka (incubating) per-user installer (Inno Setup 6).'
+      : '; Apache Maka (incubating) Nightly per-user installer (Inno Setup 6).',
     '[Setup]',
     'AppId=org.apache.maka.desktop',
     'AppName=Maka',
     'AppVersion=' + esc(version),
     'VersionInfoVersion=' + numericVersion,
-    'AppVerName=Maka ' + esc(version) + ' (Nightly - Unofficial Developer Build)',
+    isRelease
+      ? 'AppVerName=Maka ' + esc(version) + ' (incubating)'
+      : 'AppVerName=Maka ' + esc(version) + ' (Nightly - Unofficial Developer Build)',
     'DefaultDirName={localappdata}\\Programs\\Maka',
     'UninstallFilesDir={localappdata}\\Programs\\Maka-Uninstall',
     'DefaultGroupName=Maka',
@@ -129,12 +320,20 @@ export function renderInnoSetupScript({ sourceDir, outputDir, setupBaseName, ver
     'OutputBaseFilename=' + esc(setupBaseName),
     'Compression=lzma2',
     'SolidCompression=yes',
-    'WizardStyle=modern',
+    'WizardStyle=modern dynamic',
     'CloseApplications=force',
     'ChangesEnvironment=yes',
     'UninstallDisplayIcon={app}\\maka-desktop-shell.exe',
-    'UninstallDisplayName=Maka (Nightly)',
+    isRelease ? 'UninstallDisplayName=Maka' : 'UninstallDisplayName=Maka (Nightly)',
     ...(iconPath ? ['SetupIconFile=' + esc(iconPath)] : []),
+    ...(wizardSmallImagePath
+      ? [
+          'WizardSmallImageFile=' + esc(wizardSmallImagePath),
+          'WizardSmallImageFileDynamicDark=' + esc(wizardSmallImagePath),
+          'WizardSmallImageBackColor=clNone',
+          'WizardSmallImageBackColorDynamicDark=clNone',
+        ]
+      : []),
     '',
     '[Tasks]',
     'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked',
@@ -180,6 +379,18 @@ export function renderInnoSetupScript({ sourceDir, outputDir, setupBaseName, ver
     "  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths);",
     'end;',
     '',
+    'procedure InitializeWizard();',
+    'var ExtraOffset: Integer;',
+    'begin',
+    '  { TNewCheckListBox derives checkbox indent from the unscaled 13px OBM_CHECKBOXES bitmap,',
+    '    while native UXTheme paints DPI-scaled checkboxes; compensate Offset at >100% DPI. }',
+    '  ExtraOffset := ScaleX(13) - 13;',
+    '  if ExtraOffset > 0 then begin',
+    '    WizardForm.TasksList.Offset := WizardForm.TasksList.Offset + ExtraOffset;',
+    '    WizardForm.RunList.Offset := WizardForm.RunList.Offset + ExtraOffset;',
+    '  end;',
+    'end;',
+    '',
     'procedure CurStepChanged(CurStep: TSetupStep);',
     'begin',
     "  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then",
@@ -220,7 +431,7 @@ async function copyLegal(repositoryRoot, noticesPath, destDir) {
   await copyFile(resolve(noticesPath), join(destDir, 'THIRD_PARTY_NOTICES.txt'));
 }
 
-async function createMacDmg(appBundlePath, dmgPath) {
+async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly') {
   const staging = await mkdtemp(join(tmpdir(), 'maka-dmg-'));
   try {
     execFileSync('/usr/bin/ditto', [appBundlePath, join(staging, 'Maka.app')], {
@@ -230,17 +441,7 @@ async function createMacDmg(appBundlePath, dmgPath) {
     await rm(dmgPath, { force: true });
     execFileSync(
       '/usr/bin/hdiutil',
-      [
-        'create',
-        '-volname',
-        'Maka Nightly',
-        '-srcfolder',
-        staging,
-        '-ov',
-        '-format',
-        'UDZO',
-        dmgPath,
-      ],
+      ['create', '-volname', volumeName, '-srcfolder', staging, '-ov', '-format', 'UDZO', dmgPath],
       {
         stdio: 'inherit',
       },
@@ -250,11 +451,28 @@ async function createMacDmg(appBundlePath, dmgPath) {
   }
 }
 
-function notarizeAndStapleMac(dmgPath, appBundlePath) {
-  const key = process.env.APPLE_API_KEY;
-  const keyId = process.env.APPLE_API_KEY_ID;
-  const issuer = process.env.APPLE_API_ISSUER;
-  const identity = process.env.MAKA_CODESIGN_IDENTITY;
+function signMacDmg(dmgPath, identity) {
+  execFileSync(
+    '/usr/bin/codesign',
+    [
+      '--force',
+      '--sign',
+      identity,
+      '--timestamp',
+      '--identifier',
+      'org.apache.maka.desktop.dmg',
+      dmgPath,
+    ],
+    { stdio: 'inherit' },
+  );
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', dmgPath], { stdio: 'inherit' });
+}
+
+function notarizeAndStapleMac(dmgPath, appBundlePath, env = process.env) {
+  const key = env.APPLE_API_KEY;
+  const keyId = env.APPLE_API_KEY_ID;
+  const issuer = env.APPLE_API_ISSUER;
+  const identity = env.MAKA_CODESIGN_IDENTITY;
   if (!key || !keyId || !issuer || !identity || identity === '-') {
     return false;
   }
@@ -283,18 +501,102 @@ function notarizeAndStapleMac(dmgPath, appBundlePath) {
   return true;
 }
 
+export async function signMacReleaseArtifacts({
+  directory,
+  version,
+  channel = 'release',
+  target = 'darwin-arm64',
+  requireNotarization = false,
+  signBundle = signDesktopBundle,
+  createDmg = createMacDmg,
+  signDmg = signMacDmg,
+  notarize = notarizeAndStapleMac,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (platform !== 'darwin') {
+    throw new Error('macOS release signing requires macOS (darwin)');
+  }
+  assertChannel(channel, version);
+  const info = NIGHTLY_TARGETS[target];
+  if (!info || info.os !== 'darwin') {
+    throw new Error('Unsupported macOS target: ' + target);
+  }
+  const identity = env.MAKA_CODESIGN_IDENTITY?.trim();
+  if (!identity || !/Developer ID/u.test(identity)) {
+    throw new Error('MAKA_CODESIGN_IDENTITY must be a Developer ID signing identity');
+  }
+  const notaryVars = [
+    env.APPLE_API_KEY?.trim(),
+    env.APPLE_API_KEY_ID?.trim(),
+    env.APPLE_API_ISSUER?.trim(),
+  ];
+  const hasAnyNotary = notaryVars.some(Boolean);
+  const hasAllNotary = notaryVars.every(Boolean);
+  if ((requireNotarization || hasAnyNotary) && !hasAllNotary) {
+    throw new Error(
+      'Notarization requires all three of APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER',
+    );
+  }
+
+  const outDir = resolve(directory);
+  const { archiveName, installerName } = artifactNames(target, channel, version);
+  const tarPath = join(outDir, archiveName);
+  const dmgPath = join(outDir, installerName);
+  if (!existsSync(tarPath)) {
+    throw new Error('Missing macOS archive to sign: ' + tarPath);
+  }
+
+  const stage = await mkdtemp(join(outDir, '.maka-mac-sign-'));
+  try {
+    execFileSync('/usr/bin/tar', ['-xzf', tarPath, '-C', stage], { stdio: 'inherit' });
+    const appPath = join(stage, 'Maka.app');
+    if (!existsSync(appPath)) {
+      throw new Error('Expected Maka.app inside ' + tarPath);
+    }
+
+    await signBundle(appPath, {
+      identity,
+      executables: ['maka', 'maka-python-worker'],
+    });
+
+    const stagedDmg = join(stage, installerName);
+    const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
+    await createDmg(appPath, stagedDmg, volumeName);
+    await signDmg(stagedDmg, identity);
+    const notarized = hasAllNotary ? notarize(stagedDmg, appPath, env) : false;
+    if (requireNotarization && !notarized) {
+      throw new Error('macOS notarization did not complete');
+    }
+
+    const stagedTar = join(stage, archiveName);
+    execFileSync('/usr/bin/tar', ['-czf', stagedTar, '-C', stage, 'Maka.app'], {
+      env: { ...env, COPYFILE_DISABLE: '1' },
+      stdio: 'inherit',
+    });
+
+    await rename(stagedDmg, dmgPath);
+    await rename(stagedTar, tarPath);
+    return { archivePath: tarPath, installerPath: dmgPath, notarized };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
 export async function packageNightly({
   target,
   version,
   binary,
   notices,
   output,
+  channel = 'nightly',
   repositoryRoot = repositoryRootDefault,
   skipDmg = false,
   smoke = false,
 }) {
   const info = NIGHTLY_TARGETS[target];
-  if (!info) throw new Error('Unsupported nightly target: ' + target);
+  if (!info) throw new Error('Unsupported target: ' + target);
+  const { archiveName, installerName } = artifactNames(target, channel, version);
   const binDir = dirname(resolve(binary));
   const outDir = resolve(output);
   await mkdir(outDir, { recursive: true });
@@ -328,12 +630,17 @@ export async function packageNightly({
         });
       }
       if (!skipDmg) {
-        const dmgPath = join(outDir, info.installerName);
-        await createMacDmg(appPath, dmgPath);
+        const dmgPath = join(outDir, installerName);
+        const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
+        await createMacDmg(appPath, dmgPath, volumeName);
+        const dmgIdentity = process.env.MAKA_CODESIGN_IDENTITY?.trim();
+        if (dmgIdentity && /Developer ID/u.test(dmgIdentity)) {
+          signMacDmg(dmgPath, dmgIdentity);
+        }
         notarizeAndStapleMac(dmgPath, appPath);
         produced.push(dmgPath);
       }
-      const tarPath = join(outDir, info.archiveName);
+      const tarPath = join(outDir, archiveName);
       execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', stage, 'Maka.app'], {
         env: { ...process.env, COPYFILE_DISABLE: '1' },
         stdio: 'inherit',
@@ -358,9 +665,9 @@ export async function packageNightly({
         });
       }
       const installScript = join(dir, 'install.sh');
-      await writeFile(installScript, localLinuxInstallScript(), 'utf8');
+      await writeFile(installScript, localLinuxInstallScript(channel), 'utf8');
       await chmod(installScript, 0o755);
-      const tarPath = join(outDir, info.archiveName);
+      const tarPath = join(outDir, archiveName);
       execFileSync('tar', ['-czf', tarPath, '-C', stage, 'maka'], { stdio: 'inherit' });
       produced.push(tarPath);
     } else if (info.os === 'win32') {
@@ -383,7 +690,7 @@ export async function packageNightly({
           worker: join(dir, 'maka-python-worker.exe'),
         });
       }
-      const zipPath = join(outDir, info.archiveName);
+      const zipPath = join(outDir, archiveName);
       if (process.platform === 'win32') {
         execFileSync(windowsTarExecutable(), ['-a', '-cf', zipPath, '-C', stage, 'Maka'], {
           stdio: 'inherit',
@@ -395,7 +702,8 @@ export async function packageNightly({
 
       const issPath = join(stage, 'Maka.iss');
       const iconPath = join(repositoryRoot, 'products/maka/desktop-shell/maka.ico');
-      const setupBaseName = info.installerName.replace(/\.exe$/iu, '');
+      const wizardSmallImagePath = join(repositoryRoot, 'assets/logo.png');
+      const setupBaseName = installerName.replace(/\.exe$/iu, '');
       await writeFile(
         issPath,
         renderInnoSetupScript({
@@ -404,6 +712,8 @@ export async function packageNightly({
           setupBaseName,
           version,
           iconPath: existsSync(iconPath) ? iconPath : null,
+          wizardSmallImagePath,
+          channel,
         }),
         'utf8',
       );
@@ -413,7 +723,7 @@ export async function packageNightly({
           throw new Error('Inno Setup compiler (ISCC.exe) not found on Windows build host');
         }
         execFileSync(iscc, ['/Qp', issPath], { stdio: 'inherit' });
-        produced.push(join(outDir, info.installerName));
+        produced.push(join(outDir, installerName));
       }
     }
     const releaseNoticesPath = join(outDir, `THIRD_PARTY_NOTICES-${target}.txt`);
@@ -431,11 +741,14 @@ export async function packNightlyNpmPlatform({
   binary,
   notices,
   output,
-  tag = 'nightly',
+  channel = 'nightly',
+  tag,
   repositoryRoot = repositoryRootDefault,
 }) {
   const info = NIGHTLY_TARGETS[target];
   if (!info) throw new Error('Unsupported npm target: ' + target);
+  assertChannel(channel, version);
+  const distTag = tag ?? (channel === 'release' ? 'latest' : 'nightly');
   const binDir = dirname(resolve(binary));
   const outDir = resolve(output);
   await mkdir(outDir, { recursive: true });
@@ -458,15 +771,26 @@ export async function packNightlyNpmPlatform({
 
     await copyLegal(repositoryRoot, notices, pkgDir);
     const disclaimer = await readFile(join(pkgDir, 'DISCLAIMER'), 'utf8');
-    const readme = [
-      '# `@maka-agent/cli-' + target + '`',
-      '',
-      '> **Unofficial Developer Nightly Build — Not an Apache Software Foundation Release.**',
-      '> Provided strictly for developer testing. Not approved by an ASF release vote.',
-      '',
-      disclaimer.trim(),
-      '',
-    ].join('\n');
+    const readme =
+      channel === 'release'
+        ? [
+            '# `@maka-agent/cli-' + target + '`',
+            '',
+            'Pre-built convenience native binary for Apache Maka (incubating) (' + target + ').',
+            'The official ASF release is the signed source archive at https://maka.apache.org/en/downloads/.',
+            '',
+            disclaimer.trim(),
+            '',
+          ].join('\n')
+        : [
+            '# `@maka-agent/cli-' + target + '`',
+            '',
+            '> **Unofficial Developer Nightly Build — Not an Apache Software Foundation Release.**',
+            '> Provided strictly for developer testing. Not approved by an ASF release vote.',
+            '',
+            disclaimer.trim(),
+            '',
+          ].join('\n');
     await writeFile(join(pkgDir, 'README.md'), readme, 'utf8');
 
     if (info.os === 'darwin') {
@@ -494,9 +818,11 @@ export async function packNightlyNpmPlatform({
           name,
           version,
           description:
-            'Unofficial developer nightly build of Apache Maka (incubating) for ' +
-            target +
-            '; NOT an ASF release',
+            channel === 'release'
+              ? 'Native CLI convenience binary for Apache Maka (incubating) (' + target + ')'
+              : 'Unofficial developer nightly build of Apache Maka (incubating) for ' +
+                target +
+                '; NOT an ASF release',
           license: 'Apache-2.0',
           repository: { type: 'git', url: 'https://github.com/apache/maka.git' },
           os: [info.os],
@@ -507,7 +833,7 @@ export async function packNightlyNpmPlatform({
           publishConfig: {
             access: 'public',
             registry: 'https://registry.npmjs.org/',
-            tag,
+            tag: distTag,
           },
         },
         null,
@@ -534,9 +860,12 @@ export async function packNightlyNpmLaunchers({
   version,
   output,
   targets = Object.keys(NIGHTLY_TARGETS),
-  tag = 'nightly',
+  channel = 'nightly',
+  tag,
   repositoryRoot = repositoryRootDefault,
 }) {
+  assertChannel(channel, version);
+  const distTag = tag ?? (channel === 'release' ? 'latest' : 'nightly');
   const outDir = resolve(output);
   await mkdir(outDir, { recursive: true });
   const disclaimer = await readFile(join(repositoryRoot, 'DISCLAIMER'), 'utf8');
@@ -570,7 +899,9 @@ export async function packNightlyNpmLaunchers({
             name: '@maka-agent/cli',
             version,
             description:
-              'Unofficial developer nightly build of Apache Maka (incubating); NOT an ASF release',
+              channel === 'release'
+                ? 'Platform launcher for Apache Maka (incubating) CLI'
+                : 'Unofficial developer nightly build of Apache Maka (incubating); NOT an ASF release',
             license: 'Apache-2.0',
             type: 'module',
             engines: { node: '>=24.0.0' },
@@ -581,7 +912,7 @@ export async function packNightlyNpmLaunchers({
             publishConfig: {
               access: 'public',
               registry: 'https://registry.npmjs.org/',
-              tag,
+              tag: distTag,
             },
           },
           null,
@@ -634,7 +965,9 @@ export async function packNightlyNpmLaunchers({
             name: 'maka-agent',
             version,
             description:
-              'Alias for @maka-agent/cli (unofficial developer nightly build; NOT an ASF release)',
+              channel === 'release'
+                ? 'CLI alias for @maka-agent/cli (Apache Maka, incubating)'
+                : 'Alias for @maka-agent/cli (unofficial developer nightly build; NOT an ASF release)',
             license: 'Apache-2.0',
             type: 'module',
             engines: { node: '>=24.0.0' },
@@ -645,7 +978,7 @@ export async function packNightlyNpmLaunchers({
             publishConfig: {
               access: 'public',
               registry: 'https://registry.npmjs.org/',
-              tag,
+              tag: distTag,
             },
           },
           null,
@@ -676,7 +1009,7 @@ export async function packNightlyNpmLaunchers({
 }
 
 export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
-  for (const exe of [binary, shell, worker]) {
+  for (const exe of [binary, ...(shell ? [shell] : []), worker]) {
     await run(exe, ['--version'], { timeout: 15_000, windowsHide: true });
   }
   const stage = await mkdtemp(join(tmpdir(), 'maka-smoke-'));
@@ -711,6 +1044,49 @@ export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
   }
 }
 
+async function stageHeadlessLinux(binary, stage) {
+  const dir = join(stage, 'maka');
+  await mkdir(dir, { recursive: true });
+  // The desktop Cargo build uses the same output names in the shared target directory.
+  for (const [src, name] of [
+    [binary, 'maka'],
+    [join(dirname(binary), 'maka-python-worker'), 'maka-python-worker'],
+  ]) {
+    const dst = join(dir, name);
+    await copyFile(src, dst, constants.COPYFILE_FICLONE);
+    await chmod(dst, 0o755);
+  }
+}
+
+async function packageHeadlessLinux({ stage, archiveName, notices, output, repositoryRoot }) {
+  const dir = join(stage, 'maka');
+  const cli = join(dir, 'maka');
+  const worker = join(dir, 'maka-python-worker');
+  for (const dst of [cli, worker]) {
+    const { stdout } = await run('readelf', ['-d', dst], {
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const needed = Array.from(stdout.matchAll(/\(NEEDED\)[^\n]*\[([^\]]+)\]/gu), ([, lib]) => lib);
+    console.log(`${dst} DT_NEEDED: ${needed.join(', ')}`);
+    const baseline =
+      /^(?:lib(?:c|m|pthread|rt|dl|util|resolv|gcc_s|stdc\+\+)|ld-linux-(?:x86-64|aarch64))\.so\.\d+$/u;
+    for (const soname of needed) {
+      if (!baseline.test(soname)) {
+        throw new Error(`Headless Linux runtime ${dst} requires ${soname}`);
+      }
+    }
+  }
+  await copyLegal(repositoryRoot, notices, dir);
+  await run(cli, ['host', 'init', '--root', join(stage, 'root')], { timeout: 30_000 });
+  await run(cli, ['terminal-shell', '--help'], { timeout: 15_000 });
+  await smokeTestBuiltBinaries({ binary: cli, worker });
+  const outDir = resolve(output);
+  await mkdir(outDir, { recursive: true });
+  const archive = join(outDir, archiveName);
+  await run('tar', ['-czf', archive, '-C', stage, 'maka']);
+  return archive;
+}
+
 async function assembleNotices(repositoryRoot, v8NoticesText, outPath) {
   const baseNotices = await readFile(
     join(repositoryRoot, 'products/maka/cli/THIRD_PARTY_NOTICES.txt'),
@@ -726,16 +1102,38 @@ async function assembleNotices(repositoryRoot, v8NoticesText, outPath) {
   await writeFile(outPath, [baseNotices, v8NoticesText, rustNotices].join('\n\n'), 'utf8');
 }
 
+export function releaseBuildEnv({
+  baseEnv = process.env,
+  v8Env = {},
+  channel = 'nightly',
+  version,
+}) {
+  assertChannel(channel, version);
+  return {
+    ...baseEnv,
+    ...v8Env,
+    MAKA_UPDATE_CHANNEL: channel,
+    MAKA_BUILD_VERSION: version,
+    MAKA_NATIVE_PACKAGE_VERSION: version,
+    ...(baseEnv.MAKA_UPDATE_PUBLIC_KEY
+      ? { MAKA_UPDATE_PUBLIC_KEY: baseEnv.MAKA_UPDATE_PUBLIC_KEY }
+      : {}),
+    ...(baseEnv.MAKA_UPDATE_REPO ? { MAKA_UPDATE_REPO: baseEnv.MAKA_UPDATE_REPO } : {}),
+  };
+}
+
 export async function buildAndPackageNightly({
   target,
   version,
   output,
+  channel = 'nightly',
   npmOutput,
   v8Output,
   repositoryRoot = repositoryRootDefault,
 }) {
   const info = NIGHTLY_TARGETS[target];
-  if (!info) throw new Error('Unsupported nightly target: ' + target);
+  if (!info) throw new Error('Unsupported distribution target: ' + target);
+  assertChannel(channel, version);
   const triple = rustTarget(info.os, info.cpu);
   const stage = await mkdtemp(join(tmpdir(), 'maka-nightly-build-'));
   try {
@@ -758,26 +1156,52 @@ export async function buildAndPackageNightly({
       metadata,
     });
 
-    const buildEnv = {
-      ...process.env,
-      ...v8.environment,
-      MAKA_UPDATE_CHANNEL: 'nightly',
-      MAKA_BUILD_VERSION: version,
-      ...(process.env.MAKA_UPDATE_PUBLIC_KEY
-        ? { MAKA_UPDATE_PUBLIC_KEY: process.env.MAKA_UPDATE_PUBLIC_KEY }
-        : {}),
-      ...(process.env.MAKA_UPDATE_REPO ? { MAKA_UPDATE_REPO: process.env.MAKA_UPDATE_REPO } : {}),
-    };
+    const buildEnv = releaseBuildEnv({
+      baseEnv: process.env,
+      v8Env: v8.environment,
+      channel,
+      version,
+    });
 
-    const { binary } = await buildCli({
+    const buildOptions = {
       profile: 'dist',
       target: triple,
       repositoryRoot,
       env: buildEnv,
-    });
+    };
 
     const noticesPath = join(stage, 'THIRD_PARTY_NOTICES.txt');
     await assembleNotices(repositoryRoot, v8.notices, noticesPath);
+    let headlessArchive;
+    let binary;
+    if (info.os === 'linux') {
+      const headless = await buildCli({ ...buildOptions, headless: true });
+      const headlessStage = join(stage, 'headless');
+      await stageHeadlessLinux(headless.binary, headlessStage);
+      const platform = `linux-${triple.split('-')[0]}-headless`;
+      const [desktop, archive] = await Promise.allSettled([
+        buildCli(buildOptions),
+        packageHeadlessLinux({
+          stage: headlessStage,
+          archiveName: updaterArchiveMap(channel, version)[platform],
+          notices: noticesPath,
+          output,
+          repositoryRoot,
+        }),
+      ]);
+      if (desktop.status === 'rejected' && archive.status === 'rejected') {
+        throw new AggregateError(
+          [desktop.reason, archive.reason],
+          'Linux distribution build failed',
+        );
+      }
+      if (desktop.status === 'rejected') throw desktop.reason;
+      if (archive.status === 'rejected') throw archive.reason;
+      binary = desktop.value.binary;
+      headlessArchive = archive.value;
+    } else {
+      ({ binary } = await buildCli(buildOptions));
+    }
 
     const produced = await packageNightly({
       target,
@@ -785,9 +1209,11 @@ export async function buildAndPackageNightly({
       binary,
       notices: noticesPath,
       output,
+      channel,
       repositoryRoot,
       smoke: true,
     });
+    if (headlessArchive) produced.push(headlessArchive);
 
     let npmPackage = null;
     if (npmOutput) {
@@ -797,6 +1223,7 @@ export async function buildAndPackageNightly({
         binary,
         notices: noticesPath,
         output: npmOutput,
+        channel,
         repositoryRoot,
       });
     }
@@ -831,12 +1258,43 @@ export async function buildAndPackageNightly({
   }
 }
 
+export async function tarballIntegrity(filePath) {
+  const bytes = await readFile(filePath);
+  return 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+}
+
+function isNpmNotFoundError(error) {
+  const combined = [error?.stdout, error?.stderr, error?.message]
+    .filter(Boolean)
+    .map((part) => String(part))
+    .join('\n');
+  return /\bE404\b/u.test(combined);
+}
+
+// npm 12 wraps `npm view ... --json` output in a single-element array while
+// npm 11 returns the bare scalar/object. Unwrap single-element arrays strictly
+// and reject unexpected multi-entry responses.
+function parseSingleNpmViewJson(raw, label) {
+  const parsed = JSON.parse(raw);
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) return null;
+    if (parsed.length !== 1) {
+      throw new Error('Unexpected multi-entry npm view response for ' + label + ': ' + raw);
+    }
+    return parsed[0];
+  }
+  return parsed;
+}
+
 export async function publishNightlyNpm({
   directory,
   version,
   tag = 'nightly',
   provenance = false,
+  runNpm,
 }) {
+  const execNpm =
+    runNpm ?? ((args, options) => execFileSync('npm', args, npmSpawnOptions(options)));
   const dir = resolve(directory);
   const files = (await readdir(dir)).filter((f) => f.endsWith('.tgz'));
   const platformPackages = Object.keys(NIGHTLY_TARGETS)
@@ -852,22 +1310,85 @@ export async function publishNightlyNpm({
     const pkgName = file.startsWith('maka-agent-cli-')
       ? '@maka-agent/cli' + file.slice('maka-agent-cli'.length, -('-' + version + '.tgz').length)
       : 'maka-agent';
+    const tarballPath = join(dir, file);
+    const localIntegrity = await tarballIntegrity(tarballPath);
+    let publishedIntegrity = null;
     try {
-      const existing = execFileSync(
-        'npm',
-        ['view', pkgName + '@' + version, 'version'],
-        npmSpawnOptions({ encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }),
+      const raw = String(
+        execNpm(['view', pkgName + '@' + version, 'dist.integrity', '--json'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }) ?? '',
       ).trim();
-      if (existing === version) {
-        console.log('Skipping already published ' + pkgName + '@' + version);
-        continue;
+      if (raw) {
+        const value = parseSingleNpmViewJson(raw, pkgName + '@' + version + ' dist.integrity');
+        if (value !== null) {
+          if (typeof value !== 'string' || !value) {
+            throw new Error(
+              'Unexpected npm dist.integrity response for ' + pkgName + '@' + version + ': ' + raw,
+            );
+          }
+          publishedIntegrity = value;
+        }
       }
-    } catch {
-      // Not published yet.
+    } catch (error) {
+      if (!isNpmNotFoundError(error)) {
+        throw error;
+      }
     }
-    const args = ['publish', join(dir, file), '--access', 'public', '--tag', tag];
+    if (publishedIntegrity !== null) {
+      if (publishedIntegrity !== localIntegrity) {
+        throw new Error(
+          'Already published ' +
+            pkgName +
+            '@' +
+            version +
+            ' has integrity ' +
+            publishedIntegrity +
+            ', expected ' +
+            localIntegrity +
+            '; refusing to skip mismatched artifact',
+        );
+      }
+      const rawTags = String(
+        execNpm(['view', pkgName, 'dist-tags', '--json'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }) ?? '',
+      ).trim();
+      const parsedTags = rawTags ? parseSingleNpmViewJson(rawTags, pkgName + ' dist-tags') : {};
+      if (!parsedTags || typeof parsedTags !== 'object' || Array.isArray(parsedTags)) {
+        throw new Error('Unexpected npm dist-tags response for ' + pkgName + ': ' + rawTags);
+      }
+      if (parsedTags[tag] !== version) {
+        throw new Error(
+          'Already published ' +
+            pkgName +
+            '@' +
+            version +
+            ' matches integrity, but dist-tag "' +
+            tag +
+            '" points to "' +
+            (parsedTags[tag] ?? '<unset>') +
+            '" instead of "' +
+            version +
+            '"',
+        );
+      }
+      console.log(
+        'Skipping already published ' +
+          pkgName +
+          '@' +
+          version +
+          ' (verified integrity and dist-tag ' +
+          tag +
+          ')',
+      );
+      continue;
+    }
+    const args = ['publish', tarballPath, '--access', 'public', '--tag', tag];
     if (provenance) args.push('--provenance');
-    execFileSync('npm', args, npmSpawnOptions({ stdio: 'inherit' }));
+    execNpm(args, { stdio: 'inherit' });
   }
   return ordered;
 }
@@ -881,6 +1402,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         target: { type: 'string' },
         version: { type: 'string' },
         output: { type: 'string' },
+        channel: { type: 'string' },
         'npm-output': { type: 'string' },
         'v8-output': { type: 'string' },
       },
@@ -892,6 +1414,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       target: values.target,
       version: values.version,
       output: values.output,
+      channel: values.channel ?? 'nightly',
       npmOutput: values['npm-output'],
       v8Output: values['v8-output'],
     });
@@ -902,6 +1425,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       options: {
         version: { type: 'string' },
         output: { type: 'string' },
+        channel: { type: 'string' },
         tag: { type: 'string' },
       },
     });
@@ -915,11 +1439,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (presentTargets.length === 0) {
       throw new Error('No platform npm tarballs found for version ' + values.version);
     }
+    const channel = values.channel ?? 'nightly';
     const result = await packNightlyNpmLaunchers({
       version: values.version,
       output: values.output,
       targets: presentTargets,
-      tag: values.tag ?? 'nightly',
+      channel,
+      tag: values.tag,
     });
     console.log(JSON.stringify(result, null, 2));
   } else if (command === 'publish-npm') {
@@ -942,7 +1468,59 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       provenance: Boolean(values.provenance),
     });
     console.log(JSON.stringify(published, null, 2));
+  } else if (command === 'render-install-script') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        channel: { type: 'string' },
+        version: { type: 'string' },
+        tag: { type: 'string' },
+        repo: { type: 'string' },
+        output: { type: 'string' },
+      },
+    });
+    if (!values.output) {
+      throw new Error(
+        'usage: package-nightly.mjs render-install-script --output <file> [--channel <nightly|release> --version <v> --tag <t>]',
+      );
+    }
+    const outPath = resolve(values.output);
+    await mkdir(dirname(outPath), { recursive: true });
+    const script = renderInstallScript({
+      channel: values.channel ?? 'nightly',
+      version: values.version ?? null,
+      tag: values.tag ?? null,
+      repo: values.repo ?? 'apache/maka',
+    });
+    await writeFile(outPath, script, 'utf8');
+    await chmod(outPath, 0o755);
+  } else if (command === 'sign-macos') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        dir: { type: 'string' },
+        version: { type: 'string' },
+        channel: { type: 'string' },
+        target: { type: 'string' },
+        'require-notarization': { type: 'boolean' },
+      },
+    });
+    if (!values.dir || !values.version) {
+      throw new Error(
+        'usage: package-nightly.mjs sign-macos --dir <dir> --version <v> [--channel <release|nightly>] [--require-notarization]',
+      );
+    }
+    const result = await signMacReleaseArtifacts({
+      directory: values.dir,
+      version: values.version,
+      channel: values.channel ?? 'release',
+      target: values.target ?? 'darwin-arm64',
+      requireNotarization: Boolean(values['require-notarization']),
+    });
+    console.log(JSON.stringify(result, null, 2));
   } else {
-    throw new Error('usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm> ...');
+    throw new Error(
+      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script|sign-macos> ...',
+    );
   }
 }

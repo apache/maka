@@ -65,8 +65,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   writing the system clipboard; the copy menu of selectable text is the user's own act and needs none), `picker`
   (`nsh`'s `Picker`: showing the system's picker, whose picked files reach the app; denied, a pick rejects. Also
   `nsh-extra`'s `Photos`, checked in each call of its JS face but `access` (`photos/mod.rs` `granted`): its photos
-  reach the app as picked ones do, and the user's permission is the whole app's), `share` (`nsh`'s `Share`:
-  showing the system's share sheet; denied, `Share.show` rejects; each shared file also needs `fs.read`), `speech`
+  reach the app as picked ones do, and the user's permission is the whole app's), `share` (`nsh-extra`'s `Share`:
+  showing the system's share sheet; checked in its JS face's `show` and in its Rust `share` against the engine's
+  access; denied, `Share.show` rejects; each shared file also needs `fs.read`), `speech`
   (`nsh-extra`'s `Speech`: the microphone and the system's speech recognizer, whose transcript reaches the app; checked
   in its JS face's `start` (`speech/mod.rs` `granted`) and in its Rust `recognize` against the engine's access; denied,
   `Speech.start` throws and a Rust session ends with `not-allowed`), `audio` (`nsh`'s `Sound` and `AudioPlayer`: making sound; denied, `Sound.load` rejects and
@@ -102,7 +103,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
 - Enforced in Rust: `fetch` in the engine (`access.rs`; refused requests never reach the network, and redirects are
   followed by the engine with `follow_redirects` off for the platform, so every hop is checked — hops are issued on the
   engine thread when a hop's head arrives; a streamed request body is not sent again, so a 307 / 308 then fails; a hop to another origin, `nsh_core::access::is_same_origin`, drops `Authorization`, `Cookie` and `Proxy-Authorization` from it and every later hop, as Fetch drops `Authorization`); remote images, placeholders, canvas images, `Image.getSize` / `prefetch`, video sources, web view
-  sources and inline HTML's base URLs, trusted web view input (`Command::SendInput`), the status bar, the clipboard, the picker, the share sheet, the application menu and window opening (`Command::Desktop` but `PopupMenu`, `OpenWindow` and
+  sources and inline HTML's base URLs, trusted web view input (`Command::SendInput`), the status bar, the clipboard, the picker, the application menu and window opening (`Command::Desktop` but `PopupMenu`, `OpenWindow` and
   the app's own windows' commands), sounds and players (`AudioAction::Open`) and host calls in the core (`Core::check_prop`, the commit's commands and actions;
   each refusal is logged once, target `js`, saying which key to add); top-level web view navigations on the platforms
   (`WKNavigationDelegate decidePolicyForNavigationAction` / `WebViewClient.shouldOverrideUrlLoading` → `Native.allowsWebview`).
@@ -136,7 +137,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   process and file APIs) check the intersection of the declaration and the optional host grant in Rust. Process commands match exactly: a grant for `codex` grants that
   command, while `/usr/bin/codex` requires its own entry. The runtime launches the executable directly with an
   argument array, in the app data directory or a `cwd` within an `fs.write` root, with a cleared environment
-  refilled from the host's `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`
+  refilled from the host's `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec`, `ProgramFiles`
   and the names `process.env` grants (`nsh_core::runtime::process`). A child leads its own process group; its exit is noticed
   without reaping it (`waitid(WNOWAIT)` on Linux, a kqueue `NOTE_EXIT` on Apple platforms), so the group is only
   signalled while the leader's pid is still taken. VM teardown sends every child SIGKILL before joining any
@@ -150,8 +151,11 @@ trusted: every limit and check is enforced in Rust, never in JS.
   `O_NOFOLLOW` from `/`, ancestors for search only) as a cap-std `Dir`, so no symlink leads it outside; a write
   creates a root that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
-  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}` and
-  `${homeDir}` are resolved from trusted host configuration. Relative roots are anchored at the host plugin
+  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
+  `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
+  directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
+  the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
+  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)
@@ -216,10 +220,11 @@ the core for Rust callers (`false`, logged once). The embedding app's URL
 handler sees only URLs that passed both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `pick_paths`, `pick_save_path`,
-`open_path`, `reveal_path`, `move_to_trash`) are Rust's only: no runtime module gives them to an app's JS, so their callers are
-native code that reaches the filesystem anyway, and no capability gates them. The dialogs give only what the user
-chose; the core refuses relative paths before the platform sees them. A JS face added later checks a capability in
-its module call, as `openUrl` does.
+`open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the
+filesystem anyway, and no capability gates them. The dialogs give only what the user chose; the core refuses relative
+paths before the platform sees them. Their JS face, `nsh/desktop`'s `openPath`, `revealPath`, `moveToTrash` and
+`pickSavePath` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
+for opening and revealing, `fs.write` for the trash (it removes), `picker` for the save dialog.
 
 `nsh`'s native SDK transport (`embedding.md` "The host channel") checks `capabilities.host` for calls and
 posts before invoking embedding code, using the same name rules and grants as the platform transport. Its bounds are checked in Rust (`nsh_core::host_channel`, `nsh-js` `host_channel.rs`): event names of 1 to 256 bytes,

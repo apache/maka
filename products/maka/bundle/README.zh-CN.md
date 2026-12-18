@@ -52,7 +52,7 @@ maka application build-ui --entry ui/index.tsx --output ui-build
 maka application compose --configuration installation.json --output product-source
 ```
 
-`compose` 会在新目录输出 `host.json`、`endpoints.json`、`native-grants.json`、解析后的 `installation.json` 实例键以及 `.maka-plugin` 包。重新生成已有安装的部署时务必保留原 `keys` 与 `hostDeployment`，以免状态切到新实例。随后可通过 `maka host init`、`maka application commit` 与 `maka application serve` 初始化并启动目标 Host（详见各子命令 `--help`）。
+`compose` 会在新目录输出 `host.json`、`endpoints.json`、解析后的 `installation.json` 实例键以及 `.maka-plugin` 包。重新生成已有安装的部署时务必保留原 `keys` 与 `hostDeployment`，以免状态切到新实例。随后可通过 `maka host init`、`maka application commit` 与 `maka application serve` 初始化并启动目标 Host（详见各子命令 `--help`）。
 
 ## 验证
 

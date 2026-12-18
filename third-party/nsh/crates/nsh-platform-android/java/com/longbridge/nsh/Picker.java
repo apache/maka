@@ -29,14 +29,17 @@ import java.util.List;
  * a document picker for images ({@code ACTION_GET_CONTENT}). It needs no
  * permission: the system hands over only what the user picks. The result
  * comes back to a headless fragment the picker adds to the view's activity,
- * so the embedding app forwards nothing. The picked images are read and
- * prepared (scaled down, HEIC as JPEG; {@code nsh_core::picker}) on a thread
- * of their own, then go to the engine at once ({@link Native#picked}).
+ * so the embedding app forwards nothing. The picked images are read on a
+ * thread of their own and go to the engine at once ({@link Native#picked}),
+ * which prepares them (scaled down, HEIC as JPEG; {@code
+ * nsh_core::picker::prepare_image}) with what this class decodes and encodes
+ * ({@link #probe}, {@link #encode}).
  *
  * <p>{@code Picker.pickFiles}: the system's document picker ({@code
- * ACTION_OPEN_DOCUMENT}), which needs no permission either. The files are read
- * as they are; one larger than the request reads is not: it answers with its
- * name and size only.
+ * ACTION_OPEN_DOCUMENT}), which needs no permission either. The files go to
+ * the engine opened ({@link Opened}), and it reads their bytes as they are
+ * into native memory, never into the Java heap; one larger than the request
+ * reads is not read: it answers with its name and size only.
  */
 final class Picker {
     private static final String TAG = "nsh";
@@ -72,8 +75,7 @@ final class Picker {
         Activity activity = SystemUi.activity(context);
         if (activity == null || activity.isFinishing()) {
             Log.w(TAG, "the photo picker needs an activity");
-            if (request.paths != null) answerPaths(request, new ArrayList<>(), "the document picker needs an activity");
-            else answer(request, new ArrayList<>());
+            answerNothing(request, "the document picker needs an activity");
             return;
         }
         Intent intent;
@@ -109,8 +111,7 @@ final class Picker {
         }
         if (results == null) {
             Log.w(TAG, "the picker cannot be shown while the app is in the background");
-            if (request.paths != null) answerPaths(request, new ArrayList<>(), "the app is in the background");
-            else answer(request, new ArrayList<>());
+            answerNothing(request, "the app is in the background");
             return;
         }
         results.start(intent, request);
@@ -161,8 +162,7 @@ final class Picker {
             } catch (RuntimeException e) {
                 Log.w(TAG, "cannot show the photo picker", e);
                 pending.remove(code);
-                if (request.paths != null) answerPaths(request, new ArrayList<>(), "cannot show the document picker");
-                else answer(request, new ArrayList<>());
+                answerNothing(request, "cannot show the document picker");
             }
         }
 
@@ -188,11 +188,26 @@ final class Picker {
             List<Uri> picked = uris;
             Log.i(TAG, "picked " + uris.size() + (request.files ? " file(s)" : " image(s)"));
             java.io.File cache = getActivity().getCacheDir();
+            // The thread hands the files to the engine with a handle of its own, taken here on the UI thread: the
+            // view may be destroyed while it reads them.
+            long handle = request.paths != null ? 0 : Native.retain(request.view.handle);
             new Thread(() -> {
-                if (request.paths != null) copyPaths(resolver, picked, request, cache);
-                else answer(request, read(resolver, picked, request));
+                try {
+                    if (request.paths != null) copyPaths(resolver, picked, request, cache);
+                    else if (request.files) answerFiles(request, handle, open(resolver, picked));
+                    else answer(request, handle, read(resolver, picked));
+                } finally {
+                    if (handle != 0) Native.release(handle);
+                }
             }, "nsh-picker").start();
         }
+    }
+
+    /** Answers {@code request} with nothing: the picker was not shown ({@code why}). */
+    private static void answerNothing(Request request, String why) {
+        if (request.paths != null) answerPaths(request, new ArrayList<>(), why);
+        else if (request.files) answerFiles(request, request.view.handle, new ArrayList<>());
+        else answer(request, request.view.handle, new ArrayList<>());
     }
 
     private static void answerPaths(Request request, List<String> paths, String error) {
@@ -270,23 +285,18 @@ final class Picker {
         if (!file.delete()) Log.w(TAG, "cannot remove failed picker copy: " + file);
     }
 
-    /** One prepared file. */
+    /** One picked image, read as it is. */
     static final class Picked {
         String name;
         String type;
-        /** {@code null}: not read, larger than the pick reads ({@link #length}). */
         byte[] bytes;
-        /** The size in bytes of a file not read. */
-        long length;
-        int width;
-        int height;
     }
 
-    private static List<Picked> read(ContentResolver resolver, List<Uri> uris, Request request) {
+    private static List<Picked> read(ContentResolver resolver, List<Uri> uris) {
         List<Picked> files = new ArrayList<>();
         for (Uri uri : uris) {
             try {
-                Picked file = request.files ? readFile(resolver, uri, request) : prepare(resolver, uri, request);
+                Picked file = readImage(resolver, uri);
                 if (file != null) files.add(file);
             } catch (Exception | OutOfMemoryError e) {
                 Log.w(TAG, "cannot read a picked image", e);
@@ -295,183 +305,190 @@ final class Picker {
         return files;
     }
 
-    private static void answer(Request request, List<Picked> files) {
-        if (request.paths != null) {
-            answerPaths(request, new ArrayList<>(), null);
-            return;
-        }
+    /**
+     * Hands the picked {@code files} to the engine through {@code handle}: the view's on the UI thread, else one the
+     * calling thread owns ({@link Native#retain}); 0: the view is gone.
+     */
+    private static void answer(Request request, long handle, List<Picked> files) {
         int n = files.size();
         String[] names = new String[n];
         String[] types = new String[n];
         byte[][] data = new byte[n][];
-        int[] sizes = new int[n * 2];
-        long[] lengths = new long[n];
         for (int i = 0; i < n; i++) {
             Picked f = files.get(i);
             names[i] = f.name;
             types[i] = f.type;
             data[i] = f.bytes;
-            lengths[i] = f.length;
-            sizes[i * 2] = f.width;
-            sizes[i * 2 + 1] = f.height;
         }
-        long handle = request.view.handle;
-        if (handle != 0) Native.picked(handle, request.id, names, types, data, sizes, lengths);
-    }
-
-    /** A picked file as it is ({@link #readFile(ContentResolver, Uri, int)} with the request's limit). */
-    private static Picked readFile(ContentResolver resolver, Uri uri, Request request) throws Exception {
-        Picked file = readFile(resolver, uri, request.maxBytes);
-        if (file.bytes == null) {
-            Log.w(TAG, "a picked file is not read: larger than " + request.maxBytes + " bytes");
+        if (handle != 0) {
+            Native.picked(handle, request.id, names, types, data, request.maxDimension, request.quality,
+                    request.current);
         }
-        return file;
     }
 
     /**
-     * The file at {@code uri} as it is (a pick's, a paste's); one larger than {@code maxBytes} comes without its
-     * bytes, with its size: told by the provider before reading, else counted while reading past the limit.
+     * A picked or pasted file, opened for the engine ({@link Native#pickedFiles}, {@link Native#paste}), which reads
+     * its bytes from the descriptor straight into native memory: the Java heap (often ~192 MB) never holds them, so a
+     * file as large as a pick reads (512 MiB) is read whole. Closed once the engine has read it.
      */
-    static Picked readFile(ContentResolver resolver, Uri uri, int maxBytes) throws Exception {
-        long length = -1;
-        try (android.content.res.AssetFileDescriptor fd = resolver.openAssetFileDescriptor(uri, "r")) {
-            if (fd != null) length = fd.getLength();
-        } catch (Exception e) {
-            // Unknown length: told after reading.
+    static final class Opened implements java.io.Closeable {
+        final String name;
+        /** Its type as its provider says, lowercase; empty: none. */
+        final String type;
+        final android.content.res.AssetFileDescriptor source;
+
+        private Opened(String name, String type, android.content.res.AssetFileDescriptor source) {
+            this.name = name;
+            this.type = type;
+            this.source = source;
         }
-        Picked file = new Picked();
-        file.name = displayName(resolver, uri);
-        String type = resolver.getType(uri);
-        file.type = type != null ? type.toLowerCase(java.util.Locale.ROOT) : "";
-        if (length > maxBytes) {
-            file.length = length;
-        } else {
+
+        @Override
+        public void close() {
             try {
-                file.bytes = readAtMost(resolver, uri, maxBytes, length, file);
-            } catch (OutOfMemoryError e) {
-                // Under the limit but over the Java heap (often ~192 MB): told
-                // as too large, as one over the limit, instead of dropped.
-                file.bytes = null;
-                file.length = length > 0 ? length : count(resolver, uri);
+                source.close();
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "cannot close a picked file", e);
             }
         }
-        return file;
-    }
 
-    /**
-     * The bytes at {@code uri} when there are at most {@code max}; else {@code null}, the rest only
-     * counted into {@code file.length}, so no more than {@code max} bytes are ever held ({@code length}: what the
-     * provider told, -1 when it told nothing).
-     */
-    /** How many bytes {@code uri} has, counted without holding them. */
-    private static long count(ContentResolver resolver, Uri uri) throws Exception {
-        try (InputStream in = resolver.openInputStream(uri)) {
-            if (in == null) throw new java.io.IOException("no stream for " + uri);
-            byte[] buffer = new byte[64 * 1024];
-            long total = 0;
-            for (int n; (n = in.read(buffer)) > 0; ) total += n;
-            return total;
-        }
-    }
-
-    private static byte[] readAtMost(ContentResolver resolver, Uri uri, int max, long length, Picked file)
-            throws Exception {
-        try (InputStream in = resolver.openInputStream(uri)) {
-            if (in == null) throw new java.io.IOException("no stream for " + uri);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(length > 0 ? (int) length : 64 * 1024);
-            byte[] buffer = new byte[64 * 1024];
-            long total = 0;
-            for (int n; (n = in.read(buffer)) > 0; ) {
-                total += n;
-                if (total <= max) {
-                    out.write(buffer, 0, n);
-                } else if (out.size() > 0) {
-                    out = new ByteArrayOutputStream();
-                }
-            }
-            if (total > max) {
-                file.length = total;
-                return null;
-            }
-            return out.toByteArray();
+        static void closeAll(List<Opened> files) {
+            for (Opened file : files) file.close();
         }
     }
 
     /**
-     * {@code nsh::picker::prepare_image}: the image file at {@code path} prepared as a pick prepares the photos
-     * picked ({@code maxDimension} 0: none; {@code quality} negative: none), named {@code name}, as {@code [name,
-     * type, bytes, int[] {width, height}]}; {@code null} when it is no image or before any {@code NshView} was
-     * made. Any thread but the UI thread's work is better kept off it.
+     * {@code files} as the engine takes them: their names and types, and each one's descriptor, the offset its bytes
+     * start at and their length (-1: unknown, to the end), which the engine reads while the files stay open.
      */
-    static Object[] prepareFile(String path, String name, int maxDimension, float quality, boolean current) {
-        Context context = Permissions.application();
-        if (context == null) return null;
-        Request request = new Request();
-        request.limit = 1;
-        request.maxDimension = maxDimension;
-        request.quality = quality;
-        request.current = current;
+    static final class Handles {
+        final String[] names;
+        final String[] types;
+        final int[] fds;
+        final long[] offsets;
+        final long[] lengths;
+
+        Handles(List<Opened> files) {
+            int n = files.size();
+            names = new String[n];
+            types = new String[n];
+            fds = new int[n];
+            offsets = new long[n];
+            lengths = new long[n];
+            for (int i = 0; i < n; i++) {
+                Opened file = files.get(i);
+                names[i] = file.name;
+                types[i] = file.type;
+                fds[i] = file.source.getParcelFileDescriptor().getFd();
+                offsets[i] = file.source.getStartOffset();
+                lengths[i] = file.source.getLength();
+            }
+        }
+    }
+
+    /** The file at {@code uri} opened for the engine to read ({@link Opened}). */
+    static Opened open(ContentResolver resolver, Uri uri) throws Exception {
+        String name = displayName(resolver, uri);
+        String type = resolver.getType(uri);
+        android.content.res.AssetFileDescriptor source = resolver.openAssetFileDescriptor(uri, "r");
+        if (source == null) throw new java.io.FileNotFoundException("no file for " + uri);
+        return new Opened(name, type != null ? type.toLowerCase(java.util.Locale.ROOT) : "", source);
+    }
+
+    /** The picked files at {@code uris}, opened; one that cannot be opened is logged and left out. */
+    private static List<Opened> open(ContentResolver resolver, List<Uri> uris) {
+        List<Opened> files = new ArrayList<>();
+        for (Uri uri : uris) {
+            try {
+                files.add(open(resolver, uri));
+            } catch (Exception e) {
+                Log.w(TAG, "cannot open a picked file", e);
+            }
+        }
+        return files;
+    }
+
+    /**
+     * Hands the picked {@code files} to the engine through {@code handle} (as {@link #answer}), which reads them as
+     * {@code request} says, then closes them.
+     */
+    private static void answerFiles(Request request, long handle, List<Opened> files) {
         try {
-            Picked file = prepare(context.getContentResolver(), Uri.fromFile(new java.io.File(path)), request);
-            // An empty file or one no image decodes from (a camera app that answered without writing) is no image.
-            if (file == null || file.bytes == null || file.bytes.length == 0) return null;
-            if (file.width <= 0 || file.height <= 0) return null;
-            return new Object[] {name, file.type, file.bytes, new int[] {file.width, file.height}};
-        } catch (Exception | OutOfMemoryError e) {
-            Log.w(TAG, "cannot prepare the image", e);
-            return null;
+            if (handle != 0) {
+                Handles h = new Handles(files);
+                Native.pickedFiles(handle, request.id, h.names, h.types, h.fds, h.offsets, h.lengths,
+                        request.maxBytes);
+            }
+        } finally {
+            Opened.closeAll(files);
         }
     }
 
-    private static Picked prepare(ContentResolver resolver, Uri uri, Request request) throws Exception {
+    /** A picked image as it is, its type what its provider says; {@link Native#picked} prepares it. */
+    private static Picked readImage(ContentResolver resolver, Uri uri) throws Exception {
         byte[] bytes = readAll(resolver, uri);
         if (bytes == null) return null;
         Picked file = new Picked();
         file.name = displayName(resolver, uri);
+        String type = resolver.getType(uri);
+        file.type = type != null ? type : "";
+        file.bytes = bytes;
+        return file;
+    }
+
+    /**
+     * {@code nsh_core::picker::prepare_image}'s reading of the image in {@code bytes} ({@code picker.rs}): {@code
+     * [type, int[] {width, height, orientation}]}, its type {@code null} and its size zero when it is no image
+     * Android decodes, its size with its EXIF orientation applied. Any thread.
+     */
+    static Object[] probe(byte[] bytes) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        String type = bounds.outMimeType != null ? bounds.outMimeType : resolver.getType(uri);
-        file.type = type != null ? type.toLowerCase(java.util.Locale.ROOT) : "";
         int orientation = orientation(bytes);
         boolean turned = orientation >= 5 && orientation <= 8;
-        int width = turned ? bounds.outHeight : bounds.outWidth;
-        int height = turned ? bounds.outWidth : bounds.outHeight;
-        file.width = Math.max(0, width);
-        file.height = Math.max(0, height);
-        int encoding = encoding(file.type, width, height, request);
-        if (encoding == KEEP || width <= 0 || height <= 0) {
-            file.bytes = bytes;
-            return file;
+        int width = Math.max(0, turned ? bounds.outHeight : bounds.outWidth);
+        int height = Math.max(0, turned ? bounds.outWidth : bounds.outHeight);
+        return new Object[] {bounds.outMimeType, new int[] {width, height, orientation}};
+    }
+
+    /**
+     * {@code nsh_core::picker::prepare_image}'s encoding ({@code picker.rs}): the image in {@code bytes} stored with
+     * EXIF {@code orientation}, decoded upright, scaled to {@code width} × {@code height} and encoded as a PNG
+     * ({@code png}) or a JPEG of {@code quality} (0 to 1), as {@code [bytes, int[] {width, height}]}; {@code null}
+     * when it cannot be. Any thread but the UI thread's work is better kept off it.
+     */
+    static Object[] encode(byte[] bytes, int orientation, int width, int height, boolean png, float quality) {
+        try {
+            boolean turned = orientation >= 5 && orientation <= 8;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            int longer = Math.max(bounds.outWidth, bounds.outHeight);
+            int targetW = Math.max(1, width);
+            int targetH = Math.max(1, height);
+            BitmapFactory.Options decode = new BitmapFactory.Options();
+            int sample = 1;
+            while (longer / (sample * 2) >= Math.max(targetW, targetH)) sample *= 2;
+            decode.inSampleSize = sample;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decode);
+            if (bitmap == null) return null;
+            Matrix matrix = orientationMatrix(orientation);
+            int bw = turned ? bitmap.getHeight() : bitmap.getWidth();
+            int bh = turned ? bitmap.getWidth() : bitmap.getHeight();
+            matrix.postScale((float) targetW / bw, (float) targetH / bh);
+            Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+            if (scaled != bitmap) bitmap.recycle();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            scaled.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
+                    Math.round(Math.max(0f, Math.min(1f, quality)) * 100), out);
+            int[] size = {scaled.getWidth(), scaled.getHeight()};
+            scaled.recycle();
+            return new Object[] {out.toByteArray(), size};
+        } catch (Exception | OutOfMemoryError e) {
+            Log.w(TAG, "cannot encode the image", e);
+            return null;
         }
-        // The size to scale to, the aspect ratio kept.
-        int longer = Math.max(width, height);
-        float scale = request.maxDimension > 0 && longer > request.maxDimension ? (float) request.maxDimension / longer : 1f;
-        int targetW = Math.max(1, Math.round(width * scale));
-        int targetH = Math.max(1, Math.round(height * scale));
-        BitmapFactory.Options decode = new BitmapFactory.Options();
-        int sample = 1;
-        while (longer / (sample * 2) >= Math.max(targetW, targetH)) sample *= 2;
-        decode.inSampleSize = sample;
-        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decode);
-        if (bitmap == null) return null;
-        Matrix matrix = orientationMatrix(orientation);
-        int bw = turned ? bitmap.getHeight() : bitmap.getWidth();
-        int bh = turned ? bitmap.getWidth() : bitmap.getHeight();
-        matrix.postScale((float) targetW / bw, (float) targetH / bh);
-        Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
-        if (scaled != bitmap) bitmap.recycle();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        boolean png = encoding == PNG;
-        float quality = request.quality >= 0 ? request.quality : 0.9f;
-        scaled.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
-                Math.round(Math.max(0f, Math.min(1f, quality)) * 100), out);
-        file.width = scaled.getWidth();
-        file.height = scaled.getHeight();
-        scaled.recycle();
-        file.bytes = out.toByteArray();
-        file.type = png ? "image/png" : "image/jpeg";
-        return file;
     }
 
     /** The bytes at {@code uri}, read into one array of their length when the provider tells it. */
@@ -502,20 +519,6 @@ final class Picker {
         }
     }
 
-    private static final int KEEP = 0, PNG = 1, JPEG = 2;
-
-    /** What {@code nsh_core::picker::PickRequest::needs_encoding} says. */
-    private static int encoding(String type, int width, int height, Request request) {
-        boolean png = type.equals("image/png");
-        boolean scale = request.maxDimension > 0 && Math.max(width, height) > request.maxDimension;
-        boolean foreign = !(type.equals("image/jpeg") || png || type.equals("image/gif") || type.equals("image/webp"));
-        boolean convert = !request.current && foreign;
-        boolean requality = request.quality >= 0 && type.equals("image/jpeg");
-        if (png && scale) return PNG;
-        if (scale || convert || requality) return JPEG;
-        return KEEP;
-    }
-
     private static int orientation(byte[] bytes) {
         try {
             return new ExifInterface(new ByteArrayInputStream(bytes))
@@ -541,7 +544,7 @@ final class Picker {
         return m;
     }
 
-    private static String displayName(ContentResolver resolver, Uri uri) {
+    static String displayName(ContentResolver resolver, Uri uri) {
         try (Cursor c = resolver.query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 String name = c.getString(0);

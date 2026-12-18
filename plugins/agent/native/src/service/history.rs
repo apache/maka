@@ -27,9 +27,7 @@ use maka_agent_facts::{
     model::{ModelPart, TextKind, body::TextBody},
 };
 use maka_agent_ports::session::history as wire;
-use maka_agent_state::session_history::{
-    HistoryCut, HistoryItem, SessionHistory, evidence::ProjectedField,
-};
+use maka_agent_state::session_history::{HistoryCut, HistoryItem, SessionHistory};
 use maka_capabilities::call::Scope;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -43,16 +41,22 @@ mod projection;
 mod source;
 mod stream;
 
-pub(super) use media::{attachment_image, tool_image};
-pub(crate) use media::{snapshot_attachment_image, snapshot_tool_image};
+pub(crate) use media::{
+    AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,
+    snapshot_attachment_image, snapshot_tool_image,
+};
+pub(super) use media::{attachment_descriptor, attachment_image, attachment_is_image, tool_image};
 pub(crate) use source::snapshot_source;
 
-pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
-    owner.scoped_session(scope, session).await?;
+pub(super) fn check_cancelled(scope: &Scope) -> Result<(), String> {
     if scope.cancellation.is_cancelled() {
         return Err("agent_observation_cancelled".into());
     }
     Ok(())
+}
+pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
+    owner.scoped_session(scope, session).await?;
+    check_cancelled(scope)
 }
 pub(super) async fn open(
     owner: &Owner,
@@ -90,23 +94,11 @@ async fn cut(history: &SessionHistory, through: Option<u64>) -> Result<HistoryCu
     .map_err(|e| e.to_string())
 }
 
-pub(crate) type RestrictedToolResultRows = std::collections::BTreeSet<wire::HistoryRowAddress>;
-
 pub(crate) async fn read(
     owner: &Owner,
     scope: &Scope,
-    input: ui::History,
-) -> Result<ui::HistoryPage, String> {
-    read_with_result_visibility(owner, scope, input)
-        .await
-        .map(|(page, _)| page)
-}
-
-pub(crate) async fn read_with_result_visibility(
-    owner: &Owner,
-    scope: &Scope,
     mut input: ui::History,
-) -> Result<(ui::HistoryPage, RestrictedToolResultRows), String> {
+) -> Result<ui::HistoryPage, String> {
     wire::Read {
         session_id: input.session_id.clone(),
         through: input.through,
@@ -115,8 +107,23 @@ pub(crate) async fn read_with_result_visibility(
     }
     .validate()
     .map_err(|e| e.to_string())?;
+    if let Some(thought) = &input.thought {
+        if thought.field != wire::HistoryField::Thinking {
+            return Err("invalid execution request: invalid history read".into());
+        }
+        thought
+            .validate(input.through, input.include_thinking)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(work_through) = input.work_through {
+        const MAX: u64 = 9_007_199_254_740_991;
+        if work_through > MAX || input.through.is_some_and(|through| work_through > through) {
+            return Err("invalid execution request: invalid history read".into());
+        }
+    }
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -136,68 +143,77 @@ pub(crate) async fn read_with_result_visibility(
             .page(input.session_id.clone(), input.through, position, 48)
             .await
             .map_err(|error| error.to_string())?;
-        authorize(owner, scope, &input.session_id).await?;
-        return Ok((
-            ui::HistoryPage::Room { page: page.into() },
-            RestrictedToolResultRows::new(),
-        ));
+        check_cancelled(scope)?;
+        return Ok(ui::HistoryPage::Room { page: page.into() });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     if input.view == wire::HistoryView::Chat && owner.has_bot_history(&input.session_id).await? {
         input.view = wire::HistoryView::Conversation;
     }
     let cut = cut(&history, input.through).await?;
-    let (page, restricted_result_rows) = window(owner, scope, &history, &cut, &input).await?;
-    authorize(owner, scope, &input.session_id).await?;
-    Ok((page.into(), restricted_result_rows))
+    let page = window(scope, &history, &cut, &input).await?;
+    check_cancelled(scope)?;
+    Ok(page.into())
 }
-type Restrictions = std::collections::BTreeMap<wire::HistoryRowAddress, Vec<(u64, u64)>>;
-fn tool_positions(tool: &wire::Tool) -> impl Iterator<Item = &wire::HistoryRowAddress> {
-    tool.call
-        .iter()
-        .map(|call| &call.position)
-        .chain(tool.result.iter().map(|result| &result.position))
-}
-/// A filtered result and a call awaiting its first result have distinct transcript states.
-fn filter_tool(tool: &mut wire::Tool, restrictions: &Restrictions) -> bool {
-    if tool
-        .call
-        .as_ref()
-        .is_some_and(|call| restrictions.contains_key(&call.position))
-    {
-        tool.call = None;
-    }
-    if tool
-        .result
-        .as_ref()
-        .is_some_and(|result| restrictions.contains_key(&result.position))
-    {
-        tool.result = None;
-        return true;
-    }
-    false
-}
-async fn restrictions(
+
+pub(super) async fn images(
     owner: &Owner,
     scope: &Scope,
-    tree: &maka_agent_state::session_history::source_tree::SourceTree,
-    addresses: Vec<wire::HistoryRowAddress>,
-) -> Result<Restrictions, String> {
-    for address in &addresses {
-        if let wire::HistoryRowAddress::Imported { path, snapshot, .. } = address {
-            tree.source_for_path(path, Some(*snapshot))
-                .await
-                .map_err(|e| e.to_string())?;
+    input: ui::HistoryImagesRead,
+) -> Result<ui::HistoryImages, String> {
+    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+    const LIMIT: u32 = 24;
+    let history = open(owner, scope, &input.session_id).await?;
+    let cut = cut(&history, Some(input.through)).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
+    let item = tree
+        .item(&input.position)
+        .await
+        .map_err(|error| error.to_string())?;
+    let SourceItem::Canonical(item) = item else {
+        check_cancelled(scope)?;
+        return Ok(ui::HistoryImages {
+            tools: Vec::new(),
+            next: None,
+        });
+    };
+    let data = tree
+        .source_for_path(input.position.path(), source::snapshot_id(&input.position))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut sources = data
+        .image_sources(item.recorded.run, input.after.unwrap_or(0), LIMIT + 1)
+        .await
+        .map_err(|error| error.to_string())?;
+    let next = if sources.len() > LIMIT as usize {
+        sources.truncate(LIMIT as usize);
+        match sources.last() {
+            Some(wire::HistoryRowAddress::Live { sequence, .. }) => Some(*sequence),
+            _ => return Err("agent_history_source_missing".into()),
+        }
+    } else {
+        None
+    };
+    let mut cache = source::Cache::default();
+    let mut tools = Vec::new();
+    for position in sources {
+        if scope.cancellation.is_cancelled() {
+            return Err("agent_history_cancelled".into());
+        }
+        let selected = source::selected(&tree, &position, &mut cache, &scope.cancellation).await?;
+        if let Some(tool) = selected.row.chunk.tool
+            && tool
+                .result
+                .as_ref()
+                .is_some_and(|result| result.image || result.images > 0)
+        {
+            tools.push(tool);
         }
     }
-    owner
-        .memory_data(scope)?
-        .query(maka_agent_state::memory::recall::ReadRestrictions {
-            owner: owner.run_owner(),
-            addresses,
-        })
-        .await
-        .map_err(|e| e.to_string())
+    check_cancelled(scope)?;
+    Ok(ui::HistoryImages { tools, next })
 }
 
 pub(super) async fn requests(
@@ -215,39 +231,32 @@ pub(super) async fn requests(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let item = tree
-        .item(&input.position)
+    let (item, order) = tree
+        .item_with_order(&input.position)
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryRequests {
             requests: Vec::new(),
             next: None,
             run_terminated: false,
         });
     };
-    let qualified = tree
-        .positions(Some(input.position.clone()), false, true, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.address == input.position)
-        .ok_or("agent_history_source_missing")?;
     let data = tree
         .source_for_path(input.position.path(), source::snapshot_id(&input.position))
         .await
         .map_err(|error| error.to_string())?;
     let traces = data
-        .model_request_traces_for_reader(
+        .model_request_traces_with_stop(
             item.recorded.run,
             input.after.unwrap_or(0),
             LIMIT + 1,
-            scope.identity.agent().is_some(),
+            Some(&scope.cancellation),
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut path = qualified.order.path;
+    let mut path = order.path;
     let leaf = path
         .len()
         .checked_sub(1)
@@ -291,6 +300,7 @@ pub(super) async fn requests(
                         at: millis(finished.at)?,
                         outcome: finished.outcome,
                         usage: finished.usage,
+                        model_time_ms: finished.model_time_ms,
                         diagnostic: finished.diagnostic,
                     })
                 })
@@ -305,7 +315,7 @@ pub(super) async fn requests(
             },
         });
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryRequests {
         requests: result,
         next: if more { last } else { None },
@@ -313,98 +323,23 @@ pub(super) async fn requests(
     })
 }
 
-pub(crate) async fn read_page(
-    owner: &Owner,
-    scope: &Scope,
-    input: wire::Read,
-) -> Result<wire::Page, String> {
-    input.validate().map_err(|e| e.to_string())?;
-    let history = open(owner, scope, &input.session_id).await?;
-    let cut = cut(&history, input.through).await?;
-    let input = ui::History {
-        session_id: input.session_id,
-        through: input.through,
-        position: input.position,
-        include_thinking: input.include_thinking,
-        view: wire::HistoryView::Text,
-    };
-    let (page, _) = window(owner, scope, &history, &cut, &input).await?;
-    authorize(owner, scope, &input.session_id).await?;
-    Ok(page)
-}
-
-fn whole_record_restricted(spans: &[(u64, u64)]) -> bool {
-    spans.contains(&(0, i64::MAX as u64))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FieldAccess<'a> {
-    Open,
-    Restricted(&'a [(u64, u64)]),
-    Hidden,
-}
-
-fn field_access<'a>(
-    restrictions: &'a Restrictions,
-    row: &wire::HistoryRowAddress,
-    origin: Option<&wire::HistoryRowAddress>,
-) -> FieldAccess<'a> {
-    let Some(origin) = origin else {
-        return FieldAccess::Hidden;
-    };
-    if origin != row
-        && restrictions
-            .get(row)
-            .is_some_and(|spans| whole_record_restricted(spans))
-    {
-        return FieldAccess::Hidden;
-    }
-    match restrictions.get(origin) {
-        Some(spans) if whole_record_restricted(spans) => FieldAccess::Hidden,
-        Some(spans) => FieldAccess::Restricted(spans),
-        None => FieldAccess::Open,
-    }
-}
-
-#[derive(Default)]
-struct EvidenceCoordinates {
-    fields: std::collections::BTreeMap<wire::HistoryRowAddress, ProjectedField>,
-    plain: std::collections::BTreeMap<wire::HistoryRowAddress, u64>,
-    objectives: std::collections::BTreeMap<wire::HistoryRowAddress, u64>,
-}
-
-fn mask_goal_objective(
-    origin: &mut Option<maka_agent_facts::message::MessageOrigin>,
-    offset: Option<u64>,
-    spans: &[(u64, u64)],
-) {
-    if let Some(maka_agent_facts::message::MessageOrigin::Goal { objective, .. }) = origin {
-        match offset {
-            Some(offset) => maka_agent_state::memory::recall::mask(objective, offset, spans),
-            None => objective.clear(),
-        }
-    }
-}
-
 async fn window(
-    owner: &Owner,
     scope: &Scope,
     history: &SessionHistory,
     cut: &HistoryCut,
     input: &ui::History,
-) -> Result<(wire::Page, RestrictedToolResultRows), String> {
-    let mask_evidence = scope.identity.agent().is_some();
+) -> Result<wire::Page, String> {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
         .await
         .map_err(|error| error.to_string())?;
-    let mut coordinates = EvidenceCoordinates::default();
-    let mut page = tree_window(
+    tree_window(
         &tree,
         Some(cut.through_sequence),
         input.position.clone(),
+        input.thought.as_ref(),
+        input.work_through,
         input.include_thinking,
         input.view,
-        mask_evidence.then_some(&mut coordinates),
         &scope.cancellation,
     )
     .await
@@ -413,104 +348,9 @@ async fn window(
             tracing::warn!(session = %input.session_id, through = cut.through_sequence,
                 position = ?input.position, view = ?input.view, %error, "History page read failed");
         }
-    })?;
-    let mut restricted_result_rows = RestrictedToolResultRows::new();
-    if mask_evidence && let wire::Page::Ready { chunks, .. } = &mut page {
-        let mut positions = std::collections::BTreeSet::new();
-        for chunk in chunks.iter() {
-            positions.insert(chunk.position.clone());
-            if let Some(tool) = &chunk.tool {
-                positions.extend(tool_positions(tool).cloned());
-            }
-            if let Some(work) = &chunk.work {
-                positions.extend(work.last_call.iter().map(|call| call.position.clone()));
-                positions.extend(work.images.iter().map(|image| image.position.clone()));
-            }
-            if let Some(work) = &chunk.folded_work {
-                positions.extend(work.images.iter().map(|image| image.position.clone()));
-            }
-        }
-        let restrictions =
-            restrictions(owner, scope, &tree, positions.into_iter().collect()).await?;
-        let excerpts = chunks
-            .iter()
-            .filter_map(|chunk| {
-                let spans = restrictions.get(&chunk.position)?;
-                if whole_record_restricted(spans) {
-                    return None;
-                }
-                let field = coordinates.fields.get(&chunk.position)?;
-                field.excerpt(
-                    &chunk.position,
-                    chunk.offset,
-                    chunk.total_bytes,
-                    &chunk.text,
-                )
-            })
-            .collect();
-        coordinates.plain.extend(
-            history
-                .excerpt_offsets(excerpts)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        for chunk in chunks {
-            if let Some(tool) = &mut chunk.tool
-                && filter_tool(tool, &restrictions)
-                && chunk.role == wire::Role::ToolCall
-            {
-                restricted_result_rows.insert(chunk.position.clone());
-            }
-            if let Some(work) = &mut chunk.work {
-                work.last_call = work
-                    .last_call
-                    .take()
-                    .filter(|call| !restrictions.contains_key(&call.position));
-                work.images
-                    .retain(|image| !restrictions.contains_key(&image.position));
-            }
-            if let Some(work) = &mut chunk.folded_work {
-                work.images
-                    .retain(|image| !restrictions.contains_key(&image.position));
-            }
-            if let Some(spans) = restrictions.get(&chunk.position) {
-                mask_goal_objective(
-                    &mut chunk.origin,
-                    coordinates.objectives.get(&chunk.position).copied(),
-                    spans,
-                );
-                let start =
-                    if chunk.role == wire::Role::User && chunk.field == wire::HistoryField::Body {
-                        Some(0)
-                    } else {
-                        coordinates.plain.get(&chunk.position).copied()
-                    };
-                if let Some(start) = start
-                    && !whole_record_restricted(spans)
-                {
-                    maka_agent_state::memory::recall::mask(
-                        &mut chunk.text,
-                        start + chunk.offset,
-                        spans,
-                    );
-                } else {
-                    chunk.text.clear();
-                }
-                if chunk.role == wire::Role::ToolResult && !chunk.text.is_empty() {
-                    restricted_result_rows.insert(chunk.position.clone());
-                }
-                chunk.quotes.clear();
-                chunk.citation = None;
-                chunk.citation_anchor = None;
-                chunk.attachments.clear();
-                chunk.tool = None;
-                chunk.work = None;
-                chunk.folded_work = None;
-            }
-        }
-    }
-    Ok((page, restricted_result_rows))
+    })
 }
+
 pub async fn snapshot_page(
     snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
     position: wire::Position,
@@ -530,23 +370,141 @@ pub async fn snapshot_page(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    tree_window(&tree, through, position, include_thinking, view, None, stop).await
+    tree_window(
+        &tree,
+        through,
+        position,
+        None,
+        None,
+        include_thinking,
+        view,
+        stop,
+    )
+    .await
 }
+
+pub async fn stream_snapshot_text_chunks<E: From<String>>(
+    snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    include_thinking: bool,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_chunk: impl AsyncFnMut(wire::Chunk) -> Result<(), E>,
+) -> Result<(), E> {
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
+        .await
+        .map_err(|error| E::from(error.to_string()))?;
+    let mut cache = source::Cache::default();
+    let mut after_position: Option<wire::HistoryRowAddress> = None;
+    loop {
+        if stop.is_cancelled() {
+            return Err(E::from("agent_observation_cancelled".into()));
+        }
+        let rows = source::window(
+            &tree,
+            after_position.clone(),
+            false,
+            include_thinking,
+            64,
+            &mut cache,
+            None,
+            source::Shape::Rows,
+            stop,
+        )
+        .await
+        .map_err(E::from)?;
+        let mut advanced = false;
+        for mut selected in rows {
+            if after_position.as_ref() == Some(&selected.row.chunk.position) {
+                continue;
+            }
+            if stop.is_cancelled() {
+                return Err(E::from("agent_observation_cancelled".into()));
+            }
+            advanced = true;
+            after_position = Some(selected.row.chunk.position.clone());
+            source::pair(&tree, &mut selected, &mut cache, stop)
+                .await
+                .map_err(E::from)?;
+            let base_chunk = selected.row.chunk.clone();
+            let mut emit_error: Option<E> = None;
+            let stream_res = source::stream_text_display(
+                &selected,
+                32 * 1024,
+                stop,
+                async |offset: u64, total: u64, text: String| {
+                    if emit_error.is_some() {
+                        return Ok(());
+                    }
+                    let mut pos = 0usize;
+                    loop {
+                        let mut end = text.len();
+                        let chunk = loop {
+                            let mut chunk = base_chunk.clone();
+                            chunk.offset = offset + pos as u64;
+                            chunk.total_bytes = total;
+                            chunk.text = text[pos..end].to_owned();
+                            fragment_metadata(&mut chunk);
+                            if encoded_bytes(&chunk)? <= 60 * 1024 {
+                                break chunk;
+                            }
+                            if end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            let next_end = text.floor_char_boundary(pos + (end - pos) / 2);
+                            if next_end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            end = next_end;
+                        };
+                        if let Err(err) = on_chunk(chunk).await {
+                            emit_error = Some(err);
+                            return Err("agent_history_sink_stopped".into());
+                        }
+                        pos = end;
+                        if pos >= text.len() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            if let Some(err) = emit_error {
+                return Err(err);
+            }
+            stream_res.map_err(E::from)?;
+        }
+        if !advanced {
+            break;
+        }
+    }
+    Ok(())
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, and cancellation"
+)]
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,
     position: wire::Position,
+    thought: Option<&wire::Cursor>,
+    work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
-    mut coordinates: Option<&mut EvidenceCoordinates>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<wire::Page, String> {
     use maka_agent_state::session_history::source_tree::RunRows;
     use wire::{Position, SourcePosition};
+    let after_event = matches!(position, Position::AfterEvent { .. });
     if matches!(
         position,
         Position::Message { .. } | Position::BeforeMessage { .. } | Position::AfterMessage { .. }
-    ) {
+    ) || (after_event
+        && !matches!(
+            view,
+            wire::HistoryView::Text | wire::HistoryView::Conversation
+        ))
+    {
         return Err("agent_cursor_invalid".into());
     }
     let page_chunks = if view == wire::HistoryView::Steps {
@@ -558,7 +516,7 @@ async fn tree_window(
         &position,
         Position::Tail | Position::Before { .. } | Position::RowEnd { .. }
     );
-    let anchor = match &position {
+    let mut anchor = match &position {
         Position::Row { position, field } | Position::RowEnd { position, field } => {
             Some(wire::Cursor {
                 position: position.clone(),
@@ -567,37 +525,38 @@ async fn tree_window(
             })
         }
         Position::After { cursor } | Position::Before { cursor } => Some(cursor.clone()),
-        Position::Event { sequence } => match tree
-            .event_position(*sequence, include_thinking)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            Some(row) => Some(wire::Cursor {
-                position: row.address,
-                field: wire::HistoryField::Body,
-                offset: 0,
-            }),
-            None => {
+        Position::Event { sequence } | Position::AfterEvent { sequence } => {
+            let row = if after_event {
+                tree.position_after_event(*sequence, include_thinking).await
+            } else {
+                tree.event_position(*sequence, include_thinking).await
+            }
+            .map_err(|error| error.to_string())?;
+            let Some(row) = row else {
                 return Ok(wire::Page::Ready {
                     through,
                     chunks: Vec::new(),
                     before: None,
                     after: None,
+                    tail_thought: None,
+                    resolved_anchor: None,
                 });
-            }
-        },
+            };
+            Some(wire::Cursor {
+                position: row.address,
+                field: wire::HistoryField::Body,
+                offset: 0,
+            })
+        }
         _ => None,
     };
     let mut cache = source::Cache::default();
-    if coordinates.is_some() {
-        cache.reader = source::Reader::ModelTool;
-    }
     cache.chat = view == wire::HistoryView::Chat;
     let mut turn = None;
     if matches!(view, wire::HistoryView::Turn | wire::HistoryView::Steps) && anchor.is_none() {
         return Err("agent_history_turn_requires_anchor".into());
     }
-    let shape = match view {
+    let mut shape = match view {
         wire::HistoryView::Chat | wire::HistoryView::Turn => source::Shape::Groups {
             cursor: matches!(position, Position::Before { .. } | Position::After { .. }),
         },
@@ -609,7 +568,9 @@ async fn tree_window(
     } else {
         source::Shape::Rows
     };
-    if let Some(anchor) = &anchor {
+    let mut tail_thought_candidate = None;
+    let mut resolved_anchor = None;
+    if !after_event && let Some(anchor) = &mut anchor {
         let selected = source::unpaired(tree, &anchor.position, None, &mut cache, stop).await?;
         if view == wire::HistoryView::Turn {
             use maka_agent_state::session_history::source_tree::SourceItem;
@@ -626,12 +587,120 @@ async fn tree_window(
         {
             return Err("agent_cursor_invalid".into());
         }
-        if matches!(
-            &position,
-            Position::Row { .. } | Position::RowEnd { .. } | Position::Event { .. }
-        ) && !selected.row.visible
+        if matches!(&position, Position::Row { .. }) {
+            use maka_agent_facts::executor::Output;
+            use maka_agent_state::session_history::source_tree::SourceItem;
+            if let Some(first) = selected.row.continuation {
+                anchor.position = first.clone();
+                resolved_anchor = Some(first);
+            } else if selected.row.visible
+                && matches!(
+                    &selected.item,
+                    SourceItem::Canonical(item)
+                        if matches!(
+                            item.recorded.fact,
+                            Fact::ExternalTaskObserved {
+                                output: Output::OutputDelta { .. },
+                                ..
+                            }
+                        )
+                )
+            {
+                resolved_anchor = Some(selected.row.chunk.position.clone());
+            } else if !selected.row.visible {
+                reverse = true;
+            }
+        } else if matches!(&position, Position::RowEnd { .. } | Position::Event { .. })
+            && !selected.row.visible
         {
             reverse = true;
+        }
+        if view == wire::HistoryView::Chat
+            && matches!(&position, Position::After { .. })
+            && let wire::HistoryRowAddress::Live {
+                sequence: anchor_sequence,
+                ..
+            } = selected.row.chunk.position
+            && selected
+                .row
+                .chunk
+                .timing
+                .as_ref()
+                .is_some_and(|timing| timing.finished.is_none())
+        {
+            let mut resummarize = false;
+            if let Some(work_through) = work_through
+                && let Some(cut_sequence) = through
+                && work_through < cut_sequence
+                && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
+                    &selected.item
+                && !cache.is_executor_run(item.recorded.run)
+                && tree
+                    .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
+                    .await
+                    .map_err(|error| error.to_string())?
+            {
+                // Tool metadata or admission updated in (work_through, cut_sequence] without adding
+                // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
+                shape = source::Shape::Groups { cursor: false };
+                resummarize = true;
+            } else if selected.row.chunk.tool.is_none()
+                && selected.row.chunk.field == wire::HistoryField::Thinking
+                && let projection::Body::Text(body) = &selected.row.body
+            {
+                let total = body.len_bytes() as u64;
+                if total > anchor.offset
+                    && source::thought_tail(body).is_some()
+                    && usize::try_from(anchor.offset)
+                        .ok()
+                        .and_then(|end| body.slice(0..end))
+                        .is_some_and(|prefix| prefix.chunks().all(|chunk| chunk.trim().is_empty()))
+                {
+                    // Thought crossed from empty/whitespace into visible text; re-summarize the
+                    // group once so `work.last` and `work.thoughts` include it too.
+                    shape = source::Shape::Groups { cursor: false };
+                    resummarize = true;
+                }
+            }
+            if !resummarize {
+                let target = thought.filter(|cursor| {
+                    matches!(
+                        cursor.position,
+                        wire::HistoryRowAddress::Live { sequence, .. }
+                            if sequence <= anchor_sequence
+                    )
+                });
+                let candidate = if let Some(target) = target {
+                    let body = if target.position == selected.row.chunk.position {
+                        match &selected.row.body {
+                            projection::Body::Text(body) => Some(body),
+                            _ => None,
+                        }
+                    } else {
+                        cache.executor_thinking(&target.position)
+                    };
+                    body.map(|body| (target.position.clone(), target.offset, body))
+                } else if selected.row.chunk.tool.is_none()
+                    && selected.row.chunk.field == wire::HistoryField::Thinking
+                    && let projection::Body::Text(body) = &selected.row.body
+                {
+                    Some((selected.row.chunk.position.clone(), anchor.offset, body))
+                } else {
+                    None
+                };
+                if let Some((position, offset, body)) = candidate {
+                    let total = body.len_bytes() as u64;
+                    if total > offset
+                        && let Some(text) = source::thought_tail(body)
+                    {
+                        tail_thought_candidate = Some(Box::new(wire::WorkThought {
+                            position,
+                            offset: total,
+                            text,
+                        }));
+                    }
+                }
+            }
         }
     }
     let scoped = turn.map(|(run, _)| RunRows::Only { run, start: None });
@@ -690,35 +759,16 @@ async fn tree_window(
         };
         source::pair(tree, &mut selected, &mut cache, stop).await?;
         let source::RenderedExcerpt {
-            format,
             offset,
             total,
             text,
-            indexed_field,
+            ..
         } = source::display(&selected, view, source_position, remaining, stop).await?;
         if matches!(&position, Position::After { .. }) && anchored.is_some() && offset == total {
             continue;
         }
         if total > 0 && text.is_empty() {
             break;
-        }
-        if let Some(coordinates) = &mut coordinates {
-            if let Some(start) = selected.row.evidence_text.display_offset(view) {
-                coordinates
-                    .plain
-                    .insert(selected.row.chunk.position.clone(), start);
-            } else if let Some(field) = source::display_field(&selected.row, view)
-                && let Some(proof) = indexed_field.or_else(|| selected.indexed_field(field, format))
-            {
-                coordinates
-                    .fields
-                    .insert(selected.row.chunk.position.clone(), proof);
-            }
-            if let Some(offset) = selected.goal_objective_offset() {
-                coordinates
-                    .objectives
-                    .insert(selected.row.chunk.position.clone(), offset);
-            }
         }
         let mut chunk = selected.row.chunk;
         chunk.offset = offset;
@@ -825,11 +875,18 @@ async fn tree_window(
     {
         after = None;
     }
+    let tail_thought = if chunks.is_empty() {
+        tail_thought_candidate
+    } else {
+        None
+    };
     Ok(wire::Page::Ready {
         through,
         chunks,
         before,
         after,
+        tail_thought,
+        resolved_anchor,
     })
 }
 fn fragment_metadata(chunk: &mut wire::Chunk) {
@@ -839,6 +896,7 @@ fn fragment_metadata(chunk: &mut wire::Chunk) {
         chunk.citation = None;
         chunk.citation_anchor = None;
         chunk.has_references = false;
+        chunk.recommendations = None;
     }
 }
 fn page_bytes(
@@ -916,7 +974,8 @@ pub(super) async fn observation(
     input: ui::SessionRead,
 ) -> Result<ui::Observation, String> {
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -926,8 +985,10 @@ pub(super) async fn observation(
             .capture(&input.session_id)
             .await
             .map_err(|error| error.to_string())?;
-        let session = owner.session_summary(&input.session_id).await?;
-        authorize(owner, scope, &input.session_id).await?;
+        let session = owner
+            .session_summary(&input.session_id, &scope.cancellation)
+            .await?;
+        check_cancelled(scope)?;
         return Ok(ui::Observation {
             session,
             latest_run_id: None,
@@ -941,7 +1002,7 @@ pub(super) async fn observation(
             metrics: None,
         });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     let observed = history
         .live_observation()
         .await
@@ -1098,7 +1159,9 @@ pub(super) async fn observation(
             }
         }
     }
-    let session = owner.session_summary(&input.session_id).await?;
+    let session = owner
+        .session_summary(&input.session_id, &scope.cancellation)
+        .await?;
     let remembered_backend = if session.backend.is_none() {
         owner.remembered_backend(&input.session_id).await?
     } else {
@@ -1119,7 +1182,7 @@ pub(super) async fn observation(
         None
     } else {
         history
-            .metrics(&cut)
+            .metrics(&cut, Some(&scope.cancellation))
             .await
             .map_err(|error| error.to_string())?
             .map(|basis| ui::SessionMetrics {
@@ -1136,7 +1199,7 @@ pub(super) async fn observation(
                 ),
             })
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::Observation {
         session,
         last_completed_turn_id,
@@ -1151,16 +1214,19 @@ pub(super) async fn observation(
     })
 }
 
-/// Read-only context for an external executor's exact admitted prefix. The
-/// SessionHistory is the live read capability; `cut` alone grants nothing.
-pub(crate) async fn readable_context_into(
+pub(crate) struct ReadableContextTail {
+    pub text: String,
+    pub truncated: bool,
+}
+
+const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
+
+async fn open_context_tree(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
-    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
-    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
+    use maka_agent_state::session_history::source_tree::SourceTree;
     let mut tree = SourceTree::live(history, cut)
         .await
         .map_err(|error| error.to_string())?;
@@ -1170,9 +1236,95 @@ pub(crate) async fn readable_context_into(
             .await
             .map_err(|error| error.to_string())?;
     }
+    Ok(tree)
+}
+
+fn is_context_entry(selected: &source::Selected) -> bool {
+    use maka_agent_state::session_history::source_tree::SourceItem;
+    !matches!(
+        &selected.item,
+        SourceItem::Canonical(item) if matches!(item.recorded.fact, Fact::Cell { .. })
+    ) && selected.row.chunk.field != wire::HistoryField::Thinking
+}
+
+async fn format_context_entry_header(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: &projection::Row,
+) -> Result<String, String> {
+    use maka_agent_state::session_history::source_tree::SourceItem;
+    let role = match row.chunk.role {
+        wire::Role::System => "system",
+        wire::Role::Context => "context",
+        wire::Role::Tool => "tool",
+        wire::Role::User => "user",
+        wire::Role::Assistant => "assistant",
+        wire::Role::ToolCall => "tool call",
+        wire::Role::ToolResult => "tool result",
+        wire::Role::Compaction => "compaction",
+        wire::Role::Failure => "failure",
+    };
+    let mut header = format!("\n[{role}]\n");
+    if let Some(origin) = &row.chunk.origin {
+        let language = match item {
+            SourceItem::Canonical(item) => {
+                data.run_source(item.recorded.run)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .spec
+                    .language
+            }
+            SourceItem::Imported { .. } => maka_agent_facts::language::Language::EN,
+        };
+        header.push_str(&origin.prompt_header(language));
+    }
+    Ok(header)
+}
+
+async fn write_context_entry_body(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: projection::Row,
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    for (field, value) in row.fields {
+        if !public_context_field(field)
+            || (field == wire::SourceField::Body && matches!(&row.body, projection::Body::Empty))
+        {
+            continue;
+        }
+        stream::write_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
+        if let (wire::SourceField::Body, projection::Body::Text(body)) = (field, &row.body) {
+            for chunk in body.chunks() {
+                stream::write_bytes(writer, chunk.as_bytes(), stop).await?;
+            }
+        } else {
+            stream::write_field(data, item, value, writer, stop).await?;
+        }
+        stream::write_bytes(writer, b"\n", stop).await?;
+    }
+    for attachment in &row.chunk.attachments {
+        let reference = serde_json::to_vec(attachment).map_err(|error| error.to_string())?;
+        stream::write_bytes(writer, b"Attachment: ", stop).await?;
+        stream::write_bytes(writer, &reference, stop).await?;
+        stream::write_bytes(writer, b"\n", stop).await?;
+    }
+    Ok(())
+}
+
+/// Read-only context for an external executor's exact admitted prefix. The
+/// SessionHistory is the live read capability; `cut` alone grants nothing.
+pub(crate) async fn readable_context_into(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let tree = open_context_tree(history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
-    cache.reader = source::Reader::Conversation;
     loop {
         if stop.is_cancelled() {
             return Err("agent_history_cancelled".into());
@@ -1184,12 +1336,6 @@ pub(crate) async fn readable_context_into(
         if page.is_empty() {
             break;
         }
-        let mut checked: std::collections::BTreeSet<_> =
-            page.iter().map(|r| r.address.clone()).collect();
-        let mut restricted = history
-            .read_restrictions(checked.iter().cloned().collect())
-            .await
-            .map_err(|e| e.to_string())?;
         let mut advanced = false;
         for qualified in page {
             if anchor.as_ref() == Some(&qualified.address) {
@@ -1198,109 +1344,169 @@ pub(crate) async fn readable_context_into(
             anchor = Some(qualified.address.clone());
             advanced = true;
             let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if matches!(&selected.item,SourceItem::Canonical(item) if matches!(item.recorded.fact,Fact::Cell{..}))
-            {
+            if !is_context_entry(&selected) {
                 continue;
             }
-            let name_origin = selected.row.field_origin(wire::SourceField::ToolName);
-            if let Some(origin) = name_origin
-                && origin != &qualified.address
-                && checked.insert(origin.clone())
-            {
-                restricted.extend(
-                    history
-                        .read_restrictions(vec![origin.clone()])
-                        .await
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            let name_access = field_access(&restricted, &qualified.address, name_origin);
-            let row_access =
-                field_access(&restricted, &qualified.address, Some(&qualified.address));
-            let conversation_text = selected.conversation_prose();
             let source::Selected { data, item, row } = selected;
-            if row.chunk.field == wire::HistoryField::Thinking {
-                continue;
-            }
-            let role = match row.chunk.role {
-                wire::Role::System => "system",
-                wire::Role::Context => "context",
-                wire::Role::Tool => "tool",
-                wire::Role::User => "user",
-                wire::Role::Assistant => "assistant",
-                wire::Role::ToolCall => "tool call",
-                wire::Role::ToolResult => "tool result",
-                wire::Role::Compaction => "compaction",
-                wire::Role::Failure => "failure",
-            };
-            stream::write_bytes(writer, format!("\n[{role}]\n").as_bytes(), stop).await?;
-            if let Some(origin) = &row.chunk.origin {
-                let language = match &item {
-                    SourceItem::Canonical(item) => {
-                        data.run_source(item.recorded.run)
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .spec
-                            .language
-                    }
-                    SourceItem::Imported { .. } => maka_agent_facts::language::Language::EN,
-                };
-                stream::write_bytes(writer, origin.prompt_header(language).as_bytes(), stop)
-                    .await?;
-            }
-            for (field, mut value) in row.fields {
-                if !public_context_field(field)
-                    || (field == wire::SourceField::Body
-                        && matches!(&row.body, projection::Body::Empty))
-                {
-                    continue;
-                }
-                let access = if field == wire::SourceField::ToolName {
-                    name_access
-                } else {
-                    row_access
-                };
-                match access {
-                    FieldAccess::Open => {}
-                    _ if conversation_text && field == wire::SourceField::Body => {}
-                    FieldAccess::Restricted(spans)
-                        if field == wire::SourceField::ToolName
-                            && let Some(start) = row.evidence_text.source_offset(field)
-                            && let projection::Field::Text(body) = &value =>
-                    {
-                        let mut name = body.to_string();
-                        maka_agent_state::memory::recall::mask(&mut name, start, spans);
-                        value = projection::Field::Text(name.into());
-                    }
-                    _ => continue,
-                }
-                stream::write_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
-                if let (wire::SourceField::Body, projection::Body::Text(body)) = (field, &row.body)
-                {
-                    for chunk in body.chunks() {
-                        stream::write_bytes(writer, chunk.as_bytes(), stop).await?;
-                    }
-                } else {
-                    stream::write_field(&data, &item, value, writer, stop).await?;
-                }
-                stream::write_bytes(writer, b"\n", stop).await?;
-            }
-            if row_access != FieldAccess::Open {
-                continue;
-            }
-            for attachment in &row.chunk.attachments {
-                let reference =
-                    serde_json::to_vec(attachment).map_err(|error| error.to_string())?;
-                stream::write_bytes(writer, b"Attachment: ", stop).await?;
-                stream::write_bytes(writer, &reference, stop).await?;
-                stream::write_bytes(writer, b"\n", stop).await?;
-            }
+            let header = format_context_entry_header(&data, &item, &row).await?;
+            stream::write_bytes(writer, header.as_bytes(), stop).await?;
+            write_context_entry_body(&data, &item, row, writer, stop).await?;
         }
         if !advanced {
             break;
         }
     }
     Ok(())
+}
+
+pub(crate) async fn readable_context_tail(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    max_bytes: usize,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ReadableContextTail, String> {
+    let tree = open_context_tree(history, cut, after_run).await?;
+    let mut anchor = None;
+    let mut cache = source::Cache::default();
+    let mut entries = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+    'pages: loop {
+        if stop.is_cancelled() {
+            return Err("agent_history_cancelled".into());
+        }
+        let page = tree
+            .positions(anchor.clone(), true, false, 32)
+            .await
+            .map_err(|error| error.to_string())?;
+        if page.is_empty() {
+            break;
+        }
+        let mut advanced = false;
+        for qualified in page {
+            if anchor.as_ref() == Some(&qualified.address) {
+                continue;
+            }
+            anchor = Some(qualified.address.clone());
+            advanced = true;
+            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
+            if !is_context_entry(&selected) {
+                continue;
+            }
+            if !entries.is_empty() && used_bytes >= max_bytes {
+                truncated = true;
+                break 'pages;
+            }
+            let source::Selected { data, item, row } = selected;
+            let header = format_context_entry_header(&data, &item, &row).await?;
+            let remaining = max_bytes.saturating_sub(used_bytes);
+            if !entries.is_empty() && header.len() > remaining {
+                truncated = true;
+                break 'pages;
+            }
+            let body_limit = remaining.saturating_sub(header.len());
+            let mut body_writer = BoundedBodyWriter::new(body_limit);
+            let write_result =
+                write_context_entry_body(&data, &item, row, &mut body_writer, stop).await;
+            if stop.is_cancelled() {
+                return Err("agent_history_cancelled".into());
+            }
+            if !body_writer.overflowed {
+                write_result?;
+                let body = String::from_utf8(body_writer.buf)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let mut entry = header;
+                entry.push_str(&body);
+                used_bytes = used_bytes.saturating_add(entry.len());
+                entries.push(entry);
+            } else if entries.is_empty() {
+                let keep_bytes = body_limit.saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len());
+                let body_prefix = utf8_prefix_within(&body_writer.buf, keep_bytes);
+                let mut entry = header;
+                entry.push_str(&body_prefix);
+                entry.push_str(ENTRY_BODY_TRUNCATED_SUFFIX);
+                used_bytes = max_bytes;
+                entries.push(entry);
+            } else {
+                truncated = true;
+                break 'pages;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    entries.reverse();
+    let total_len: usize = entries.iter().map(String::len).sum();
+    let mut text = String::with_capacity(total_len);
+    for entry in entries {
+        text.push_str(&entry);
+    }
+    Ok(ReadableContextTail { text, truncated })
+}
+
+struct BoundedBodyWriter {
+    limit: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl BoundedBodyWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedBodyWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.overflowed = true;
+            // Abort streaming immediately so oversized blobs do not read past the budget.
+            return std::task::Poll::Ready(Err(std::io::Error::other("inline_budget_exceeded")));
+        }
+        self.buf.extend_from_slice(data);
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn utf8_prefix_within(bytes: &[u8], max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(error) if error.error_len().is_none() => std::borrow::Cow::Borrowed(
+            std::str::from_utf8(&slice[..error.valid_up_to()])
+                .expect("UTF-8 prefix before incomplete trailing character is valid"),
+        ),
+        Err(_) => String::from_utf8_lossy(slice),
+    }
 }
 fn public_context_field(field: wire::SourceField) -> bool {
     !matches!(
@@ -1312,31 +1518,1194 @@ fn public_context_field(field: wire::SourceField) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn field_access_uses_the_original_field_and_respects_whole_record_restrictions() {
-    let addr = |sequence| wire::HistoryRowAddress::Live {
-        sequence,
-        fact: FactId::new(),
-        item_index: 0,
+mod fragment_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_fragment_clears_recommendations_while_first_fragment_keeps_them() {
+        let mut chunk: wire::Chunk = serde_json::from_value(serde_json::json!({
+            "importedTurn": null,
+            "order": { "path": [1], "itemIndex": 0 },
+            "field": "body",
+            "messageId": null,
+            "role": "user",
+            "text": "hello",
+            "turnId": "turn-1",
+            "runId": null,
+            "tool": null,
+            "attachments": [],
+            "hasReferences": true,
+            "recommendations": { "tools": ["NoteRead"], "skills": [] },
+            "position": { "kind": "live", "sequence": 1, "fact": "00000000-0000-0000-0000-000000000001", "itemIndex": 0 },
+            "offset": 0,
+            "totalBytes": 20,
+            "timestamp": 1
+        }))
+        .expect("chunk fixture");
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_some());
+
+        chunk.offset = 5;
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_none());
+        assert!(!chunk.has_references);
+    }
+}
+
+#[cfg(test)]
+mod readable_context_tail_tests {
+    use super::*;
+    use maka_agent_facts::{
+        execution::{CollaborationMode, ModelBinding},
+        input::{DeliveredMessage, MessageInput},
+        language::Language,
+        message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
     };
-    let call = addr(1);
-    let returned = addr(2);
-    let mut rows = Restrictions::from([
-        (call.clone(), vec![(0, 3)]),
-        (returned.clone(), vec![(4, 9)]),
-    ]);
-    assert_eq!(
-        field_access(&rows, &returned, Some(&call)),
-        FieldAccess::Restricted(&[(0, 3)])
-    );
-    assert_eq!(
-        field_access(&rows, &returned, Some(&returned)),
-        FieldAccess::Restricted(&[(4, 9)])
-    );
-    assert_eq!(field_access(&rows, &returned, None), FieldAccess::Hidden);
-    rows.insert(returned.clone(), vec![(0, i64::MAX as u64)]);
-    assert_eq!(
-        field_access(&rows, &returned, Some(&call)),
-        FieldAccess::Hidden
-    );
+    use maka_agent_state::{Admission, ContentBlob, DriverDomain, Store};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        _root: Arc<RootStore>,
+        store: Store,
+        owner: RunOwner,
+        session: String,
+        history: SessionHistory,
+        dummy: ContentBlob,
+        ts: i64,
+    }
+
+    impl Fixture {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ns = RootNamespaces {
+                ownership: dir.path().join("owners"),
+                control: dir.path().join("control"),
+            };
+            let owner_root = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+            let mut catalog = ROOT_MIGRATIONS.to_vec();
+            catalog.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+            let data = root.data_writer().unwrap();
+            let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+            let owner = RunOwner {
+                deployment: uuid::Uuid::new_v4(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::new_v4()]),
+            };
+            let session = "inline-tail-test".to_owned();
+            let history = store.session_history(owner.clone(), session.clone());
+            let dummy = ContentBlob::json(&serde_json::json!({})).unwrap();
+            Self {
+                _dir: dir,
+                _root: root,
+                store,
+                owner,
+                session,
+                history,
+                dummy,
+                ts: 10,
+            }
+        }
+
+        async fn admit_message(&mut self, text: &str, origin: Option<MessageOrigin>) -> RunId {
+            let content = MessageInput::from(text);
+            let msg_id = format!("msg-{}", self.ts);
+            let source_msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: msg_id.clone(),
+                    content: content.clone(),
+                    submitted_content_digest: ContentBlob::json(&content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin,
+                },
+                unprepared_content: content.clone(),
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content,
+                request_fingerprint: None,
+                source_messages: vec![source_msg],
+            })
+            .unwrap();
+            let dummy_ref = self.dummy.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: self.session.clone(),
+                owner: self.owner.clone(),
+                turn_id: format!("turn-{}", self.ts),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message { message_id: msg_id },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: uuid::Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    descriptor: dummy_ref.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: dummy_ref.clone(),
+                tool_selection: dummy_ref,
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let run = RunId::new();
+            self.ts += 10;
+            self.store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(self.ts),
+                    vec![self.dummy.clone(), input],
+                ))
+                .await
+                .unwrap();
+            run
+        }
+
+        async fn admit_message_with_head(&mut self, text: &str) -> (RunId, maka_agent_state::Head) {
+            let run = self.admit_message(text, None).await;
+            let cut = self.history.capture().await.unwrap();
+            let view = self.history.view_at(&cut, run).await.unwrap();
+            (run, maka_agent_state::Head::from(&view))
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_collection_restores_order_and_truncates_on_entry_boundaries() {
+        let mut fx = Fixture::open().await;
+        let origin1 = MessageOrigin::Automation {
+            automation_id: "task-1".into(),
+            title: "Morning digest".into(),
+        };
+        let origin2 = MessageOrigin::Automation {
+            automation_id: "task-2".into(),
+            title: "Deploy check".into(),
+        };
+        let origin3 = MessageOrigin::Automation {
+            automation_id: "task-3".into(),
+            title: "Nightly audit".into(),
+        };
+
+        let r1 = fx.admit_message("first-entry", Some(origin1.clone())).await;
+        let _r2 = fx
+            .admit_message("second-entry", Some(origin2.clone()))
+            .await;
+        let r3 = fx.admit_message("third-entry", Some(origin3.clone())).await;
+
+        let cut = fx.history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+
+        // Within budget: byte-for-byte identical to forward readable_context_into.
+        let mut forward = Vec::new();
+        readable_context_into(&fx.history, &cut, None, &mut forward, &stop)
+            .await
+            .unwrap();
+        let forward_str = String::from_utf8(forward).unwrap();
+        let full_tail = readable_context_tail(&fx.history, &cut, None, 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!full_tail.truncated);
+        assert_eq!(full_tail.text, forward_str);
+
+        // Incremental after_run matches forward output after r1.
+        let mut forward_after_r1 = Vec::new();
+        readable_context_into(&fx.history, &cut, Some(r1), &mut forward_after_r1, &stop)
+            .await
+            .unwrap();
+        let forward_after_r1 = String::from_utf8(forward_after_r1).unwrap();
+        let tail_after_r1 = readable_context_tail(&fx.history, &cut, Some(r1), 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!tail_after_r1.truncated);
+        assert_eq!(tail_after_r1.text, forward_after_r1);
+
+        // Empty incremental window after latest run.
+        let empty = readable_context_tail(&fx.history, &cut, Some(r3), 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!empty.truncated);
+        assert!(empty.text.is_empty());
+
+        // Tight budget fitting entries 2 and 3 drops entry 1 whole without stripping entry 2's header.
+        let budget = forward_after_r1.len();
+        let truncated_tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(truncated_tail.truncated);
+        assert_eq!(truncated_tail.text, forward_after_r1);
+        assert!(!truncated_tail.text.contains("first-entry"));
+        assert!(truncated_tail.text.starts_with("\n[user]\n"));
+        assert!(
+            truncated_tail
+                .text
+                .contains(&origin2.prompt_header(Language::EN))
+        );
+        assert!(
+            truncated_tail
+                .text
+                .contains(&origin3.prompt_header(Language::EN))
+        );
+        assert!(
+            truncated_tail.text.find("second-entry").unwrap()
+                < truncated_tail.text.find("third-entry").unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_newest_entry_preserves_header_and_truncates_utf8_body() {
+        let mut fx = Fixture::open().await;
+        let origin = MessageOrigin::Automation {
+            automation_id: "task-big".into(),
+            title: "Huge payload".into(),
+        };
+        let header = format!("\n[user]\n{}", origin.prompt_header(Language::EN));
+        let huge_body = "中文状态报告🚀".repeat(80);
+
+        let _r1 = fx.admit_message(&huge_body, Some(origin.clone())).await;
+        let cut = fx.history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+
+        // Single oversized entry with no earlier entries: header intact, body truncated cleanly on UTF-8 boundary.
+        let budget = header.len() + ENTRY_BODY_TRUNCATED_SUFFIX.len() + 25;
+        let tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(!tail.truncated);
+        assert!(tail.text.starts_with(&header));
+        assert!(tail.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
+        assert!(tail.text.len() <= budget);
+
+        // Add another oversized entry after an earlier one: older entry omitted => truncated = true.
+        let _r2 = fx.admit_message(&huge_body, Some(origin)).await;
+        let cut2 = fx.history.capture().await.unwrap();
+        let tail2 = readable_context_tail(&fx.history, &cut2, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(tail2.truncated);
+        assert!(tail2.text.starts_with(&header));
+        assert!(tail2.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
+        assert!(tail2.text.len() <= budget);
+    }
+
+    #[tokio::test]
+    async fn chat_workgroup_populates_last_tool_use_id_for_direct_and_code_mode_calls() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy_ref = fx.dummy.reference().clone();
+        let make_req = |step: StepId| {
+            let dummy = dummy_ref.clone();
+            ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                compaction_recovery: None,
+                source_capture: dummy.clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: dummy.clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    model_id: "test".into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap()
+        };
+
+        // Case 1: direct Shell call admitted in a folded Chat WorkGroup.
+        let (run1, head1) = fx.admit_message_with_head("run tests").await;
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        let shell_key = ToolKey {
+            attempt: attempt1,
+            call: "call-shell".into(),
+        };
+        let req1 = make_req(step1);
+        let claim1 = fx.store.claim(run1).await.unwrap();
+        fx.store
+            .append(
+                &claim1,
+                head1,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step1,
+                            request: req1.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(100),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt1,
+                            step: step1,
+                        },
+                        UnixMillis(101),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt1,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(102),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt1,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: shell_key.call.clone(),
+                                    name: "Shell".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "command": "git status" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt1,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: shell_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Check git status".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: shell_key.clone(),
+                        },
+                        UnixMillis(106),
+                    ),
+                ],
+                vec![surface.clone(), req1],
+            )
+            .await
+            .unwrap();
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let page1 = tree_window(
+            &tree1,
+            Some(cut1.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_shell_id = delivery::tool_id(run1, &shell_key);
+        let wire::Page::Ready {
+            chunks: chunks1, ..
+        } = page1;
+        let work1 = chunks1
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("direct Shell WorkGroup");
+        assert_eq!(
+            work1.first_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        assert_eq!(
+            work1.last_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        let last_call1 = work1.last_call.as_ref().expect("direct Shell last_call");
+        assert!(last_call1.dispatched);
+        assert_eq!(
+            last_call1.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Check git status"))
+        );
+
+        // Case 2: Code Mode exec invoking nested Shell child inside a folded Chat WorkGroup.
+        let (run2, head2) = fx.admit_message_with_head("run via exec").await;
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt: attempt2,
+            call: "call-exec".into(),
+        };
+        let link = AgentStepLink {
+            run: run2,
+            step: step2,
+            attempt: attempt2,
+        };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req2 = make_req(step2);
+        let claim2 = fx.store.claim(run2).await.unwrap();
+        fx.store
+            .append(
+                &claim2,
+                head2,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step2,
+                            request: req2.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(200),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt2,
+                            step: step2,
+                        },
+                        UnixMillis(201),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt2,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(202),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt2,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({ command: 'ls' })" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(203),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt2,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(204),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: None,
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(205),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(206),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(207),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: fx.dummy.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(208),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("List workspace".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(209),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(210),
+                    ),
+                ],
+                vec![surface, req2],
+            )
+            .await
+            .unwrap();
+
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let page2 = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_exec_id = delivery::tool_id(run2, &exec_key);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run2, &format!("cell:{cell}:{child_op}"));
+        let wire::Page::Ready {
+            chunks: chunks2, ..
+        } = page2;
+        let work2 = chunks2
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Code Mode WorkGroup");
+        assert_eq!(
+            work2.first_tool_use_id.as_deref(),
+            Some(expected_exec_id.as_str())
+        );
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("nested Shell last_call");
+        assert_eq!(last_call2.origin, wire::ToolCallOrigin::CodeMode);
+        assert_eq!(last_call2.ancestor_tool_use_ids, vec![expected_exec_id]);
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("List workspace"))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_after_resummarizes_workgroup_across_split_child_display_and_admission_commits() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, Head, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy = fx.dummy.reference().clone();
+        let (run, head0) = fx.admit_message_with_head("run split child").await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt,
+            call: "call-exec-split".into(),
+        };
+        let link = AgentStepLink { run, step, attempt };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: dummy.digest.clone(),
+                provider_options: None,
+                max_output_tokens: None,
+            },
+            summary_repair_of: None,
+            compaction_recovery: None,
+            source_capture: dummy.clone(),
+            source_digest: dummy.digest.clone(),
+            effective_source_digest: dummy.digest.clone(),
+            provenance: dummy.clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: Vec::new(),
+            request: dummy.clone(),
+            protocol: "maka.agent.native.model/v1".into(),
+            protocol_version: 1,
+            recovery_contract: dummy.clone(),
+            request_contents: vec![dummy.clone()],
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "c1".into(),
+                    connection_slug: "test".into(),
+                    model: "test".into(),
+                },
+                model_id: "test".into(),
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let claim = fx.store.claim(run).await.unwrap();
+
+        // Transaction 1: exec admitted + ChildPrepared only (no display or admission yet).
+        fx.store
+            .append(
+                &claim,
+                head0,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(300),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis(301),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(302),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({})" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(303),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(304),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Run script".into()),
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(305),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(306),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(307),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: dummy.clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(308),
+                    ),
+                ],
+                vec![surface, req],
+            )
+            .await
+            .unwrap();
+
+        async fn chat_chunks(
+            history: &SessionHistory,
+            cut: &HistoryCut,
+            position: wire::Position,
+            work_through: Option<u64>,
+            stop: &CancellationToken,
+        ) -> Vec<wire::Chunk> {
+            let tree = SourceTree::live(history, cut).await.unwrap();
+            let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                work_through,
+                true,
+                wire::HistoryView::Chat,
+                stop,
+            ))
+            .await
+            .unwrap();
+            chunks
+        }
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let chunks1 = chat_chunks(&fx.history, &cut1, wire::Position::Tail, None, &stop).await;
+        let work1 = chunks1
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("initial WorkGroup at ChildPrepared");
+        assert_eq!(work1.end.offset, 0);
+        assert_eq!(work1.last_call.as_ref().unwrap().title, None);
+        assert!(!work1.last_call.as_ref().unwrap().dispatched);
+
+        // Transaction 2: ChildDisplayRecorded + ChildAdmitted arrive separately.
+        let view1 = fx.history.view_at(&cut1, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view1),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("Run cargo test".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(309),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(310),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Incremental Chat -> After follow from work1.end must re-summarize with the new title
+        // while keeping work.end.offset == 0 (UTF-8 byte offset invariant).
+        let cut2 = fx.history.capture().await.unwrap();
+        let chunks2 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work1.end.clone(),
+            },
+            Some(cut1.through_sequence),
+            &stop,
+        )
+        .await;
+        let work2 = chunks2
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize WorkGroup on ChildDisplayRecorded/ChildAdmitted");
+        assert_eq!(work2.end.offset, 0);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_op}"));
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("updated nested Shell call");
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Run cargo test"))
+        );
+
+        // Following again at the same cut (work_through == cut2) is idempotent and returns empty.
+        let chunks3 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks3.is_empty());
+
+        // Also verify delivery::dispatched_tool uses the O(1) projected fast path at cut1 and
+        // stays cut-consistent via indexed tool_page when the Run advances past cut1.
+        let expected_dispatched = Some((
+            "exec".into(),
+            Some(maka_agent_facts::display::Text::plain("Run script")),
+        ));
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut1, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut1, run, exec_key.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "run advanced past cut1 so projected_tool_at must fall back to tool_page"
+        );
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut2, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut2, run, exec_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "at latest cut2 projected_tool_at hits the O(1) fast path"
+        );
+
+        // Parallel non-tail update: child B prepared (no title) -> sibling A returns (taking
+        // work.end onto A's tool_result row) -> child B gets ChildDisplayRecorded + ChildAdmitted.
+        let child_b = uuid::Uuid::new_v4();
+        let view2 = fx.history.view_at(&cut2, run).await.unwrap();
+        let child_return = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: maka_agent_facts::cells::StoredCellReturn::Inline(
+                maka_agent_facts::cells::CellReturnedResult {
+                    output: maka_agent_facts::tool_output::ToolOutput::Text("ok".into()),
+                    projection: Some(maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "ok".into(),
+                    }),
+                    is_error: false,
+                },
+            ),
+        })
+        .unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view2),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_b,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(311),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::LocalChildReturned {
+                                cell,
+                                operation: child_op,
+                                result: child_return.reference().clone(),
+                                is_error: false,
+                                settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                            },
+                        },
+                        UnixMillis(312),
+                    ),
+                ],
+                vec![child_return],
+            )
+            .await
+            .unwrap();
+
+        let cut3 = fx.history.capture().await.unwrap();
+        let chunks_before_b = chat_chunks(
+            &fx.history,
+            &cut3,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        let work3 = chunks_before_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("WorkGroup after B prepared and A returned");
+        assert_eq!(work3.end.offset, 0);
+        let expected_child_b_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_b}"));
+        assert_eq!(
+            work3.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        assert_eq!(work3.last_call.as_ref().unwrap().title, None);
+        assert!(!work3.last_call.as_ref().unwrap().dispatched);
+
+        // Now B receives display + admission while work3.end sits on A's tool_result row.
+        let view3 = fx.history.view_at(&cut3, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view3),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_b,
+                                display: ToolDisplay {
+                                    title: Some("Build bundle".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(313),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_b,
+                            },
+                        },
+                        UnixMillis(314),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cut4 = fx.history.capture().await.unwrap();
+        let chunks_after_b = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work3.end.clone(),
+            },
+            Some(cut3.through_sequence),
+            &stop,
+        )
+        .await;
+        let work4 = chunks_after_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize non-tail child B when work.end is A's result");
+        assert_eq!(work4.end.offset, 0);
+        assert_eq!(
+            work4.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        let last_call4 = work4.last_call.as_ref().expect("updated child B call");
+        assert!(last_call4.dispatched);
+        assert!(last_call4.pending);
+        assert_eq!(
+            last_call4.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Build bundle"))
+        );
+
+        // Same-cut follow is idempotent and yields no duplicate chunk.
+        let chunks_idempotent = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work4.end.clone(),
+            },
+            Some(cut4.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks_idempotent.is_empty());
+    }
 }

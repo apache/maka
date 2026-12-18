@@ -17,13 +17,14 @@
  * under the License.
  */
 
+import { BrandIcon } from './BrandIcon';
 import { inputAction, Text } from 'nsh';
 import type { ModelSettingsOwner } from './settings';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { providerLabel } from './settingsLabels';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
-import { C } from './ui';
+import { C, fontWeights, fontSizes } from './ui';
 
 export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: boolean }) {
   const owner = props.owner;
@@ -44,6 +45,7 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
     <SettingsSection title={tr('Account')}>
       <SettingsRow
         label={signedIn() ? tr('Signed in') : tr('Not signed in')}
+        leading={<BrandIcon id={owner.editor()!.provider.identity.name} />}
         description={providerLabel(owner.editor()!.provider.descriptor.label)}
         trailing={
           <If when={!owner.login.state()}>
@@ -53,7 +55,10 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
                   label={label(method())}
                   tone={signedIn() ? undefined : 'primary'}
                   disabled={props.disabled}
-                  onPress={inputAction(owner.signIn, { ...owner.action(), method: method().id })}
+                  onPress={inputAction(owner.requestSignIn, {
+                    ...owner.action(),
+                    method: method().id,
+                  })}
                 />
               )}
             </Each>
@@ -93,9 +98,9 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
                   style={[
                     {
                       color: C.text,
-                      fontSize: 18,
+                      fontSize: fontSizes.title,
                       lineHeight: 24,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                       fontFamily: 'monospace',
                     },
                     { userSelect: 'text' },

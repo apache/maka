@@ -17,33 +17,62 @@
  * under the License.
  */
 
-import { signal, Text, View, windowSize, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { cleanup, effect, signal, Text, View, windowSize, type JSX } from 'nsh';
+import { Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
-import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  ComposerSession,
+  ConversationSessionHandle,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlDisabledStyle,
   controlStyle,
+  floatingElevation,
+  lineWidth,
+  PILL,
   quietActiveStyle,
-  quietFocusStyle,
   quietHoverStyle,
+  radius,
+  stateLayer,
   textTooltip,
+  fontWeights,
 } from './ui';
 
 const MAX_INPUT_HEIGHT = 88;
+
+type ComposerOwner = Pick<ConversationSessionHandle, 'floatingComposer'>;
+
+export function StageComposerOutlet(props: {
+  sessionId(): string | null;
+  primary: ComposerOwner;
+  resolve(id: string): ComposerOwner | undefined;
+}) {
+  const owners = () => {
+    const id = props.sessionId();
+    const owner = id === null ? props.primary : props.resolve(id);
+    return owner ? [owner] : [];
+  };
+  return (
+    <Each of={owners()} key={(owner) => owner}>
+      {(owner) => owner().floatingComposer?.() as JSX.Element | null}
+    </Each>
+  );
+}
 
 /**
  * Floating mini-conversation and follow-up composer shown at the bottom center
  * of the Workspace Stage when in Fullscreen mode.
  */
 export function StageFloatingComposer(props: {
+  hidden?: boolean;
+  attachFocus?(focus: (() => void) | null): void;
   title(): string;
   session(): ComposerSession<JSX.Element> | null;
   stop(): void;
@@ -54,6 +83,17 @@ export function StageFloatingComposer(props: {
   const expanded = signal(false);
   const minimized = signal(false);
   const inputHeight = signal(20);
+  props.attachFocus?.(() => {
+    const session = props.session();
+    minimized.set(false);
+    queueMicrotask(() => {
+      if (session && props.session() === session && !props.hidden) followupInput?.focus();
+    });
+  });
+  cleanup(() => props.attachFocus?.(null));
+  effect(() => {
+    if (props.session()?.focusedQuote?.() != null) minimized.set(false);
+  });
 
   const running = () => (props.session()?.run() ?? null) !== null;
   const draft = () => props.session()?.draft() ?? '';
@@ -75,9 +115,9 @@ export function StageFloatingComposer(props: {
       props.exitFullscreen();
       return;
     }
-    const reason = session.blockedReason();
-    if (reason) {
-      toast.show({ id: 'stage-composer.refused', tone: 'warning', message: reason });
+    const block = session.sendBlock();
+    if (block) {
+      toast.show({ id: 'stage-composer.refused', tone: 'warning', message: block.message });
       return;
     }
     session.submit({ text });
@@ -86,13 +126,15 @@ export function StageFloatingComposer(props: {
   return (
     <View
       style={{
+        display: props.hidden ? 'none' : 'flex',
+        flexDirection: 'column',
         width: '100%',
         maxWidth: 560,
-        borderRadius: 16,
+        borderRadius: radius(16),
         backgroundColor: C.floating,
-        borderWidth: 1,
-        borderColor: C.line,
-        boxShadow: `0 8px 24px ${C.shadow}`,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
       }}
     >
@@ -116,7 +158,7 @@ export function StageFloatingComposer(props: {
             else minimized.set(!minimized());
           }}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -124,8 +166,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name={minimized() ? 'up' : 'minus'} size={14} color={C.muted} />
         </Button>
@@ -142,7 +182,7 @@ export function StageFloatingComposer(props: {
             minHeight: 28,
             height: 28,
             paddingHorizontal: 8,
-            borderRadius: 8,
+            borderRadius: radius(8),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
@@ -150,19 +190,18 @@ export function StageFloatingComposer(props: {
           }}
           hoverStyle={quietHoverStyle()}
           activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon
             name={running() ? 'statusRecorded' : 'conversation'}
             size={14}
-            color={running() ? C.accent : C.muted}
+            color={running() ? C.accentText : C.secondary}
           />
           <Text
             style={[
               {
                 ...captionTextStyle,
                 color: C.text,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -179,7 +218,7 @@ export function StageFloatingComposer(props: {
           tooltip={textTooltip(() => tr('Exit fullscreen'))}
           onPress={props.exitFullscreen}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             width: 28,
             minHeight: 28,
             height: 28,
@@ -187,8 +226,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="minimize" size={14} color={C.muted} />
         </Button>
@@ -202,7 +239,7 @@ export function StageFloatingComposer(props: {
             minHeight: 0,
             flexShrink: 1,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 8,
             paddingVertical: 4,
             backgroundColor: C.panel,
@@ -214,7 +251,11 @@ export function StageFloatingComposer(props: {
 
       <If when={!minimized() && (props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
-          <DraftQuotes owner={props.session()!} />
+          <DraftQuotes
+            owner={props.session()!}
+            focusEditor={() => followupInput?.focus()}
+            send={send}
+          />
         </View>
       </If>
 
@@ -223,7 +264,7 @@ export function StageFloatingComposer(props: {
         <View
           style={{
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 12,
             paddingVertical: 8,
             flexDirection: 'row',
@@ -238,12 +279,10 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.floatingRaised }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="plus" size={15} color={C.muted} />
           </Button>
@@ -291,19 +330,17 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() ? C.text : canSend() ? C.accent : C.raised,
+              backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
-            hoverStyle={{ opacity: 0.9 }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            surface={running() || canSend() ? 'action' : 'quiet'}
           >
             <Icon
               name={running() ? 'stop' : 'send'}
               size={14}
-              color={running() || canSend() ? C.chrome : C.muted}
+              color={running() || canSend() ? C.onAction : C.muted}
             />
           </Button>
         </View>

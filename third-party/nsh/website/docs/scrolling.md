@@ -16,6 +16,8 @@ Use a scroll view for content of a known, moderate size: a settings page, a form
 
 A scroll view is the viewport; its children are the content. The viewport needs a size from its parent (usually `flex: 1`, `.flex_1()`), and the content is laid out at the viewport's width (vertical) or height (horizontal) and as long as it needs to be.
 
+On native desktops, Home and End jump directly to the top or bottom of a vertical document when the destination is more than three viewports away. Shorter moves animate when motion is enabled.
+
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
@@ -97,7 +99,7 @@ scroll().horizontal().scrollbar(false).child(
 
 Right to left (see [Device and environment](./device-and-environment.md#right-to-left)), a horizontal scroll view starts at its right end and keeps its distance from it.
 
-Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
+Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view (on macOS only where the system's scrollers are the legacy ones: with overlay scrollers, which a trackpad or *Show scroll bars: When scrolling* gives, it shows while the view scrolls, as in AppKit) and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
 
 ### Behavior props
 
@@ -257,7 +259,7 @@ Lists take the same snapping props, which makes them the better choice for a lon
 | `onScrollDragEnd` | `.on_scroll_drag_end(..)` | `{ offset }` | The user lifted the finger. |
 | `onMomentumStart` | `.on_momentum_start(..)` | `{ offset }` | The glide after a fling started. |
 | `onMomentumEnd` | `.on_momentum_end(..)` | `{ offset }` | The glide ended (also when a new drag catches it). |
-| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | A user scroll came to rest: after the glide, or at the end of a drag without one. |
+| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (not on iOS, where UIKit reports no end for them). |
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
 
@@ -419,7 +421,7 @@ let reload = move || {
 scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 ```
 
-On iOS the control is UIRefreshControl; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
+On iOS the control is UIRefreshControl; on Android it is Material's swipe-to-refresh indicator, a spinner on a disc that comes down over the content while the content stays in place; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
 
 ### An indicator of your own
 
@@ -615,7 +617,7 @@ view().on_press(move || row.reveal(RevealOptions::default().vertical(ScrollAlign
 
 ## Scroll views and the keyboard
 
-NSH keeps a focused input visible on its own: when the keyboard shows, the scroll view around the input gets a bottom inset as tall as the keyboard and scrolls the input into view. This happens natively, with no code in your app. Use `env(keyboard-inset-height)` as a bottom padding ([Content outside scroll views](./forms-and-keyboard.md#content-outside-scroll-views)) for content outside scroll views, such as a message bar pinned to the bottom.
+NSH keeps a focused input visible on its own: when the keyboard shows, the scroll view around the input gets a bottom inset as tall as the part of it the keyboard covers, and scrolls the input into view. This happens natively, with no code in your app. Use `env(keyboard-inset-height)` as a bottom padding ([Content outside scroll views](./forms-and-keyboard.md#content-outside-scroll-views)) for content outside scroll views, such as a message bar pinned to the bottom.
 
 Two props decide how scrolling and taps interact with the keyboard:
 
@@ -645,7 +647,7 @@ const list = signal<ViewRef>();
     style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: 16 }}
     ios={{ scrollEdgeElement: list() ? { scrollView: list()!, edge: "bottom" } : null }}
   >
-    <Button>New chat</Button>
+    <Button><Text>New chat</Text></Button>
   </View>
 </View>
 ```

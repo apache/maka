@@ -50,7 +50,7 @@ crypto = ["js", "nsh-engine/crypto"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["nsh-core/websocket", "dep:rustls-platform-verifier", "dep:jni-verifier"]
+websocket = ["nsh-engine/websocket", "dep:rustls-platform-verifier", "dep:jni-verifier"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
 updater = ["nsh-core/updater"]
 
@@ -76,7 +76,14 @@ nsh-engine.workspace = true
 nsh-base.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
-ttf-parser.workspace = true
+skrifa.workspace = true
 libc.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
+
+# Instrumentation's libnsh.so: the production backend and controls for its
+# actual process budget, linked into the same library only for this test.
+[[example]]
+name = "image_budget_regression"
+path = "tests/image-budget/native.rs"
+crate-type = ["cdylib"]

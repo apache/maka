@@ -45,3 +45,22 @@ test("an input keeps the focus across two typed characters", async () => {
   const value = app.shows("text:value:hi") || app.shows("text:value:Hi");
   expect(value).toBe(true);
 });
+
+test("accessory presses keep a multiline editor typing until explicit dismissal", async () => {
+  const app = await open("./Composer.tsx");
+  await app.type("id:composer", "1");
+  await app.waitFor("text:keyboard:up");
+  await app.press("id:toggle");
+  await app.waitFor("text:presses:1");
+  await app.press("id:insert");
+  await app.waitFor("text:draft:1@");
+  await app.press("id:model");
+  await app.chooseMenuItem("Model One");
+  await app.waitFor("text:picked:1");
+  expect(app.shows("text:focus:composer")).toBe(true);
+  expect(app.shows("text:keyboard:up")).toBe(true);
+  expect(app.shows("text:blurs:0")).toBe(true);
+  await app.press("id:dismiss");
+  await app.waitFor("text:keyboard:down");
+  await app.waitFor("text:blurs:1");
+});

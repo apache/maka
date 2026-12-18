@@ -97,6 +97,25 @@ describe('ASF source release verification', () => {
       () => verifySourceCandidate({ archivePath: mismatched.archivePath }),
       /package-lock\.json.*9\.9\.9/,
     );
+
+    const mismatchedCargo = createFixtureCandidate({
+      'Cargo.toml': '[workspace.package]\nversion = "9.9.9"\n',
+    });
+    t.after(mismatchedCargo.cleanup);
+    await assert.rejects(
+      () => verifySourceCandidate({ archivePath: mismatchedCargo.archivePath }),
+      /Cargo\.toml \[workspace\.package\].*9\.9\.9/,
+    );
+
+    const matchingCargoAndText = createFixtureCandidate({
+      'Cargo.toml': '[workspace.package]\nversion = "0.1.12"\n',
+      'native/dictation.m': '/* Objective-C */\n',
+      'config/defaults.matrix': 'root | toggle | cmd+k\n',
+    });
+    t.after(matchingCargoAndText.cleanup);
+    await assert.doesNotReject(() =>
+      verifySourceCandidate({ archivePath: matchingCargoAndText.archivePath }),
+    );
   });
 
   test('does not treat external dependency metadata as distributed source', async () => {
@@ -121,9 +140,11 @@ describe('ASF source release verification', () => {
     }
   });
 
-  test('rejects Category X and unknown nested package manifest licenses', async () => {
+  test('rejects Category X, Category B, and unknown nested package manifest licenses', async () => {
     for (const [license, expected] of [
       ['AGPL-3.0-only', /Category X/],
+      ['OFL-1.1', /Cannot safely classify license/],
+      ['MPL-2.0', /Cannot safely classify license/],
       ['LicenseRef-Unknown', /Cannot safely classify license/],
     ]) {
       const fixture = createFixtureCandidate({
@@ -372,6 +393,7 @@ describe('ASF source release verification', () => {
       git(repositoryRoot, ['init']);
       git(repositoryRoot, [
         'add',
+        'Cargo.toml',
         'package.json',
         'package-lock.json',
         'DISCLAIMER',
@@ -633,6 +655,7 @@ function git(repositoryRoot, arguments_) {
 
 function writeReleaseContents(root, { includeAttributes = false } = {}) {
   mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'Cargo.toml'), '[workspace.package]\nversion = "0.1.12"\n');
   writeFileSync(
     join(root, 'package.json'),
     `${JSON.stringify({ license: 'Apache-2.0', name: 'maka', private: true, version: '0.1.12' }, null, 2)}\n`,

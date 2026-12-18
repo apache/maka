@@ -48,7 +48,8 @@ Checks for a newer version as [`checkForUpdate`](#checkforupdate) does (`channel
 asks the user in NSH's built-in prompt, as macOS apps' Sparkle does: the new version, its release notes, "Skip This
 Version", "Remind Me Later" and "Install Update", then the download's progress and "Install and Relaunch" or "Install on
 Quit". On the desktops it is a small window of its own; on iOS and Android, where `canInstall` is false, it is the
-system's alert, and "Update" opens the update's `url`. Its look is fixed.
+system's alert, and "Update" opens the update's `url`. Its look is fixed. The window is NSH's, not the app's: it needs
+no `capabilities.windows` in `nsh.json` and does not count toward its `max`.
 
 The prompt keeps the user's "Skip This Version" and "Automatically download and install updates in the future" in the
 app's data directory. With `quiet: true`, for a check at startup or in the background, nothing shows when the app is up
@@ -59,7 +60,7 @@ never rejects.
 
 ```tsx
 promptForUpdate({ quiet: true }); // at startup
-<Button onPress={() => promptForUpdate()}>Check for Updates…</Button>;
+<Button onPress={() => promptForUpdate()}><Text>Check for Updates…</Text></Button>;
 ```
 
 The prompt's text is English. The app's name comes from `nsh.json`'s `"name"`.
@@ -70,6 +71,7 @@ The prompt's text is English. The app's name comes from `nsh.json`'s `"name"`.
 function checkForUpdate(options?: UpdateCheckOptions | null): Promise<AppUpdate | null>;
 
 interface UpdateCheckOptions {
+  url?: string | null;
   channel?: string | null;
   locale?: string | null;
 }
@@ -105,6 +107,10 @@ update, so a stale manifest cannot downgrade the app.
 an address: a name the package does not declare rejects before any request. `downloadUpdate` and `installAndRestart`
 use what the last check found, whichever source it read.
 
+`url` checks a [runtime feed](../docs/app-updates.md#a-feed-chosen-at-run-time) when the app ships
+`"updater": { "source": "runtime" }`. Omit `channel` when passing a URL. Without a packaged default or a channel,
+pass the runtime URL at each check.
+
 `locale` is the language the app shows, a BCP 47 tag such as `zh-TW`, which may differ from the system's. When the
 manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in its base language (`zh`), `notes` is
 those: only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that
@@ -127,11 +133,18 @@ archives' relative URLs resolve next to its own manifest.
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
+}
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
 }
 ```
 
@@ -139,12 +152,25 @@ Downloads the archive of the update the last `checkForUpdate` found into the app
 `onProgress` as bytes arrive (`total` is missing when the server does not say), then checks its size and SHA-256
 against the manifest. An interrupted download keeps its partial file keyed to the asset and resumes on the next call
 with an HTTP `Range` request when the server supports it, restarting from the beginning if the server ignores the range
-or the asset changed. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no update was found or `canInstall` is
+or the asset changed. A dropped connection, a body that stalls for 60 seconds, a truncated response or a `5xx`/`408`/`429` is retried on its own from the bytes already on disk, waiting longer between tries, and fails after five tries in a row that bring no new bytes. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no update was found or `canInstall` is
 false, and when the download fails or does not match.
+
+`signal` cancels the download, as it cancels `fetch`: the promise rejects with an `AbortError` (`error.name`, code
+`ABORT_ERR`) as soon as the signal aborts, also while the server sends nothing or a retry waits, and the partial file is
+deleted, so the next `downloadUpdate` starts from the beginning. A signal that already aborted rejects before any
+request. A download started right after a cancel waits until the cancelled transfer has let go of its file (at most
+the 60-second stall timeout when the server went silent).
 
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// A "Cancel" button beside the progress bar.
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart
@@ -195,7 +221,10 @@ build: each package names the lowest runtime it runs on, and older apps are not 
 ### checkForPackage
 
 ```ts
-function checkForPackage(options?: { locale?: string | null }): Promise<PackageUpdate | null>;
+function checkForPackage(options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<PackageUpdate | null>;
 
 interface PackageUpdate {
   version: string;
@@ -210,6 +239,12 @@ running one (the running package's, else the build the app shipped with) and thi
 when there is none, the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
 rejects as `checkForUpdate` does.
 
+`url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
+([A feed chosen at run time](../docs/ota-updates.md#a-feed-chosen-at-run-time)). The signatures are checked against the
+keys in `nsh.json` as for any source, and `downloadPackage` downloads what this check found. It rejects for an app
+without `"source": "runtime"`, for a URL that is not HTTPS (or plain HTTP with `"allowHttp": true`), and for a URL with
+a user name or password. An app with `"source": "runtime"` and no `github` or `url` must pass `url`.
+
 ### downloadPackage
 
 ```ts
@@ -221,7 +256,7 @@ verifies it as the app's next start will: signed by a release key one of the roo
 than the running build and than every build the app ran before, for this runtime. It then waits in the app's data
 directory for the next start. An interrupted download keeps its partial file keyed to the package and resumes on the
 next call with an HTTP `Range` request when the server supports it, restarting from the beginning if the server ignores
-the range or the package changed. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when the check found none, and
+the range or the package changed. A dropped connection, a body that stalls for 60 seconds, a truncated response or a `5xx`/`408`/`429` is retried on its own from the bytes already on disk, waiting longer between tries, and fails after five tries in a row that bring no new bytes. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when the check found none, and
 with an error saying why (`package refused: …`) when the download fails or the package is refused (a refused package
 leaves nothing behind).
 
@@ -288,6 +323,68 @@ if (found) {
 }
 ```
 
+## Extensions
+
+An app whose `nsh.json` declares `"extensions"` (the API it offers its add-ons and the roots that sign them) runs
+extension packages on top of its own code; `nsh/extensions` lists and activates them. These functions keep them up to
+date, with the rules of OTA packages: each extension has its own downloaded, on-trial and installed builds, and a new
+build runs from the app's next start (extensions do not unload).
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+Fetches the extension's manifest (`url`, for an app whose `nsh.json` sets `"extensions": { "source": "runtime" }`) and
+resolves the package it offers when its build is newer than the installed one (any build when it is not installed)
+and this runtime runs it. The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
+resolves `null` when there is none, the app runs no extensions, or it runs where apps do not update (the web,
+`nsh run`), and rejects for an `id` that is no single path segment, without `url`, and as `checkForPackage` does.
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+Downloads the build `checkForExtension` found, resuming and retrying as `downloadPackage` does, and verifies it as the
+app's next start will: signed by a release key one of `extensions.roots` certifies, an extension of this app for an
+API it offers, newer than the installed build, for this runtime. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+when no check found that build, and with `extension refused: …` when the download fails or the package is refused.
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+The extensions installed for the app, by id, as this run found them: loaded (`"running"`, `"trial"` on its first run,
+`"failed"` once activating it threw) or not (`"incompatible"`: built for another API of the app). Empty where apps do
+not update.
+
 ## Calls in progress
 
 One check, download or install runs at a time: calling any of them while another is in progress rejects. Disable the
@@ -340,13 +437,16 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | --- | --- | --- |
 | `github` | string | `owner/repo`: the manifest is the asset `latest.json` of its latest release. Drafts and prereleases are skipped |
 | `url` | string | The manifest's HTTPS URL on your own host; archives' relative URLs resolve next to it |
+| `source` | `"runtime"` | The app names the manifest in `checkForUpdate({ url })` or `checkForPackage({ url })`. Requires `publicKey` |
+| `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
 | `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |
 | `packages.roots` | string[] | Root public keys (`nsh keygen`'s `root.pub`) whose certified release keys sign the app's [OTA packages](#ota-updates). Without it the app runs no packages |
+| `packages.source` | `"runtime"` | The app's code names the package manifest at each check: `checkForPackage({ url })`. Requires `publicKey`; `github` and `url` become optional |
+| `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes and package stay on its origin when served over plain HTTP |
 
-`nsh package` checks the keys and adds them, with the app's `build`, to the package, so the source is fixed when the
-app is built. `version` must be
-semver. `nsh update-manifest` writes `latest.json` and its signature for one release's archives and package
+`nsh package` checks the keys and writes the source settings and the app's `build` into the package.
+`version` must be semver. `nsh update-manifest` writes `latest.json` and its signature for one release's archives and package
 ([CLI](../docs/cli.md#nsh-update-manifest)).
 
 ## Rust
@@ -358,6 +458,21 @@ use nsh_core::runtime::{UpdatePromptOptions, prompt_for_update};
 
 spawn(prompt_for_update(UpdatePromptOptions::default().quiet(true)));
 ```
+
+When the releases need credentials the app holds (a private GitHub repository, a CDN behind SSO), the app can
+download them itself and keep the rest of the flow. Call `set_updater_transport` once at startup, before the first
+check:
+
+```rust
+nsh_core::runtime::set_updater_transport(|url, from, sink| {
+    // Fetch `url` from byte `from` on (`Range: bytes=<from>-`), with the app's own credentials,
+    // and pass each piece to `sink(offset, bytes, total)`.
+    my_fetch(url, from, sink)
+});
+```
+
+The URLs still come from the packaged `nsh-updater.json`, so the app cannot point the update anywhere else. NSH still
+checks the signature, version, size and SHA-256, and still sends no credentials itself.
 
 For a flow of their own they use the `nsh-updater` crate directly with an HTTP client of their own:
 `Config::check` verifies the manifest, `Download` the archive, `Installation::install` replaces the app, and

@@ -41,6 +41,8 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSummary")]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub host_capabilities: super::HostCapabilities,
     pub id: String,
     pub kind: SessionKind,
     pub title: String,
@@ -51,9 +53,13 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset_name: Option<String>,
+    pub role_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendPreference>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_system_prompt: bool,
     pub permissions: WorkspacePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -80,9 +86,12 @@ impl From<Session> for SessionSummary {
             workspace_path: session.workspace.path,
             worktree_directory,
             parent_session_id: session.parent_session_id,
-            preset_name: session.applied_preset.map(|preset| preset.name),
+            role_name: session.applied_role.as_ref().map(|role| role.name.clone()),
+            role_slug: session.applied_role.map(|role| role.slug.0),
             backend: session.backend,
+            has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
+            host_capabilities: session.host_capabilities,
             labels: session.labels,
             pinned: session.pinned,
             archived: session.archived,
@@ -103,10 +112,22 @@ pub enum SessionToolScope {
     Archived,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRemotePeerSummary")]
+pub struct RemotePeerSummary {
+    pub root_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionListInput")]
 pub struct SessionListInput {
+    /// Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     #[serde(default)]
     pub kind: Option<SessionKind>,
     #[serde(default)]
@@ -135,6 +156,9 @@ pub struct SessionListOutput {
     pub sessions: Vec<SessionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Other computers enrolled on the same Maka Server (returned on local listings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<RemotePeerSummary>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -209,6 +233,20 @@ pub struct SessionReadInput {
     pub row: Option<SessionRowLookup>,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionAttachmentEntry")]
+pub struct SessionAttachmentEntry {
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: AttachmentKind,
+    /// Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionRunOverview")]
@@ -218,8 +256,14 @@ pub struct SessionRunOverview {
     pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Single-line preview of the latest completed Run's final assistant reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
+    /// Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionAttachmentEntry>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -253,6 +297,10 @@ pub struct AgentTranscriptEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = MAX_SAFE_INT))]
     pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_citation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SessionAttachmentEntry>,
     pub text: String,
 }
 
@@ -291,6 +339,8 @@ pub struct RoomPostEntry {
     pub mentions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<RoomDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_evidence: Vec<maka_agent_facts::room::PublishedEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivery_states: Vec<RoomDeliveryState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -346,6 +396,8 @@ pub enum SessionTranscript {
 #[schemars(rename = "AgentSessionReadOutput")]
 pub struct SessionReadOutput {
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<SessionRunOverview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -409,10 +461,25 @@ pub struct SessionForkFrom {
     pub expected_revision: Option<u64>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
+    /// Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+    #[serde(
+        default = "super::HostCapabilities::all",
+        skip_serializing_if = "super::HostCapabilities::is_all"
+    )]
+    pub host_capabilities: super::HostCapabilities,
+    /// Root that will own the new Session. Workspace paths are resolved there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root: Option<String>,
+    /// Revision of the material the caller used to prepare this Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Digest of an optional patch prepared by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_digest: Option<String>,
     #[schemars(length(min = 1))]
     pub title: String,
     #[serde(default)]
@@ -421,8 +488,10 @@ pub struct SessionCreateInput {
     pub labels: Vec<String>,
     #[serde(default)]
     pub workspace: Option<SessionWorkspaceTarget>,
-    #[serde(default)]
-    pub preset_id: Option<crate::preset::PresetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::role::RoleSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_location: Option<crate::role::RoleLocation>,
     #[serde(default)]
     pub backend: Option<BackendPreference>,
     #[serde(default)]
@@ -430,6 +499,9 @@ pub struct SessionCreateInput {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// Seed the new conversation from an existing Session prefix instead of starting empty.
     #[serde(default)]
     pub fork_from: Option<SessionForkFrom>,
@@ -453,10 +525,13 @@ pub enum SessionNotifyMode {
     None,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSendInput")]
 pub struct SessionSendInput {
+    /// Owning Root, or use a Root-qualified Session URI in sessionId.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     #[schemars(length(min = 1))]
     pub session_id: String,
     pub message: String,
@@ -517,6 +592,16 @@ pub enum SessionManageAction {
         labels: Option<Vec<String>>,
         #[serde(default)]
         pinned: Option<bool>,
+        #[serde(default)]
+        #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+        expected_revision: Option<u64>,
+    },
+    SetSystemPrompt {
+        /// Conversation-specific instructions appended after workspace and role rules.
+        /// Pass null or an empty/whitespace string to clear.
+        #[serde(default)]
+        #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+        prompt: Option<String>,
         #[serde(default)]
         #[schemars(range(min = 1, max = MAX_SAFE_INT))]
         expected_revision: Option<u64>,

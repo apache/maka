@@ -1,0 +1,5 @@
+{
+  "name": "Rust App Directories",
+  "id": "com.example.nsh.dirs",
+  "rust": "native"
+}

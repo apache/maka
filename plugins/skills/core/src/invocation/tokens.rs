@@ -41,10 +41,22 @@ pub(super) fn scan(text: &str) -> Vec<Token<'_>> {
                 return None;
             }
             let name_start = start + "/skill:".len();
-            let length = text[name_start..]
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
-                .count();
+            let bytes = &text.as_bytes()[name_start..];
+            let is_part = |c: u8| c.is_ascii_alphanumeric() || b"._-".contains(&c);
+            let mut length = 0;
+            while length < bytes.len() && is_part(bytes[length]) {
+                length += 1;
+            }
+            while length > 0
+                && length + 1 < bytes.len()
+                && bytes[length] == b':'
+                && is_part(bytes[length + 1])
+            {
+                length += 1;
+                while length < bytes.len() && is_part(bytes[length]) {
+                    length += 1;
+                }
+            }
             (length > 0).then(|| Token {
                 name: &text[name_start..name_start + length],
                 range: start..name_start + length,
@@ -98,7 +110,10 @@ pub fn inline_references(
             && receipt.invocation == crate::SkillInvocationMode::Explicit
         {
             by_name.insert(receipt.request.to_lowercase(), receipt);
-            by_name.insert(receipt.id.to_lowercase(), receipt);
+            by_name
+                .entry(receipt.skill_ref.to_lowercase())
+                .or_insert(receipt);
+            by_name.entry(receipt.id.to_lowercase()).or_insert(receipt);
         }
     }
     scan(display_text)

@@ -30,7 +30,8 @@ pub(crate) fn exports(wasm: &[u8]) -> anyhow::Result<Vec<String>> {
 }
 
 /// `wasm` as it is, without the custom sections a linked runtime leaves
-/// out ([`dropped_custom`]): for a runtime published whole.
+/// out ([`dropped_custom`]): for the main module wasm-bindgen wrote
+/// (`web::link`), which has none of the linker's sections left to read.
 pub(crate) fn unlinked(wasm: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(wasm.len());
     for payload in Parser::new(0).parse_all(wasm) {
@@ -51,6 +52,209 @@ pub(crate) fn unlinked(wasm: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+/// The exports of a Rust app's runtime that make a part of `nsh/base` run:
+/// `nsh_part_<name>`, which the page calls the first time the app makes a
+/// component of that part by name.
+const PART_GATE: &str = "nsh_part_";
+
+/// What an element of a component made by name
+/// (`ComponentElement::by_name`) and registering the component take: one
+/// function per component, the type it is made by. Found by its name in
+/// the symbol table, which has the mangled path of the function. `nsh-core`
+/// owns the name and tests that it is still the function's.
+const TYPE_ID_MARK: &str = nsh_core::element::__private::TYPE_ID_MARKER;
+
+/// The export of a Rust app's runtime that makes shaders run (the GLSL ES
+/// translation, naga): the page calls it the first time the app shows one.
+const SHADER_GATE: &str = "nsh_feature_shader";
+
+/// What an app's code runs only when it makes a shader view or a shader
+/// transition: the function `nsh-core` calls from each of them. Found like
+/// [`TYPE_ID_MARK`], and `nsh-core` tests its name too.
+const SHADER_MARK: &str = nsh_core::element::__private::SHADER_USE_MARKER;
+
+/// The gates of `wasm`, a Rust app's linkable runtime, the app does not
+/// need: left out with the code only they reach, as `nsh package` splits
+/// it (`web::app_split`), rather than published as side modules no page
+/// loads.
+///
+/// - The `nsh_part_*` gates, and `app_parts` (the gates of the parts of
+///   the app's own UI sets it loads on demand), go unless the code
+///   reachable from the other exports (and the part gates that stay) makes
+///   one of the components the part registers by name: a part is loaded
+///   when its first component is made by name. A gate whose components are
+///   not found (it reaches no [`TYPE_ID_MARK`]) stays when the app makes
+///   any component by name.
+/// - The shader gate goes when no code reachable from the other exports
+///   (the part gates that stay among them) makes a shader view or a shader
+///   transition.
+///
+/// Empty when every gate stays or the runtime has none.
+pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Vec<String>> {
+    let module = Module::parse(wasm)?;
+    let is_part = |e: &Export<'_>| e.name.starts_with(PART_GATE) || app_parts.contains(&e.name);
+    let is_gate = |e: &Export<'_>| is_part(e) || e.name == SHADER_GATE;
+    if !module
+        .exports
+        .iter()
+        .any(|e| is_gate(e) && e.kind == ExternalKind::Func)
+    {
+        return Ok(Vec::new());
+    }
+    let funcs = |keep: &dyn Fn(&Export<'_>) -> bool| -> Vec<u32> {
+        module
+            .exports
+            .iter()
+            .filter(|e| e.kind == ExternalKind::Func && keep(e))
+            .map(|e| e.index)
+            .collect()
+    };
+    let is_type_id = module.marked(TYPE_ID_MARK);
+    let mut roots = funcs(&|e| !is_gate(e));
+    let mut live = module.mark_from(roots.clone(), Vec::new())?;
+
+    // The types each part gate registers: the first marked function on
+    // each path from the gate, stopping at a component's `make` too, past
+    // which lies the component's view (with what it makes by name).
+    let mut stop = module.marked(MAKE_MARK);
+    for (stop, &type_id) in stop.iter_mut().zip(&is_type_id) {
+        *stop |= type_id;
+    }
+    let body_relocs = module.body_relocs()?;
+    let mut parts: Vec<(u32, Vec<u32>)> = Vec::new();
+    for gate in funcs(&is_part) {
+        let mut types = module.first_reached(gate, &body_relocs, &live, &stop)?;
+        types.retain(|&func| is_type_id[func as usize]);
+        parts.push((gate, types));
+    }
+    // A part that stays may make other components by name.
+    let mut kept = vec![false; parts.len()];
+    loop {
+        let made_by_name = |func: &u32| live.funcs[*func as usize];
+        let by_name = (0..is_type_id.len()).any(|func| is_type_id[func] && live.funcs[func]);
+        let mut more = false;
+        for ((gate, types), kept) in parts.iter().zip(&mut kept) {
+            let used = if types.is_empty() {
+                by_name
+            } else {
+                types.iter().any(made_by_name)
+            };
+            if used && !*kept {
+                *kept = true;
+                roots.push(*gate);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+        live = module.mark_from(roots.clone(), Vec::new())?;
+    }
+    let shaders = module
+        .func_names
+        .iter()
+        .any(|&(func, name)| live.funcs[func as usize] && name.contains(SHADER_MARK));
+    let kept_parts: Vec<u32> = parts
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| **kept)
+        .map(|((gate, _), _)| *gate)
+        .collect();
+    Ok(module
+        .exports
+        .iter()
+        .filter(|e| {
+            if is_part(e) {
+                e.kind == ExternalKind::Func && !kept_parts.contains(&e.index)
+            } else if is_gate(e) {
+                !shaders
+            } else {
+                false
+            }
+        })
+        .map(|e| e.name.to_owned())
+        .collect())
+}
+
+/// What an element of a component made by type takes for its `make`, and
+/// what registering the component takes: one function per component.
+/// Found like [`TYPE_ID_MARK`], and `nsh-core` tests its name too.
+const MAKE_MARK: &str = nsh_core::element::__private::MAKE_MARKER;
+
+/// Of `gates`, gates of parts of the app's own UI sets in `wasm` (a Rust
+/// app's linkable runtime), those whose component the code reachable from
+/// `main` (the exports its main module keeps) makes by type. That code is
+/// in the main module either way, so the gate stays there too: the
+/// component is registered before the app starts, as it is when its set
+/// is linked whole. The others are components the app makes only by name,
+/// or not at all, which `web::app_split` splits off or leaves out.
+///
+/// A part's component is the one whose `make` its gate reaches first: each
+/// path from the gate is followed up to the first `make` it meets (past it
+/// lie the component's view and the `make`s of what that shows), and not
+/// into code `main` reaches, which is not the part's. A gate that reaches
+/// no `make` stays where it was too ([`KeptParts::no_make`]).
+pub(crate) fn made_by_type(
+    wasm: &[u8],
+    main: &[&str],
+    gates: &[&str],
+) -> anyhow::Result<KeptParts> {
+    let mut kept = KeptParts::default();
+    if gates.is_empty() {
+        return Ok(kept);
+    }
+    let module = Module::parse(wasm)?;
+    let export = |name: &str| {
+        module
+            .exports
+            .iter()
+            .find(|e| e.kind == ExternalKind::Func && e.name == name)
+            .map(|e| e.index)
+    };
+    let roots: Vec<u32> = main.iter().filter_map(|name| export(name)).collect();
+    let live = module.mark_from(roots, Vec::new())?;
+    let is_make = module.marked(MAKE_MARK);
+    let body_relocs = module.body_relocs()?;
+    for &gate in gates {
+        let Some(start) = export(gate) else { continue };
+        let makes = module.first_reached(start, &body_relocs, &live, &is_make)?;
+        if makes.is_empty() {
+            kept.no_make.push(gate.to_owned());
+        } else if makes.iter().any(|&make| live.funcs[make as usize]) {
+            kept.by_type.push(gate.to_owned());
+        }
+    }
+    Ok(kept)
+}
+
+/// The gates of parts of an app's own UI sets that stay in its main
+/// module ([`made_by_type`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptParts {
+    /// Those whose component the main module makes by type.
+    pub(crate) by_type: Vec<String>,
+    /// Those whose gate reaches no component's `make` ([`MAKE_MARK`]),
+    /// which tells nothing about how the app makes it: a toolchain that
+    /// inlined or renamed `make_instance` would keep every part here.
+    pub(crate) no_make: Vec<String>,
+}
+
+impl KeptParts {
+    /// Whether `gate` stays in the main module.
+    pub(crate) fn contains(&self, gate: &str) -> bool {
+        self.by_type.iter().chain(&self.no_make).any(|g| g == gate)
+    }
+}
+
+/// The import modules of the functions wasm-bindgen replaces in the module
+/// it reads: the JS functions and intrinsics it provides, and the
+/// externref table's.
+const BINDGEN_IMPORTS: [&str; 2] = ["__wbindgen_placeholder__", "__wbindgen_externref_xform__"];
+
+/// The import a generic import's shim calls: wasm-bindgen replaces the shim
+/// with an import of its own and points every call of it there.
+const DESCRIBE_GENERIC_IMPORT: &str = "__wbindgen_describe_generic_import";
 
 /// A symbol of the `linking` section's table, as far as pruning needs it.
 enum Symbol {
@@ -104,6 +308,10 @@ struct Module<'a> {
     /// Every section in order: its id, its contents and a custom one's name.
     sections: Vec<(u8, Range<usize>, &'a str)>,
     imported_funcs: u32,
+    /// The imported functions wasm-bindgen replaces ([`BINDGEN_IMPORTS`]).
+    bindgen_imports: Vec<u32>,
+    /// wasm-bindgen's [`DESCRIBE_GENERIC_IMPORT`], when it is imported.
+    describe_generic: Option<u32>,
     memory_imported: bool,
     func_types: Vec<u32>,
     table: Option<Table>,
@@ -121,6 +329,8 @@ struct Module<'a> {
     segments: Vec<Segment>,
     symbols: Vec<Symbol>,
     no_strip: Vec<u32>,
+    /// The functions the symbol table names, as the toolchain mangled them.
+    func_names: Vec<(u32, &'a str)>,
     code_relocs: Vec<RelocationEntry>,
     data_relocs: Vec<DataReloc>,
 }
@@ -157,8 +367,17 @@ impl<'a> Module<'a> {
             match payload {
                 Payload::ImportSection(reader) => {
                     for import in reader.into_imports() {
-                        match import?.ty {
-                            TypeRef::Func(_) | TypeRef::FuncExact(_) => module.imported_funcs += 1,
+                        let import = import?;
+                        match import.ty {
+                            TypeRef::Func(_) | TypeRef::FuncExact(_) => {
+                                if BINDGEN_IMPORTS.contains(&import.module) {
+                                    module.bindgen_imports.push(module.imported_funcs);
+                                    if import.name == DESCRIBE_GENERIC_IMPORT {
+                                        module.describe_generic = Some(module.imported_funcs);
+                                    }
+                                }
+                                module.imported_funcs += 1;
+                            }
                             TypeRef::Memory(_) => module.memory_imported = true,
                             TypeRef::Table(_) => bail!("the web runtime imports its table"),
                             TypeRef::Global(_) => bail!("the web runtime imports globals"),
@@ -322,6 +541,14 @@ impl<'a> Module<'a> {
                         {
                             module.no_strip.push(module.symbols.len() as u32);
                         }
+                        if let SymbolInfo::Func {
+                            index,
+                            name: Some(name),
+                            ..
+                        } = &symbol
+                        {
+                            module.func_names.push((*index, name));
+                        }
                         let symbol = module.symbol(symbol)?;
                         module.symbols.push(symbol);
                     }
@@ -425,6 +652,17 @@ impl<'a> Module<'a> {
 
     fn func_count(&self) -> usize {
         self.imported_funcs as usize + self.bodies.len()
+    }
+
+    /// The functions whose name in the symbol table has `mark`.
+    fn marked(&self, mark: &str) -> Vec<bool> {
+        let mut marked = vec![false; self.func_count()];
+        for &(func, name) in &self.func_names {
+            if name.contains(mark) {
+                marked[func as usize] = true;
+            }
+        }
+        marked
     }
 
     /// The function a relocation names.
@@ -544,6 +782,67 @@ impl<'a> Module<'a> {
             }
         }
         Ok(live)
+    }
+
+    /// The functions `stop` marks that `start` reaches first: each path,
+    /// through code and the data it refers to, ends at the first of them
+    /// it meets, and does not go on into the functions `main` has
+    /// ([`made_by_type`]).
+    fn first_reached(
+        &self,
+        start: u32,
+        body_relocs: &[Range<usize>],
+        main: &Live,
+        stop: &[bool],
+    ) -> anyhow::Result<Vec<u32>> {
+        let mut seen = vec![false; self.func_count()];
+        let mut seen_symbols = vec![false; self.symbols.len()];
+        let mut funcs = vec![start];
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut found = Vec::new();
+        loop {
+            let entries: Vec<RelocationEntry> = if let Some(func) = funcs.pop() {
+                if std::mem::replace(&mut seen[func as usize], true) {
+                    continue;
+                }
+                if stop[func as usize] {
+                    found.push(func);
+                    continue;
+                }
+                if func != start && main.funcs[func as usize] {
+                    continue;
+                }
+                let Some(defined) = func.checked_sub(self.imported_funcs) else {
+                    continue;
+                };
+                self.code_relocs[body_relocs[defined as usize].clone()].to_vec()
+            } else if let Some((start, end)) = ranges.pop() {
+                let lo = self.data_relocs.partition_point(|r| r.address < start);
+                let hi = self.data_relocs.partition_point(|r| r.address < end);
+                self.data_relocs[lo..hi].iter().map(|r| r.entry).collect()
+            } else {
+                break;
+            };
+            for entry in entries {
+                match entry.ty {
+                    RelocationType::FunctionIndexLeb
+                    | RelocationType::FunctionIndexI32
+                    | RelocationType::TableIndexSleb
+                    | RelocationType::TableIndexI32 => funcs.push(self.func_of(&entry)?),
+                    RelocationType::MemoryAddrLeb
+                    | RelocationType::MemoryAddrSleb
+                    | RelocationType::MemoryAddrI32 => {
+                        if let Some(Symbol::Data(data)) = self.symbols.get(entry.index as usize)
+                            && !std::mem::replace(&mut seen_symbols[entry.index as usize], true)
+                        {
+                            ranges.push((data.start, data.end));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// The ranges of the data segments no data symbol covers.
@@ -685,7 +984,7 @@ fn read_u32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use wasmparser::Validator;
 
     use super::*;
@@ -695,6 +994,33 @@ mod tests {
     /// (function 1) calls function 2 and loads `d0`; function 2 takes its
     /// own address; `d0` holds a pointer into itself.
     fn module() -> Vec<u8> {
+        module_named("b", "c")
+    }
+
+    /// [`module`] with `gate` the name of function 0 (`b`) and `callee` that
+    /// of function 2 (`c`).
+    pub(in crate::web) fn module_named(gate: &str, callee: &str) -> Vec<u8> {
+        module_exporting(gate, "a", callee)
+    }
+
+    pub(in crate::web) fn module_exporting(gate: &str, entry: &str, callee: &str) -> Vec<u8> {
+        module_linking(gate, entry, callee, false, true)
+    }
+
+    /// [`module_exporting`], where the gate (function 0) takes the address
+    /// of function 2 in place of its own when `gate_reaches`, and the entry
+    /// (function 1) calls itself in place of function 2 unless
+    /// `entry_reaches`.
+    pub(in crate::web) fn module_linking(
+        gate: &str,
+        entry: &str,
+        callee: &str,
+        gate_reaches: bool,
+        entry_reaches: bool,
+    ) -> Vec<u8> {
+        // The symbol (function) and its table slot or index.
+        let (gate_takes, slot): (u8, i32) = if gate_reaches { (2, 2) } else { (0, 1) };
+        let entry_calls: u8 = if entry_reaches { 2 } else { 1 };
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -710,7 +1036,7 @@ mod tests {
         section(&mut wasm, 4, &[1, 0x70, 1, 3, 3]);
         section(&mut wasm, 5, &[1, 0, 1]);
         let mut exports = vec![3];
-        for (export, kind, index) in [("b", 0, 0), ("a", 0, 1), ("memory", 2, 0)] {
+        for (export, kind, index) in [(gate, 0, 0), (entry, 0, 1), ("memory", 2, 0)] {
             name(&mut exports, export);
             exports.extend_from_slice(&[kind, index]);
         }
@@ -723,8 +1049,11 @@ mod tests {
         let mut code_relocs = Vec::new();
         let mut code = vec![3];
         for ops in [
-            &[(0x41, 1, 0, 1), (0x41, 4, 4, 1024)][..],
-            &[(0x10, 0, 2, 2), (0x41, 4, 3, 1040)],
+            &[(0x41, 1, gate_takes, slot), (0x41, 4, 4, 1024)][..],
+            &[
+                (0x10, 0, entry_calls, i32::from(entry_calls)),
+                (0x41, 4, 3, 1040),
+            ],
             &[(0x41, 1, 2, 2)],
         ] {
             let mut bytes = vec![0];
@@ -764,7 +1093,7 @@ mod tests {
         name(&mut linking, "linking");
         linking.push(2);
         let mut symbols = vec![5];
-        for (index, func) in ["b", "a", "c"].iter().enumerate() {
+        for (index, func) in [gate, entry, callee].iter().enumerate() {
             symbols.extend_from_slice(&[0, 0, index as u8]);
             name(&mut symbols, func);
         }
@@ -807,7 +1136,7 @@ mod tests {
     fn a_lazy_gate_gets_what_only_it_reaches() {
         let wasm = module();
         Validator::new().validate_all(&wasm).unwrap();
-        let split = split::split(&wasm, &["a", "memory"], &["b"]).unwrap();
+        let split = split::split(&wasm, &["a", "memory"], &["b"], false).unwrap();
 
         let main = parts(&split.main);
         assert_eq!(main.bodies.len(), 2);
@@ -823,11 +1152,7 @@ mod tests {
         assert_eq!(main.data, [(1040, d0)]);
         assert!(main.exports.iter().any(|(name, _)| name == "a"));
         assert!(!main.exports.iter().any(|(name, _)| name == "b"));
-        assert!(
-            main.exports
-                .iter()
-                .any(|(name, _)| name == "__indirect_function_table")
-        );
+        assert!(main.exports.iter().any(|(name, _)| name == "__nsh_table"));
 
         let [side] = &split.sides[..] else {
             panic!("one side module")
@@ -841,16 +1166,505 @@ mod tests {
         assert_eq!(read_sleb5(&side.bodies[0][9..]), 1024);
     }
 
+    /// `wasm` split without its [`unused_gates`], as `web::app_split`
+    /// leaves them out.
+    fn pruned(wasm: &[u8]) -> Vec<u8> {
+        let unused = unused_gates(wasm, &[]).unwrap();
+        assert!(!unused.is_empty());
+        let exports = exports(wasm).unwrap();
+        let keep: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !unused.iter().any(|u| u == name))
+            .collect();
+        split::split(wasm, &keep, &[], false).unwrap().main
+    }
+
+    #[test]
+    fn the_shader_gate_goes_when_nothing_shows_a_shader() {
+        let wasm = module_named(SHADER_GATE, "nsh_core::shader::other");
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), [SHADER_GATE]);
+        let pruned = pruned(&wasm);
+        Validator::new().validate_all(&pruned).unwrap();
+        let pruned = parts(&pruned);
+        assert!(pruned.exports.iter().any(|(name, _)| name == "a"));
+        assert!(!pruned.exports.iter().any(|(name, _)| name == SHADER_GATE));
+        assert_eq!(pruned.bodies.len(), 2);
+    }
+
+    #[test]
+    fn the_shader_gate_stays_when_the_app_shows_a_shader() {
+        let wasm = module_named(SHADER_GATE, &format!("nsh_core::shader::{SHADER_MARK}"));
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn part_gates_go_when_nothing_makes_a_component_by_name() {
+        let wasm = module_named("nsh_part_plot", "nsh_core::element::component::missing_x");
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
+        let pruned = pruned(&wasm);
+        Validator::new().validate_all(&pruned).unwrap();
+        let pruned = parts(&pruned);
+        assert!(pruned.exports.iter().any(|(name, _)| name == "a"));
+        assert!(
+            !pruned
+                .exports
+                .iter()
+                .any(|(name, _)| name.starts_with("nsh_part_"))
+        );
+        // The gate's own function is gone with it.
+        assert_eq!(pruned.bodies.len(), 2);
+    }
+
+    /// The function that tells component `ty` apart ([`TYPE_ID_MARK`]).
+    fn type_id(ty: &str) -> String {
+        format!("nsh_core::element::component::{TYPE_ID_MARK}::<{ty}>")
+    }
+
+    #[test]
+    fn part_gates_stay_when_the_app_makes_their_component_by_name() {
+        // The gate registers `Plot`, which the entry makes by name.
+        let wasm = module_linking("nsh_part_plot", "a", &type_id("nsh_base::Plot"), true, true);
+        Validator::new().validate_all(&wasm).unwrap();
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn part_gates_go_when_the_app_makes_only_other_components_by_name() {
+        // The entry makes another component by name (its type is the
+        // entry's own function here), not the gate's `Plot`.
+        let wasm = module_linking(
+            "nsh_part_plot",
+            &type_id("app::Other"),
+            &type_id("nsh_base::Plot"),
+            true,
+            false,
+        );
+        Validator::new().validate_all(&wasm).unwrap();
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
+        let pruned = pruned(&wasm);
+        Validator::new().validate_all(&pruned).unwrap();
+        let pruned = parts(&pruned);
+        assert!(
+            !pruned
+                .exports
+                .iter()
+                .any(|(name, _)| name.starts_with("nsh_part_"))
+        );
+        // The gate and the type only it reaches are gone.
+        assert_eq!(pruned.bodies.len(), 1);
+    }
+
+    #[test]
+    fn a_part_gate_whose_components_are_not_found_stays_when_the_app_makes_one_by_name() {
+        // The gate reaches no component's type: it stays when the entry
+        // makes any component by name, and goes when it makes none.
+        let wasm = module_named("nsh_part_plot", &type_id("app::Other"));
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+        let wasm = module_named("nsh_part_plot", "app::helper");
+        assert_eq!(unused_gates(&wasm, &[]).unwrap(), ["nsh_part_plot"]);
+    }
+
+    /// The gate of a part of an app's own UI set, as `web::ui_set_part_gate`
+    /// names it.
+    const APP_PART: &str = "nsh_ui_set_app_ui__Editor";
+
+    #[test]
+    fn app_part_gates_go_with_nsh_base_parts_when_their_component_is_not_made_by_name() {
+        let editor = type_id("app::Editor");
+        let wasm = module_linking(APP_PART, "a", &editor, true, false);
+        // Not a part the app loads on demand: kept, as every other export.
+        assert!(unused_gates(&wasm, &[]).unwrap().is_empty());
+        assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
+        let wasm = module_linking(APP_PART, &type_id("app::Other"), &editor, true, false);
+        assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
+        let wasm = module_linking(APP_PART, "a", &editor, true, true);
+        assert!(unused_gates(&wasm, &[APP_PART]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_app_part_is_made_by_type_when_the_main_module_reaches_its_make() {
+        let make = format!("nsh_core::element::component::{MAKE_MARK}::<app::Editor>");
+        // The gate takes the component's `make`, and so does the entry.
+        let wasm = module_linking(APP_PART, "a", &make, true, true);
+        Validator::new().validate_all(&wasm).unwrap();
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert_eq!(kept.by_type, [APP_PART]);
+        assert!(kept.no_make.is_empty());
+        // Only the gate does: the app makes it by name, or not at all.
+        let wasm = module_linking(APP_PART, "a", &make, true, false);
+        assert_eq!(
+            made_by_type(&wasm, &["a"], &[APP_PART]).unwrap(),
+            KeptParts::default()
+        );
+        // A part the gate reaches no `make` of stays where it was, told
+        // apart from one made by type.
+        let wasm = module_linking(APP_PART, "a", "app::helper", true, false);
+        let kept = made_by_type(&wasm, &["a"], &[APP_PART]).unwrap();
+        assert!(kept.by_type.is_empty());
+        assert_eq!(kept.no_make, [APP_PART]);
+        assert!(kept.contains(APP_PART));
+        assert_eq!(
+            made_by_type(&wasm, &["a"], &[]).unwrap(),
+            KeptParts::default()
+        );
+    }
+
+    #[test]
+    fn a_runtime_without_part_gates_is_left_alone() {
+        assert!(unused_gates(&module(), &[]).unwrap().is_empty());
+    }
+
+    /// A runtime whose crates call JS through wasm-bindgen, as wasm-ld
+    /// writes it with `--emit-relocs`: function 0 is a JS function
+    /// wasm-bindgen provides, 1 the generic imports' descriptor; the gate
+    /// `b` (2) calls `h` (3), which calls 0, `k` (4), which calls `g` (5),
+    /// the shim of a generic import (it calls 1), and `p` (6); `a` (7) is
+    /// the main module's. It has the stack pointer, named, and the features
+    /// wasm-bindgen reads.
+    fn bindgen_module() -> Vec<u8> {
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        fn name(out: &mut Vec<u8>, name: &str) {
+            put_uleb(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        let mut imports = vec![2];
+        for field in ["__wbg_now_1", "__wbindgen_describe_generic_import"] {
+            name(&mut imports, "__wbindgen_placeholder__");
+            name(&mut imports, field);
+            imports.extend_from_slice(&[0, 0]);
+        }
+        section(&mut wasm, 2, &imports);
+        section(&mut wasm, 3, &[6, 0, 0, 0, 0, 0, 0]);
+        section(&mut wasm, 4, &[1, 0x70, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        section(&mut wasm, 6, &[1, 0x7f, 1, 0x41, 0x80, 0x08, 0x0b]);
+        let mut exports = vec![3];
+        for (export, kind, index) in [("b", 0, 2), ("a", 0, 7), ("memory", 2, 0)] {
+            name(&mut exports, export);
+            exports.extend_from_slice(&[kind, index]);
+        }
+        section(&mut wasm, 7, &exports);
+
+        // Each function's callees; the symbols are the functions' indices.
+        let mut code = vec![6];
+        let mut relocs = Vec::new();
+        for callees in [&[3, 4, 6][..], &[0], &[5], &[1], &[], &[]] {
+            let mut body = vec![0];
+            let mut at = Vec::new();
+            for &callee in callees {
+                body.push(0x10);
+                at.push((body.len(), callee));
+                let mut padded = [0; 5];
+                put_uleb5(&mut padded, callee);
+                body.extend_from_slice(&padded);
+            }
+            body.push(0x0b);
+            code.push(body.len() as u8);
+            for (offset, callee) in at {
+                relocs.push((code.len() + offset, callee));
+            }
+            code.extend_from_slice(&body);
+        }
+        let code_index = 7;
+        section(&mut wasm, 10, &code);
+
+        let mut custom = Vec::new();
+        name(&mut custom, "target_features");
+        custom.extend_from_slice(&[1, b'+']);
+        name(&mut custom, "reference-types");
+        section(&mut wasm, 0, &custom);
+        let mut names = Vec::new();
+        name(&mut names, "name");
+        let mut funcs = vec![1, 7];
+        name(&mut funcs, "a");
+        names.push(1);
+        put_uleb(&mut names, funcs.len() as u64);
+        names.extend_from_slice(&funcs);
+        let mut globals = vec![1, 0];
+        name(&mut globals, "__stack_pointer");
+        names.push(7);
+        put_uleb(&mut names, globals.len() as u64);
+        names.extend_from_slice(&globals);
+        section(&mut wasm, 0, &names);
+
+        let mut linking = Vec::new();
+        name(&mut linking, "linking");
+        linking.push(2);
+        let mut symbols = vec![8];
+        for index in 0..2 {
+            // Undefined: the imports, without names of their own.
+            symbols.extend_from_slice(&[0, 0x10, index]);
+        }
+        for (index, func) in ["b", "h", "k", "g", "p", "a"].iter().enumerate() {
+            symbols.extend_from_slice(&[0, 0, index as u8 + 2]);
+            name(&mut symbols, func);
+        }
+        linking.push(8);
+        put_uleb(&mut linking, symbols.len() as u64);
+        linking.extend_from_slice(&symbols);
+        section(&mut wasm, 0, &linking);
+
+        let mut reloc = Vec::new();
+        name(&mut reloc, "reloc.CODE");
+        reloc.extend_from_slice(&[code_index, relocs.len() as u8]);
+        for (at, symbol) in relocs {
+            reloc.push(0);
+            put_uleb(&mut reloc, at as u64);
+            put_uleb(&mut reloc, u64::from(symbol));
+        }
+        section(&mut wasm, 0, &reloc);
+        wasm
+    }
+
+    /// The names of `wasm`'s custom sections, its imports and its exports.
+    fn outline(wasm: &[u8]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (mut customs, mut imports, mut exports) = (Vec::new(), Vec::new(), Vec::new());
+        for payload in Parser::new(0).parse_all(wasm) {
+            match payload.unwrap() {
+                Payload::CustomSection(custom) => customs.push(custom.name().to_owned()),
+                Payload::ImportSection(reader) => {
+                    for import in reader.into_imports() {
+                        let import = import.unwrap();
+                        imports.push(format!("{}.{}", import.module, import.name));
+                    }
+                }
+                Payload::ExportSection(reader) => {
+                    for export in reader {
+                        exports.push(export.unwrap().name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (customs, imports, exports)
+    }
+
+    #[test]
+    fn what_calls_js_through_wasm_bindgen_stays_in_the_main_module() {
+        let wasm = bindgen_module();
+        Validator::new().validate_all(&wasm).unwrap();
+
+        // Split for a page alone, `h`, `k` and `g` go with the gate, which
+        // then calls wasm-bindgen's imports through the main module.
+        let plain = split::split(&wasm, &["a", "memory"], &["b"], false).unwrap();
+        assert_eq!(parts(&plain.main).bodies.len(), 1);
+        let [side] = &plain.sides[..] else {
+            panic!("one side module")
+        };
+        let (_, imports, _) = outline(&side.bytes);
+        assert!(imports.contains(&"main.__nsh_f0".to_owned()), "{imports:?}");
+
+        // Split for wasm-bindgen, which rewrites what calls its imports and
+        // the generic imports' shims: they stay in the main module, and the
+        // gate's module calls them there.
+        let split = split::split(&wasm, &["a", "memory"], &["b"], true).unwrap();
+        let [side] = &split.sides[..] else {
+            panic!("one side module")
+        };
+        assert_eq!(side.gate.as_deref(), Some("b"));
+        let (customs, imports, exports) = outline(&side.bytes);
+        assert!(customs.is_empty(), "{customs:?}");
+        assert_eq!(
+            imports,
+            [
+                "main.memory",
+                "main.__nsh_table",
+                "main.__nsh_g0",
+                "main.__nsh_f3",
+                "main.__nsh_f4",
+            ]
+        );
+        assert_eq!(exports, ["b"]);
+        // `b` and `p`.
+        let mut bodies = 0;
+        for payload in Parser::new(0).parse_all(&side.bytes) {
+            if let Payload::CodeSectionEntry(_) = payload.unwrap() {
+                bodies += 1;
+            }
+        }
+        assert_eq!(bodies, 2);
+
+        let (customs, imports, exports) = outline(&split.main);
+        // What wasm-bindgen reads: the features, the globals' names.
+        assert_eq!(customs, ["target_features", "name"]);
+        assert_eq!(
+            imports,
+            [
+                "__wbindgen_placeholder__.__wbg_now_1",
+                "__wbindgen_placeholder__.__wbindgen_describe_generic_import"
+            ]
+        );
+        assert!(exports.contains(&"__nsh_f3".to_owned()), "{exports:?}");
+        assert!(!exports.contains(&"__nsh_f0".to_owned()), "{exports:?}");
+        let mut names = None;
+        let mut bodies = 0;
+        for payload in Parser::new(0).parse_all(&split.main) {
+            match payload.unwrap() {
+                Payload::CustomSection(custom) if custom.name() == "name" => {
+                    names = Some(custom.data().to_vec());
+                }
+                Payload::CodeSectionEntry(_) => bodies += 1,
+                _ => {}
+            }
+        }
+        // `h`, `k`, `g` and `a`.
+        assert_eq!(bodies, 4);
+        // The functions' names are gone with their indices.
+        let mut globals = vec![7, 18, 1, 0];
+        put_uleb(&mut globals, 15);
+        globals.extend_from_slice(b"__stack_pointer");
+        assert_eq!(names.unwrap(), globals);
+        Validator::new().validate_all(&split.main).unwrap();
+
+        // What wasm-bindgen writes must still have what the side module
+        // imports.
+        split::check_processed(&split.main, &split.main).unwrap();
+        let error = split::check_processed(&split.main, &plain.main)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`__nsh_f3`"), "{error}");
+    }
+
+    /// A main module as [`split::check_processed`] reads it: a table of
+    /// `table` slots whose slots from 1 hold `slots` (functions of type 0,
+    /// `() -> ()`, or 1, `(i32) -> ()`), the `__nsh_g0` global of `global`,
+    /// and `data` (start, length) in its memory.
+    fn shared_main(table: u8, slots: &[u8], global: i8, data: (u16, u8)) -> Vec<u8> {
+        shared_main_with_glue(table, slots, global, data, None)
+    }
+
+    /// [`shared_main`], with an imported function of type 0, as
+    /// wasm-bindgen's glue, in slot `glue` instead of what `slots` has there.
+    fn shared_main_with_glue(
+        table: u8,
+        slots: &[u8],
+        global: i8,
+        data: (u16, u8),
+        glue: Option<u8>,
+    ) -> Vec<u8> {
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[2, 0x60, 0, 0, 0x60, 1, 0x7f, 0]);
+        let imported = u8::from(glue.is_some());
+        if glue.is_some() {
+            section(&mut wasm, 2, &[1, 3, b'w', b'b', b'g', 1, b'f', 0, 0]);
+        }
+        // Function 0, `__nsh_f0`, then one per slot.
+        let mut funcs = vec![slots.len() as u8 + 1, 0];
+        funcs.extend_from_slice(slots);
+        section(&mut wasm, 3, &funcs);
+        section(&mut wasm, 4, &[1, 0x70, 0, table]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        section(&mut wasm, 6, &[1, 0x7f, 1, 0x41, global as u8 & 0x7f, 0x0b]);
+        let mut exports = vec![4];
+        for (name, kind) in [
+            ("memory", 2),
+            (split::TABLE, 1),
+            ("__nsh_g0", 3),
+            ("__nsh_f0", 0),
+        ] {
+            put_uleb(&mut exports, name.len() as u64);
+            exports.extend_from_slice(name.as_bytes());
+            let index = if kind == 0 { imported } else { 0 };
+            exports.extend_from_slice(&[kind, index]);
+        }
+        section(&mut wasm, 7, &exports);
+        let mut elements = vec![1, 0, 0x41, 1, 0x0b, slots.len() as u8];
+        elements.extend((1..=slots.len() as u8).map(|slot| {
+            if glue == Some(slot) {
+                0
+            } else {
+                slot + imported
+            }
+        }));
+        section(&mut wasm, 9, &elements);
+        let mut code = vec![slots.len() as u8 + 1];
+        for _ in 0..=slots.len() {
+            code.extend_from_slice(&[2, 0, 0x0b]);
+        }
+        section(&mut wasm, 10, &code);
+        let (start, len) = data;
+        let mut segment = vec![1, 0, 0x41];
+        // A signed LEB128 of at most 3 bytes.
+        let start = u32::from(start);
+        segment.extend_from_slice(&[
+            (start & 0x7f) as u8 | 0x80,
+            ((start >> 7) & 0x7f) as u8 | 0x80,
+            (start >> 14) as u8,
+            0x0b,
+            len,
+        ]);
+        segment.resize(segment.len() + len as usize, 0);
+        section(&mut wasm, 11, &segment);
+        Validator::new().validate_all(&wasm).unwrap();
+        wasm
+    }
+
+    #[test]
+    fn wasm_bindgen_must_leave_what_side_modules_import_as_it_was() {
+        let main = shared_main(4, &[0, 1], 7, (1024, 16));
+        split::check_processed(&main, &main).unwrap();
+        // A larger table and less data are fine.
+        split::check_processed(&main, &shared_main(8, &[0, 1], 7, (1024, 8))).unwrap();
+        // So is an import of wasm-bindgen's glue, of another type, where it
+        // replaced a function describing a closure or a cast (#3971).
+        let glue = shared_main_with_glue(4, &[0, 1], 7, (1024, 16), Some(2));
+        split::check_processed(&main, &glue).unwrap();
+        for (processed, expected) in [
+            (
+                shared_main(2, &[0], 7, (1024, 16)),
+                "changed the main module's `__nsh_table`",
+            ),
+            (shared_main(4, &[0], 7, (1024, 16)), "changed which slots"),
+            (
+                shared_main(4, &[0, 1, 0], 7, (1024, 16)),
+                "changed which slots",
+            ),
+            (
+                shared_main(4, &[0, 0], 7, (1024, 16)),
+                "the type of the function in slot 2",
+            ),
+            (
+                shared_main(4, &[0, 1], 8, (1024, 16)),
+                "changed the main module's `__nsh_g0`",
+            ),
+            (
+                shared_main(4, &[0, 1], 7, (1024, 17)),
+                "put data at 1024..1041",
+            ),
+            (
+                shared_main(4, &[0, 1], 7, (2048, 1)),
+                "put data at 2048..2049",
+            ),
+        ] {
+            let error = split::check_processed(&main, &processed)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
     #[test]
     fn without_lazy_gates_it_keeps_what_the_exports_reach() {
-        let split = split::split(&module(), &["a", "memory"], &[]).unwrap();
+        let split = split::split(&module(), &["a", "memory"], &[], false).unwrap();
         assert!(split.sides.is_empty());
         assert_eq!(parts(&split.main).bodies.len(), 2);
     }
 
     #[test]
     fn fails_on_a_missing_export() {
-        let error = split::split(&module(), &["nsh_part_none"], &[])
+        let error = split::split(&module(), &["nsh_part_none"], &[], false)
             .err()
             .unwrap();
         assert!(error.to_string().contains("nsh_part_none"), "{error}");

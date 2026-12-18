@@ -35,13 +35,7 @@ impl Owner {
     ) -> Result<bool, String> {
         require_workspace_client(scope)?;
         let session = self.session(&input.session_id).await?;
-        match workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        {
+        match workspace::validate(&session.configuration.workspace, &self.managed_worktrees).await {
             Ok(()) => Ok(true),
             Err(error) if error == "agent_workspace_unavailable" => Ok(false),
             Err(error) => Err(error),
@@ -208,19 +202,19 @@ impl Statement for WorkspaceChange {
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(connection)?;
         Ok(Prepared {
-            value: self.root,
+            value: self.root.clone(),
             changed: false,
             notification: Notification::NONE,
         })
     }
 
     fn committed(root: Self::Value) {
-        root.capability_source_changed();
+        root.control_source_changed();
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -270,6 +264,13 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
     type Output = SessionWorkspaceChanged;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        match self {
+            Self::Ready(statement) => statement.allows_optimistic_batch(),
+            Self::Rejected(_) => true,
+        }
+    }
+
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         match self {
             Self::Ready(statement) => statement.retain(),
@@ -290,7 +291,7 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let result = match self {
@@ -299,7 +300,7 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
                 || statement.execute(connection),
                 workspace_change_rejection,
             )?,
-            Self::Rejected(result) => Err(result),
+            Self::Rejected(result) => Err(result.clone()),
         };
         Ok(match result {
             Ok(prepared) => Prepared {

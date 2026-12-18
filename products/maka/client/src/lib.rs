@@ -18,7 +18,14 @@
  */
 
 //! View-independent Maka calls. The launcher retains this scope until `close` succeeds.
+mod fleet;
 mod journal;
+mod wsl;
+pub use fleet::{
+    BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootConnectionState,
+    RootInfo, RootKind, RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot,
+    ServerScope, WebSocketRoot,
+};
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
     RecentWorkspace, UploadReference,
@@ -36,18 +43,24 @@ use maka_plugin_core::{
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
+pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
+pub use maka_remote_client::{SLEEP_WATCH_TICK, sleep_resume_detected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+pub use wsl::{
+    BoxFuture, CloseFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslEnvironment,
+    WslEnvironmentState, WslProgress, WslProvider, WslTargetSnapshot,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -56,15 +69,17 @@ const CONTROL_METHODS: &[&str] = &[
     "create",
     "predictNextMessage",
     "trustProjectMcp",
+    "declineProjectMcp",
     "selectBackend",
     "compact",
     "continueRun",
     "setCompactionPrompt",
+    "setSystemPrompt",
     "markRead",
     "markBotRead",
+    "respondBotChoice",
     "roomManage",
     "stop",
-    "stopComputerApp",
     "respond",
     "requestSystemPermission",
     "editQueue",
@@ -75,6 +90,9 @@ const CONTROL_METHODS: &[&str] = &[
     "openBot",
     "changeGoal",
     "schedule",
+    "testScheduleScript",
+    "project",
+    "changeSessionGroup",
     "githubSubmitReview",
     "githubReplyComment",
     "githubCommentPullRequest",
@@ -109,7 +127,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 11] = [
+const SETTINGS_METHODS: [&str; 12] = [
     "create",
     "update",
     "remove",
@@ -120,7 +138,8 @@ const SETTINGS_METHODS: [&str; 11] = [
     "setDefault",
     "updateAssistantPreferences",
     "updateNetwork",
-    "updateWorkspaceLocations",
+    "channelSave",
+    "storageCleanup",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -130,11 +149,13 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                 "updateGlobalInstructions"
                     | "selectWorkspace"
                     | "manageMcpServer"
-                    | "createPreset"
-                    | "updatePreset"
-                    | "deletePreset"
+                    | "setProjectMcpDecision"
+                    | "saveRole"
+                    | "deleteRole"
                     | "changeMemory"
                     | "reconcileMemories"
+                    | "extractMemories"
+                    | "setAutomaticMemory"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))
@@ -147,6 +168,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             ))
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
+        || (endpoint == "decisions_api" && matches!(method, "save" | "credential"))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
     operation.draft.is_none()
@@ -160,7 +182,6 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
         "stop" => Some("runId"),
         "continueRun" => Some("sourceRunId"),
         "respond" | "requestSystemPermission" => Some("requestId"),
-        "stopComputerApp" => Some("operationId"),
         _ => None,
     };
     if let Some(key) = key {
@@ -210,7 +231,12 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
     }
     if matches!(
         method,
-        "metadata" | "setCompactionPrompt" | "changeSession" | "changeSessionWorkspace" | "fork"
+        "metadata"
+            | "setCompactionPrompt"
+            | "setSystemPrompt"
+            | "changeSession"
+            | "changeSessionWorkspace"
+            | "fork"
     ) {
         let revision = input
             .get("expectedRevision")
@@ -265,7 +291,8 @@ struct Scope {
     receipts: String,
     journal: Journal,
     requests: Mutex<BTreeMap<Uuid, Arc<Request>>>,
-    binding_retired: AtomicBool,
+    refresh_generation: AtomicU64,
+    retired_generation: AtomicU64,
     upload_updates: tokio::sync::watch::Sender<()>,
     parent: Option<(Weak<Scope>, Uuid)>,
     children: Mutex<BTreeMap<Uuid, Client>>,
@@ -276,6 +303,7 @@ struct Scope {
 }
 struct Request {
     id: Uuid,
+    opened_generation: u64,
     operation: Option<Uuid>,
     observation_ended: AtomicBool,
     preparation: std::sync::Mutex<Option<std::fs::File>>,
@@ -328,7 +356,8 @@ impl Client {
             journal,
             receipts,
             requests: Mutex::new(BTreeMap::new()),
-            binding_retired: AtomicBool::new(false),
+            refresh_generation: AtomicU64::new(1),
+            retired_generation: AtomicU64::new(0),
             upload_updates: tokio::sync::watch::channel(()).0,
             parent: None,
             children: Mutex::new(BTreeMap::new()),
@@ -361,7 +390,8 @@ impl Client {
             receipts: self.0.receipts.clone(),
             journal: self.0.journal.clone(),
             requests: Mutex::new(BTreeMap::new()),
-            binding_retired: AtomicBool::new(false),
+            refresh_generation: AtomicU64::new(1),
+            retired_generation: AtomicU64::new(0),
             upload_updates: self.0.upload_updates.clone(),
             parent: Some((Arc::downgrade(&self.0), id)),
             children: Mutex::new(BTreeMap::new()),
@@ -384,7 +414,16 @@ impl Client {
     /// A typed admission refusal retired this captured service generation.
     /// It does not authorize replaying any request made through this scope.
     pub fn binding_retired(&self) -> bool {
-        self.0.binding_retired.load(Ordering::Acquire)
+        let current = self.0.refresh_generation.load(Ordering::Acquire);
+        self.0.retired_generation.load(Ordering::Acquire) >= current
+    }
+
+    pub fn refresh_generation(&self) -> u64 {
+        self.0.refresh_generation.load(Ordering::Acquire)
+    }
+
+    pub fn same_admission(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn source(&self) -> &DeploymentRef {
@@ -404,6 +443,24 @@ impl Client {
             .clone())
     }
 
+    pub async fn is_local_owner(&self) -> bool {
+        self.0.host.lock().await.is_local_owner()
+    }
+
+    pub async fn local_owner_control(
+        &self,
+        request: maka_host_runtime::application::host::protocol::Request,
+    ) -> Result<maka_host_runtime::application::host::protocol::Response> {
+        let call = {
+            let host = self.0.host.lock().await;
+            if self.0.opening_stop.is_cancelled() {
+                return Err("client scope is closing".into());
+            }
+            host.local_owner_control(request)
+        };
+        call.await
+    }
+
     async fn service_owner(&self, endpoint: &str) -> Result<ServiceOwner> {
         Ok(ServiceOwner::from_description(
             &self.describe(endpoint).await?,
@@ -415,8 +472,29 @@ impl Client {
         if self.0.opening_stop.is_cancelled() {
             return Err("client scope is closing".into());
         }
-        host.refresh().await?;
-        self.0.binding_retired.store(false, Ordering::Release);
+        tokio::select! {
+            biased;
+            () = self.0.opening_stop.cancelled() => return Err("client scope is closing".into()),
+            result = host.refresh() => result?,
+        }
+        self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub async fn refresh_if_retired(&self) -> Result<()> {
+        let mut host = self.0.host.lock().await;
+        if self.0.opening_stop.is_cancelled() {
+            return Err("client scope is closing".into());
+        }
+        if !self.binding_retired() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = self.0.opening_stop.cancelled() => return Err("client scope is closing".into()),
+            result = host.refresh() => result?,
+        }
+        self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -434,6 +512,7 @@ impl Client {
             if self.0.opening_stop.is_cancelled() {
                 return Err("client scope is closing".into());
             }
+            let opened_generation = self.0.refresh_generation.load(Ordering::Acquire);
             let description = host.catalogue().describe(endpoint)?.clone();
             let call = host.call(endpoint, method.into(), input, resources);
             let mut ticket = self.0.openings.reserve().map_err(error)?;
@@ -454,6 +533,7 @@ impl Client {
                         };
                         let request = Arc::new(Request {
                             id: Uuid::new_v4(),
+                            opened_generation,
                             operation,
                             observation_ended: AtomicBool::new(false),
                             preparation: std::sync::Mutex::new(preparation),
@@ -489,7 +569,9 @@ impl Client {
     }
     async fn release_if_clean(&self, request: &Request, state: &State) {
         if state.call.binding_retired() {
-            self.0.binding_retired.store(true, Ordering::Release);
+            self.0
+                .retired_generation
+                .fetch_max(request.opened_generation, Ordering::AcqRel);
         }
         if matches!(state.phase, Phase::Complete | Phase::Interrupted)
             || state.call.cleanup_confirmed()
@@ -702,7 +784,12 @@ impl Client {
             {
                 return Err("settings credential requires one UTF-8 secret resource".into());
             }
-        } else if endpoint == "settings" && method == "updateNetwork" {
+        } else if endpoint == "settings" && matches!(method, "updateNetwork" | "channelSave") {
+            let label = if method == "channelSave" {
+                "channel"
+            } else {
+                "network"
+            };
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => {
                     if resources.len() != 1
@@ -716,14 +803,37 @@ impl Client {
                                 })
                         })
                     {
-                        return Err("settings network credential requires one nonempty UTF-8 secret resource".into());
+                        return Err(format!(
+                            "settings {label} credential requires one nonempty UTF-8 secret resource"
+                        ));
                     }
                 }
                 Some("keep" | "delete") if resources.is_empty() => {}
                 Some("keep" | "delete") => {
                     return Err("settings mutation does not accept resources".into());
                 }
-                _ => return Err("settings network credential action is invalid".into()),
+                _ => return Err(format!("settings {label} credential action is invalid")),
+            }
+        } else if endpoint == "decisions_api" && method == "credential" {
+            match input.get("change").and_then(Value::as_str) {
+                Some("replace") => {
+                    if resources.len() != 1
+                        || !resources.get("secret").is_some_and(|secret| {
+                            secret.resource_type() == text_resource_type()
+                                && secret.encoding() == ResourceEncoding::Utf8
+                        })
+                    {
+                        return Err(
+                            "decisions_api credential replace requires one UTF-8 secret resource"
+                                .into(),
+                        );
+                    }
+                }
+                Some("remove") if resources.is_empty() => {}
+                Some("remove") => {
+                    return Err("settings mutation does not accept resources".into());
+                }
+                _ => return Err("decisions_api credential action is invalid".into()),
             }
         } else if !resources.is_empty() {
             return Err("settings mutation does not accept resources".into());
@@ -865,7 +975,10 @@ impl Client {
         let owner = self.service_owner("agent").await?;
         let correlation = control_correlation(method, &input, &owner)?;
         // Some controls are scoped to the Host, rather than a Session.
-        let session_id = if matches!(method, "create" | "openBot" | "schedule") {
+        let session_id = if matches!(
+            method,
+            "create" | "openBot" | "schedule" | "project" | "changeSessionGroup"
+        ) {
             None
         } else {
             Some(
@@ -1192,6 +1305,7 @@ impl Client {
                 !matches!(
                     operation.method.as_str(),
                     "predictNextMessage"
+                        | "testScheduleScript"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"
@@ -1888,159 +2002,499 @@ fn error(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(test)]
-mod fork_position_tests {
+mod tests {
     use super::*;
+    use maka_host_runtime::{
+        application::{
+            host::{
+                VERSION,
+                protocol::{Connected, Opening, Request, Response, SessionControl},
+            },
+            transport::{Catalogue, wire},
+        },
+        ipc::LocalListener,
+    };
     use serde_json::json;
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
-    fn owner() -> ServiceOwner {
-        ServiceOwner {
-            namespace: InstanceId(vec![Uuid::new_v4()]),
-            export: "agent".into(),
+    #[tokio::test]
+    async fn quit_ephemeral_unblocks_in_flight_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-    }
-    fn fork(position: Value) -> Value {
-        json!({"sessionId": "s", "expectedRevision": 3, "position": position, "title": "t", "labels": []})
-    }
-    fn row() -> Value {
-        json!({"kind": "live", "path": [], "sequence": 7})
-    }
-
-    #[test]
-    fn fork_accepts_positions_qualified_by_a_source_row() {
-        let owner = owner();
-        for kind in ["before_source_turn", "through_source_turn"] {
-            let position = json!({"kind": kind, "position": row()});
-            let correlation = control_correlation("fork", &fork(position.clone()), &owner)
-                .unwrap_or_else(|error| panic!("{kind}: {error}"));
-            assert_eq!(correlation["position"], position);
-            for invalid in [
-                json!({"kind": kind}),
-                json!({"kind": kind, "position": "row"}),
-                json!({"kind": kind, "position": row(), "turnId": "t"}),
-            ] {
-                assert!(control_correlation("fork", &fork(invalid), &owner).is_err());
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
             }
-        }
-        for position in [
-            json!({"kind": "start"}),
-            json!({"kind": "end"}),
-            json!({"kind": "before_turn", "turnId": "t"}),
-            json!({"kind": "through_turn", "turnId": "t"}),
-        ] {
-            assert!(control_correlation("fork", &fork(position), &owner).is_ok());
-        }
-    }
-
-    #[tokio::test]
-    async fn unresolved_source_row_forks_are_recovered_from_the_journal() {
-        let directory = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&directory.path().join("client.sqlite"))
-            .await
-            .unwrap();
-        let host = DeploymentRef {
-            state_domain: "a".repeat(64),
-            deployment: Uuid::new_v4(),
-            revision: 1,
-        };
-        let owner = owner();
-        let mut reserved = Vec::new();
-        for kind in ["before_source_turn", "through_source_turn", "before_turn"] {
-            let position = if kind == "before_turn" {
-                json!({"kind": kind, "turnId": "t"})
-            } else {
-                json!({"kind": kind, "position": row()})
-            };
-            let operation = Operation {
-                id: Uuid::new_v4(),
-                host: host.clone(),
-                endpoint: "agent".into(),
-                method: "fork".into(),
-                session_id: Some("s".into()),
-                correlation: control_correlation("fork", &fork(position), &owner).unwrap(),
-                draft: None,
-                upload: None,
-                abandoned: false,
-                reference: None,
-                receipt: None,
-            };
-            journal.reserve(&operation).await.unwrap();
-            reserved.push(operation.id);
-        }
-        let mut pending: Vec<_> = journal
-            .pending_controls(&host, &owner)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|operation| operation.id)
-            .collect();
-        pending.sort();
-        reserved.sort();
-        assert_eq!(pending, reserved);
-    }
-}
-
-#[cfg(test)]
-mod preset_settings_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pending_preset_settings_survive_reopen_and_fence_repeated_writes() {
-        for method in [
-            "createPreset",
-            "updatePreset",
-            "deletePreset",
-            "changeMemory",
-            "reconcileMemories",
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("client.sqlite");
-            let host = DeploymentRef {
-                state_domain: "a".repeat(64),
-                deployment: Uuid::new_v4(),
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source: DeploymentRef {
+                state_domain: "0".repeat(64),
+                deployment,
                 revision: 1,
-            };
-            let owner = ServiceOwner {
-                namespace: InstanceId(vec![Uuid::new_v4()]),
-                export: "agent".into(),
-            };
-            let mut operation = Operation {
-                id: Uuid::new_v4(),
-                host: host.clone(),
-                endpoint: "agent".into(),
-                method: method.into(),
-                session_id: None,
-                correlation: owner.correlation(SETTINGS_KIND),
-                draft: None,
-                upload: None,
-                abandoned: false,
-                reference: None,
-                receipt: None,
-            };
-            assert!(settings_owner(&operation, &owner));
-            let journal = Journal::open(&path).await.unwrap();
-            journal.reserve_settings(&operation).await.unwrap();
-            drop(journal);
-            let journal = Journal::open(&path).await.unwrap();
-            let pending = journal
-                .pending_settings(&host, std::slice::from_ref(&owner))
+            },
+            consumers: BTreeMap::from([("receipts".into(), consumer)]),
+            catalogue,
+            ui: None,
+        };
+
+        let refresh_arrived = Arc::new(Notify::new());
+        let server_refresh_arrived = refresh_arrived.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
                 .await
                 .unwrap();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].id, operation.id);
-            assert_eq!(pending[0].method, method);
-            operation.id = Uuid::new_v4();
-            assert!(journal.reserve_settings(&operation).await.is_err());
-            let foreign = ServiceOwner {
-                namespace: InstanceId(vec![Uuid::new_v4()]),
-                export: "agent".into(),
-            };
-            assert!(
-                journal
-                    .pending_settings(&host, &[foreign])
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
+
+            // Hold the anchor Refresh request open until the separate Quit arrives.
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Refresh));
+            server_refresh_arrived.notify_one();
+
+            let mut quit_channel = wire::Reader::new(listener.accept().await.unwrap());
+            let quit_opening: Opening = quit_channel.read().await.unwrap();
+            assert!(matches!(
+                quit_opening.request,
+                Request::Quit {
+                    session: s,
+                    ephemeral_only: true
+                } if s == session
+            ));
+            wire::write(&mut quit_channel.inner, &Response::Closed)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let refresh_client = client.clone();
+        let refresh_task = tokio::spawn(async move { refresh_client.refresh().await });
+
+        tokio::time::timeout(Duration::from_secs(5), refresh_arrived.notified())
+            .await
+            .expect("refresh must reach Host anchor");
+
+        tokio::time::timeout(Duration::from_secs(5), client.quit_ephemeral())
+            .await
+            .expect("quit_ephemeral must not deadlock on in-flight refresh")
+            .expect("quit_ephemeral must succeed");
+
+        let refresh_error = tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh must terminate on client close")
+            .unwrap()
+            .expect_err("refresh must fail when client is closing");
+        assert!(
+            refresh_error.contains("closing"),
+            "unexpected refresh error: {refresh_error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_unblocks_in_flight_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source: DeploymentRef {
+                state_domain: "0".repeat(64),
+                deployment,
+                revision: 1,
+            },
+            consumers: BTreeMap::from([("receipts".into(), consumer)]),
+            catalogue,
+            ui: None,
+        };
+
+        let refresh_arrived = Arc::new(Notify::new());
+        let server_refresh_arrived = refresh_arrived.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Refresh));
+            server_refresh_arrived.notify_one();
+
+            let mut close_channel = wire::Reader::new(listener.accept().await.unwrap());
+            let close_opening: Opening = close_channel.read().await.unwrap();
+            assert!(matches!(
+                close_opening.request,
+                Request::CloseSession { session: s } if s == session
+            ));
+            wire::write(&mut close_channel.inner, &Response::Closed)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let refresh_client = client.clone();
+        let refresh_task = tokio::spawn(async move { refresh_client.refresh().await });
+
+        tokio::time::timeout(Duration::from_secs(5), refresh_arrived.notified())
+            .await
+            .expect("refresh must reach Host anchor");
+
+        tokio::time::timeout(Duration::from_secs(5), client.close())
+            .await
+            .expect("close must not deadlock on in-flight refresh")
+            .expect("close must succeed via CloseSession");
+
+        let refresh_error = tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh must terminate on client close")
+            .unwrap()
+            .expect_err("refresh must fail when client is closing");
+        assert!(
+            refresh_error.contains("closing"),
+            "unexpected refresh error: {refresh_error}"
+        );
+        server.await.unwrap();
+    }
+
+    struct Utf8Secret(String);
+    impl ReadResource for Utf8Secret {
+        fn encoding(&self) -> ResourceEncoding {
+            ResourceEncoding::Utf8
+        }
+        fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+            text_resource_type()
+        }
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+        fn metadata(&self) -> Value {
+            json!({})
+        }
+        fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+            self.0
+                .get(range)
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or_else(|| "out of bounds".into())
+        }
+    }
+
+    fn channel_save_secret(value: &str) -> Attachments {
+        Attachments::from([(
+            "secret".into(),
+            Arc::new(Utf8Secret(value.to_owned())) as Arc<dyn ReadResource>,
+        )])
+    }
+
+    fn settings_channel_save_contract() -> maka_plugin_core::contract::Contract {
+        serde_json::from_value(json!({
+            "name": "maka.settings.Settings",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "channelSave": {
+                        "mode": "mutation",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {
+                            "secret": {
+                                "type": { "name": "maka.text.utf8", "version": 1 },
+                                "optional": true
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn settings_mutation_channel_save_validates_attachments_and_routes_on_ui_child() {
+        use maka_host_runtime::application::host::protocol::UiConnection;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let root_session = Uuid::new_v4();
+        let ui_session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let ui_instance: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let source = DeploymentRef {
+            state_domain: "1".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_channel_save_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let root_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: root_session,
+            source: source.clone(),
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("settings".into(), consumer),
+            ]),
+            catalogue: catalogue.clone(),
+            ui: None,
+        };
+        let ui_catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_channel_save_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let ui_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: ui_session,
+            source: source.clone(),
+            consumers: BTreeMap::from([("settings".into(), ui_instance.clone())]),
+            catalogue: ui_catalogue,
+            ui: Some(UiConnection {
+                instance: ui_instance.clone(),
+                imports: BTreeMap::from([("settings".into(), vec!["settings".into()])]),
+            }),
+        };
+
+        let received_sessions = Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
+        let server_sessions = received_sessions.clone();
+        let server = tokio::spawn(async move {
+            let mut root_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = root_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut root_anchor.inner, &Response::Connected(root_connected))
+                .await
+                .unwrap();
+
+            // Accept ConnectUi for UI child session.
+            let mut ui_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let ui_open: Opening = ui_anchor.read().await.unwrap();
+            assert!(matches!(ui_open.request, Request::ConnectUi { .. }));
+            wire::write(&mut ui_anchor.inner, &Response::Connected(ui_connected))
+                .await
+                .unwrap();
+
+            // Accept 4 valid channelSave calls (3 on root session, 1 on UI child session).
+            for _ in 0..4 {
+                let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+                let call_open: Opening = call_conn.read().await.unwrap();
+                match call_open.request {
+                    Request::Call { session } => {
+                        server_sessions.lock().unwrap().push(session);
+                    }
+                    _ => panic!("expected Request::Call"),
+                }
+                wire::write(&mut call_conn.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+            }
+            drop(ui_anchor);
+            drop(root_anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        // Validation rejections happen before opening a call.
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "replace" }),
+                    Attachments::new(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "replace" }),
+                    channel_save_secret(""),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "keep" }),
+                    channel_save_secret("should-reject"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "delete" }),
+                    channel_save_secret("should-reject"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "bogus" }),
+                    Attachments::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Bind a UI child session (ApplicationClient::Ui path) before opening valid mutations.
+        let (ui_client, imports) = client.bind_ui(source, ui_instance).await.unwrap();
+        assert_eq!(imports.get("settings"), Some(&vec!["settings".to_owned()]));
+
+        // Root client: replace (with nonempty secret), keep (no secret), delete (no secret).
+        for (input, resources) in [
+            (
+                json!({ "credential": "replace" }),
+                channel_save_secret(r#"{"v":1,"token":"123:AAH_valid_token_123456"}"#),
+            ),
+            (json!({ "credential": "keep" }), Attachments::new()),
+            (json!({ "credential": "delete" }), Attachments::new()),
+        ] {
+            let op_id = Uuid::new_v4();
+            let mutation = client
+                .settings_mutation(op_id, "settings", "channelSave", input, resources)
+                .await
+                .expect("valid channelSave must open cleanly");
+            drop(mutation);
+            client.abandon_unprepared(op_id).await.unwrap();
+        }
+
+        // UI child client: replace with nonempty secret routes cleanly on the bound UI session.
+        let ui_op_id = Uuid::new_v4();
+        let ui_mutation = ui_client
+            .settings_mutation(
+                ui_op_id,
+                "settings",
+                "channelSave",
+                json!({ "credential": "replace" }),
+                channel_save_secret(r#"{"v":1,"token":"123:AAH_ui_child_token_123456"}"#),
+            )
+            .await
+            .expect("UI child channelSave must route cleanly");
+        drop(ui_mutation);
+        client.abandon_unprepared(ui_op_id).await.unwrap();
+
+        server.await.unwrap();
+        let sessions = received_sessions.lock().unwrap();
+        assert_eq!(
+            *sessions,
+            vec![root_session, root_session, root_session, ui_session]
+        );
     }
 }

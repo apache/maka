@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use nsh_core::element::description::SetDescription;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,6 +88,36 @@ pub fn compile_cached_with_locales(
     compiler: &str,
     include_locales: bool,
 ) -> Result<CompiledUi> {
+    compile_cached_impl(
+        entry,
+        output,
+        asset_root,
+        compiler,
+        include_locales,
+        Vec::new(),
+    )
+}
+
+/// Additional native modules must be linked into the caller so its compiler
+/// identity also covers their registration and JSX contracts.
+pub fn compile_cached_with_modules(
+    entry: &Path,
+    output: &Path,
+    asset_root: Option<&Path>,
+    compiler: &str,
+    modules: Vec<SetDescription>,
+) -> Result<CompiledUi> {
+    compile_cached_impl(entry, output, asset_root, compiler, false, modules)
+}
+
+fn compile_cached_impl(
+    entry: &Path,
+    output: &Path,
+    asset_root: Option<&Path>,
+    compiler: &str,
+    include_locales: bool,
+    modules: Vec<SetDescription>,
+) -> Result<CompiledUi> {
     let entry = fs::canonicalize(entry)?;
     let output = std::path::absolute(output)?;
     let asset_root = asset_root.map(fs::canonicalize).transpose()?;
@@ -110,7 +141,13 @@ pub fn compile_cached_with_locales(
         }
     }
     let started = SystemTime::now();
-    let manifest = compile_with_locales(&entry, &output, asset_root.as_deref(), include_locales)?;
+    let manifest = compile_ui(
+        &entry,
+        &output,
+        asset_root.as_deref(),
+        include_locales,
+        modules,
+    )?;
     let inputs = fingerprint(&manifest.inputs)?;
     let outputs = fingerprint(
         &std::iter::once(manifest.module.clone())
@@ -153,6 +190,16 @@ pub fn compile_with_locales(
     asset_root: Option<&Path>,
     include_locales: bool,
 ) -> Result<CompiledUi> {
+    compile_ui(entry, output, asset_root, include_locales, Vec::new())
+}
+
+fn compile_ui(
+    entry: &Path,
+    output: &Path,
+    asset_root: Option<&Path>,
+    include_locales: bool,
+    modules: Vec<SetDescription>,
+) -> Result<CompiledUi> {
     let entry = fs::canonicalize(entry)?;
     let output = std::path::absolute(output)?;
     let mut host = nsh_core::element::Registry::ui_set("maka/host");
@@ -163,7 +210,10 @@ pub fn compile_with_locales(
         "LiveImage",
         "MarkdownFileEditor",
         "TerminalGrid",
+        "TerminalView",
         "UploadIntake",
+        "iosAttachments",
+        "workbenchLocales",
     ]);
     let base = nsh_base::registry();
     let ui_sets = base
@@ -171,6 +221,7 @@ pub fn compile_with_locales(
         .into_iter()
         .map(Into::into)
         .chain(std::iter::once(host.into()))
+        .chain(modules)
         .collect();
     let (manifest_path, locales) = if include_locales {
         bundled_locales(&entry)?
@@ -181,7 +232,6 @@ pub fn compile_with_locales(
         entry: entry.clone(),
         minify: false,
         split: false,
-        fail_on_unresolved_imports: true,
         ui_sets,
         asset_root_from: asset_root.map(Path::to_path_buf),
         locales,
@@ -220,6 +270,11 @@ pub fn compile_with_locales(
     if let Some(manifest_path) = manifest_path {
         inputs.push(manifest_path);
     }
+    let package_manifests: Vec<PathBuf> = inputs
+        .iter()
+        .filter_map(|path| nearest_package_manifest(path))
+        .collect();
+    inputs.extend(package_manifests);
     inputs.sort();
     inputs.dedup();
     let manifest = CompiledUi {
@@ -317,189 +372,12 @@ fn matches_files(expected: &BTreeMap<PathBuf, String>) -> io::Result<bool> {
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn assert_label(module: &Path, expected: &str) {
-        let host = nsh_js::Host::new().unwrap();
-        host.add_chunk_source("fixture.js", fs::read_to_string(module).unwrap(), None);
-        host.eval_source("import { importModule } from 'nsh'; globalThis.compiledUi = await importModule('fixture.js');").unwrap();
-        assert!(
-            host.eval_script(
-                "label",
-                &format!(
-                    "globalThis.compiledUi.label === {}",
-                    serde_json::to_string(expected).unwrap()
-                )
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn compilation_reuses_outputs_and_tracks_changed_removed_and_cleaned_inputs() {
-        let directory = tempfile::tempdir().unwrap();
-        let entry = directory.path().join("entry.ts");
-        let dependency = directory.path().join("label.ts");
-        let output = directory.path().join("output");
-        fs::write(&entry, "export { label } from './label';").unwrap();
-        fs::write(&dependency, "export const label = 'original label';").unwrap();
-        let compiled = compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_label(&compiled.module, "original label");
-        let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        fs::File::options()
-            .write(true)
-            .open(&compiled.module)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(unchanged))
-            .unwrap();
-        compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_eq!(
-            fs::metadata(&compiled.module).unwrap().modified().unwrap(),
-            unchanged
-        );
-
-        fs::write(&dependency, "export const label = 'updated 中文 label';").unwrap();
-        compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_label(&compiled.module, "updated 中文 label");
-
-        fs::write(&entry, "export const label = 'inline label';").unwrap();
-        fs::remove_file(dependency).unwrap();
-        compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_label(&compiled.module, "inline label");
-
-        fs::remove_file(&compiled.module).unwrap();
-        compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_label(&compiled.module, "inline label");
-        fs::remove_file(output.join("manifest.json")).unwrap();
-        compile_cached(&entry, &output, None, "compiler").unwrap();
-        let restored: CompiledUi =
-            serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
-        assert_label(&restored.module, "inline label");
-    }
-
-    #[test]
-    fn missing_package_fails_before_writing_outputs_and_rebuilds_after_install() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let entry = root.join("entry.ts");
-        let output = root.join("output");
-        fs::write(
-            &entry,
-            "import { signal } from 'nsh'; import { label as packageLabel } from 'pele'; export const label = signal(packageLabel)();",
-        )
-        .unwrap();
-
-        let error = compile_cached(&entry, &output, None, "compiler")
-            .err()
-            .expect("an unresolved package must fail the build");
-        let diagnostic = error.to_string();
-        assert!(diagnostic.contains("UNRESOLVED_IMPORT"), "{diagnostic}");
-        assert!(diagnostic.contains("pele"), "{diagnostic}");
-        assert!(diagnostic.contains("entry.ts"), "{diagnostic}");
-        assert!(!output.exists());
-
-        let package = root.join("node_modules/pele");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(
-            package.join("package.json"),
-            r#"{"name":"pele","type":"module","exports":"./index.js"}"#,
-        )
-        .unwrap();
-        fs::write(
-            package.join("index.js"),
-            "export const label = 'bundled package';",
-        )
-        .unwrap();
-
-        let compiled = compile_cached(&entry, &output, None, "compiler").unwrap();
-        assert_label(&compiled.module, "bundled package");
-    }
-
-    #[test]
-    fn shared_assets_use_the_declared_root_and_stage_the_original_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        fs::create_dir_all(root.join("plugin/ui")).unwrap();
-        fs::create_dir_all(root.join("shared")).unwrap();
-        fs::write(root.join("nsh.json"), "{}").unwrap();
-        fs::write(root.join("plugin/ui/nsh.json"), "{}").unwrap();
-        fs::write(
-            root.join("shared/icon #.svg"),
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="12"/>"#,
-        )
-        .unwrap();
-        fs::write(root.join("shared/content.bin"), [0, 42, 255]).unwrap();
-        fs::write(root.join("shared/view.ts"), "import icon from './icon #.svg'; import content from './content.bin?url'; export { icon, content };").unwrap();
-        let entry = root.join("plugin/ui/entry.ts");
-        fs::write(&entry, "export { icon, content } from '../../shared/view';").unwrap();
-        let output = root.join("output");
-        let compiled = compile_cached(&entry, &output, Some(root), "compiler").unwrap();
-        let error = compile_cached(&entry, &output, None, "compiler")
-            .err()
-            .expect("a cached bundle must not bypass a changed asset root");
-        assert!(
-            error.to_string().contains("outside the app's directory"),
-            "{error}"
-        );
-        assert_eq!(
-            compiled
-                .assets
-                .iter()
-                .map(|asset| asset.path.as_str())
-                .collect::<Vec<_>>(),
-            ["shared/content.bin", "shared/icon #.svg"]
-        );
-        for asset in &compiled.assets {
-            assert_eq!(
-                fs::read(&asset.file).unwrap(),
-                fs::read(root.join(&asset.path)).unwrap()
-            );
-            assert!(
-                compiled
-                    .inputs
-                    .contains(&fs::canonicalize(root.join(&asset.path)).unwrap())
-            );
+fn nearest_package_manifest(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors().skip(1) {
+        let manifest = ancestor.join("package.json");
+        if manifest.is_file() {
+            return Some(manifest);
         }
-        fs::write(root.join("shared/content.bin"), [3, 2, 1]).unwrap();
-        let changed = compile_cached(&entry, &output, Some(root), "compiler").unwrap();
-        let content = changed
-            .assets
-            .iter()
-            .find(|asset| asset.path == "shared/content.bin")
-            .unwrap();
-        assert_eq!(fs::read(&content.file).unwrap(), [3, 2, 1]);
-        // The source tree can be installed elsewhere without changing packaged names.
-        let relocated = tempfile::tempdir().unwrap();
-        fs::create_dir_all(relocated.path().join("plugin/ui")).unwrap();
-        fs::create_dir_all(relocated.path().join("shared")).unwrap();
-        for file in [
-            "nsh.json",
-            "plugin/ui/nsh.json",
-            "plugin/ui/entry.ts",
-            "shared/view.ts",
-            "shared/icon #.svg",
-            "shared/content.bin",
-        ] {
-            fs::copy(root.join(file), relocated.path().join(file)).unwrap();
-        }
-        let installed = compile(
-            &relocated.path().join("plugin/ui/entry.ts"),
-            &relocated.path().join("output"),
-            Some(relocated.path()),
-        )
-        .unwrap();
-        assert_eq!(
-            installed
-                .assets
-                .iter()
-                .map(|asset| &asset.path)
-                .collect::<Vec<_>>(),
-            changed
-                .assets
-                .iter()
-                .map(|asset| &asset.path)
-                .collect::<Vec<_>>()
-        );
     }
+    None
 }

@@ -38,7 +38,7 @@ impl Owner {
     ) -> Result<NativeMutation<U>, String>
     where
         U: Serialize + std::marker::Send + 'static,
-        M: FnOnce(Stopped) -> U + std::marker::Send + 'static,
+        M: Fn(Stopped) -> U + std::marker::Send + 'static,
     {
         let gate = Arc::new(self.goals.gate.clone().lock_owned().await);
         let pause = match self.goals.repository.read(session).await.map_err(reason)? {
@@ -89,16 +89,19 @@ struct StopCompletion<U> {
 impl<U, M> Statement for StopWithGoal<M>
 where
     U: Serialize + std::marker::Send + 'static,
-    M: FnOnce(Stopped) -> U + std::marker::Send + 'static,
+    M: Fn(Stopped) -> U + std::marker::Send + 'static,
 {
     type Value = StopCompletion<U>;
     type Output = U;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.stop.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         vec![self.gate.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let stopped = self.stop.execute(connection)?;
@@ -110,11 +113,11 @@ where
             let paused = self
                 .goals
                 .storage
-                .prepare_statement(self.pause, &self.writer)?
+                .prepare_statement(self.pause.clone(), &self.writer)?
                 .execute(connection)?;
             changed |= paused.changed;
             notification = notification.combine(paused.notification);
-            Some(self.goals)
+            Some(self.goals.clone())
         } else {
             None
         };

@@ -145,12 +145,12 @@ impl<T> MetadataChange<T> {
         Ok(())
     }
     // The caller either just produced this choice in its transaction or validated it there.
-    pub(crate) fn apply(
-        self,
+    pub(crate) fn apply_ref(
+        &self,
         connection: &rusqlite::Connection,
-    ) -> Result<(SessionRecord<T>, bool), StoreError> {
+    ) -> Result<(&SessionRecord<T>, bool), StoreError> {
         let changed = self.configuration.is_some();
-        if let Some(configuration) = self.configuration {
+        if let Some(configuration) = &self.configuration {
             if connection.execute(
                 "UPDATE session_control SET configuration=?,revision=? WHERE id=?",
                 params![configuration, self.record.revision as i64, &self.record.id],
@@ -160,6 +160,13 @@ impl<T> MetadataChange<T> {
             }
             advance_catalog(connection)?;
         }
+        Ok((&self.record, changed))
+    }
+    pub(crate) fn apply(
+        self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(SessionRecord<T>, bool), StoreError> {
+        let (_, changed) = self.apply_ref(connection)?;
         Ok((self.record, changed))
     }
 }

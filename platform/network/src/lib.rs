@@ -35,6 +35,8 @@ pub use websocket::{Socket, connect_websocket};
 pub enum Error {
     #[error("invalid network proxy configuration")]
     InvalidProxy,
+    #[error("system proxy discovery failed")]
+    ProxyDiscovery(#[source] std::sync::Arc<std::io::Error>),
     #[error("network proxy authentication is not configured")]
     MissingCredentials,
     #[error("outbound HTTP headers cannot be represented")]

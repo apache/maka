@@ -87,11 +87,14 @@ impl Store {
                 append: Append {
                     run: claim.run(),
                     expected: Some(head),
+                    hint_revision: None,
+                    slot: Some(claim.ticket.slot.clone()),
                     changes: vec![original],
                     contents,
                     steering: None,
-                    mode: Mode::Driver(claim.clone()),
+                    mode: Mode::Driver(claim.clone(), None),
                     artifacts: crate::artifacts::ArtifactBatch::new(normalized_artifacts),
+                    precomputed_facts: Vec::new(),
                 },
                 business,
             })
@@ -104,7 +107,7 @@ struct LocalWith<S> {
     business: S,
 }
 struct LocalValue<T> {
-    commit: Commit,
+    commit: <Append as Statement>::Value,
     business: Option<T>,
 }
 impl<S: Statement> Statement for LocalWith<S> {
@@ -112,6 +115,9 @@ impl<S: Statement> Statement for LocalWith<S> {
     type Output = Commit;
     const PREPARE_OFF_THREAD: bool = true;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.append.allows_optimistic_batch() && self.business.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut owners = self.append.retain();
         owners.extend(self.business.retain());
@@ -124,7 +130,7 @@ impl<S: Statement> Statement for LocalWith<S> {
             business: self.business.prepare()?,
         })
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let original = &self.append.changes[0];
         let (original_run, prior_finish_requested): (Option<String>, Option<bool>) = c.query_row(
             "SELECT (SELECT run FROM agent_facts WHERE id=?),(SELECT finish_requested FROM agent_runs WHERE run=?)",
@@ -158,7 +164,7 @@ impl<S: Statement> Statement for LocalWith<S> {
         if recorded.is_none() {
             // The original return may resolve its own unknown-admission blocker.
             // This evidence and the business SQL still commit or roll back together.
-            let original = &local.value.facts[0];
+            let original = &local.value.1.facts[0];
             let mut view = sql::load(c, original.run, &[&original.fact], false)?;
             if !matches!(view.spec.origin, RunOrigin::Local) {
                 return Err(invalid("imported run cannot admit native effects"));
@@ -185,7 +191,9 @@ impl<S: Statement> Statement for LocalWith<S> {
         // This statement contains exactly the one original result. Other facts
         // cannot cause an old business CAS to run again after an unknown commit.
         let business = if recorded.is_none() {
-            Some(self.business.execute(c)?)
+            let business = self.business.execute(c)?;
+            crate::artifacts::bind_projected_facts(c, self.append.run, &local.value.1.facts)?;
+            Some(business)
         } else {
             None
         };
@@ -206,11 +214,17 @@ impl<S: Statement> Statement for LocalWith<S> {
             notification,
         })
     }
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        if let Some(business) = value.business.as_mut() {
+            S::finalize_batch(business, connection)?;
+        }
+        Ok(())
+    }
     fn committed(value: Self::Value) -> Self::Output {
         if let Some(business) = value.business {
             drop(S::committed(business));
         }
-        value.commit
+        Append::committed(value.commit)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(error, StoreError::StatementRejected { diagnostic, .. } if diagnostic == Store::LOCAL_ADMISSION_FENCED)
@@ -224,7 +238,7 @@ fn target_has_local_result(c: &Connection, run: RunId, fact: &Fact) -> Result<bo
         Fact::LocalToolReturned { tool, .. } => {
             let body: Option<String> = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![run.to_string(), crate::fold::tool_key(tool)],
                     |row| row.get(0),
                 )

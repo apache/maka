@@ -104,6 +104,51 @@ fn start(root: Root) -> Headless {
     app
 }
 
+/// A menu with a list of three rows, each counting in `gone:` when what it
+/// made goes; `x` takes the list away.
+#[component]
+fn RemovedRows() -> impl IntoElement {
+    let show = signal(true);
+    let gone = signal(0u32);
+    on_key("x", move |_| show.set(false));
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("open")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Open")),
+                )
+                .child(when(show, move || {
+                    menu_list()
+                        .count(3)
+                        .render_item(move |e: &MenuListEntry| {
+                            cleanup(move || gone.update(|n| *n += 1));
+                            menu_item()
+                                .child(view().h(px(30.0)).child(text(format!("Row {}", e.index))))
+                        })
+                        .w(px(200.0))
+                        .h(px(150.0))
+                })),
+        )
+        .child(text(move || format!("gone:{}", gone.get())))
+}
+
+/// What a list's rows made goes with the list, the renderer going with it.
+#[test]
+fn what_the_rows_of_a_removed_list_made_goes_with_it() {
+    let mut app = start(nsh_testing::windowed_root::<RemovedRows>());
+    app.press("id:open").unwrap();
+    app.wait_for("Row 2").unwrap();
+    assert!(app.shows("gone:0"), "nothing went while the rows show");
+    app.press_key("x").unwrap();
+    app.wait_for("text:gone:3").unwrap();
+}
+
 /// Opens the menu with a press (no item focused), presses `keys` one by
 /// one, then chooses the focused item with `choose`; the text says what
 /// was chosen.
@@ -456,7 +501,9 @@ fn a_list_removed_while_the_keys_wait_for_its_row_is_forgotten() {
     app.press_key("up").unwrap();
     app.press_key("up").unwrap();
     app.press_key("x").unwrap();
-    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    // Past typeahead's pause, so the Space below chooses rather than going
+    // on what was typed.
+    app.wait(std::time::Duration::from_millis(1100)).unwrap();
     // The items left are walked as before: Down from nothing focused is
     // Before.
     app.press_key("down").unwrap();
@@ -467,4 +514,64 @@ fn a_list_removed_while_the_keys_wait_for_its_row_is_forgotten() {
         0,
         "a prop of the list was read after the list went"
     );
+}
+
+/// A value the menu provides around its list.
+#[derive(Clone)]
+struct AroundList(&'static str);
+
+/// A value `render_item` provides for its row.
+#[derive(Clone)]
+struct OfRow(u32);
+
+/// What a row's content sees, `what` naming where it reads.
+fn seen(what: &str) -> String {
+    format!(
+        "{what}:{}:{}",
+        use_context::<AroundList>().map_or("none", |a| a.0),
+        use_context::<OfRow>().map_or_else(|| "none".to_owned(), |r| r.0.to_string()),
+    )
+}
+
+/// Rows whose content reads context: right in `render_item`, and in a
+/// `dynamic` inside it.
+#[component]
+fn ContextRows() -> impl IntoElement {
+    provide_context(AroundList("menu"));
+    view().pt(px(40.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(
+                view()
+                    .test_id("open")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .child(text("Open")),
+            )
+            .child(
+                menu_list()
+                    .count(3)
+                    .render_item(move |e: &MenuListEntry| {
+                        provide_context(OfRow(e.index));
+                        let index = e.index;
+                        menu_item().child(
+                            view()
+                                .h(px(30.0))
+                                .child(text(seen(&format!("row {index}"))))
+                                .child(dynamic(move || text(seen(&format!("inner {index}"))))),
+                        )
+                    })
+                    .w(px(200.0))
+                    .h(px(150.0)),
+            ),
+    )
+}
+
+/// A row's content sees the context around the list and what
+/// `render_item` provided, also in a `dynamic` it made.
+#[test]
+fn a_rows_content_sees_the_context_of_its_list_and_its_render() {
+    let mut app = start(nsh_testing::windowed_root::<ContextRows>());
+    app.press("id:open").unwrap();
+    app.wait_for("text:row 1:menu:1").unwrap();
+    app.wait_for("text:inner 1:menu:1").unwrap();
 }

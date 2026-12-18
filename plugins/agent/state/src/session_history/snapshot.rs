@@ -27,9 +27,18 @@ use maka_agent_facts::{
 };
 use rusqlite::{OptionalExtension, params};
 
+/// Native admission supplies either a held quiescence guard or the captured
+/// reason this checkpoint cannot be used for continuation.
+pub enum ContinuationCapture {
+    Eligible(crate::SessionQuiescenceGuard),
+    Ineligible(maka_agent_facts::history_snapshot::ContinuationRejection),
+}
+
 mod archive;
+mod wire;
+pub use wire::read_archive_manifest;
 mod capture;
-mod catalog;
+pub(crate) mod catalog;
 mod checkpoint;
 pub(in crate::session_history) mod metrics_metadata;
 mod model_evidence;
@@ -42,6 +51,7 @@ pub use archive::ExportedSnapshot;
 pub(crate) use imported::ImportedSessionIds;
 pub use imported::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest, ImportedSessions};
 pub use install::{AdoptSnapshot, Adoption};
+pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;
 mod read;
 mod subset;
@@ -125,16 +135,25 @@ impl SessionHistory {
         request: CaptureRequest,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(
                 self.namespace.clone(),
                 request.clone(),
                 None,
+                None,
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);
-        snapshot.ensure_navigation(stop).await?;
+        Box::pin(snapshot.ensure_navigation(stop)).await?;
         Ok(snapshot)
     }
     pub async fn capture_snapshot_guarded(
@@ -143,17 +162,46 @@ impl SessionHistory {
         guard: maka_event_log::root_store::SessionRevisionGuard,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
+        self.capture_checkpoint_snapshot(request, guard, None, stop)
+            .await
+    }
+    /// The native owner supplies quiescence only while its Goal and run admission
+    /// gates are held and the source has no Goal. Source relationships are checked
+    /// again by the capture transaction; ordinary captures remain inspection-only.
+    pub async fn capture_checkpoint_snapshot(
+        &self,
+        request: CaptureRequest,
+        guard: maka_event_log::root_store::SessionRevisionGuard,
+        continuation: Option<ContinuationCapture>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Result<Snapshot, StoreError> {
         if guard.session_id() != self.namespace.session || !guard.same_root(&self.data) {
             return Err(invalid(
                 "source revision guard belongs to another actual Root/session",
             ));
         }
+        if let Some(ContinuationCapture::Eligible(q)) = &continuation
+            && (q.owner() != &self.namespace.owner
+                || q.session() != self.namespace.session
+                || !guard.same_root(q.data_writer()))
+        {
+            return Err(invalid("continuation guard belongs to another source"));
+        }
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(
                 self.namespace.clone(),
                 request.clone(),
                 Some(guard),
+                continuation,
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);
@@ -209,21 +257,12 @@ impl SessionHistory {
     }
     pub async fn snapshot(&self, cut: &HistoryCut, run: RunId) -> Result<Snapshot, StoreError> {
         let (id, manifest) = self
-            .data
-            .query(read::Open(self.namespace.clone(), cut.clone(), run))
+            .query_hot(read::Open(self.namespace.clone(), cut.clone(), run))
             .await?;
         Ok(self.bind_adopted_snapshot(id, manifest, run))
     }
 }
 impl Snapshot {
-    pub(super) fn owner(&self) -> &RunOwner {
-        match &self.access {
-            Access::Captured { owner, .. }
-            | Access::Imported { owner, .. }
-            | Access::Adopted { owner, .. } => owner,
-        }
-    }
-
     pub fn id(&self) -> SnapshotId {
         self.id
     }
@@ -249,16 +288,18 @@ impl Snapshot {
         summary_run: RunId,
         step: StepId,
         sequence: u64,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<u64, StoreError> {
-        self.data
-            .query(super::source_tree::CompactionDuration(
+        run_with_snapshot_rebuild(stop, || {
+            self.data.query(super::source_tree::CompactionDuration(
                 super::source_tree::HistoryDataSource::Snapshot(self.clone()),
                 run,
                 summary_run,
                 step,
                 sequence,
             ))
-            .await
+        })
+        .await
     }
     pub(in crate::session_history) fn manifest_in_snapshot(
         &self,
@@ -359,6 +400,36 @@ impl Snapshot {
             ))
             .await
     }
+    pub(super) async fn position_is_compact(
+        &self,
+        sequence: u64,
+        item_index: u64,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(read::PositionIsCompact(self.clone(), sequence, item_index))
+            .await
+    }
+    pub(super) async fn coalesced_external_delta(
+        &self,
+        run: RunId,
+        task: maka_agent_facts::durable::ExternalTaskId,
+        message_id: String,
+        is_thinking: bool,
+        sequence: u64,
+        min_sequence: u64,
+    ) -> Result<String, StoreError> {
+        self.data
+            .query(read::CoalescedExternalDelta(
+                self.clone(),
+                run,
+                task,
+                message_id,
+                is_thinking,
+                sequence,
+                min_sequence,
+            ))
+            .await
+    }
     pub async fn item(&self, sequence: u64) -> Result<Option<HistoryItem>, StoreError> {
         self.data.query(read::Item(self.clone(), sequence)).await
     }
@@ -370,27 +441,6 @@ impl Snapshot {
             .query(read::ImportedReference(self.clone(), ordinal))
             .await
     }
-    pub async fn restricted_imported_parts(
-        &self,
-        first: u64,
-        last: u64,
-    ) -> Result<std::collections::BTreeSet<(u64, u64)>, StoreError> {
-        self.data
-            .query(read::RestrictedImported(self.clone(), first, last))
-            .await
-    }
-    pub async fn restricted_original(
-        &self,
-        message: &maka_agent_facts::history_snapshot::ImportedMessage,
-    ) -> Result<bool, StoreError> {
-        self.data
-            .query(read::RestrictedOriginal(
-                self.clone(),
-                message.original_ordinal,
-                message.original.clone(),
-            ))
-            .await
-    }
     pub async fn imported_message(
         &self,
         ordinal: u64,
@@ -399,11 +449,25 @@ impl Snapshot {
             .query(read::ImportedItem(self.clone(), ordinal))
             .await
     }
+    pub(super) async fn query_main_model_usage(
+        &self,
+        query: super::metrics::ReadSnapshotMainModelUsage,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<
+        (
+            Option<maka_agent_facts::model::ModelUsage>,
+            Option<maka_agent_facts::model::PromptCacheUsage>,
+        ),
+        StoreError,
+    > {
+        run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
+    }
     pub(super) async fn query_request_traces(
         &self,
         query: super::metrics::ReadRequestTraces,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<super::metrics::ModelRequestTracePage, StoreError> {
-        self.data.query(query).await
+        run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
     }
     pub async fn view_at(&self, run: RunId) -> Result<crate::fold::RunView, StoreError> {
         self.data.query(read::View(self.clone(), run)).await
@@ -412,31 +476,32 @@ impl Snapshot {
         &self,
         run: RunId,
         sequence: u64,
-        mask_evidence: bool,
     ) -> Result<Option<String>, StoreError> {
         self.data
-            .query(read::RecoveryFailureAt(
-                self.clone(),
-                run,
-                sequence,
-                mask_evidence,
-            ))
+            .query(read::RecoveryFailureAt(self.clone(), run, sequence))
             .await
     }
     pub(super) async fn executor_view(
         &self,
         run: RunId,
-        mask_evidence: bool,
-    ) -> Result<(crate::fold::RunView, ExecutorTranscript), StoreError> {
-        self.data
-            .query(read::ExecutorView(self.clone(), run, mask_evidence))
-            .await
+    ) -> Result<
+        (
+            std::sync::Arc<crate::fold::RunView>,
+            std::sync::Arc<ExecutorTranscript>,
+        ),
+        StoreError,
+    > {
+        self.data.query(read::ExecutorView(self.clone(), run)).await
     }
     pub async fn terminated(
         &self,
         run: RunId,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<Option<(UnixMillis, Terminal)>, StoreError> {
-        self.data.query(read::Terminated(self.clone(), run)).await
+        run_with_snapshot_rebuild(stop, || {
+            self.data.query(read::Terminated(self.clone(), run))
+        })
+        .await
     }
     pub async fn history(
         &self,
@@ -593,6 +658,27 @@ impl Snapshot {
             ))
             .await
     }
+    pub async fn artifact_chunk(
+        &self,
+        owner: RunOwner,
+        session: String,
+        run: Option<RunId>,
+        id: String,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Option<crate::artifacts::ArtifactChunk>, StoreError> {
+        self.data
+            .query(read::ArtifactChunkQuery(
+                self.clone(),
+                owner,
+                session,
+                run,
+                id,
+                offset,
+                limit,
+            ))
+            .await
+    }
     pub async fn with_artifact<T: Send + 'static>(
         &self,
         owner: RunOwner,
@@ -623,8 +709,9 @@ fn read_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
 }
 fn content_id(c: &Connection, reference: &ContentRef) -> Result<i64, StoreError> {
     reference.validate().map_err(invalid)?;
-    c.query_row(
-        "SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?",
+    c.prepare_cached(
+        "SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?",
+    )?.query_row(
         params![reference.digest, bind_u64(reference.bytes)?],
         |r| r.get(0),
     )
@@ -637,16 +724,14 @@ fn pin(
     reference: &ContentRef,
     run: Option<RunId>,
 ) -> Result<(), StoreError> {
-    let row = content_id(c, reference)?;
-    c.execute(
-        "INSERT OR IGNORE INTO agent_history_snapshot_pins VALUES(?,?)",
-        params![id.to_string(), row],
-    )?;
+    pin_row(c, id, content_id(c, reference)?, run)
+}
+fn pin_row(c: &Connection, id: SnapshotId, row: i64, run: Option<RunId>) -> Result<(), StoreError> {
+    c.prepare_cached("INSERT OR IGNORE INTO agent_history_snapshot_pins VALUES(?,?)")?
+        .execute(params![id.to_string(), row])?;
     if let Some(run) = run {
-        c.execute(
-            "INSERT OR IGNORE INTO agent_history_snapshot_run_refs VALUES(?,?,?)",
-            params![id.to_string(), run.to_string(), row],
-        )?;
+        c.prepare_cached("INSERT OR IGNORE INTO agent_history_snapshot_run_refs VALUES(?,?,?)")?
+            .execute(params![id.to_string(), run.to_string(), row])?;
     }
     Ok(())
 }

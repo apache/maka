@@ -25,6 +25,31 @@ test("typing a shared prefix after clearing the Editor keeps the whole input", a
   expect(app.value("ed")).toBe("ab cd");
 });
 
+test("clear empties the Editor's whole document", async () => {
+  for (const platform of ["macos", "linux"]) {
+    const app = await open("./App.tsx", { platform });
+    await app.clear("ed");
+    expect(app.value("ed")).toBe("");
+    await app.type("ed", "ab ");
+    expect(app.value("ed")).toBe("ab ");
+    await app.clear("ed");
+    expect(app.value("ed")).toBe("");
+    await app.press("Update document");
+    await app.clear("ed");
+    expect(app.value("ed")).toBe("");
+  }
+});
+
+test("clear empties a plain Input", async () => {
+  const app = await open("./App.tsx");
+  await app.clear("over");
+  expect(app.value("over")).toBe("");
+  await app.type("over", "abc");
+  await app.clear("over");
+  expect(app.value("over")).toBe("");
+  expect(app.texts()).toContain("under=U over=");
+});
+
 test("covered input steps never edit the input above", async () => {
   const app = await open("./App.tsx");
   // Headless can address the input directly; native targets must reject
@@ -34,4 +59,70 @@ test("covered input steps never edit the input above", async () => {
     catch (error) { expect(error).toMatchObject({ code: "ERR_NSH_TEST_COVERED" }); }
     expect(app.value("over")).toBe("O");
   }
+});
+
+for (const platform of ["ios", "android"] as const) {
+  test(`software edits preserve the input modality on ${platform}`, async () => {
+    const app = await open("./Keyboard.tsx", { platform, keyboardHeight: 336 });
+    await app.type("field", "hello");
+    expect(app.texts()).toContain("Input: none");
+    expect(app.value("field")).toBe("hello");
+
+    await app.press("id:touch");
+    await app.clear("field");
+    expect(app.value("field")).toBe("");
+    expect(app.texts()).toContain("Shortcuts: 0");
+    expect(app.texts()).toContain("Input: pointer");
+    await app.type("field", "again");
+    expect(app.texts()).toContain("Input: pointer");
+    await app.submit("field");
+    expect(app.texts()).toContain("Input: pointer");
+    expect(app.texts()).toContain("Submits: 1");
+    expect(app.texts()).toContain("Focus: 1 / 1");
+    expect(app.texts()).toContain("Height: 336");
+
+    await app.type("field", "a");
+    expect(app.texts()).toContain("Focus: 2 / 1");
+    await app.keyboard.press("mod+a");
+    expect(app.texts()).toContain("Shortcuts: 1");
+    expect(app.texts()).toContain("Input: pointer");
+    await app.keyboard.press("a");
+    expect(app.texts()).toContain("Input: keyboard");
+    await app.type("field", "b");
+    await app.clear("field");
+    await app.submit("field");
+    expect(app.texts()).toContain("Input: keyboard");
+    expect(app.texts()).toContain("Shortcuts: 1");
+
+    await app.press("id:touch");
+    await app.type("field", "c");
+    await app.keyboard.press("enter");
+    expect(app.texts()).toContain("Input: keyboard");
+    expect(app.texts()).toContain("Submits: 3");
+  });
+}
+
+test("only a raised keyboard changes how text steps enter keys", async () => {
+  const app = await open("./App.tsx", { platform: "ios" });
+  for (const height of [0, 250, 0]) {
+    for (const edit of [() => app.type("over", "a"), () => app.clear("over"), () => app.submit("over")]) {
+      await app.press("Update document");
+      await app.setKeyboardHeight(height);
+      expect(app.texts()).toContain("Input: pointer");
+      await edit();
+      expect(app.texts()).toContain(height ? "Input: pointer" : "Input: keyboard");
+    }
+  }
+});
+
+test("software clear empties the Editor document even without an edit menu", async () => {
+  const app = await open("./App.tsx", { platform: "ios", keyboardHeight: 250 });
+  await app.clear("ed");
+  expect(app.value("ed")).toBe("");
+  await app.type("ed", "typed");
+  await app.press("Update document");
+  expect(app.value("ed")).toBe("external\nupdate");
+  await app.clear("ed");
+  expect(app.value("ed")).toBe("");
+  expect(app.texts()).toContain("Input: pointer");
 });

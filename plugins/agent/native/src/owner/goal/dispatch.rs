@@ -17,50 +17,93 @@
  * under the License.
  */
 
-use super::super::scheduler::BackgroundGrant;
+use super::super::scheduler::{BackgroundGrant, Retry};
 use super::*;
 use maka_agent_facts::durable::{Fact, Terminal, UnixMillis};
 use maka_agent_state::{
     Change, Head,
     queue::{MessageResolution, QueueCommand, QueueEdit, RequestId},
 };
+use tokio::time::Instant;
 
 impl Owner {
     pub(in crate::owner) fn start_goals(self: &Arc<Self>) {
         let owner = self.clone();
         self.producers.spawn(async move {
-            let mut changes = owner.store.subscribe_changes();
-            let mut run_changes = match owner.durable.subscribe() {
+            let mut changes = match owner.store.subscribe_control_changes() {
                 Ok(changes) => changes,
                 Err(error) => { eprintln!("Goal: {error}"); return; }
             };
+            let mut queue = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
+            let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
+            let mut completions = owner.store.subscribe_topic(maka_event_log::CommitTopic::MessageCompletions);
             let mut previous_error = None;
+            let mut retry: Option<Retry> = None;
+            let mut reconciled = false;
             loop {
                 changes.borrow_and_update();
-                run_changes.borrow_and_update();
+                queue.borrow_and_update();
+                runs.borrow_and_update();
+                completions.borrow_and_update();
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
-                let (deadline, error) = match owner.tick_goals().await {
-                    Ok((deadline, errors)) => (deadline, (!errors.is_empty()).then(|| errors.join("\n"))),
-                    Err(error) => {
-                        owner.goals.awake.store(true, Ordering::Release);
-                        (None, Some(error))
+                let mut deadline = None;
+                let mut errors = Vec::new();
+                let mut failed = false;
+                if !reconciled {
+                    match owner.reconcile_removed_goals().await {
+                        Ok(()) => reconciled = true,
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
                     }
+                }
+                if reconciled {
+                    match owner.tick_goals().await {
+                        Ok((at, tick_errors)) => {
+                            deadline = at;
+                            errors.extend(tick_errors);
+                        }
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
+                    }
+                }
+                if failed {
+                    owner.goals.awake.store(true, Ordering::Release);
+                }
+                let error = (!errors.is_empty()).then(|| errors.join("\n"));
+                // A failed tick and a per-Goal error both leave no future deadline,
+                // so retain a bounded retry instead of letting select! sleep forever.
+                retry = if error.is_some() {
+                    Some(Retry::after_failure(retry, Instant::now()))
+                } else {
+                    None
                 };
                 if let Some(error) = &error
                     && previous_error.as_ref() != Some(error) { eprintln!("Goal: {error}"); }
                 previous_error = error;
                 drop(producer);
+                let retry_at = retry.map(Retry::at);
                 tokio::select! {
                     biased;
                     () = owner.stop.cancelled() => return,
                     () = owner.goals.wake.notified() => {},
                     changed = changes.changed() => if changed.is_err() { return; },
-                    changed = run_changes.changed() => if changed.is_err() { return; },
+                    changed = queue.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
+                    changed = runs.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
+                    changed = completions.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     () = async {
                         if let Some(at) = deadline {
                             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
+                        } else { std::future::pending::<()>().await; }
+                    } => {},
+                    () = async {
+                        if let Some(at) = retry_at {
+                            tokio::time::sleep_until(at).await;
                         } else { std::future::pending::<()>().await; }
                     } => {},
                 }
@@ -70,8 +113,12 @@ impl Owner {
     async fn tick_goals(self: &Arc<Self>) -> Result<(Option<u64>, Vec<String>), String> {
         use maka_goal::goal::Scheduled;
         let _gate = self.goals.gate.lock().await;
+        // The ready check (`<= loaded_at`) and `next_deadline` (`> loaded_at`)
+        // must stay complementary so a deadline crossed during this tick is
+        // re-scheduled instead of being dropped.
+        let loaded_at = now();
         let index = self.goals.repository.schedule().await.map_err(reason)?;
-        let waiting = index
+        let waiting: Vec<_> = index
             .sessions
             .values()
             .filter_map(|entry| match entry {
@@ -79,11 +126,14 @@ impl Owner {
                 _ => None,
             })
             .collect();
-        let finished = self
-            .durable
-            .finished_or_stopped(self.run_owner(), waiting)
-            .await
-            .map_err(reason)?;
+        let finished = if waiting.is_empty() {
+            Default::default()
+        } else {
+            self.durable
+                .finished_or_stopped(self.run_owner(), waiting)
+                .await
+                .map_err(reason)?
+        };
         let mut errors = Vec::new();
         for (session, entry) in index.sessions {
             if self.stop.is_cancelled() {
@@ -91,7 +141,7 @@ impl Owner {
             }
             let ready = match entry {
                 Scheduled::Ready => true,
-                Scheduled::Due { at } => at <= now(),
+                Scheduled::Due { at } => at <= loaded_at,
                 Scheduled::Waiting { run, stop } => stop || finished.contains(&run),
             };
             if !ready {
@@ -111,17 +161,7 @@ impl Owner {
             !index.sessions.is_empty() || !errors.is_empty(),
             Ordering::Release,
         );
-        Ok((
-            index
-                .sessions
-                .values()
-                .filter_map(|entry| match entry {
-                    Scheduled::Due { at } if *at > now() => Some(*at),
-                    _ => None,
-                })
-                .min(),
-            errors,
-        ))
+        Ok((index.next_deadline(loaded_at), errors))
     }
     async fn tick_goal(self: &Arc<Self>, mut saved: Saved<BackgroundGrant>) -> Result<(), String> {
         let session = saved.goal.session_id.clone();
@@ -185,15 +225,19 @@ impl Owner {
                             return Ok(());
                         }
                         MessageResolution::Missing => {
+                            if saved.goal.status == Status::Active
+                                && saved.goal.arm.token_budget.is_some()
+                            {
+                                saved.goal.meter(self.goal_meter(&session).await?)?;
+                            }
                             if saved.goal.status != Status::Active {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
                             }
-                            let grant = &saved.goal.arm.grant;
-                            let basis = match self
-                                .prepare_background(grant, BackgroundKind::Goal(saved.goal.id))
-                                .await
-                            {
+                            if !self.goal_session_tree_idle(&session).await? {
+                                return Ok(());
+                            }
+                            let basis = match self.prepare_goal_continuation(&saved.goal).await {
                                 Ok(basis) => basis,
                                 Err(error) => {
                                     tracing::info!(cause = %error, "Goal is awaiting updated conversation settings");
@@ -202,7 +246,6 @@ impl Owner {
                                     return self.goals.save(saved).await;
                                 }
                             };
-                            self.check_goal_tools(&basis)?;
                             let message = request.content;
                             let source = RootSourceMessage {
                                 message: DeliveredMessage {
@@ -220,6 +263,7 @@ impl Owner {
                                 submitted_placement: Placement::CurrentTurn,
                                 disposition: MessageDisposition::TurnStarted,
                                 submitted_intent: None,
+                                from_channel: false,
                             };
                             self.enqueue_background(
                                 &session,
@@ -242,7 +286,7 @@ impl Owner {
             if let Some(terminal) = view.terminal.clone() {
                 let failure = if terminal == Terminal::Failed {
                     // A new iteration follows the same settlement rules as any follow-up.
-                    if view.blocks_followup() {
+                    if self.followup_blocked(&view).await? {
                         return Ok(());
                     }
                     Some(self.iteration_failure(&view).await?)
@@ -287,15 +331,12 @@ impl Owner {
             }
             return Ok(());
         }
-        if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
+        if saved.goal.status != Status::Active || !self.goal_session_tree_idle(&session).await? {
             return Ok(());
         }
-        saved.goal.meter(self.goal_meter(&session).await?);
+        saved.goal.meter(self.goal_meter(&session).await?)?;
         if saved.goal.status == Status::Active {
-            if let Err(error) = self
-                .prepare_background(&saved.goal.arm.grant, BackgroundKind::Goal(saved.goal.id))
-                .await
-            {
+            if let Err(error) = self.prepare_goal_continuation(&saved.goal).await {
                 tracing::info!(cause = %error, "Goal is awaiting updated conversation settings");
                 saved.goal.pause_for_settings();
                 return self.goals.save(saved).await;
@@ -305,6 +346,16 @@ impl Owner {
             }
         }
         self.goals.save(saved).await
+    }
+    async fn prepare_goal_continuation(
+        &self,
+        goal: &maka_goal::goal::Goal<BackgroundGrant>,
+    ) -> Result<CapturedRun, String> {
+        let basis = self
+            .prepare_background(&goal.arm.grant, BackgroundKind::Goal(goal.id))
+            .await?;
+        self.check_goal_tools(&basis)?;
+        Ok(basis)
     }
 }
 
@@ -325,6 +376,7 @@ impl Owner {
                 maka_model::ModelError::Http {
                     status: 401 | 403, ..
                 }
+                | maka_model::ModelError::RequestEncodingRejected { .. }
                 | maka_model::ModelError::LocalAuthorization(_),
             ) => (None, true),
             _ => (None, false),

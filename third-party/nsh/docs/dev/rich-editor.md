@@ -23,6 +23,7 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `commands/` | prosemirror-commands and prosemirror-schema-list: `Command`s over a state and an optional dispatch, `chain_commands`, `base_keymap` |
 | `extensions/` | optional behavior as plugins: `history`, `keymap`, `input_rules`, `markdown` (Markdown shortcuts as you type, Markdown paste and copy, mapped by `MarkdownNames`); `starter`, the optional starter schema (paragraphs, headings, quotes, code, lists, images, the common marks) with its keymap and input rules |
 | `tables/` | prosemirror-tables: `TableMap`, `CellSelection`, `fix_tables`, the `table_editing` plugin, the table commands and Tiptap's table node specs (see "Tables") |
+| `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
 ## Documents defined by the schema
@@ -38,7 +39,9 @@ the kernel; formats and commands take type names or types as parameters.
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
 against the document it applied to, maps over other changes, may merge with the next one and serializes to JSON. A
 `Transform` collects steps, the documents between them and the mapping of all of them; a step that fails leaves the
-transform unchanged.
+transform unchanged. Code that maps a few positions through part of a transform's mapping right away (the steps since a
+command began) borrows it (`Mapping::slice_ref`, `slice_from_ref`); `Mapping::slice` copies every map, which in a loop
+over blocks, cells or history items costs the square of the steps.
 
 A `Transaction` is a transform with the state's selection, stored marks, metadata and an origin
 (`TransactionOrigin`: user, input, paste, drop, remote, history, plugin, API). One user action is one transaction: a
@@ -140,10 +143,12 @@ edit), a `max-height` shrinks the scroll view, which scrolls from then on, and a
 as before. A block is a view keyed by id whose classes and styles are its node's
 part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and the
 `selectedNode` part. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
-is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `listMarker` part, absolutely
+is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `bulletMarker` or `orderedMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
-takes no positions; a textblock is one text whose spans are its texts with
+takes no positions; a task item (`extra.render = "task"`) is a row of a `Checkbox` filling the `taskCheckbox` part's
+box, whose indicator holds a `✓` in the `taskCheckmark` part while `checked` and the app gives that part classes or a
+style (without it nothing is drawn, as before the part existed), and its content; a textblock is one text whose spans are its texts with
 their marks' parts (`classes.marks`), split at inline decorations (their `class`); inline leaves are their one-unit
 `leafText` (a line break), attachments (their node view), their `renderText` as a span of their part (a mention's
 `@name`, still one position: a press inside it lands on its nearer side), else a box of their part; widget decorations are
@@ -159,14 +164,16 @@ restyles.
 Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view mounts only the top-level blocks within
 1.5 viewports of the visible part, in steps of 16, plus the ones the selection is in when they are near, between two
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
-mounted). Shorter documents mount every block as before. Positions in unmounted blocks have no geometry until scrolling
-(or scrolling to the caret, which edits do) mounts them.
+mounted). Shorter documents mount every block. The window follows document changes, the selection, the scroll offset,
+and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
+Gap estimates use adjacent mounted blocks, whose frames share the same spacers.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
 internally), so the caret, selection boxes, inline leaves, and hit tests follow the app's real fonts, mixed styles,
 attachments, and padding without re-shaping. A position at a wrap shows at the upper line's end with
-`Affinity::Upstream`.
+`Affinity::Upstream`. `TextGeometry::line_boundary` supplies both edges; the editor skips trailing break
+spaces only on a soft wrap. The platform still places the caret and draws the selection.
 The view reports `contentSizeChange({ contentSize })` (as `Input`'s `onContentSizeChange`) when the laid-out
 document's size changes, at most once per engine frame. `contentSize` is the full flow extent in points, including
 offscreen blocks and independent of the viewport's minimum height; it excludes the `content` part's padding.
@@ -174,36 +181,119 @@ Scrolling does not report (`onScroll` does). The event stops at idle and its pen
 Rust uses `RichEditor::on_content_size_change`, whose listener receives
 `RichEditorEvent::ContentSizeChange { content_size }`.
 
+Scrolling uses the core's `watch_scroll` on the editor's vertical scroll view. `onScroll` reports its offset,
+scrollable content size, and viewport once laid out and whenever they change. The scrollable size includes the
+content box's padding and minimum viewport height.
+
+`RichEditorApi` addresses one view even when multiple views show the same session. `set_scroll_offset` queues an offset
+and `scroll_to_position` queues a document position. Both use the same post-layout scheduling as caret reveal.
+`scroll_to_position` uses the line or node's bounds. Outside the render window it starts with the top-level block's
+estimated bounds and corrects the alignment after layout. The internal estimate uses the virtual spacers' pitches
+and the document wrapper's inset. At a shared block boundary, a position jump targets the next block's start.
+Selection reveal uses the preceding block's end, where a node selection's head can fall.
+
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
 (`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
-`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
+Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
+while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
+(`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
+drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
+the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
-the editor's by as much, within the textblock and over text the document shows the same way. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
-marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
-typography, and the document waits; the commit is one transaction tagged with the composition's id (`composition`
+the editor's by as much, within the textblock and over text the document shows the same way. The sink is emptied
+when the caret moves and once it holds 256 bytes; on iOS it is set to the text of the caret's textblock before it
+instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
+over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
+that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
+character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
+followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
+keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
+shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
+further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+`Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
+50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
+the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
+caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
+`shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
+than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
+too, and the sink set again. UIKit reports the caret a deletion leaves, at the range's start, before the deletion's
+text, which the engine can take a turn later: the editor does not follow that caret (`sink_selection`), or its own
+would step back over the text about to go and the deletion, made there, take the character before it ("abcd|" to
+"ab|d"). Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
+marks (origin `Input`). A change that deletes and types at once (autocorrect, a picked suggestion) is one replacement
+of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
+text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
+(`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
+take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
+`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
+at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
+platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
+for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
+before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
+next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
+move there from being followed.
+While an input method composes, its text shows in the line at the caret with the block's
+typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
+text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag, held input and composition signal are updated. Updates within an
 active composition keep the same state and emit no further transition. Starting and canceling composition leave
 the document and transaction revision unchanged; a text commit remains a normal transaction. Observers can retain
-the view while composing and release it on the end notification. Keys: the view binds, while focused, every keystroke a keymap could use (`keys.rs`)
+the view while composing and release it on the end notification. While the editor cannot be edited (`editable` false,
+the session's `editable` / `setEditable(false)`, or a plugin's `editable`), the sink still takes text and the document keeps it out: each sink change that inserts
+text reports `RichEditorEvent::ReadonlyInput` (Rust
+`.on_readonly_input`, JS `onReadonlyInput()`), with no payload,, so an app can offer editing to a soft keyboard's
+typing, which arrives as no key. It is sent from `sink_edited`, once per change of the sink (a composition's commit
+once, before the end's `CompositionChange(false)`), not from `text_input`, which the ref's
+`insertText` also calls. A change that only deletes (a soft keyboard's Backspace) and pastes report nothing: the
+event is for typed text, a hardware keyboard's Backspace and Mod+V arrive as keys an app can bind, and the touch
+menu of a read-only editor offers no Paste. A hardware Return is a bound key too, so only a software keyboard's return
+reports. A change that replaces sink text (autocorrect, a picked suggestion) reports again. Keys: the view binds, while focused, every keystroke a keymap could use (`keys.rs`)
 and offers each as a `KeyEvent` to the selected node's view, the plugins' `handle_key_down`, the base keymap, then
 copy / cut / select all and the caret movement (graphemes, words, line ends, lines and pages by geometry, keeping the
-goal x, the document's ends). An Escape none of them takes collapses a selection to its head; with nothing selected,
-in a terminal, it blurs the editor, so the focus can leave it (Escape stays bound for the plugins' own, a
-suggestion's).
+goal x, the document's ends). A hard line ends after its spaces and before the break (both units of a CRLF).
+On an empty line its end is its start, with downstream affinity, so moving to the end and deleting back to the
+start stays on that line. Left or Right onto a selectable inline atom a node view draws selects it as a node
+first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
+shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
+turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
+a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
+stays bound for the plugins' own, a suggestion's). The keyboard's trackpad on iOS 17 and later (the space bar held, two
+fingers on an iPad's keyboard) moves the editor's caret, not the sink's: the sink listens to the internal
+`onFloatingCursor` (`EventKind::FloatingCursor`: `phase` `start`, `move` or `end`, and `position`, the trackpad's point
+in the sink), so UIKit's floating cursor, which walks the caret through the text the sink holds, does not run
+(`Rv::floating_cursor`). Only the point's moves count: each puts the caret at the text nearest the caret's middle at the
+start moved by as much (`hit`, anywhere in the document, scrolled into view), as a text view's floating cursor. The
+point goes as far as the content box's edges or, along a table's rows, as the table's first and last columns
+(`table_reach`), which the table scrolls to show; a move past them moves the start on, so turning back moves the caret
+at once. When the caret's table scrolls sideways to show it, the start moves with what the table shows
+(`Floating::table`), or the caret would run a column ahead at each move. The caret is drawn steady meanwhile, the sink
+keeps the text it held at the start, and the end (or the sink's blur, as UIKit reports the end to the input that has the
+focus then) sets the sink to the text before the caret. During a composition the trackpad leaves the caret alone. iOS 15
+and 16 bound the trackpad's point to the sink, a point wide, so there the input does not report it and UIKit's floating
+cursor runs (`reports_trackpad`).
 Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_on` per ancestor, then
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection (a press inside an inline node view's box
 selects its node without Shift or Mod: `inline_view_at`, after prosemirror-view's `selectClickedLeaf`; an inline
 view's box is the range box the text engine placed its attachment at);
+a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
+prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
+may change the caret's affinity;
 a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
-`clipboard_text_parser` (else `slice_from_text`); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+`clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
+selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
+only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook
@@ -229,7 +319,8 @@ textblock; a long press selects the word under the finger, or places the caret w
 (a space, past a line's end), and arms a sweep: the content claims the touches as the finger moves
 (`claim_touches(on_move)`, kept from the scroll views) and extends the selection by whole words from the pressed one.
 The range a gesture made is the touch selection; while it is the selection and the editor has the focus, a handle
-(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's) stands at
+(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
+Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
 selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`
@@ -256,7 +347,12 @@ children do. The app places them in the content box's points, which `nodeRect(po
 Tables (`view/table.rs`): the tree walk flattens a table (a node whose spec's `extra.tableRole` is `"table"`): its
 cells, row after row, are the table's children; rows have no view. The table's block is a grid (`grid()`): a column
 per column of its `TableMap`. The grid measures the rendered cells, including inline node views, with
-`fit-content(20rem)` for each automatic track. A saved `colwidth` or live resize sets a track to that width, at least
+`fit-content(20rem)` for each automatic track (`minmax(min-content,auto)` with `fullWidth`: the grid is as wide as the
+scroll view, so the free space stretches those tracks, long text wraps, and a column that cannot wrap overflows the
+grid and scrolls; when every column has a width, the last one's track is `minmax(<width>,auto)`, so the table never
+shrinks below the editor's text after the last resize; a drag narrowing that column while it is drawn wider than its
+width, which would show nothing, saves nothing, while narrowing it in a table wider than the editor is saved). The
+table's hit bounds reach its last cell, so the handles of columns past the editor's edge still resize. A saved `colwidth` or live resize sets a track to that width, at least
 `cellMinWidth`. Each row fits its content and is at least its saved `height`. The horizontal scroll view gives the
 grid room to measure its contents and scrolls when it is wider than the editor. Each cell is placed at its map slots (`col-start` / `col-end` /
 `row-start` / `row-end`, so spans and rowspans need no row views) and takes its node part as other blocks do. The
@@ -269,22 +365,42 @@ beside it may be nearer), and a press on a cell's or table's own padding places 
 cell. Up and Down on a cell's first or last visual line go to the cell above or below at the goal x (with no such
 cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
 `controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
-right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`), the column- or
+right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
+on a band resizes, including the half of the last column's or row's band past the table's edge), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
 on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
+A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
+selection as `RichEditorEvent::TableMenu` (`onTableMenu`, `RichEditorTableMenu`: the table's position, the `row`
+or the `column`, and the grip's box in the root view as `bounds`, where an app's menu is placed);
+a drag, a gesture the platform takes away (`cancel_table_press` on the responder's termination) and a grip the
+document lost before the release (its table or line gone) report none.
+On touch screens a tap on a grip reports at once (a finger never drags a grip). As in common web editors, the
+row or column ends up selected either way: NSH selects it at the press, so a drag shows what it carries.
 Table gestures come before the content box's selecting (`Rv::table_target` at the press).
 
 Each table's handles and grips are a region of their own (`table_controls`), placed from that table's layout alone
 (`Rv::table_layout`). Every block reports its frame in an event of its own, so a region over all the tables, run again
 on `layout_rev`, laid every table out again for each block: the first commit of a long document with tables grew with
 its square. A table's region follows its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
-table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::table_holders` lists the tables
-in each box, the document's included), and the selection's table (a memo of its block) wakes only the two tables a
-change of it concerns. The drop line is a region of its own too (`drop_line`).
+table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::tables` lists the
+document's tables in order, and `Tree::table_holders` those in each other box), and the selection's table
+(a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
+(`drop_line`).
+
+Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
+`view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).
+`TableData` seeds its `Arc<TableMap>` from `EditorState::table_map` (so maps already built by `fix_tables` or
+toolbar `can()` checks are reused) and computes column `widths`, per-cell `rects`, and `CellPlacements` in a single
+pass. Separate `placements` and `widths` memos keep `CellPlacements::eq` and `Vec<Option<Points>>` equality stopping
+downstream cell and track updates when text changes inside a cell, while `Rv::table_data` updates `latest` on demand
+regardless of reactive flush order between `doc_blocks` and `controls` / `active_grips`. `layout_of`, `active_grips`,
+`line_selection`, `stretched`, and `table_vertical` all read `TableData` (falling back to `EditorState::table_map` for
+unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
+cell selection wake zero cells.
 
 ## The JS API (`rich_editor/js/`)
 
@@ -307,6 +423,12 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   `toggleMark(..)`, `history(..)`, `markRule(..)`, ...), resolved against the editor's schema when they run or the
   editor is made (`commands.rs`, `plugins.rs`). `chain` runs commands on the states each leaves and dispatches their
   steps as one transaction; `first` is ProseMirror's `chainCommands`.
+- `insertContent(content, format?)` (the command object and the session method) is not the registry's
+  `insertContentAt`: plain text is read by `slice_from_text`, Markdown and JSON become a `Slice::max_open`, and all
+  of them go through `Selection::replace`, so a paragraph produced by a document format splices into the text around
+  the caret while structure that cannot fit stays in blocks. An HTML string is the exception: it is parsed by
+  `DomParser::parse_insert_fragment` and inserted with Tiptap's `insertContent` algorithm, since HTML can represent
+  bare inline content and Tiptap's string input is HTML. `pasteHTML` / `pasteText` remain the paste algorithms.
 - `RichEditorPlugin` (`#[class]`) is a plugin whose behavior is the app's. Its callbacks live in a thread-local table
   of the engine thread (`HookRef`), since the kernel's plugins and the session are `Send + Sync`. Captured keys are a
   native keymap consumed while `capturing` is set, reported to JS with `post`; decorations are data a transaction
@@ -349,7 +471,8 @@ JS describes.
   (`core_extensions`: `keymap`, the core keymap and `clearDocument`).
 - **The built-in extensions** (`extensions/kit.rs`): `document` (`doc`), `paragraph`, `text`, `heading` (`levels`),
   `blockquote`, `bullet_list`, `ordered_list`, `list_item`, `task_list`, `task_item` (`nested`), `code_block`
-  (Tiptap's code block options), `hard_break` (`keepMarks`), `horizontal_rule`, `image`, the marks `bold`, `italic`,
+  (Tiptap's code block options), `code_block_highlight` (`defaultLanguage`; `code_block_highlight_with` adds the
+  Rust-only `detect_language` guess for blocks naming no language, the view's only), `hard_break` (`keepMarks`), `horizontal_rule`, `image`, the marks `bold`, `italic`,
   `strike`, `code`, `underline`, `link`, `highlight`, `subscript`, `superscript`, `text_style`, and `text_align`
   (`types`, `alignments`, `defaultAlignment`: a global attribute), `history` (`depth`, `newGroupDelay`),
   `trailing_node` (`node`, `notAfter`), `typography` (each replacement `false` or a string), `list_keymap`; each with
@@ -460,23 +583,70 @@ The JS face (`js/extensions.rs`): `link`, `characterCount`, `suggestion` (plugin
 (`setSuggestionOpen` among them), and the session's
 `suggestion(key)`, `characters(mode)`, `words()` and `characterLimit`.
 
+## Find and replace (`extensions/search.rs`)
+
+A port of `prosemirror-search`, with its names: `SearchQuery` (`search`, `caseSensitive`, `literal`, `regexp`,
+`replace`, `wholeWord`), the `search(options) -> Plugin` plugin (key `search`) whose state is `SearchState { query,
+range, matches, deco }`, `set_search_state(tr, query, range)` (a `search` meta), `get_search_state(state)`,
+`get_match_highlights(state)`, and the commands `findNext`, `findNextNoWrap`, `findPrev`, `findPrevNoWrap`,
+`replaceNext`, `replaceNextNoWrap`, `replaceCurrent`, `replaceAll` (named commands of the built-in registry, with
+`setSearchState`). It is a plugin, not session API: the session knows nothing of search, as ProseMirror's core does
+not.
+
+- Matching: a textblock's text is searched a run at a time, a run being the adjacent text nodes (marks split text into
+  nodes, a match crosses them); an inline node without text ends a run, as `prosemirror-search` reads a leaf as
+  `\u{fffc}`, so a match stays in one block and is drawn as one inline decoration. A plain query is escaped into a
+  regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
+  `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
+  characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
+  `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
+  replacement and get no decoration.
+- State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
+  the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
+  the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
+  "3 of 12" counts `get_match_highlights`.
+- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
+  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
+  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+  and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
+  selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
+  keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
+  transaction, so one undo takes it back.
+- Classes: `prosemirror-search` draws with the CSS classes `ProseMirror-search-match` and
+  `ProseMirror-active-search-match`. NSH has no stylesheet, so `SearchOptions::match_class` /
+  `active_match_class` are the decorations' classes themselves (`bg-amber-400/30`, `bg-amber-400/70` by default,
+  `Editor`'s amber).
+
+The JS face (`js/extensions.rs`, `js/mod.rs`): `search(options?)` (a plugin spec of kind `Search` with
+`initialQuery`, `initialRange`, `matchClass`, `activeMatchClass`), `setSearchState(query, range?)` and the eight
+commands as command helpers, and the session's `getSearchState()` / `getMatchHighlights()` (ranges).
+
 ## Tables (`tables/`)
 
 A port of prosemirror-tables with Tiptap's table extensions on top. Nothing in it knows node names: a type's role
 is its spec's `extra.tableRole` (`"table"`, `"row"`, `"cell"`, `"header_cell"`, `TableRole`), and
 `table_node_types(schema)` finds the four (cached by name in the schema; a cached `NodeType` would hold its schema).
 `tables::nodes` gives Tiptap's specs: `table` (`tableRow+`, isolating, `extra.render = "table"` plus the options the
-view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`), `tableRow` (`height`), `tableCell` / `tableHeader`
+view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `tableRow` (`height`), `tableCell` / `tableHeader`
 (`block+`, isolating, `colspan`, `rowspan`, `colwidth`: one width per spanned column, 0 for none). HTML is Tiptap's
 (`<table style><colgroup>…<tbody>`, `data-colwidth`).
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). `TableMap::get` caches the last 16 maps by node identity. `find_cell`,
+  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
+  caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
+  commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per
+  node (`view/table.rs`). `find_cell`,
   `col_count`, `next_cell`, `rect_between`, `cells_in_rect`, `position_at`, and `cells()` (each cell with its
   `Rect`), which with `column_widths(table)` is what the view lays a table out from.
 - `CellSelection` (`cell_selection.rs`): a `CustomSelection` (JSON `{type: "cell", anchor, head}`, which
-  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents. It maps
+  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents, and which
+  caches its `Arc<TableMap>`, `table_start`, `Rect`, and ascending `positions` so `rect()`, `cell_positions()`,
+  `contains_cell()` (`O(log K)` binary search), `for_each_cell()`, `is_row_selection()`, `cells_content()`, and
+  same-table `map()` reuse it without recomputing. It maps
   as prosemirror-tables' (a row or column selection stays one when its table changed), has a bookmark, and its
   `content()` is the rectangle as rows (`cells_content`). The `replace` hook of `CustomSelection` (added for it,
   `false` by default) fills the first cell and empties the others, so typing over and pasting into a cell
@@ -493,6 +663,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`), `tableRow` (`he
   `endOfTextblock`, `arrow` / `shift_arrow` check that the cursor is at its textblock's first or last position and
   in the cell's first or last block; the view, which knows visual lines, may call them for Up / Down on the first or
   last line too.
+  Its `handle_paste` is prosemirror-tables' `handlePaste` (`copypaste.rs`, its `pastedCells`, `clipCells` and
+  `insertCells`): cells pasted (a slice of rows or cells, or a table) with the caret in a cell overwrite the cells
+  from that one right and down, the table growing to fit and spanning cells split at the edges, and select them;
+  over a cell selection, the pasted cells (other content as one cell) are repeated or cut to fill it. Without it a
+  slice of cells would go in after the caret's cell, leaving that cell as it was and widening its row.
 - Commands (`commands.rs`), by Tiptap's names in the built-in registry (`table_command_factories`), so every editor
   resolves them: prosemirror-tables' `addColumnBefore` / `After`, `deleteColumn`, `addRowBefore` / `After`,
   `deleteRow` (both refuse to delete every column / row), `mergeCells`, `splitCell` (`split_cell_with_type`),
@@ -505,7 +680,7 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`), `tableRow` (`he
   `setRowHeight({row, height, table})`; `table` is the position before a table, the selection's by default. The
   Rust API takes `Points`; JSON takes numbers, `null` for none. Tiptap's Tab is `go_to_next_cell_or_add_row`.
 - The kit (`extensions/kit.rs`): `table` (options `HTMLAttributes`, `resizable`, `cellMinWidth`,
-  `lastColumnResizable`, `allowTableNodeSelection`; Tab, Shift-Tab, Backspace / Delete deleting a fully selected
+  `lastColumnResizable`, `allowTableNodeSelection`, `fullWidth`; Tab, Shift-Tab, Backspace / Delete deleting a fully selected
   table; `fix_tables_plugin` and `table_editing`), `tableRow`, `tableCell`, `tableHeader`, and `table_kit()`
   (`tableKit`), outside `starter_kit`. In JS: `TableKit`, `RichTable`, `RichTableRow`, `RichTableHeader`,
   `RichTableCell` (`nsh/base`'s `Table*` names are the `Table` component's) and the command helpers of

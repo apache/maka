@@ -249,9 +249,17 @@
       case "fetch":
         player.testFetchReply(message.id, message.reply);
         break;
-      case "step":
-        send({ type: "step_done", id: message.id, outcome: player.testStep(message.step) });
+      case "step": {
+        // A step that threw failed: it is answered, not left for the test to time out.
+        let outcome;
+        try {
+          outcome = player.testStep(message.step);
+        } catch (err) {
+          outcome = { outcome: "failed", message: String(err) };
+        }
+        send({ type: "step_done", id: message.id, outcome });
         break;
+      }
       case "root":
         // The app is this runtime's own Rust root. Outside a test session
         // `hello` has started it already: it runs once.

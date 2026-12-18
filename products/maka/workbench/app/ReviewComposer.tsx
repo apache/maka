@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  effect,
   inputAction,
   keymap,
   List,
@@ -29,13 +30,17 @@ import {
   View,
   type InputRef,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   type CodeLocation,
-  formatReviewBatch,
   formatReviewNote,
+  reviewBatchPayload,
+  reviewNoteToQuote,
+  reviewNotesToQuotes,
+  type ReviewPromptPayload,
   type GitHubReviewThread,
   type PendingPrComment,
   type ReviewNote,
@@ -43,18 +48,24 @@ import {
   type SymbolLocationBatch,
 } from './reviewState';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   codeTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
+  lineWidth,
   quietActiveStyle,
-  quietFocusStyle,
   quietHoverStyle,
+  radius,
+  selectedRowStyle,
+  sheetStyle,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export function lineRangeText(startLine: number, endLine: number): string {
@@ -63,8 +74,8 @@ export function lineRangeText(startLine: number, endLine: number): string {
 
 export function realLineRangeText(startLine1: number, endLine1: number): string {
   return startLine1 === endLine1
-    ? tr('Line {line}', { line: startLine1 })
-    : tr('Lines {start}–{end}', { start: startLine1, end: endLine1 });
+    ? tr('Line {line}', { line: String(startLine1) })
+    : tr('Lines {start}–{end}', { start: String(startLine1), end: String(endLine1) });
 }
 
 function formatShortTimestamp(iso: string): string {
@@ -82,15 +93,14 @@ export function AddLineNoteButton(props: { onPress(): void }) {
       style={{
         width: 20,
         height: 20,
-        borderRadius: 4,
+        borderRadius: radius(4),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: C.accent,
+        backgroundColor: C.action,
       }}
-      hoverStyle={{ opacity: 0.9 }}
-      focusStyle={controlFocusStyle()}
+      surface="action"
     >
-      <Icon name="plus" size={12} color={C.chrome} />
+      <Icon name="plus" size={12} color={C.onAction} />
     </Button>
   );
 }
@@ -113,9 +123,11 @@ export function InlineReviewComposer(props: {
   const draft = signal(props.initialComment ?? '');
   const valid = () => draft().trim().length > 0;
   let focusedOnce = false;
-  let unbinds: (() => void)[] = [];
-  cleanup(() => {
-    for (const fn of unbinds) fn();
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('escape', () => props.onCancel(), { when: 'always' }));
+    cleanup(keymap.bind('mod+enter', submitDefault, { when: 'always' }));
   });
 
   const displayRange = () =>
@@ -132,40 +144,27 @@ export function InlineReviewComposer(props: {
 
   return (
     <View
-      ref={(node) => {
-        for (const fn of unbinds) fn();
-        unbinds = node
-          ? [
-              keymap.bind('escape', () => props.onCancel(), {
-                when: 'always',
-                within: node,
-              }),
-              keymap.bind('mod+enter', submitDefault, {
-                when: 'always',
-                within: node,
-              }),
-            ]
-          : [];
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         marginVertical: 4,
         marginHorizontal: 8,
         padding: 8,
         gap: 8,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: C.line,
+        borderRadius: radius(8),
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="conversation" size={14} color={C.accent} />
+        <Icon name="conversation" size={14} color={C.accentText} />
         <Text
           style={{
             ...captionTextStyle,
             flex: 1,
             color: C.secondary,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
           }}
         >
           {displayRange()}
@@ -174,14 +173,12 @@ export function InlineReviewComposer(props: {
           accessibilityLabel={tr('Cancel')}
           onPress={props.onCancel}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             width: 24,
             minHeight: 24,
             paddingHorizontal: 4,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="close" size={14} color={C.muted} />
         </Button>
@@ -190,7 +187,9 @@ export function InlineReviewComposer(props: {
         ref={(node: InputRef | null) => {
           if (node && !focusedOnce) {
             focusedOnce = true;
+            focused.set(true);
             node.focus();
+            cleanup(() => focused.set(false));
           }
         }}
         multiline
@@ -210,15 +209,15 @@ export function InlineReviewComposer(props: {
           maxHeight: 140,
           paddingHorizontal: 8,
           paddingVertical: 6,
-          borderRadius: 6,
-          borderWidth: 1,
+          borderRadius: radius(6),
+          borderWidth: lineWidth(),
           borderColor: C.line,
           backgroundColor: C.card,
           color: C.text,
         }}
       />
       <If when={props.prHunkNotice !== undefined}>
-        <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+        <Text style={{ ...captionTextStyle, fontSize: fontSizes.caption, color: C.muted }}>
           {props.prHunkNotice}
         </Text>
       </If>
@@ -239,14 +238,14 @@ export function InlineReviewComposer(props: {
               if (valid()) props.onSave(draft());
             }}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
               backgroundColor: C.card,
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            surface="filled"
+            fill={C.card}
             disabledStyle={controlDisabledStyle}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save note')}</Text>
@@ -259,14 +258,14 @@ export function InlineReviewComposer(props: {
                 if (valid()) props.onInsertPrompt(draft());
               }}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
                 backgroundColor: C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={C.card}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Add to prompt')}</Text>
@@ -278,25 +277,24 @@ export function InlineReviewComposer(props: {
                 if (valid()) props.onSendNow(draft());
               }}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: props.onAddPrComment ? C.cardRaised : C.accent,
+                backgroundColor: props.onAddPrComment ? C.cardRaised : C.action,
               }}
-              hoverStyle={props.onAddPrComment ? controlHoverStyle() : { opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              surface={props.onAddPrComment ? 'filled' : 'action'}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.chrome} />
+              <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAction} />
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: props.onAddPrComment ? C.text : C.chrome,
-                  fontWeight: '500',
+                  color: props.onAddPrComment ? C.text : C.onAction,
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('Send now')}
@@ -312,25 +310,24 @@ export function InlineReviewComposer(props: {
               if (valid() && props.onAddPrComment) props.onAddPrComment(draft());
             }}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 10,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
-              backgroundColor: C.accent,
+              backgroundColor: C.action,
             }}
-            hoverStyle={{ opacity: 0.9 }}
-            focusStyle={controlFocusStyle()}
+            surface="action"
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="plus" size={12} color={C.chrome} />
+            <Icon name="plus" size={12} color={C.onAction} />
             <Text
               style={{
                 ...captionTextStyle,
-                color: C.chrome,
-                fontWeight: '500',
+                color: C.onAction,
+                fontWeight: fontWeights.medium,
               }}
             >
               {props.prCommentMode ? tr('Save PR comment') : tr('Add PR comment')}
@@ -364,20 +361,20 @@ export function InlineReviewNoteCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 4,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: C.line,
+        borderRadius: radius(8),
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="note" size={14} color={C.accent} />
+        <Icon name="note" size={14} color={C.accentText} />
         <Text
           style={{
             ...captionTextStyle,
             flex: 1,
             color: C.secondary,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
           }}
         >
           {rangeLabel()}
@@ -388,16 +385,14 @@ export function InlineReviewNoteCard(props: {
             tooltip={textTooltip(() => tr('Send now'))}
             onPress={props.onSendNow}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            focusStyle={quietFocusStyle()}
           >
-            <Icon name="send" size={12} color={C.accent} />
+            <Icon name="send" size={12} color={C.accentText} />
           </Button>
         </If>
         <Button
@@ -405,14 +400,12 @@ export function InlineReviewNoteCard(props: {
           tooltip={textTooltip(() => tr('Edit note'))}
           onPress={props.onEdit}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="edit" size={12} color={C.secondary} />
         </Button>
@@ -421,14 +414,12 @@ export function InlineReviewNoteCard(props: {
           tooltip={textTooltip(() => tr('Remove note'))}
           onPress={props.onRemove}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="trash" size={12} color={C.muted} />
         </Button>
@@ -455,15 +446,15 @@ export function PendingPrCommentCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 4,
-        borderRadius: 8,
-        borderWidth: 1,
+        borderRadius: radius(8),
+        borderWidth: lineWidth(),
         borderColor: C.accent,
         backgroundColor: C.panel,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="conversation" size={14} color={C.accent} />
-        <Text style={{ ...captionTextStyle, color: C.accent, fontWeight: '500' }}>
+        <Icon name="conversation" size={14} color={C.accentText} />
+        <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}>
           {tr('Pending PR comment')}
         </Text>
         <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>{rangeLabel()}</Text>
@@ -472,14 +463,12 @@ export function PendingPrCommentCard(props: {
           tooltip={textTooltip(() => tr('Edit note'))}
           onPress={props.onEdit}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="edit" size={12} color={C.secondary} />
         </Button>
@@ -488,14 +477,12 @@ export function PendingPrCommentCard(props: {
           tooltip={textTooltip(() => tr('Remove note'))}
           onPress={props.onRemove}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             minHeight: 24,
             height: 24,
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="trash" size={12} color={C.muted} />
         </Button>
@@ -543,9 +530,9 @@ export function GitHubThreadCard(props: {
         marginHorizontal: 8,
         padding: 8,
         gap: 8,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: C.line,
+        borderRadius: radius(8),
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
@@ -554,7 +541,9 @@ export function GitHubThreadCard(props: {
           <View
             style={{
               gap: 4,
-              ...(index() > 0 ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: C.line } : {}),
+              ...(index() > 0
+                ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: C.lineSoft }
+                : {}),
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -563,7 +552,7 @@ export function GitHubThreadCard(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 @{comment().author}
@@ -578,11 +567,11 @@ export function GitHubThreadCard(props: {
                   style={{
                     paddingHorizontal: 6,
                     paddingVertical: 2,
-                    borderRadius: 4,
+                    borderRadius: radius(4),
                     backgroundColor: C.card,
                   }}
                 >
-                  <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Outdated')}
                   </Text>
                 </View>
@@ -610,14 +599,14 @@ export function GitHubThreadCard(props: {
               accessibilityLabel={tr('Reply')}
               onPress={() => replying.set(true)}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 24,
                 height: 24,
                 paddingHorizontal: 8,
                 backgroundColor: C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={C.card}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reply')}</Text>
             </Button>
@@ -626,7 +615,7 @@ export function GitHubThreadCard(props: {
                 accessibilityLabel={tr('Add to prompt')}
                 onPress={() => props.onAskAgent('insert')}
                 style={{
-                  ...controlStyle,
+                  ...controlStyle(),
                   minHeight: 24,
                   height: 24,
                   paddingHorizontal: 8,
@@ -635,8 +624,8 @@ export function GitHubThreadCard(props: {
                   gap: 4,
                   backgroundColor: C.card,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                surface="filled"
+                fill={C.card}
               >
                 <Icon name="snippet" size={12} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Ask Agent')}</Text>
@@ -659,8 +648,8 @@ export function GitHubThreadCard(props: {
               maxHeight: 120,
               paddingHorizontal: 8,
               paddingVertical: 6,
-              borderRadius: 6,
-              borderWidth: 1,
+              borderRadius: radius(6),
+              borderWidth: lineWidth(),
               borderColor: C.line,
               backgroundColor: C.card,
               color: C.text,
@@ -678,13 +667,11 @@ export function GitHubThreadCard(props: {
                 error.set('');
               }}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
               }}
-              hoverStyle={quietHoverStyle()}
-              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
@@ -694,21 +681,20 @@ export function GitHubThreadCard(props: {
               disabled={!replyText().trim() || submitting()}
               onPress={() => void submitReply()}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
-                backgroundColor: C.accent,
+                backgroundColor: C.action,
               }}
-              hoverStyle={{ opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              surface="action"
               disabledStyle={controlDisabledStyle}
             >
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: C.chrome,
-                  fontWeight: '500',
+                  color: C.onAction,
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {submitting() ? tr('Sending…') : tr('Reply')}
@@ -726,7 +712,7 @@ export function ReviewBatchBar(props: {
   store: ReviewStore;
   canPrompt: boolean;
   onJumpToNote(note: ReviewNote): void;
-  onDeliver(text: string, mode: 'insert' | 'send'): boolean;
+  onDeliver(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
 }) {
   const expanded = signal(false);
   const notes = () => props.store.notes(props.sessionId);
@@ -734,8 +720,7 @@ export function ReviewBatchBar(props: {
   const deliverAll = (mode: 'insert' | 'send') => {
     const list = notes();
     if (list.length === 0) return;
-    const formatted = formatReviewBatch(list);
-    if (props.onDeliver(formatted, mode)) {
+    if (props.onDeliver(reviewBatchPayload(list), mode)) {
       props.store.clearNotes(props.sessionId);
       expanded.set(false);
     }
@@ -745,10 +730,7 @@ export function ReviewBatchBar(props: {
     <If when={notes().length > 0}>
       <View
         style={{
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: C.line,
-          backgroundColor: C.card,
+          ...sheetStyle(8),
           padding: 8,
           gap: 8,
           flexShrink: 0,
@@ -766,22 +748,20 @@ export function ReviewBatchBar(props: {
                       gap: 8,
                       paddingHorizontal: 6,
                       paddingVertical: 4,
-                      borderRadius: 6,
+                      borderRadius: radius(6),
                       backgroundColor: C.panel,
                     }}
                   >
                     <Button
                       onPress={inputAction(props.onJumpToNote, note())}
                       style={{ flex: 1, minWidth: 0, alignItems: 'flex-start' }}
-                      hoverStyle={quietHoverStyle()}
-                      focusStyle={quietFocusStyle()}
                     >
                       <Text
                         style={[
                           {
                             ...captionTextStyle,
                             color: C.secondary,
-                            fontWeight: '500',
+                            fontWeight: fontWeights.medium,
                           },
                           { numberOfLines: 1 },
                         ]}
@@ -802,14 +782,12 @@ export function ReviewBatchBar(props: {
                       accessibilityLabel={tr('Remove note')}
                       onPress={() => props.store.removeNote(props.sessionId, note().id)}
                       style={{
-                        ...controlStyle,
+                        ...controlStyle(),
                         width: 24,
                         minHeight: 24,
                         paddingHorizontal: 4,
                         alignItems: 'center',
                       }}
-                      hoverStyle={quietHoverStyle()}
-                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
                     </Button>
@@ -830,7 +808,7 @@ export function ReviewBatchBar(props: {
           <Button
             onPress={() => expanded.set(!expanded())}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
@@ -840,10 +818,9 @@ export function ReviewBatchBar(props: {
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name={expanded() ? 'down' : 'up'} size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr('review.notes_count', { count: notes().length })}
             </Text>
           </Button>
@@ -855,13 +832,11 @@ export function ReviewBatchBar(props: {
               expanded.set(false);
             }}
             style={{
-              ...controlStyle,
+              ...controlStyle(),
               minHeight: 28,
               height: 28,
               paddingHorizontal: 8,
             }}
-            hoverStyle={quietHoverStyle()}
-            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Clear notes')}</Text>
           </Button>
@@ -870,14 +845,13 @@ export function ReviewBatchBar(props: {
               accessibilityLabel={tr('Add to prompt')}
               onPress={() => deliverAll('insert')}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 8,
                 backgroundColor: C.cardRaised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add to prompt')}</Text>
             </Button>
@@ -885,24 +859,23 @@ export function ReviewBatchBar(props: {
               accessibilityLabel={tr('Send review')}
               onPress={() => deliverAll('send')}
               style={{
-                ...controlStyle,
+                ...controlStyle(),
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: C.accent,
+                backgroundColor: C.action,
               }}
-              hoverStyle={{ opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              surface="action"
             >
-              <Icon name="send" size={12} color={C.chrome} />
+              <Icon name="send" size={12} color={C.onAction} />
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: C.chrome,
-                  fontWeight: '500',
+                  color: C.onAction,
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('Send review')}
@@ -939,20 +912,17 @@ export function SymbolLocationsDrawer(props: {
       style={{
         height: platform.idiom === 'terminal' ? 10 : 196,
         minHeight: platform.idiom === 'terminal' ? 6 : 120,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: C.line,
-        backgroundColor: C.card,
+        ...sheetStyle(8),
         padding: 8,
         gap: 6,
         flexShrink: 0,
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="symbol" size={14} color={C.accent} />
+        <Icon name="symbol" size={14} color={C.accentText} />
         <Text
           style={[
-            { ...captionTextStyle, flex: 1, color: C.text, fontWeight: '500' },
+            { ...captionTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.medium },
             { numberOfLines: 1 },
           ]}
         >
@@ -964,14 +934,12 @@ export function SymbolLocationsDrawer(props: {
           tooltip={textTooltip(() => tr('Close symbol results'))}
           onPress={props.onClose}
           style={{
-            ...controlStyle,
+            ...controlStyle(),
             width: 24,
             minHeight: 24,
             paddingHorizontal: 4,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="close" size={14} color={C.muted} />
         </Button>
@@ -998,12 +966,12 @@ export function SymbolLocationsDrawer(props: {
             style={{
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: 6,
+              borderRadius: radius(6),
               gap: 2,
-              backgroundColor: props.batch.activeIndex === index() ? C.cardRaised : 'transparent',
+              ...(props.batch.activeIndex === index()
+                ? selectedRowStyle()
+                : { backgroundColor: 'transparent' }),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Text
@@ -1011,7 +979,7 @@ export function SymbolLocationsDrawer(props: {
                   {
                     ...captionTextStyle,
                     color: C.secondary,
-                    fontWeight: '500',
+                    fontWeight: fontWeights.medium,
                     flexShrink: 1,
                   },
                   { numberOfLines: 1 },
@@ -1022,7 +990,10 @@ export function SymbolLocationsDrawer(props: {
             </View>
             <If when={loc().preview.length > 0}>
               <Text
-                style={[{ ...codeTextStyle, fontSize: 12, color: C.muted }, { numberOfLines: 1 }]}
+                style={[
+                  { ...codeTextStyle, fontSize: fontSizes.small, color: C.muted },
+                  { numberOfLines: 1 },
+                ]}
               >
                 {loc().preview}
               </Text>
@@ -1034,4 +1005,4 @@ export function SymbolLocationsDrawer(props: {
   );
 }
 
-export { formatReviewNote };
+export { formatReviewNote, reviewNoteToQuote, reviewNotesToQuotes };

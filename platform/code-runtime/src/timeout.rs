@@ -130,16 +130,25 @@ impl TimeoutClock {
 }
 
 impl CellTimeoutBudget {
-    fn remaining(&self, state: &State) -> Option<Duration> {
+    fn charged(&self, state: &State) -> Duration {
         let now = Instant::now();
         let excluded = state.excluded_at(now).saturating_sub(self.excluded_before);
-        let charged = now.duration_since(self.started).saturating_sub(excluded);
-        let remaining = self.budget.saturating_sub(charged);
+        now.duration_since(self.started).saturating_sub(excluded)
+    }
+
+    fn remaining(&self, state: &State) -> Option<Duration> {
+        let remaining = self.budget.saturating_sub(self.charged(state));
         if remaining.is_zero() || state.paused_since.is_none() {
             Some(remaining)
         } else {
             None
         }
+    }
+
+    /// Remaining uncharged timeout budget for this evaluation.
+    pub fn remaining_budget(&self) -> Duration {
+        let state = self.clock.0.borrow();
+        self.budget.saturating_sub(self.charged(&state))
     }
 
     /// Check at settlement as well: a delayed watchdog cannot admit an

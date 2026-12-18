@@ -51,6 +51,72 @@ static MIGRATIONS: &[Migration] = &[
         configure: None,
         data: None,
     },
+    Migration {
+        version: 4,
+        description: "host peer pairing",
+        sql: include_str!("../migrations/0004_host_peer_pairing.sql"),
+        configure: None,
+        data: None,
+    },
+    Migration {
+        version: 5,
+        description: "project mcp decision",
+        sql: include_str!("../migrations/0005_project_mcp_decision.sql"),
+        configure: None,
+        data: None,
+    },
+    Migration {
+        version: 6,
+        description: "host remote transport",
+        sql: include_str!("../migrations/0006_host_remote_transport.sql"),
+        configure: None,
+        data: None,
+    },
+    Migration::sql(
+        7,
+        "directory-managed Host peer access",
+        include_str!("../migrations/0007_peer_access_directory.sql"),
+    ),
+    Migration::sql(
+        8,
+        "memory epoch",
+        include_str!("../migrations/0008_memory_epoch.sql"),
+    ),
+    Migration::sql(
+        9,
+        "decisions policy",
+        include_str!("../migrations/0009_decisions_policy.sql"),
+    ),
+    Migration::sql(
+        10,
+        "channels",
+        include_str!("../migrations/0010_channels.sql"),
+    ),
+    Migration::sql(
+        11,
+        "channel proactive routing",
+        include_str!("../migrations/0011_channel_proactive_routing.sql"),
+    ),
+    Migration::sql(
+        12,
+        "require consent for global memory extraction",
+        include_str!("../migrations/0012_global_memory_extraction.sql"),
+    ),
+    Migration::sql(
+        13,
+        "channel attachments",
+        include_str!("../migrations/0013_channel_attachments.sql"),
+    ),
+    Migration::sql(
+        14,
+        "channel outbox recipient sequence index",
+        include_str!("../migrations/0014_channel_outbox_recipient_seq.sql"),
+    ),
+    Migration::sql(
+        15,
+        "computer risk",
+        include_str!("../migrations/0015_computer_risk.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

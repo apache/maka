@@ -26,7 +26,16 @@ export interface ShowcaseApp {
   previews: string[];
   /** Every media file of the app's folder, which the site serves. */
   media: string[];
+  /** Previews taller than wide (phone screenshots), shown by their top part. */
+  tall: string[];
   hasReadme: boolean;
+}
+
+/** True when a PNG is clearly portrait, from its IHDR header. */
+async function isTall(file: string): Promise<boolean> {
+  const head = (await readFile(file)).subarray(0, 24);
+  if (head.length < 24 || head.toString('latin1', 12, 16) !== 'IHDR') return false;
+  return head.readUInt32BE(20) > head.readUInt32BE(16) * 1.2;
 }
 
 const MEDIA = /^[a-z0-9]+(?:[._-][a-z0-9]+)*\.(png|mp4|webm)$/i;
@@ -83,6 +92,11 @@ export async function loadShowcases(root: string): Promise<ShowcaseApp[]> {
       starsUpdatedAt: manifest.starsUpdatedAt ?? null,
       previews: manifest.previews,
       media,
+      tall: await (async () => {
+        const tall: string[] = [];
+        for (const name of manifest.previews) if (/\.png$/i.test(name) && (await isTall(join(dir, name)))) tall.push(name);
+        return tall;
+      })(),
       hasReadme: files.includes('README.md'),
     });
   }

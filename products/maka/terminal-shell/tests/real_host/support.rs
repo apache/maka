@@ -142,6 +142,7 @@ pub struct Options {
     pub code_mode: bool,
     pub responses: bool,
     pub usage_limits: bool,
+    pub no_connections: bool,
 }
 
 impl Fixture {
@@ -244,7 +245,6 @@ impl Fixture {
                 .collect::<Vec<_>>()
         );
         configuration["agent"]["automaticTitles"] = json!(false);
-        configuration["agent"]["recaps"] = json!(false);
         configuration["agent"]["permissions"] =
             json!({"access":"read_only","requestPermissions":true});
 
@@ -328,7 +328,6 @@ impl Fixture {
             None,
             Configuration::PublicHost {
                 endpoints: serde_json::from_value(authored["endpoints"].clone()).unwrap(),
-                native: serde_json::from_value(authored["native"].clone()).unwrap(),
                 product_methods: Default::default(),
             },
         )
@@ -354,11 +353,12 @@ impl Fixture {
             provider,
         };
         let client = fixture.client().await;
-        let roots = client
-            .query("agent", "directories", json!({"kind":"roots"}))
-            .await
-            .unwrap();
-        let created = mutate(&client,"create",json!({"title":"NSH real Agent","labels":[],"workspace":{"kind":"directory","path":roots["roots"][0]["path"]}})).await;
+        let created = mutate(
+            &client,
+            "create",
+            json!({"title":"NSH real Agent","labels":[],"workspace":{"kind":"directory","path":workspace}}),
+        )
+        .await;
         fixture.session = created["session"]["id"].as_str().unwrap().to_owned();
         client.close().await.unwrap();
         fixture
@@ -452,44 +452,48 @@ pub(crate) async fn configure(
             .await
             .unwrap(),
     );
-    let provider_name = if options.responses {
-        "openai-responses-compatible"
-    } else if options.usage_limits {
-        "new-api"
+    let selection = if options.no_connections {
+        Value::Null
     } else {
-        "openai-compatible"
+        let provider_name = if options.responses {
+            "openai-responses-compatible"
+        } else if options.usage_limits {
+            "new-api"
+        } else {
+            "openai-compatible"
+        };
+        let provider = json!({"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":provider_name});
+        let vision = options.images;
+        let overrides = json!({
+            "fixture-model":{"contextWindow":200000,"vision":vision,"codeMode":options.code_mode},
+            "fixture-model-alt":{"contextWindow":200000,"vision":vision,"codeMode":false}
+        });
+        let enabled_models = json!(["fixture-model", "fixture-model-alt"]);
+        let CatalogMutationResult::Committed {connection:Some(connection),..} = config.create_connection(serde_json::from_value(json!({
+            "expectedCatalogRevision":0,"connection":{"slug":"nsh-fixture","name":"NSH fixture","provider":provider,"configuration":{"baseUrl":base},"enabled":true,"enabledModelIds":enabled_models,"modelOverrides":overrides}
+        })).unwrap()).await.unwrap() else { panic!("create fixture connection") };
+        let maka_config::oauth::enrollment::LoginPreparation::Ready(login) = config.prepare_oauth_login(serde_json::from_value(json!({
+            "expectedCredential":null,"attemptId":Uuid::new_v4(),"target":{"kind":"existing","expected":{"connectionId":connection.connection_id,"revision":connection.revision,"provider":provider,"slug":"nsh-fixture","configuration":{"baseUrl":base}},"configuration":{"baseUrl":base}},
+            "authentication":{"method":"api-key","input":{"apiKey":PROVIDER_KEY}}
+        })).unwrap()).await.unwrap() else { panic!("fixture credential") };
+        assert!(login.claim().await.unwrap());
+        assert!(matches!(
+            login
+                .complete(
+                    maka_agent_facts::provider::Credential {
+                        secret: PROVIDER_KEY.into(),
+                        refresh_at: None
+                    },
+                    1
+                )
+                .await
+                .unwrap(),
+            maka_config::oauth::enrollment::LoginCompletion::Committed(_)
+        ));
+        assert!(matches!(config.set_default_target(serde_json::from_value(json!({"expectedCatalogRevision":config.catalog().await.unwrap().revision,"target":{"connectionId":connection.connection_id,"modelId":"fixture-model"}})).unwrap()).await.unwrap(), CatalogMutationResult::Committed {..}));
+        let connection = config.catalog().await.unwrap().connections.remove(0);
+        json!({"connectionId":connection.connection_id,"modelId":"fixture-model"})
     };
-    let provider = json!({"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":provider_name});
-    let vision = options.images;
-    let overrides = json!({
-        "fixture-model":{"contextWindow":200000,"vision":vision,"codeMode":options.code_mode},
-        "fixture-model-alt":{"contextWindow":200000,"vision":vision,"codeMode":false}
-    });
-    let enabled_models = json!(["fixture-model", "fixture-model-alt"]);
-    let CatalogMutationResult::Committed {connection:Some(connection),..} = config.create_connection(serde_json::from_value(json!({
-        "expectedCatalogRevision":0,"connection":{"slug":"nsh-fixture","name":"NSH fixture","provider":provider,"configuration":{"baseUrl":base},"enabled":true,"enabledModelIds":enabled_models,"modelOverrides":overrides}
-    })).unwrap()).await.unwrap() else { panic!("create fixture connection") };
-    let maka_config::oauth::enrollment::LoginPreparation::Ready(login) = config.prepare_oauth_login(serde_json::from_value(json!({
-        "expectedCredential":null,"attemptId":Uuid::new_v4(),"target":{"kind":"existing","expected":{"connectionId":connection.connection_id,"revision":connection.revision,"provider":provider,"slug":"nsh-fixture","configuration":{"baseUrl":base}},"configuration":{"baseUrl":base}},
-        "authentication":{"method":"api-key","input":{"apiKey":PROVIDER_KEY}}
-    })).unwrap()).await.unwrap() else { panic!("fixture credential") };
-    assert!(login.claim().await.unwrap());
-    assert!(matches!(
-        login
-            .complete(
-                maka_agent_facts::provider::Credential {
-                    secret: PROVIDER_KEY.into(),
-                    refresh_at: None
-                },
-                1
-            )
-            .await
-            .unwrap(),
-        maka_config::oauth::enrollment::LoginCompletion::Committed(_)
-    ));
-    assert!(matches!(config.set_default_target(serde_json::from_value(json!({"expectedCatalogRevision":config.catalog().await.unwrap().revision,"target":{"connectionId":connection.connection_id,"modelId":"fixture-model"}})).unwrap()).await.unwrap(), CatalogMutationResult::Committed {..}));
-    let connection = config.catalog().await.unwrap().connections.remove(0);
-    let selection = json!({"connectionId":connection.connection_id,"modelId":"fixture-model"});
     assert!(matches!(
         config
             .set_message_predictions(
@@ -520,10 +524,14 @@ pub(crate) async fn configure(
 }
 
 pub async fn mutate(client: &Client, method: &str, input: Value) -> Value {
+    mutate_service(client, "agent", method, input).await
+}
+
+pub async fn mutate_service(client: &Client, service: &str, method: &str, input: Value) -> Value {
     let mutation = client
         .mutation(
             Uuid::new_v4(),
-            "agent",
+            service,
             method,
             input,
             Attachments::new(),
@@ -764,6 +772,9 @@ pub struct ReplyGate {
     worker: JoinHandle<()>,
 }
 impl ReplyGate {
+    pub fn list(directory: &Path, target: PathBuf) -> Self {
+        Self::for_method(directory, target, "agent", "list", "finished")
+    }
     pub fn recall(directory: &Path, target: PathBuf) -> Self {
         Self::for_method(directory, target, "agent", "recall", "subscribed")
     }

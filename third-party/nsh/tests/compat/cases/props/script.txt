@@ -86,8 +86,12 @@ prop scroll:text:"Feed 19" refreshing false
 prop scroll:text:"Jump 5" contentOffset y=200
 expect Jump 5
 expect Keys: k5,k6,k7
+expect ContentSize: 300x80
+tap id:append-sized
+expect ContentSize: 300x120
 covers [props] List.loadMoreThreshold
 covers [events] onLoadMore
+covers [events] onContentSizeChange
 covers [events] onRefresh
 covers [props] refreshing
 covers [props] List.initialScrollIndex
@@ -106,6 +110,12 @@ prop scroll:text:"Feed 9" contentOffset y=240
 expect Viewable: 0,1
 # A bottom-aligned list opens at its end: 10 items of 40 in 100.
 prop scroll:text:"Tail 9" contentOffset y=300
+# With `animated`, at the end of its 10 items (400 points in 200), an item
+# of 200 points added below brings the list to the new end.
+scroll scroll:text:"Reply 0" 0 200
+tap id:grow
+prop scroll:text:"Reply 9" contentOffset y=400
+expect Viewable: 1
 covers [props] alignment
 covers [props] maintainVisibleContentPosition
 covers [props] viewabilityConfig
@@ -352,6 +362,11 @@ style id:fit-min fontSize 10
 style id:fixed-height numberOfLines 1
 style id:fixed-height lineHeight 20
 expect Hello
+expect Excerpt
+tap id:extend-excerpt
+expect Earlier café
+expect Excerpt
+covers [props] sourceOffset
 covers [styles] numberOfLines
 covers [styles] textOverflow
 covers [styles] userSelect
@@ -413,6 +428,7 @@ prop id:role-dialog role dialog
 prop id:role-alertdialog role alertdialog
 prop id:role-textbox role textbox
 prop id:role-tabpanel role tabpanel
+prop id:role-status role status
 covers [props] accessible
 covers [props] accessibilityHint
 covers [props] accessibilityDescription
@@ -576,3 +592,15 @@ expect Row 120
 origin id:row-120 0 5100
 absent Row 160
 covers [props] viewport
+
+# props-list-prefetch
+tap id:case-props-list-prefetch
+# 16 rows of 40 points render in 200 (with the overscan): the six after
+# them come next, reported once as the list opens.
+expect Prefetch: 16-21
+expect Reports: 1
+# Scrolled down: the rows that came into the lookahead, after those.
+scroll scroll:text:"Row 0" 0 300
+absent Reports: 1
+absent Prefetch: 16-21
+covers [events] onPrefetch

@@ -193,20 +193,24 @@ impl RecoveredOperation {
 /// The physical worker must finish provider cleanup before settling this handle.
 /// A physical child of the original dispatch and selected Session work.
 pub struct OperationWork {
-    work: Arc<crate::applications::operations::DispatchWork>,
+    work: Option<Arc<crate::applications::operations::DispatchWork>>,
     lease: Option<SessionWorkLease>,
 }
 impl OperationWork {
     /// Call only after the owned native worker has confirmed physical cleanup.
     pub fn finish_after_cleanup(mut self) {
-        self.work.finish();
-        self.lease.take().expect("live operation work").finish();
+        if let Some(work) = self.work.take() {
+            work.finish();
+        }
+        if let Some(lease) = self.lease.take() {
+            lease.finish();
+        }
     }
 }
 impl Drop for OperationWork {
     fn drop(&mut self) {
-        if self.lease.is_some() {
-            self.work.quarantine();
+        if let Some(work) = self.work.take() {
+            work.quarantine();
         }
     }
 }
@@ -317,6 +321,26 @@ impl OperationStore {
             .dispatch_prepared_with_lifetime(prepared, Some(lifetime))
             .await
     }
+    pub async fn record_intent_and_dispatch_prepared(
+        &self,
+        source: &crate::applications::SourceSnapshot,
+        consumer: InstanceId,
+        recovery: serde_json::Value,
+        prepared: PreparedOperation,
+    ) -> Result<(crate::applications::intents::RecordedIntent, Dispatch), StoreError> {
+        self.check(prepared.reference())?;
+        let (owner, lifetime) = self.admission()?;
+        owner
+            .scoped(lifetime.clone())
+            .record_intent_and_dispatch_prepared_with_lifetime(
+                source,
+                consumer,
+                recovery,
+                prepared,
+                Some(lifetime),
+            )
+            .await
+    }
     pub fn start_operation(&self, claim: &DispatchClaim) -> Result<(), StoreError> {
         self.check(claim.reference())?;
         self.owner()?.start_operation(claim)
@@ -343,6 +367,19 @@ impl OperationStore {
         owner
             .scoped(owner.clone())
             .record_operation_outcome(claim, outcome)
+            .await
+    }
+    pub async fn record_operation_outcome_and_cleanup(
+        &self,
+        claim: &DispatchClaim,
+        outcome: OperationOutcome,
+        cleanup: OperationCleanup,
+    ) -> Result<OperationObservation, StoreError> {
+        self.check(claim.reference())?;
+        let owner = self.log.upgrade().ok_or(StoreError::ConnectionClosed)?;
+        owner
+            .scoped(owner.clone())
+            .record_operation_outcome_and_cleanup(claim, outcome, cleanup)
             .await
     }
     pub async fn record_operation_cleanup(
@@ -401,8 +438,22 @@ impl OperationStore {
         session.scoped().await?.retain_session(session.id()).await?;
         let work = dispatch.acquire(&owner, &self.reference)?;
         Ok(OperationWork {
-            work,
+            work: Some(work),
             lease: pending.0.take(),
+        })
+    }
+
+    /// Acquire Root-level physical work custody for an operation without a Session lease.
+    pub fn acquire_root_work(
+        &self,
+        dispatch: &crate::applications::operations::OperationDispatchScope,
+    ) -> Result<OperationWork, StoreError> {
+        self.check(dispatch.reference())?;
+        let owner = self.log.upgrade().ok_or(StoreError::ConnectionClosed)?;
+        let work = dispatch.acquire(&owner, &self.reference)?;
+        Ok(OperationWork {
+            work: Some(work),
+            lease: None,
         })
     }
 }

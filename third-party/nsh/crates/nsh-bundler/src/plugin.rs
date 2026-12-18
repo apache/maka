@@ -18,7 +18,79 @@ use rolldown::{
     },
 };
 
-use crate::compile::{NativeModules, compile_native};
+use crate::{
+    compile::{Instrumentation, NativeModules, compile_native},
+    coverage,
+};
+
+/// Cached result of `compile_native` for one module in hot builds, keyed by
+/// module id so unchanged files skip OXC parsing, JSX compilation, Tailwind
+/// class checking, and source map generation on rebuilds.
+#[derive(Debug, Default)]
+pub(crate) struct TransformCache {
+    entries: std::collections::HashMap<String, CachedTransform>,
+}
+
+#[derive(Debug)]
+struct CachedTransform {
+    module_type: ModuleType,
+    theme_gen: u64,
+    prologue: Option<String>,
+    source: String,
+    code: String,
+    map: rolldown_sourcemap::SourceMap,
+}
+
+/// Per-module native imports and shipped assets tracked across incremental
+/// Rolldown builds (`ScanMode::Partial`), so unchanged modules retain their
+/// imports/assets while modified or removed modules stay exact.
+#[derive(Debug, Default)]
+pub(crate) struct IncrementalDeps {
+    pub(crate) natives_by_importer:
+        std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) preloads_by_importer:
+        std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) assets_by_module: std::collections::HashMap<String, Vec<PathBuf>>,
+}
+
+impl IncrementalDeps {
+    pub(crate) fn invalidate_modules<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        for id in ids {
+            self.natives_by_importer.remove(id);
+            self.preloads_by_importer.remove(id);
+            self.assets_by_module.remove(id);
+        }
+    }
+
+    pub(crate) fn prune_and_collect(
+        &mut self,
+        live_modules: &std::collections::HashSet<&str>,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        Vec<PathBuf>,
+    ) {
+        self.natives_by_importer
+            .retain(|k, _| k.is_empty() || live_modules.contains(k.as_str()));
+        self.preloads_by_importer
+            .retain(|k, _| k.is_empty() || live_modules.contains(k.as_str()));
+        self.assets_by_module
+            .retain(|k, _| live_modules.contains(k.as_str()));
+        let mut natives = std::collections::BTreeSet::new();
+        for set in self.natives_by_importer.values() {
+            natives.extend(set.iter().cloned());
+        }
+        let mut preloads = std::collections::BTreeSet::new();
+        for set in self.preloads_by_importer.values() {
+            preloads.extend(set.iter().cloned());
+        }
+        let mut assets = Vec::new();
+        for list in self.assets_by_module.values() {
+            assets.extend(list.iter().cloned());
+        }
+        (natives, preloads, assets)
+    }
+}
 
 /// Compiles the app's modules with nsh's JSX compiler against the native
 /// modules (kept as imports) and loads its assets.
@@ -29,6 +101,9 @@ pub(crate) struct NshPlugin {
     /// What `asset:/` URLs and the bundle's assets are named relative to:
     /// the app's directory (`Bundle::asset_root`), canonical.
     pub(crate) asset_root: PathBuf,
+    /// `asset_root` in the path spelling Rolldown emits (may strip verbatim
+    /// UNC on Windows so symlinked variants like `@2x` keep their own name).
+    pub(crate) bundler_asset_root: PathBuf,
     /// The first compile error, already formatted. Rolldown wraps plugin
     /// errors in its own report; the bundler shows this one instead.
     pub(crate) error: Arc<Mutex<Option<String>>>,
@@ -37,19 +112,39 @@ pub(crate) struct NshPlugin {
     /// Development bundle with hot module replacement: components and
     /// contexts of app modules are registered with the hot runtime.
     pub(crate) hot: bool,
+    pub(crate) coverage: Option<coverage::Modules>,
     /// The app's themes (`nsh.json`).
     pub(crate) tailwind: Arc<ThemeSetup>,
-    /// The entry module (it sets up the themes).
+    /// The entry module (it sets up the themes), canonical.
     pub(crate) entry: PathBuf,
+    /// Entry spelling given to Rolldown's `InputItem.import` (may differ from
+    /// `entry` on Windows UNC shares where verbatim UNC is stripped for Rolldown).
+    pub(crate) entry_import: PathBuf,
     /// The native modules the app imports.
     pub(crate) natives: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Static native imports whose namespaces hot factories require immediately.
     pub(crate) preloads: Option<Arc<Mutex<std::collections::BTreeSet<String>>>>,
     /// The native modules there are.
     pub(crate) modules: Arc<NativeModules>,
+    /// The Rust modules of the app's nshm its target leaves out, by
+    /// specifier, with their package: a static import of one is refused.
+    pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
+    /// The specifiers `nsh.json` `"resolve"` `"alias"` replaces: Rolldown's
+    /// resolver applies them, so the builtins below are not refused first.
+    pub(crate) aliased: Arc<std::collections::BTreeSet<String>>,
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
+    /// What the `asset:/` URLs of the files it ships start with after the
+    /// scheme: empty for an app, `ext/<id>/` for an extension, whose files
+    /// the runtime serves under its own directory.
+    pub(crate) asset_prefix: String,
+    /// Optional per-module transform cache shared across hot rebuilds.
+    pub(crate) transform_cache: Option<Arc<Mutex<TransformCache>>>,
+    /// Theme generation matching `transform_cache` entries.
+    pub(crate) theme_gen: u64,
+    /// Optional per-module dependency tracker for incremental Rolldown builds.
+    pub(crate) incremental_deps: Option<Arc<Mutex<IncrementalDeps>>>,
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -79,6 +174,10 @@ pub(crate) struct ThemeSetup {
 /// imported first by the entry, before the modules that may read it.
 pub(crate) const APP_MODULE: &str = "virtual:nsh-app";
 const APP_ID: &str = "\0nsh-app";
+
+/// The release apps are built for: this NSH's. The app module hands it to the
+/// runtime (`target` of `nsh:rt`), which applies the behavior of that release.
+pub(crate) const TARGET: &str = env!("CARGO_PKG_VERSION");
 
 /// The module that hands the runtime the app's translations and language
 /// data, imported first by the entry so that it runs before any other
@@ -229,24 +328,54 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
 
-/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name.
+/// The density number in an `@<n>x` suffix, as `nsh_core` reads it:
+/// ASCII digits with at most one decimal point (digits on both sides of
+/// it), a positive finite `f32` whose division of the largest bitmap
+/// dimension stays finite. Signs, exponents, hexadecimal numbers,
+/// whitespace and the floating-point names are no density.
+fn parse_density(text: &str) -> Option<f32> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let decimal = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !decimal {
+        return None;
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && (u32::MAX as f32 / *n).is_finite())
+}
+
+/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name; 1
+/// when the suffix is not one under the core's rule (a size divided by 0 or
+/// a tiny number is infinite).
 fn density(path: &Path) -> f64 {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match stem.rsplit_once('@').and_then(|(_, d)| d.strip_suffix('x')) {
-        Some(d) => d.parse().unwrap_or(1.0),
+        Some(d) => parse_density(d).map(f64::from).unwrap_or(1.0),
         None => 1.0,
     }
 }
 
-/// Whether the file name says its density (`logo@2x.png`, `logo@1x.png`).
+/// Whether the file name says its density (`logo@2x.png`, `logo@1x.png`),
+/// under the same rule as [`density`].
 fn has_density(path: &Path) -> bool {
     let stem = path
         .file_stem()
@@ -254,26 +383,34 @@ fn has_density(path: &Path) -> bool {
         .unwrap_or_default();
     stem.rsplit_once('@')
         .and_then(|(_, d)| d.strip_suffix('x'))
-        .is_some_and(|d| d.parse::<f64>().is_ok())
+        .is_some_and(|d| parse_density(d).is_some())
 }
 
 /// `path` from `base` (`../shared/logo.png`), `/`-separated, for messages;
 /// `path` itself when they share no root (another drive).
-fn relative(path: &Path, base: &Path) -> String {
+fn relative_if_common(path: &Path, base: &Path) -> Option<String> {
     let parts: Vec<_> = path.components().collect();
     let from: Vec<_> = base.components().collect();
     let common = parts.iter().zip(&from).take_while(|(a, b)| a == b).count();
     if common == 0 {
-        return path.to_string_lossy().replace('\\', "/");
+        return None;
     }
-    std::iter::repeat_n(Cow::Borrowed(".."), from.len() - common)
-        .chain(
-            parts[common..]
-                .iter()
-                .map(|c| c.as_os_str().to_string_lossy()),
-        )
-        .collect::<Vec<_>>()
-        .join("/")
+    Some(
+        std::iter::repeat_n(Cow::Borrowed(".."), from.len() - common)
+            .chain(
+                parts[common..]
+                    .iter()
+                    .map(|c| c.as_os_str().to_string_lossy()),
+            )
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn relative(path: &Path, base: &Path, alt_base: &Path) -> String {
+    relative_if_common(path, base)
+        .or_else(|| relative_if_common(path, alt_base))
+        .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }
 
 /// The pixel-density variants of image `path` (a file without a density
@@ -341,40 +478,39 @@ fn image_module(
 }
 
 impl NshPlugin {
-    /// The entry's first statement, giving the renderer the app's themes,
-    /// appearance and status bar.
+    /// The entry's first statements: the imports of the modules that hand
+    /// the runtime the app's information, themes, appearance and status bar
+    /// ([`APP_MODULE`]) and its translations ([`I18N_MODULE`]), which run
+    /// before any other module of the app (#4823).
     fn prologue(&self) -> Option<String> {
-        let json = |v: &Option<String>| match v {
-            Some(json) => serde_json::Value::String(json.clone()).to_string(),
-            None => "null".to_owned(),
-        };
         let setup = &self.tailwind;
         let app = (!setup.app.is_empty()).then(|| format!("import {APP_MODULE:?};\n"));
         let i18n = setup
             .i18n
             .is_some()
             .then(|| format!("import {I18N_MODULE:?};\n"));
-        let i18n = match (app, i18n) {
+        match (app, i18n) {
             (None, None) => None,
             (app, i18n) => Some(app.unwrap_or_default() + &i18n.unwrap_or_default()),
-        };
-        let call = (setup.json.is_some()
-            || setup.ui.is_some()
-            || setup.appearance.is_some()
-            || setup.status_bar.is_some())
-        .then(|| {
-            format!(
-                "_$setup({}, {}, {}, {});",
-                json(&setup.json),
-                json(&setup.ui),
-                json(&setup.appearance.map(str::to_owned)),
-                json(&setup.status_bar)
-            )
-        });
-        match (i18n, call) {
-            (None, None) => None,
-            (i18n, call) => Some(i18n.unwrap_or_default() + &call.unwrap_or_default()),
         }
+    }
+
+    /// The arguments of the app module's `setup` before the app's
+    /// information: its Tailwind theme, the Rust components' theme, its
+    /// appearance and the status bar's default, each a JSON string or null.
+    fn setup_args(&self) -> String {
+        let json = |v: &Option<String>| match v {
+            Some(json) => serde_json::Value::String(json.clone()).to_string(),
+            None => "null".to_owned(),
+        };
+        let setup = &self.tailwind;
+        format!(
+            "{}, {}, {}, {}",
+            json(&setup.json),
+            json(&setup.ui),
+            json(&setup.appearance.map(str::to_owned)),
+            json(&setup.status_bar)
+        )
     }
 
     /// Records `message` as the build's error (shown as it is).
@@ -391,6 +527,12 @@ impl NshPlugin {
     /// [`NshPlugin::ship`]).
     fn rel(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
+            .or_else(|_| {
+                self.entry_import
+                    .parent()
+                    .ok_or(())
+                    .and_then(|root| path.strip_prefix(root).map_err(|_| ()))
+            })
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
@@ -400,20 +542,26 @@ impl NshPlugin {
     /// without the scheme): its path in the app's directory, `/`-separated
     /// on every system. A file outside it fails the build: the files an app
     /// imports ship with it, and a package holds only its directory.
-    fn ship(&self, path: &Path) -> anyhow::Result<String> {
+    fn ship(&self, path: &Path, module_id: &str) -> anyhow::Result<String> {
         // Inside once real, always: a link in the app to a file outside it
         // (a pixel-density variant found beside an image, which the
         // resolver never saw) ships nothing a package could hold, and the
         // CLI's `asset_in_root` refuses links out too.
         let real = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let Ok(real_rel) = real.strip_prefix(&self.asset_root) else {
-            let shown = match path.strip_prefix(&self.asset_root) {
+            let shown = match path
+                .strip_prefix(&self.asset_root)
+                .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
+            {
                 Ok(rel) => format!(
                     "`{}` links to {}, which",
                     rel.to_string_lossy().replace('\\', "/"),
                     real.display()
                 ),
-                Err(_) => format!("`{}`", relative(path, &self.asset_root)),
+                Err(_) => format!(
+                    "`{}`",
+                    relative(path, &self.asset_root, &self.bundler_asset_root)
+                ),
             };
             return Err(self.refuse(format!(
                 "{shown} is outside the app's directory {}: the files an app imports ship with it, so move it inside",
@@ -426,6 +574,7 @@ impl NshPlugin {
         // real (the resolver's own spelling, a drive letter's case).
         let rel = path
             .strip_prefix(&self.asset_root)
+            .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
             .ok()
             .filter(|rel| {
                 rel.components()
@@ -439,17 +588,30 @@ impl NshPlugin {
             .join("/");
         // As named: the bundle lists it relative to the root.
         let file = self.asset_root.join(rel);
+        if let Some(deps) = &self.incremental_deps {
+            deps.lock()
+                .expect("deps lock")
+                .assets_by_module
+                .entry(module_id.to_owned())
+                .or_default()
+                .push(file.clone());
+        }
         self.assets.lock().expect("assets lock").push(file);
         Ok(name)
     }
 
+    /// The `asset:/` URL of the shipped file `name` ([`NshPlugin::ship`]).
+    fn asset_url(&self, name: &str) -> String {
+        format!("asset:/{}{name}", self.asset_prefix)
+    }
+
     /// A module whose default export is the `asset:/` URL of `path`, which
     /// ships with the app.
-    fn url_module(&self, path: &Path) -> anyhow::Result<HookLoadOutput> {
-        let name = self.ship(path)?;
+    fn url_module(&self, path: &Path, module_id: &str) -> anyhow::Result<HookLoadOutput> {
+        let name = self.ship(path, module_id)?;
         let code = format!(
             "import {{ assetUrl }} from \"nsh:rt\";\nexport default assetUrl({:?}, import.meta.assetBase);",
-            format!("asset:/{name}")
+            self.asset_url(&name)
         );
         Ok(HookLoadOutput {
             code: code.into(),
@@ -519,6 +681,14 @@ impl Plugin for NshPlugin {
         if spec == APP_MODULE && !self.tailwind.app.is_empty() {
             return Ok(Some(HookResolveIdOutput::from_id(APP_ID)));
         }
+        if spec.starts_with(coverage::PREFIX)
+            && self
+                .coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.sources.lock().unwrap().contains_key(spec))
+        {
+            return Ok(Some(HookResolveIdOutput::from_id(format!("\0{spec}"))));
+        }
         if self.modules.contains(spec) {
             // Hot factories keep external import() expressions. Preloading
             // their namespaces would turn an optional native API into an
@@ -527,6 +697,20 @@ impl Plugin for NshPlugin {
                 .lock()
                 .expect("natives lock")
                 .insert(spec.to_owned());
+            if let Some(deps) = &self.incremental_deps {
+                let mut deps = deps.lock().expect("deps lock");
+                let importer = args.importer.unwrap_or("").to_owned();
+                deps.natives_by_importer
+                    .entry(importer.clone())
+                    .or_default()
+                    .insert(spec.to_owned());
+                if !args.kind.is_dynamic() {
+                    deps.preloads_by_importer
+                        .entry(importer)
+                        .or_default()
+                        .insert(spec.to_owned());
+                }
+            }
             if !args.kind.is_dynamic()
                 && let Some(preloads) = &self.preloads
             {
@@ -544,6 +728,21 @@ impl Plugin for NshPlugin {
             .importer
             .map(|i| format!("{}: ", self.rel(Path::new(i))))
             .unwrap_or_default();
+        if let Some(package) = self.left_out.get(spec) {
+            // An `import()` the app makes only where the module is linked
+            // stays, as other optional native modules do.
+            if args.kind.is_dynamic() {
+                return Ok(Some(HookResolveIdOutput {
+                    external: Some(true.into()),
+                    ..HookResolveIdOutput::from_id(spec)
+                }));
+            }
+            return Err(self.refuse(format!(
+                "{from}`{spec}` is not linked for this target: nsh.json's \"dependencies\" \
+                 lists {package} for other \"targets\". Import it with `import()` where it is \
+                 linked, or give this target a stand-in with \"resolve\" \"alias\""
+            )));
+        }
         if spec == "solid-js" || spec.starts_with("solid-js/") {
             return Err(self.refuse(format!(
                 "{from}`{spec}` is not part of nsh apps: import signal, computed, effect, batch, untracked, cleanup, context and mount from \"nsh\""
@@ -582,9 +781,11 @@ impl Plugin for NshPlugin {
             ))));
         }
         // Rolldown may otherwise replace unsupported Node builtins with browser
-        // shims. These are absent from the reference runtime catalog.
-        if ["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
-            || spec.starts_with("node:")
+        // shims. These are absent from the reference runtime catalog, unless
+        // the app gives one a stand-in with an alias.
+        if !self.aliased.contains(spec)
+            && (["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
+                || spec.starts_with("node:"))
             || spec.starts_with("@nsh/llrt-types/")
             || spec.starts_with("nsh:")
         {
@@ -594,6 +795,16 @@ impl Plugin for NshPlugin {
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(coverage) = &self.coverage
+            && let Some(spec) = args.id.strip_prefix('\0')
+            && let Some(code) = coverage.sources.lock().unwrap().get(spec).cloned()
+        {
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if args.id == I18N_ID
             && let Some(json) = &self.tailwind.i18n
         {
@@ -608,9 +819,21 @@ impl Plugin for NshPlugin {
             }));
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
-            // `setup`'s fifth argument; a runtime that predates it ignores it.
+            // The release the app is built for (`target`) comes first, before
+            // any module of the app runs; `setup` hands over the app's themes,
+            // appearance and status bar, then its information (the fifth
+            // argument). A runtime that predates either ignores it. The themes
+            // are installed here rather than in the entry's body, which runs
+            // after the modules it imports: a `setTheme` one of them calls as
+            // it loads would be undone (#4823).
+            // `target` is called without the namespace as its receiver and
+            // `setup` is a named import, so the bundler still sees which
+            // exports of `nsh:rt` the app uses and links its modules on demand:
+            // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import {{ setup }} from \"nsh:rt\";\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup({}, {});",
+                TARGET,
+                self.setup_args(),
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -620,7 +843,7 @@ impl Plugin for NshPlugin {
             }));
         }
         if let Some(file) = args.id.strip_suffix(URL_SUFFIX) {
-            return Ok(Some(self.url_module(Path::new(file))?));
+            return Ok(Some(self.url_module(Path::new(file), args.id)?));
         }
         let path = Path::new(args.id);
         let rel = self.rel(path);
@@ -630,10 +853,10 @@ impl Plugin for NshPlugin {
             let data = std::fs::read(path).map_err(|e| self.fail(path, &e.to_string()))?;
             let family = font_family(&data)
                 .map_err(|e| self.fail(path, &format!("cannot read font: {e}")))?;
-            let name = self.ship(path)?;
+            let name = self.ship(path, args.id)?;
             let code = format!(
                 "import {{ font, assetUrl }} from \"nsh:rt\";\nexport default font(assetUrl({uri:?}, import.meta.assetBase), {family:?});",
-                uri = format!("asset:/{name}"),
+                uri = self.asset_url(&name),
             );
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
@@ -644,7 +867,7 @@ impl Plugin for NshPlugin {
         if has_extension(path, AUDIO_EXTENSIONS) || has_extension(path, VIDEO_EXTENSIONS) {
             // An audio or video import is its URL, for `Sound.load`,
             // `AudioPlayer` and `Video`'s `src`; the file ships with the app.
-            return Ok(Some(self.url_module(path)?));
+            return Ok(Some(self.url_module(path, args.id)?));
         }
         if !has_extension(path, IMAGE_EXTENSIONS) {
             return Ok(None);
@@ -682,12 +905,12 @@ impl Plugin for NshPlugin {
             }
             ((w.to_string(), h.to_string()), variants)
         };
-        let name = self.ship(path)?;
+        let name = self.ship(path, args.id)?;
         for (_, variant) in &variants {
-            self.ship(variant)?;
+            self.ship(variant, args.id)?;
         }
         let scales: Vec<f32> = variants.iter().map(|(s, _)| *s).collect();
-        let code = image_module(&format!("asset:/{name}"), (w, h), &scales);
+        let code = image_module(&self.asset_url(&name), (w, h), &scales);
         Ok(Some(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),
@@ -706,12 +929,28 @@ impl Plugin for NshPlugin {
             return Ok(None);
         }
         let path = Path::new(args.id);
-        let entry = path == self.entry;
+        let entry = path == self.entry || path == self.entry_import;
         let script = matches!(args.module_type, ModuleType::Ts | ModuleType::Js);
         // A module that reads `import.meta` gets its own URL (`metaUrl`).
         // (JSON, text and CSS modules are not code, whatever they say.)
         let meta = script && args.code.contains("import.meta");
-        if !(jsx_module || entry || self.hot && script || meta) {
+        let covered = self
+            .coverage
+            .as_ref()
+            .filter(|_| script || jsx_module)
+            .and_then(|coverage| coverage.path(path).map(|path| (coverage, path)));
+        let compile_in_nsh = jsx_module || entry || self.hot && script || meta;
+        if !compile_in_nsh && covered.is_none() {
+            // Rolldown compiles it; its imports and re-exports of native
+            // modules are checked all the same.
+            if script {
+                let source_type = match args.module_type {
+                    ModuleType::Ts => SourceType::ts(),
+                    _ => SourceType::mjs(),
+                };
+                crate::compile::check_module(source_type, args.code, &self.modules)
+                    .map_err(|detail| self.fail(path, &detail))?;
+            }
             return Ok(None);
         }
         let hot_key = self.hot.then(|| self.rel(path));
@@ -722,28 +961,84 @@ impl Plugin for NshPlugin {
             ModuleType::Ts => SourceType::ts(),
             _ => SourceType::mjs(),
         };
-        if jsx_module {
-            let rel = self.rel(path);
-            for u in crate::classes::check(args.code, source_type, &self.tailwind.theme) {
-                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
+        let prologue = if entry { self.prologue() } else { None };
+        if covered.is_none()
+            && let Some(cache) = &self.transform_cache
+        {
+            let hit = {
+                let cache = cache.lock().expect("transform cache lock");
+                cache.entries.get(args.id).and_then(|c| {
+                    (c.module_type == *args.module_type
+                        && c.theme_gen == self.theme_gen
+                        && c.prologue == prologue
+                        && c.source.as_str() == args.code.as_str())
+                    .then(|| (c.code.clone(), c.map.clone()))
+                })
+            };
+            if let Some((code, map)) = hit {
+                return Ok(Some(HookTransformOutput {
+                    code: Some(code),
+                    map: map.into(),
+                    module_type: Some(ModuleType::Js),
+                    ..Default::default()
+                }));
             }
         }
-        let prologue = if entry { self.prologue() } else { None };
+        let mut points = Vec::new();
+        let specifier = covered
+            .as_ref()
+            .map(|(_, path)| format!("{}{path}", coverage::PREFIX));
+        let instrumentation = match &specifier {
+            Some(specifier) => Instrumentation::Coverage {
+                module: specifier,
+                points: &mut points,
+                // Rolldown accepts a top-level return in the scripts it parses.
+                allow_top_level_return: !compile_in_nsh,
+            },
+            None => Instrumentation::Build {
+                hot_key: hot_key.as_deref(),
+            },
+        };
         let compiled = compile_native(
             path,
             source_type,
             args.code,
             prologue.as_deref(),
-            hot_key.as_deref(),
+            instrumentation,
             Some(&self.rel(path)),
             &self.modules,
+            // A JSX module's classes, checked on its one parse.
+            jsx_module.then_some(&self.tailwind.theme),
         )
         .map_err(|detail| self.fail(path, &detail))?;
+        let is_covered = covered.is_some();
+        if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
+            coverage.add(specifier, &path, &points);
+        }
+        if !compiled.unknown_classes.is_empty() {
+            let rel = self.rel(path);
+            for u in &compiled.unknown_classes {
+                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
+            }
+        }
         if !compiled.destructured.is_empty() {
             let rel = self.rel(path);
             for d in &compiled.destructured {
                 log::warn!(target: "nsh::build", "{rel}:{}:{}: {}", d.line, d.column, d.message());
             }
+        }
+        if !is_covered && let Some(cache) = &self.transform_cache {
+            cache.lock().expect("transform cache lock").entries.insert(
+                args.id.to_owned(),
+                CachedTransform {
+                    module_type: args.module_type.clone(),
+                    theme_gen: self.theme_gen,
+                    prologue,
+                    source: args.code.as_str().to_owned(),
+                    code: compiled.code.clone(),
+                    map: compiled.map.clone(),
+                },
+            );
         }
         Ok(Some(HookTransformOutput {
             code: Some(compiled.code),
@@ -838,6 +1133,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app's themes are installed before any module of the app runs,
+    /// not in the entry's body: a `setTheme` a module the entry imports
+    /// calls as it loads stays (#4823).
+    #[test]
+    fn the_theme_is_set_up_before_the_modules_the_entry_imports() {
+        let dir = std::env::temp_dir().join(format!("nsh-early-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "A", "id": "com.example.a", "theme": "theme.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("theme.json"),
+            r##"{ "cssVars": { "light": { "primary": "#0000ff" }, "dark": { "primary": "#0000ff" } } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("early.ts"),
+            "import { setTheme } from \"nsh\";\nsetTheme({ cssVars: { light: { primary: \"#ff0000\" } } });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text } from \"nsh\";\nimport \"./early\";\nmount(() => <Text>a</Text>);\n",
+        )
+        .unwrap();
+        for development in [true, false] {
+            let options = BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: !development,
+                development,
+                ..Default::default()
+            };
+            let code = bundle(&options).unwrap().code;
+            // The theme file's tokens, as a JSON string in `setup`'s
+            // arguments, and the app's own call.
+            let theme = code.find("#0000ff").expect(&code);
+            let early = code.find("#ff0000").expect(&code);
+            assert!(theme < early, "the theme comes first: {code}");
+            // Not set up again by the entry, after the app's call.
+            assert!(!code[early..].contains("#0000ff"), "{code}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The entry hands the runtime the app's information first, from
     /// `nsh.json`, a release build saying it is one, and the version and
     /// build a package gives in place of `nsh.json`'s.
@@ -881,6 +1223,26 @@ mod tests {
             ..Default::default()
         };
         let development = info(&bundle(&options(true)).unwrap().code);
+        // The release the app is built for comes before anything else.
+        for development in [true, false] {
+            let code = bundle(&options(development)).unwrap().code;
+            // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
+            let target = code.find(".target)?.(").expect(&code);
+            assert_eq!(&code[target + 12..][..TARGET.len()], TARGET, "{code}");
+            let setup = code.find("(null,").or_else(|| code.find("(null, "));
+            assert!(target < setup.expect(&code), "{code}");
+            // Only the exports called are used: `nsh:rt` taken whole would
+            // need a looser CSP on the web (#4085).
+            let mut uses = crate::natives::NativeUse::default();
+            uses.add(&code, |s| s == "nsh:rt");
+            assert!(
+                matches!(
+                    uses.imports.get("nsh:rt"),
+                    Some(crate::natives::Imported::Names(_))
+                ),
+                "{code}"
+            );
+        }
         assert_eq!(
             development,
             serde_json::json!({
@@ -1054,6 +1416,102 @@ mod tests {
         assert_eq!(
             assets(&bundle),
             ["img/a.webp", "img/a@1.5x.webp", "img/a@4x.webp"]
+        );
+    }
+
+    #[test]
+    fn density_suffixes_use_one_strict_decimal_rule() {
+        for (suffix, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            ("2", 2.0),
+            ("2.5", 2.5),
+            ("3", 3.0),
+        ] {
+            let name = format!("logo@{suffix}x.png");
+            let path = Path::new(&name);
+            assert_eq!(density(path), want);
+            assert!(has_density(path), "@{suffix}x");
+        }
+        for suffix in [
+            "",
+            ".",
+            ".5",
+            "2.",
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "1..2",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            let name = format!("logo@{suffix}x.png");
+            let path = Path::new(&name);
+            assert_eq!(density(path), 1.0, "@{suffix}x");
+            assert!(!has_density(path), "@{suffix}x");
+        }
+    }
+
+    /// A file name's `@<n>x` is a density only under the strict decimal rule
+    /// the core reads it by; else the image is sized at its pixels. Dividing
+    /// by 0 wrote `width: inf` into the image module.
+    #[test]
+    fn a_density_suffix_that_is_not_positive_leaves_the_size_in_pixels() {
+        for suffix in [
+            "0",
+            "-2",
+            "+2",
+            "inf",
+            "infinity",
+            "nan",
+            "1e40",
+            "1e-40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            let file = format!("flag@{suffix}x.png");
+            let dir = app("badscale", &file, &[(&file, (40, 30))]);
+            let bundle = bundled(&dir);
+            let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                code.contains("size: { width: 40, height: 30 }"),
+                "{file}: {}",
+                bundle.code
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_invalid_density_suffix_does_not_hide_density_variants() {
+        let dir = app(
+            "invalid-suffix-variants",
+            "flag@infx.png",
+            &[("flag@infx.png", (40, 30)), ("flag@infx@2x.png", (80, 60))],
+        );
+        let bundle = bundled(&dir);
+        let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            code.contains("size: { width: 40, height: 30 }"),
+            "{}",
+            bundle.code
+        );
+        assert!(code.contains("scales: [1, 2]"), "{}", bundle.code);
+        assert_eq!(
+            assets(&bundle),
+            ["img/flag@infx.png", "img/flag@infx@2x.png"]
         );
     }
 
@@ -1235,6 +1693,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }
@@ -1288,13 +1748,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_font_import_names_its_family_from_truetype_woff_and_woff2() {
-        for data in [
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf")[..],
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff")[..],
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2")[..],
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
+        for name in [
+            "Pacifico-Regular.ttf",
+            "Pacifico-Regular.woff",
+            "Pacifico-Regular.woff2",
         ] {
-            assert_eq!(font_family(data).as_deref(), Ok("Pacifico"));
+            let data = std::fs::read(dir.join(name)).expect("OFL font fixture");
+            assert_eq!(font_family(&data).as_deref(), Ok("Pacifico"));
         }
         assert!(has_extension(
             Path::new("fonts/Inter.WOFF2"),

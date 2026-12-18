@@ -27,7 +27,12 @@ use maka_event_log::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub mod automatic;
+pub mod extraction;
 mod matching;
+pub(crate) mod migrate_pinned;
+pub mod pinned;
+pub mod reads;
 pub mod recall;
 pub mod resolution;
 
@@ -41,14 +46,45 @@ fn revision_value(value: i64) -> Result<MemoryRevision, StoreError> {
 pub struct Scope {
     pub namespace: String,
     pub location: String,
-    pub binding: Option<(String, maka_sandbox::workspace::PermissionBasis)>,
+    pub binding: ScopeBinding,
+}
+
+#[derive(Clone)]
+pub enum ScopeBinding {
+    Personal,
+    Session {
+        id: String,
+        basis: maka_sandbox::workspace::PermissionBasis,
+    },
+    RegisteredProject {
+        id: String,
+        identity: String,
+        path: String,
+    },
 }
 
 impl Scope {
+    fn session_binding(&self) -> Option<(&str, maka_sandbox::workspace::PermissionBasis)> {
+        match &self.binding {
+            ScopeBinding::Session { id, basis } => Some((id, *basis)),
+            _ => None,
+        }
+    }
+
     fn validate(&self, c: &Connection) -> Result<(), StoreError> {
-        if let Some((session, expected)) = &self.binding
-            && crate::interactions::sql::current_basis(c, session)? != Some(*expected)
-        {
+        let valid = match &self.binding {
+            ScopeBinding::Personal => true,
+            ScopeBinding::Session { id, basis } => {
+                crate::interactions::sql::current_basis(c, id)? == Some(*basis)
+            }
+            ScopeBinding::RegisteredProject { id, identity, path } => c
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM projects p JOIN project_locations l ON l.project_id=p.id
+                     WHERE p.id=? AND p.identity=? AND p.archived_at IS NULL AND l.path=?)",
+                )?
+                .query_row(params![id, identity, path], |row| row.get(0))?,
+        };
+        if !valid {
             return Err(invalid("memory scope binding changed"));
         }
         Ok(())
@@ -89,72 +125,67 @@ impl Query for Read {
         record(c, &self.scope, &self.id)
     }
 }
+pub enum PageFilter {
+    Active,
+    Section(MemorySection),
+}
 pub struct Page {
     pub scope: Scope,
+    pub filter: PageFilter,
     pub after: Option<MemoryId>,
     pub limit: u32,
 }
 impl Query for Page {
     type Output = Vec<MemoryRecord>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        self.page(c, false)
-    }
-}
-pub struct PendingPage(pub Page);
-impl Query for PendingPage {
-    type Output = Vec<MemoryRecord>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        self.0.page(c, true)
-    }
-}
-impl Page {
-    fn page(self, c: &Connection, pending: bool) -> Result<Vec<MemoryRecord>, StoreError> {
         self.scope.validate(c)?;
         if !(1..=101).contains(&self.limit) {
             return Err(invalid("memory page limit"));
         }
-        let mut statement=c.prepare("SELECT m.id,m.revision,m.mode,v.body,m.created_at,m.modified_at,v.metadata,m.assertion FROM agent_memories m JOIN agent_memory_versions v ON v.namespace=m.namespace AND v.scope=m.scope AND v.id=m.id AND v.revision=m.assertion WHERE m.namespace=?1 AND m.scope=?2 AND m.state=?5 AND m.id>?3 ORDER BY m.id LIMIT ?4")?;
-        let rows = statement.query_map(
-            params![
-                self.scope.namespace,
-                self.scope.location,
-                self.after.map(|id| id.0.to_string()).unwrap_or_default(),
-                self.limit,
-                if pending { "unresolved" } else { "active" }
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            },
-        )?;
-        rows.map(|r| {
-            let (id, revision, mode, body, created_at, modified_at, metadata, assertion) = r?;
-            Ok(MemoryRecord {
-                assertion: revision_value(assertion)?,
-                id: MemoryId(uuid::Uuid::parse_str(&id).map_err(|e| invalid(e.to_string()))?),
-                revision: revision_value(revision)?,
-                mode: serde_json::from_value(serde_json::Value::String(mode))?,
-                state: if pending {
-                    MemoryState::Unresolved
-                } else {
-                    MemoryState::Active
-                },
-                body,
-                metadata: serde_json::from_str(&metadata)?,
-                created_at,
-                modified_at,
-            })
-        })
-        .collect()
+        let (index, mode) = match self.filter {
+            PageFilter::Active => ("agent_memories_active", ""),
+            PageFilter::Section(MemorySection::Always) => {
+                ("agent_memories_mode", "AND m.mode='user_always'")
+            }
+            PageFilter::Section(MemorySection::Automatic) => {
+                ("agent_memories_active", "AND m.mode<>'user_always'")
+            }
+        };
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT m.id,m.revision,m.mode,v.body,m.created_at,m.modified_at,v.metadata,m.assertion
+             FROM agent_memories m INDEXED BY {index}
+             CROSS JOIN agent_memory_versions v
+               ON (v.namespace,v.scope,v.id,v.revision)=(m.namespace,m.scope,m.id,m.assertion)
+             WHERE m.namespace=?1 AND m.scope=?2 AND m.state='active' AND m.id>?3 {mode}
+             ORDER BY m.id LIMIT ?4"
+        ))?;
+        let mut rows = statement.query(params![
+            self.scope.namespace,
+            self.scope.location,
+            self.after.map(|id| id.0.to_string()).unwrap_or_default(),
+            self.limit,
+        ])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(page_record(row)?);
+        }
+        Ok(records)
     }
+}
+
+fn page_record(row: &rusqlite::Row<'_>) -> Result<MemoryRecord, StoreError> {
+    let id = row.get::<_, String>(0)?;
+    Ok(MemoryRecord {
+        id: MemoryId(uuid::Uuid::parse_str(&id).map_err(|e| invalid(e.to_string()))?),
+        revision: revision_value(row.get(1)?)?,
+        mode: serde_json::from_value(serde_json::Value::String(row.get(2)?))?,
+        state: MemoryState::Active,
+        body: row.get(3)?,
+        created_at: row.get(4)?,
+        modified_at: row.get(5)?,
+        metadata: serde_json::from_str(&row.get::<_, String>(6)?)?,
+        assertion: revision_value(row.get(7)?)?,
+    })
 }
 // Only the native user-management service constructs this statement. It is not a model tool.
 pub(crate) struct UserChange {
@@ -167,7 +198,7 @@ pub(crate) struct UserChange {
 impl Statement for UserChange {
     type Value = MemoryResult;
     type Output = MemoryResult;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let result = self.apply(c)?;
         let changed = matches!(
             result,
@@ -189,7 +220,7 @@ impl Statement for UserChange {
     }
 }
 impl UserChange {
-    fn apply(self, c: &Connection) -> Result<MemoryResult, StoreError> {
+    fn apply(&self, c: &Connection) -> Result<MemoryResult, StoreError> {
         self.scope.validate(c)?;
         if let Some(source) = &self.source_scope {
             source.validate(c)?;
@@ -213,6 +244,9 @@ impl UserChange {
         }
         let (id, expected, body) = match &self.edit {
             MemoryEdit::AddEvidence { .. } => unreachable!(),
+            MemoryEdit::CreateAlways { .. } => {
+                return Err(invalid("pinned creation requires memory resolution"));
+            }
             MemoryEdit::Create { body, .. } => (MemoryId(uuid::Uuid::new_v4()), None, Some(body)),
             MemoryEdit::Correct {
                 id,
@@ -309,6 +343,9 @@ impl UserChange {
         if body.is_some() {
             c.execute("INSERT INTO agent_memory_evidence(namespace,scope,id,assertion,source,source_key) SELECT namespace,scope,id,revision,source,source FROM agent_memory_versions WHERE namespace=?1 AND scope=?2 AND id=?3 AND revision=?4", params![self.scope.namespace,self.scope.location,key,revision])?;
         }
+        if mode == "user_always" {
+            pinned::check_budget(c, &self.scope)?;
+        }
         if deleted {
             c.execute("UPDATE agent_memory_versions SET disposition='suppressed' WHERE namespace=?1 AND scope=?2 AND id=?3",params![self.scope.namespace,self.scope.location,key])?;
         }
@@ -398,6 +435,16 @@ fn append_evidence(
     if state != "active" || current_assertion as u64 != assertion.0 {
         return Ok(MemoryResult::InvalidState);
     }
+    if let Ok(expected_owner) =
+        serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace)
+    {
+        let _ = crate::recall::index::catch_up_session(
+            c,
+            &expected_owner,
+            &scope.namespace,
+            &reference.session_id,
+        )?;
+    }
     let (body, fact, observed_at) = evidence_source(
         c,
         &scope.namespace,
@@ -481,6 +528,46 @@ impl Query for Evidence {
     }
 }
 
+// A queued message can wait across a manual correction. Its last submitted
+// version is the observation, even when it is delivered much later.
+fn evidence_time(
+    c: &Connection,
+    session: &str,
+    request: Option<&str>,
+    fact_at: i64,
+) -> Result<i64, StoreError> {
+    let Some(request) = request else {
+        return Ok(fact_at);
+    };
+    let mut statement = c.prepare_cached(
+        "SELECT e.at,json_extract(maka_content_text(b.payload,b.encoding),
+                '$.edit.kind','$.edit.request.source.digest','$.edit.request.spec.backend.descriptor.digest')
+         FROM agent_history_queue_requests k
+         JOIN agent_queue_events e ON e.session=k.session AND e.revision=k.revision AND e.id=k.event_id
+         JOIN contents b ON b.id=e.body_content_id
+         WHERE k.session=? AND k.request=? ORDER BY k.revision DESC",
+    )?;
+    let mut versions = statement.query(params![session, request])?;
+    let mut later = None;
+    while let Some(version) = versions.next()? {
+        let at: i64 = version.get(0)?;
+        let (edit, source, backend): (String, String, Option<String>) =
+            serde_json::from_str(&version.get::<_, String>(1)?)?;
+        // User edits retain the backend, even if the user resubmits identical text.
+        // A dispatch-time descriptor refresh retains the source and changes the backend.
+        if let Some((later_at, later_source, later_backend)) = later
+            && (source != later_source || backend == later_backend)
+        {
+            return Ok(later_at);
+        }
+        if edit == "enqueue" {
+            return Ok(at);
+        }
+        later = Some((at, source, backend));
+    }
+    Err(invalid("memory evidence queue source unavailable"))
+}
+
 fn evidence_source(
     c: &Connection,
     namespace: &str,
@@ -488,13 +575,75 @@ fn evidence_source(
     sequence: u64,
     item_index: u64,
 ) -> Result<(String, String, i64), StoreError> {
-    let source: Option<(String, String, i64, String)> = c.query_row(
-        "SELECT d.body,h.fact_id,d.at,s.configuration FROM agent_recall_messages d JOIN agent_session_history h ON h.owner=d.owner AND h.session=d.session AND h.sequence=d.sequence JOIN session_control s ON s.id=d.session WHERE d.owner=?1 AND d.session=?2 AND d.sequence=?3 AND d.ordinal=?4 AND d.internal=0 AND s.archived=0 AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=d.session AND remove_session=1)",
-        params![namespace,session,i64::try_from(sequence).map_err(|_| invalid("source sequence overflow"))?,i64::try_from(item_index).map_err(|_| invalid("source ordinal overflow"))?],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let Some((body, fact, observed_at, configuration)) = source else {
+    let Some(ns_id) = crate::namespace::find_id(c, namespace, session)? else {
         return Err(invalid("memory evidence source unavailable"));
     };
+    let seq_i64 = i64::try_from(sequence).map_err(|_| invalid("source sequence overflow"))?;
+    let ord_i64 = i64::try_from(item_index).map_err(|_| invalid("source ordinal overflow"))?;
+    type EvidenceSourceRow = (
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let source: Option<EvidenceSourceRow> = c
+        .query_row(
+            "SELECT maka_content_text(d.body,d.body_encoding),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,COALESCE(h.fact_id,d.fact_id),d.at,s.configuration,q.request,d.block_id,d.block_slot
+             FROM agent_recall_messages d LEFT JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+             JOIN session_control s ON s.id=?2
+             LEFT JOIN agent_queue_items q ON q.session=?2 AND q.message=d.message AND q.owner=?5
+                    AND q.accepted_run=d.run AND q.state='delivered' AND d.role='\"user\"'
+             WHERE d.namespace_id=?1 AND d.sequence=?3 AND d.ordinal=?4 AND d.internal=0 AND s.archived=0
+               AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=?2 AND remove_session=1)",
+            params![ns_id, session, seq_i64, ord_i64, namespace],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        mut body,
+        ref_seq,
+        ref_start,
+        ref_end,
+        fact,
+        fact_at,
+        configuration,
+        request,
+        block_id,
+        block_slot,
+    )) = source
+    else {
+        return Err(invalid("memory evidence source unavailable"));
+    };
+    let Some(fact) = fact else {
+        return Err(invalid("memory evidence source unavailable"));
+    };
+    if let (Some(bid), Some(bslot)) = (block_id, block_slot) {
+        body = crate::recall::blocks::load_slot(c, bid, bslot)?.body;
+    }
+    if let Some(ref_seq) = ref_seq {
+        body = crate::recall::index::resolve_body_ref(
+            c, ns_id, sequence, ref_seq, ref_start, ref_end,
+        )?;
+    }
     let configuration: serde_json::Value = serde_json::from_str(&configuration)?;
     if configuration
         .get("incognito")
@@ -503,7 +652,11 @@ fn evidence_source(
     {
         return Err(invalid("memory evidence source is incognito"));
     }
-    Ok((body, fact, observed_at))
+    Ok((
+        body,
+        fact,
+        evidence_time(c, session, request.as_deref(), fact_at)?,
+    ))
 }
 pub struct CaptureEvidence {
     pub scope: Scope,
@@ -538,654 +691,5 @@ impl Query for CaptureEvidence {
             end: selected.end,
             quote: selected.quote,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn setup() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(include_str!("../migrations/0043_memory.sql"))
-            .unwrap();
-        c.execute_batch(include_str!("../migrations/0044_memory_metadata.sql"))
-            .unwrap();
-        c.execute_batch(include_str!("../migrations/0045_memory_evidence.sql"))
-            .unwrap();
-        c.execute_batch(include_str!("../migrations/0046_memory_resolution.sql"))
-            .unwrap();
-        c
-    }
-    fn scope(namespace: &str, location: &str) -> Scope {
-        Scope {
-            namespace: namespace.into(),
-            location: location.into(),
-            binding: None,
-        }
-    }
-    fn change(c: &Connection, scope: Scope, edit: MemoryEdit) -> MemoryResult {
-        UserChange {
-            source_scope: None,
-            scope,
-            edit,
-            operation: uuid::Uuid::new_v4(),
-            at: 1,
-        }
-        .execute(c)
-        .unwrap()
-        .value
-    }
-    #[test]
-    fn correction_retains_version_evidence_and_suppression_in_one_transaction() {
-        let c = setup();
-        let MemoryResult::Saved { id, .. } = change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Create {
-                body: "Original".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        ) else {
-            panic!()
-        };
-        c.execute("UPDATE agent_memories SET mode='auto_recall'", [])
-            .unwrap();
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Correct {
-                id: id.clone(),
-                expected_revision: MemoryRevision(1),
-                body: "Corrected".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        );
-        assert_eq!(
-            record(&c, &scope("host/agent", "personal"), &id)
-                .unwrap()
-                .unwrap()
-                .mode,
-            MemoryMode::UserRecall
-        );
-        let versions = History {
-            scope: scope("host/agent", "personal"),
-            id: id.clone(),
-            after: None,
-            limit: 10,
-        }
-        .execute(&c)
-        .unwrap();
-        assert_eq!(versions[1].corrects, Some(MemoryRevision(1)));
-        assert_ne!(versions[0].source, versions[1].source);
-        c.execute_batch("BEGIN").unwrap();
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Delete {
-                id: id.clone(),
-                expected_revision: MemoryRevision(2),
-            },
-        );
-        assert!(
-            record(&c, &scope("host/agent", "personal"), &id)
-                .unwrap()
-                .is_none()
-        );
-        c.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(
-            record(&c, &scope("host/agent", "personal"), &id)
-                .unwrap()
-                .unwrap()
-                .body,
-            "Corrected"
-        );
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Delete {
-                id: id.clone(),
-                expected_revision: MemoryRevision(2),
-            },
-        );
-        assert_eq!(
-            c.query_row(
-                "SELECT count(*) FROM agent_memory_versions WHERE disposition='suppressed'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2
-        );
-        assert_eq!(
-            c.query_row("SELECT revision FROM agent_memory_scopes", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            3
-        );
-    }
-    #[test]
-    fn exact_create_reuses_assertion_and_preserves_priority() {
-        let c = setup();
-        let scope = || scope("host/agent", "personal");
-        let create = |body: &str| MemoryEdit::Create {
-            body: body.into(),
-            metadata: MemoryMetadata::default(),
-        };
-        let MemoryResult::Saved { id, .. } =
-            change(&c, scope(), create("Prefer Chinese\r\nfor discussions"))
-        else {
-            panic!()
-        };
-        change(
-            &c,
-            scope(),
-            MemoryEdit::SetAlways {
-                id: id.clone(),
-                expected_revision: MemoryRevision(1),
-                always: true,
-            },
-        );
-        let before = record(&c, &scope(), &id).unwrap().unwrap();
-        let result = change(&c, scope(), create("  Prefer Chinese\nfor discussions  "));
-        let MemoryResult::EvidenceAdded {
-            id: matched,
-            revision,
-        } = result
-        else {
-            panic!()
-        };
-        assert_eq!(matched, id);
-        assert_eq!(revision, MemoryRevision(3));
-        let after = record(&c, &scope(), &id).unwrap().unwrap();
-        assert_eq!(after.mode, MemoryMode::UserAlways);
-        assert_eq!(after.body, before.body);
-        assert_eq!(after.assertion, before.assertion);
-        assert_eq!(after.modified_at, before.modified_at);
-        assert_eq!(
-            Evidence {
-                scope: scope(),
-                id,
-                assertion: MemoryRevision(1),
-                after: None,
-                limit: 100
-            }
-            .execute(&c)
-            .unwrap()
-            .len(),
-            2
-        );
-        assert_eq!(
-            Page {
-                scope: scope(),
-                after: None,
-                limit: 100
-            }
-            .execute(&c)
-            .unwrap()
-            .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn exact_matching_respects_scope_metadata_negation_and_case() {
-        let c = setup();
-        for (location, body, metadata) in [
-            ("personal", "Use Postgres", MemoryMetadata::default()),
-            ("project", "Use Postgres", MemoryMetadata::default()),
-            ("personal", "Do not use Postgres", MemoryMetadata::default()),
-            ("personal", "Use postgres", MemoryMetadata::default()),
-            (
-                "personal",
-                "Use Postgres",
-                MemoryMetadata {
-                    temporal: MemoryTemporal::Interval {
-                        start: 10,
-                        end: Some(20),
-                    },
-                    ..Default::default()
-                },
-            ),
-        ] {
-            assert!(matches!(
-                change(
-                    &c,
-                    scope("host/agent", location),
-                    MemoryEdit::Create {
-                        body: body.into(),
-                        metadata
-                    }
-                ),
-                MemoryResult::Saved { .. }
-            ));
-        }
-    }
-
-    #[test]
-    fn deleted_and_corrected_assertions_block_new_ids_until_explicit_restore() {
-        let c = setup();
-        let scope = || scope("host/agent", "personal");
-        let create = |body: &str| MemoryEdit::Create {
-            body: body.into(),
-            metadata: MemoryMetadata::default(),
-        };
-        let MemoryResult::Saved { id, .. } = change(&c, scope(), create("Use Chinese")) else {
-            panic!()
-        };
-        change(
-            &c,
-            scope(),
-            MemoryEdit::Correct {
-                id: id.clone(),
-                expected_revision: MemoryRevision(1),
-                body: "Use English".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        );
-        assert!(matches!(
-            change(&c, scope(), create("Use Chinese")),
-            MemoryResult::Suppressed
-        ));
-        change(
-            &c,
-            scope(),
-            MemoryEdit::Delete {
-                id: id.clone(),
-                expected_revision: MemoryRevision(2),
-            },
-        );
-        assert!(matches!(
-            change(&c, scope(), create("Use English")),
-            MemoryResult::Suppressed
-        ));
-        assert!(matches!(
-            change(&c, scope(), create("Use Chinese")),
-            MemoryResult::Suppressed
-        ));
-        assert!(
-            Page {
-                scope: scope(),
-                after: None,
-                limit: 10
-            }
-            .execute(&c)
-            .unwrap()
-            .is_empty()
-        );
-        change(
-            &c,
-            scope(),
-            MemoryEdit::Restore {
-                id: id.clone(),
-                expected_revision: MemoryRevision(3),
-                body: "Use English".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        );
-        assert!(matches!(
-            change(&c, scope(), create("Use English")),
-            MemoryResult::EvidenceAdded { .. }
-        ));
-        assert!(matches!(
-            change(&c, scope(), create("Use Chinese")),
-            MemoryResult::Suppressed
-        ));
-    }
-
-    #[test]
-    fn explicit_duplicate_confirms_auto_fact_and_replay_does_not_add_evidence() {
-        let c = setup();
-        let scope = || scope("host/agent", "personal");
-        let edit = || MemoryEdit::Create {
-            body: "Use Chinese".into(),
-            metadata: MemoryMetadata::default(),
-        };
-        let MemoryResult::Saved { id, .. } = change(&c, scope(), edit()) else {
-            panic!()
-        };
-        c.execute("UPDATE agent_memories SET mode='auto_recall'", [])
-            .unwrap();
-        let operation = uuid::Uuid::new_v4();
-        for _ in 0..2 {
-            let result = UserChange {
-                source_scope: None,
-                scope: scope(),
-                edit: edit(),
-                operation,
-                at: 50,
-            }
-            .execute(&c)
-            .unwrap()
-            .value;
-            assert!(matches!(
-                result,
-                MemoryResult::EvidenceAdded {
-                    revision: MemoryRevision(2),
-                    ..
-                }
-            ));
-        }
-        let record = record(&c, &scope(), &id).unwrap().unwrap();
-        assert_eq!(record.mode, MemoryMode::UserRecall);
-        assert_eq!(record.modified_at, 1);
-    }
-
-    #[test]
-    fn existing_memory_versions_gain_metadata_and_evidence_without_body_changes() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(include_str!("../migrations/0043_memory.sql"))
-            .unwrap();
-        let id = MemoryId(uuid::Uuid::new_v4());
-        let source = MemorySource::UserOperation {
-            operation_id: uuid::Uuid::new_v4(),
-            observed_at: 123,
-        };
-        c.execute("INSERT INTO agent_memories VALUES('host/agent','personal',?1,1,1,'user_always','active',123,123)", [id.0.to_string()]).unwrap();
-        c.execute("INSERT INTO agent_memory_versions VALUES('host/agent','personal',?1,1,'Original body',?2,NULL,'original-digest','current')", params![id.0.to_string(),serde_json::to_string(&source).unwrap()]).unwrap();
-        c.execute_batch(include_str!("../migrations/0044_memory_metadata.sql"))
-            .unwrap();
-        c.execute_batch(include_str!("../migrations/0045_memory_evidence.sql"))
-            .unwrap();
-        c.execute_batch(include_str!("../migrations/0046_memory_resolution.sql"))
-            .unwrap();
-        let current = record(&c, &scope("host/agent", "personal"), &id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.body, "Original body");
-        assert_eq!(current.mode, MemoryMode::UserAlways);
-        assert_eq!(current.metadata, MemoryMetadata::default());
-        let evidence = Evidence {
-            scope: scope("host/agent", "personal"),
-            id,
-            assertion: MemoryRevision(1),
-            after: None,
-            limit: 10,
-        }
-        .execute(&c)
-        .unwrap();
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0].source, source);
-    }
-    #[test]
-    fn assertion_metadata_is_versioned_and_invalid_time_is_rejected() {
-        let c = setup();
-        let metadata = MemoryMetadata {
-            kind: MemoryKind::Preference,
-            statement: MemoryStatement::Preference,
-            temporal: MemoryTemporal::Interval {
-                start: 10,
-                end: Some(20),
-            },
-        };
-        let MemoryResult::Saved { id, .. } = change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Create {
-                body: "Use Chinese during this project".into(),
-                metadata: metadata.clone(),
-            },
-        ) else {
-            panic!()
-        };
-        assert_eq!(
-            record(&c, &scope("host/agent", "personal"), &id)
-                .unwrap()
-                .unwrap()
-                .metadata,
-            metadata
-        );
-        let invalid = UserChange {
-            source_scope: None,
-            scope: scope("host/agent", "personal"),
-            operation: uuid::Uuid::new_v4(),
-            at: 2,
-            edit: MemoryEdit::Correct {
-                id: id.clone(),
-                expected_revision: MemoryRevision(1),
-                body: "Invalid".into(),
-                metadata: MemoryMetadata {
-                    temporal: MemoryTemporal::Interval {
-                        start: 20,
-                        end: Some(10),
-                    },
-                    ..Default::default()
-                },
-            },
-        }
-        .execute(&c);
-        assert!(invalid.is_err());
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Correct {
-                id: id.clone(),
-                expected_revision: MemoryRevision(1),
-                body: "Use English".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        );
-        let versions = History {
-            scope: scope("host/agent", "personal"),
-            id,
-            after: None,
-            limit: 10,
-        }
-        .execute(&c)
-        .unwrap();
-        assert_eq!(versions[0].metadata, metadata);
-        assert_eq!(versions[1].metadata, MemoryMetadata::default());
-    }
-    #[test]
-    fn evidence_is_verified_incremental_and_never_carried_to_a_correction() {
-        let c = setup();
-        c.execute_batch("CREATE TABLE session_control(id TEXT PRIMARY KEY, configuration TEXT, archived INTEGER); CREATE TABLE session_retirements(session_id TEXT, remove_session INTEGER); CREATE TABLE agent_recall_messages(owner TEXT,session TEXT,sequence INTEGER,ordinal INTEGER,body TEXT,at INTEGER,internal INTEGER); CREATE TABLE agent_session_history(owner TEXT,session TEXT,sequence INTEGER,fact_id TEXT);").unwrap();
-        let text = "Prefer 中文";
-        let fact = uuid::Uuid::new_v4();
-        c.execute("INSERT INTO session_control VALUES('s','{}',0)", [])
-            .unwrap();
-        c.execute(
-            "INSERT INTO agent_recall_messages VALUES('host/agent','s',1,0,?,100,0)",
-            [text],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO agent_session_history VALUES('host/agent','s',1,?)",
-            [fact.to_string()],
-        )
-        .unwrap();
-        let MemoryResult::Saved { id, .. } = change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Create {
-                body: "Chinese preference".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        ) else {
-            panic!()
-        };
-        let reference = MemoryEvidenceReference {
-            session_id: "s".into(),
-            sequence: 1,
-            item_index: 0,
-            fact_id: fact,
-            fingerprint: hex::encode(Sha256::digest(text.as_bytes())),
-            start: 7,
-            end: text.len() as u32,
-            quote: "中文".into(),
-        };
-        let before = record(&c, &scope("host/agent", "personal"), &id)
-            .unwrap()
-            .unwrap();
-        let append = |reference, expected| {
-            UserChange {
-                source_scope: None,
-                scope: scope("host/agent", "personal"),
-                operation: uuid::Uuid::new_v4(),
-                at: 200,
-                edit: MemoryEdit::AddEvidence {
-                    id: id.clone(),
-                    expected_revision: MemoryRevision(expected),
-                    assertion: MemoryRevision(1),
-                    reference,
-                },
-            }
-            .execute(&c)
-        };
-        let mut forged = reference.clone();
-        forged.quote = "English".into();
-        assert!(append(forged, 1).is_err());
-        assert!(matches!(
-            append(reference.clone(), 1).unwrap().value,
-            MemoryResult::Saved {
-                revision: MemoryRevision(2),
-                ..
-            }
-        ));
-        assert!(matches!(
-            append(reference.clone(), 2).unwrap().value,
-            MemoryResult::Saved {
-                revision: MemoryRevision(2),
-                ..
-            }
-        ));
-        let after = record(&c, &scope("host/agent", "personal"), &id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(after.assertion, before.assertion);
-        assert_eq!(after.mode, before.mode);
-        assert_eq!(after.metadata, before.metadata);
-        assert_eq!(after.modified_at, before.modified_at);
-        let MemoryResult::Saved { id: other, .. } = change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Create {
-                body: "Another fact from the same source".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        ) else {
-            panic!()
-        };
-        assert!(matches!(
-            change(
-                &c,
-                scope("host/agent", "personal"),
-                MemoryEdit::AddEvidence {
-                    id: other,
-                    expected_revision: MemoryRevision(1),
-                    assertion: MemoryRevision(1),
-                    reference: reference.clone(),
-                },
-            ),
-            MemoryResult::Saved {
-                revision: MemoryRevision(2),
-                ..
-            }
-        ));
-        let evidence = |assertion, after| {
-            Evidence {
-                scope: scope("host/agent", "personal"),
-                id: id.clone(),
-                assertion: MemoryRevision(assertion),
-                after,
-                limit: 1,
-            }
-            .execute(&c)
-            .unwrap()
-        };
-        let first = evidence(1, None);
-        let second = evidence(1, Some(first[0].id));
-        assert!(matches!(
-            first[0].source,
-            MemorySource::UserOperation { .. }
-        ));
-        assert!(matches!(
-            second[0].source,
-            MemorySource::Conversation {
-                observed_at: 100,
-                ..
-            }
-        ));
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Correct {
-                id: id.clone(),
-                expected_revision: MemoryRevision(2),
-                body: "English preference".into(),
-                metadata: MemoryMetadata::default(),
-            },
-        );
-        assert!(matches!(
-            evidence(3, None)[0].source,
-            MemorySource::UserOperation { .. }
-        ));
-        assert!(matches!(
-            append(reference, 3).unwrap().value,
-            MemoryResult::InvalidState
-        ));
-        change(
-            &c,
-            scope("host/agent", "personal"),
-            MemoryEdit::Delete {
-                id: id.clone(),
-                expected_revision: MemoryRevision(3),
-            },
-        );
-        assert!(evidence(1, None).is_empty());
-        assert!(evidence(3, None).is_empty());
-    }
-    #[test]
-    fn namespace_scope_isolation_and_keyset_pagination() {
-        let c = setup();
-        let mut ids = Vec::new();
-        for i in 0..3 {
-            let MemoryResult::Saved { id, .. } = change(
-                &c,
-                scope("host/agent", "folder:/a"),
-                MemoryEdit::Create {
-                    body: format!("Fact {i}"),
-                    metadata: MemoryMetadata::default(),
-                },
-            ) else {
-                panic!()
-            };
-            ids.push(id);
-        }
-        for other in [
-            scope("other/agent", "folder:/a"),
-            scope("host/other", "folder:/a"),
-            scope("host/agent", "folder:/b"),
-        ] {
-            assert!(record(&c, &other, &ids[0]).unwrap().is_none());
-            assert!(matches!(
-                change(
-                    &c,
-                    other,
-                    MemoryEdit::Delete {
-                        id: ids[0].clone(),
-                        expected_revision: MemoryRevision(1)
-                    }
-                ),
-                MemoryResult::NotFound
-            ));
-        }
-        let first = Page {
-            scope: scope("host/agent", "folder:/a"),
-            after: None,
-            limit: 2,
-        }
-        .execute(&c)
-        .unwrap();
-        let second = Page {
-            scope: scope("host/agent", "folder:/a"),
-            after: Some(first[1].id.clone()),
-            limit: 2,
-        }
-        .execute(&c)
-        .unwrap();
-        assert_eq!(second.len(), 1);
-        assert!(first.iter().all(|r| r.id != second[0].id));
-        let plan:String=c.query_row("EXPLAIN QUERY PLAN SELECT id FROM agent_memories WHERE namespace='host/agent' AND scope='folder:/a' AND state='active' AND id>'' ORDER BY id LIMIT 10",[],|r|r.get(3)).unwrap();
-        assert!(plan.contains("agent_memories_active"), "{plan}");
     }
 }

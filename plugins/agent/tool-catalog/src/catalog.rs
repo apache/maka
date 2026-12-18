@@ -140,6 +140,23 @@ impl ToolCatalog {
         Ok(self)
     }
 
+    /// Add already-validated entries from `other` whose names are not already
+    /// present in `self`, reusing their pre-inlined schemas and compiled validators.
+    pub fn with_non_colliding_from(mut self, other: &Self) -> Self {
+        if other
+            .entries
+            .keys()
+            .all(|name| self.entries.contains_key(name))
+        {
+            return self;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        for (name, entry) in other.entries.iter() {
+            entries.entry(name.clone()).or_insert_with(|| entry.clone());
+        }
+        self
+    }
+
     /// Replace handlers on already-validated entries, reusing their pre-inlined
     /// definitions and compiled JSON Schema validators.
     pub fn with_rebound_handlers(
@@ -255,6 +272,12 @@ impl ToolCatalog {
         self.clone()
     }
 
+    pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.entries
+            .get(name)
+            .map(|entry| entry.definition.as_ref())
+    }
+
     pub fn definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
         self.entries.values().map(|entry| entry.definition.as_ref())
     }
@@ -275,7 +298,13 @@ impl ToolCatalog {
     }
 
     pub fn direct_only(&self) -> Self {
-        self.select(|name| self.entries[name].nesting == ToolNesting::DirectOnly)
+        self.filtered(|_, entry| entry.nesting == ToolNesting::DirectOnly)
+    }
+
+    pub fn is_direct_only(&self, name: &str) -> bool {
+        self.entries
+            .get(name)
+            .is_some_and(|entry| entry.nesting == ToolNesting::DirectOnly)
     }
 
     /// Stable request-surface identity; process-local handler addresses are excluded.
@@ -511,6 +540,18 @@ impl ToolCatalog {
         self.entries.contains_key(name)
     }
 
+    pub fn nested_prepared_definition(
+        &self,
+        name: &str,
+        semantics: ToolSemantics,
+    ) -> Option<&ToolDefinition> {
+        let entry = self.entries.get(name)?;
+        (entry.nesting == ToolNesting::Nestable
+            && entry.semantics == semantics
+            && matches!(entry.handler, crate::ToolHandler::Prepared(_)))
+        .then_some(&entry.definition)
+    }
+
     pub fn is_prepared_by(&self, name: &str, preparer: &Arc<dyn crate::ToolPreparer>) -> bool {
         self.entries.get(name).is_some_and(|entry| {
             entry.definition.provider.is_none()
@@ -555,4 +596,57 @@ impl ToolCatalog {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::ToolHandler;
+    use crate::availability::{Availability, LoadedTools};
+
+    fn tool(name: &str, nesting: ToolNesting) -> ToolRegistration {
+        ToolRegistration {
+            definition: ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type":"object"}),
+                provider: None,
+                freeform: None,
+                output_schema: None,
+            },
+            handler: ToolHandler::Declaration(name.into()),
+            nesting,
+            semantics: ToolSemantics::Parallel,
+        }
+    }
+
+    #[test]
+    fn nested_and_direct_tools_are_disjoint() {
+        use ToolNesting::*;
+        let catalog = ToolCatalog::new([
+            tool("Desktop", Nestable),
+            tool("Browser", Nestable),
+            tool("Read", Nestable),
+            tool("Stop", DirectOnly),
+        ])
+        .unwrap();
+        let available = Availability::new(catalog, LoadedTools::temporary().unwrap());
+        assert_eq!(
+            available.all().names(),
+            ["Browser", "Desktop", "Read", "Stop"]
+        );
+        assert_eq!(
+            available.nested().all().names(),
+            ["Browser", "Desktop", "Read"]
+        );
+        assert_eq!(available.direct_only().all().names(), ["Stop"]);
+    }
+
+    #[test]
+    fn nesting_changes_request_identity() {
+        use ToolNesting::*;
+        let [nested, direct] = [Nestable, DirectOnly].map(|nesting| {
+            ToolCatalog::new([tool("Desktop", nesting)])
+                .unwrap()
+                .digest()
+        });
+        assert_ne!(nested, direct);
+    }
+}

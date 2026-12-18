@@ -77,52 +77,12 @@ pub(super) struct DialogMetadata {
     pub kind: DialogType,
 }
 
-#[derive(Clone, Debug, serde::Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum DialogControl {
-    Prompt,
-    Accept,
-    Dismiss,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, Serialize)]
-pub(super) struct DialogRef {
-    pub id: String,
-    pub control: DialogControl,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct ActiveDialog {
     pub metadata: DialogMetadata,
     pub target: DialogTarget,
     pub message: String,
     pub prompt_text: String,
-    pub url: String,
-}
-
-impl ActiveDialog {
-    pub fn ax_nodes(&self, title: &str) -> Vec<serde_json::Value> {
-        use serde_json::json;
-        let key = |name: &str| format!("javascript-dialog:{}:{name}", self.metadata.id);
-        let mut nodes = vec![
-            json!({"nodeId":key("root"),"role":{"value":"RootWebArea"},"name":{"value":title},"childIds":[key("dialog")]}),
-            json!({"nodeId":key("dialog"),"parentId":key("root"),"role":{"value":"alertdialog"},"name":{"value":reqwest::Url::parse(&self.url).ok().and_then(|url|url.host_str().map(|host|format!("{host} says"))).unwrap_or_else(||"This page says".into())},"properties":[{"name":"modal","value":{"value":true}}]}),
-            json!({"nodeId":key("message"),"parentId":key("dialog"),"role":{"value":"StaticText"},"name":{"value":self.message}}),
-        ];
-        let mut children = vec![key("message")];
-        if self.metadata.kind == DialogType::Prompt {
-            children.push(key("prompt"));
-            nodes.push(json!({"nodeId":key("prompt"),"parentId":key("dialog"),"role":{"value":"textbox"},"name":{"value":"Response"},"value":{"value":self.prompt_text},"properties":[{"name":"focused","value":{"value":true}}],"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Prompt}}));
-        }
-        if self.metadata.kind != DialogType::Alert {
-            children.push(key("dismiss"));
-            nodes.push(json!({"nodeId":key("dismiss"),"parentId":key("dialog"),"role":{"value":"button"},"name":{"value":if self.metadata.kind==DialogType::BeforeUnload{"Stay"}else{"Cancel"}},"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Dismiss}}));
-        }
-        children.push(key("accept"));
-        nodes.push(json!({"nodeId":key("accept"),"parentId":key("dialog"),"role":{"value":"button"},"name":{"value":if self.metadata.kind==DialogType::BeforeUnload{"Leave"}else{"OK"}},"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Accept}}));
-        nodes[1]["childIds"] = json!(children);
-        nodes
-    }
 }
 
 /// Only trusted, ordered events from the adapter's admitted source routes.
@@ -132,7 +92,6 @@ pub(super) enum DialogEvent {
         kind: DialogType,
         message: String,
         default_prompt: String,
-        url: String,
     },
     Closed {
         target: DialogTarget,
@@ -221,7 +180,6 @@ impl Dialogs {
                 kind,
                 message,
                 default_prompt,
-                url,
             } => {
                 if state.disconnected {
                     return Err(failed("dialog connection is closed"));
@@ -238,7 +196,6 @@ impl Dialogs {
                     target: target.clone(),
                     message,
                     prompt_text: default_prompt,
-                    url,
                 });
                 (kind == DialogType::BeforeUnload).then_some(DialogRequest {
                     target,
@@ -524,7 +481,6 @@ impl Link {
 
 pub(super) struct Controller {
     pub link: Link,
-    host: Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>>,
     worker: tokio::task::JoinHandle<()>,
     lifecycle: ControllerLifecycle,
 }
@@ -540,7 +496,6 @@ fn route_event(
     children: &mut std::collections::HashMap<String, Option<String>>,
     socket: &super::Cdp,
     observed: &Dialogs,
-    capability: &Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>>,
 ) {
     use serde_json::json;
     use std::collections::HashSet;
@@ -554,7 +509,7 @@ fn route_event(
     if event.method == "Target.attachedToTarget" && event.params["targetInfo"]["type"] == "iframe" {
         if let Some(session) = event.params["sessionId"].as_str() {
             children.insert(session.into(), event.session_id);
-            if let Some(host) = capability.lock().unwrap().as_ref() {
+            {
                 for (method, params) in [
                     (
                         "Target.setAutoAttach",
@@ -563,18 +518,10 @@ fn route_event(
                     ("Page.enable", json!({})),
                 ] {
                     let session = session.to_owned();
-                    let _ = socket.spawn_host_effect(
-                        host,
-                        move |socket| {
-                            Box::pin(async move {
-                                socket
-                                    .request_in(Some(&session), method, params)
-                                    .await
-                                    .map(|_| ())
-                            })
-                        },
-                        Box::new(|_| {}),
-                    );
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        let _ = socket.request_in(Some(&session), method, params).await;
+                    });
                 }
             }
         }
@@ -628,31 +575,22 @@ fn route_event(
                     .as_str()
                     .unwrap_or_default()
                     .into(),
-                url: event.params["url"].as_str().unwrap_or_default().into(),
             })
         }
         "Page.javascriptDialogClosed" => observed.observe(DialogEvent::Closed { target }),
         _ => return,
     };
-    if let Ok(Some(request)) = effect
-        && let Some(host) = capability.lock().unwrap().as_ref()
-    {
-        let _ = socket.spawn_host_effect(
-            host,
-            move |socket| {
-                Box::pin(async move {
-                    socket
-                        .request_in(
-                            request.target.session.as_deref(),
-                            "Page.handleJavaScriptDialog",
-                            json!({"accept":request.accept}),
-                        )
-                        .await
-                        .map(|_| ())
-                })
-            },
-            Box::new(|_| {}),
-        );
+    if let Ok(Some(request)) = effect {
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            let _ = socket
+                .request_in(
+                    request.target.session.as_deref(),
+                    "Page.handleJavaScriptDialog",
+                    json!({"accept": request.accept}),
+                )
+                .await;
+        });
     }
 }
 
@@ -688,31 +626,20 @@ impl Controller {
         let events = socket.connection.subscribe();
         let state = Dialogs::default();
         let observed = state.clone();
-        let host: Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>> = Arc::default();
-        let capability = host.clone();
         let (barriers, waiting) = tokio::sync::mpsc::unbounded_channel();
         let worker = tokio::spawn(async move {
             let mut children = HashMap::new();
             observe_events(events, waiting, |event| {
-                route_event(event, &mut children, &socket, &observed, &capability);
+                route_event(event, &mut children, &socket, &observed);
             })
             .await;
             let _ = observed.observe(DialogEvent::Disconnected);
         });
         Self {
             link: Link { state, barriers },
-            host,
             worker,
             lifecycle: ControllerLifecycle::Open,
         }
-    }
-
-    pub fn host_effects(&self, host: Option<Arc<dyn crate::BrowserHostEffects>>) {
-        *self.host.lock().unwrap() = if matches!(self.lifecycle, ControllerLifecycle::Open) {
-            host
-        } else {
-            None
-        };
     }
 
     fn begin_close(&mut self) {
@@ -721,7 +648,6 @@ impl Controller {
         }
         self.lifecycle = ControllerLifecycle::Closing { failure: None };
         // This lock also covers synchronous Host admission in route_event.
-        self.host_effects(None);
         let failure = self
             .link
             .state
@@ -786,95 +712,14 @@ impl super::Tab {
         controller.link.state.current()
     }
 
-    pub(super) fn observe_dialog(
-        &mut self,
-        dialog: ActiveDialog,
-        kind: crate::protocol::ObservationKind,
-        diff: bool,
-        language: maka_agent_facts::language::Language,
-    ) -> Result<serde_json::Value, ToolError> {
-        use crate::protocol::ObservationKind;
-        use serde_json::json;
-        let message = format!(
-            "Screenshot unavailable while a JavaScript {} dialog is open. Use getAXState() and its dialog controls.",
-            dialog.metadata.kind.name()
-        );
-        if matches!(kind, ObservationKind::Screenshot) {
-            return Ok(json!({"screenshotUnavailable":message}));
-        }
-        self.refs.clear();
-        self.frame = None;
-        let document = format!("javascript-dialog:{}", dialog.metadata.id);
-        let (full, refs) = self
-            .ax
-            .render_dialog(&document, &dialog, &self.info.title, language)?;
-        self.refs = refs;
-        let full = if matches!(kind, ObservationKind::Both) {
-            format!("{full}\n\n{message}")
-        } else {
-            full
-        };
-        let body = if diff {
-            crate::session::display_diff(self.previous.as_deref(), &full, language)
-        } else {
-            full.clone()
-        };
-        self.previous = Some(full);
-        Ok(json!({"state":format!("Tab {}: {}\n{body}",self.info.id,self.info.url)}))
-    }
-
     pub(super) async fn dialog_action(
         &mut self,
         dialog: ActiveDialog,
-        action: crate::protocol::Action,
+        action: maka_workspace_api::computer::BrowserStep,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &CancellationToken,
     ) -> Result<serde_json::Value, ToolError> {
-        use crate::protocol::{Action, MouseButton, Position};
-        let index = match &action {
-            Action::Click {
-                target: Position::Element(index),
-                ..
-            } => Some(*index),
-            Action::SetValue { index, .. }
-            | Action::TypeText {
-                index: Some(index), ..
-            }
-            | Action::Paste {
-                index: Some(index), ..
-            }
-            | Action::PressKey {
-                index: Some(index), ..
-            } => Some(*index),
-            Action::Click {
-                target: Position::Point(_),
-                ..
-            } => {
-                return Err(failed(
-                    "JavaScript dialog controls have no viewport coordinates; use an accessibility element index",
-                ));
-            }
-            _ => None,
-        };
-        let control = if let Some(index) = index {
-            match self.refs.get(&index) {
-                Some(super::ElementRef::Dialog(reference))
-                    if reference.id == dialog.metadata.id =>
-                {
-                    Some(reference.control.clone())
-                }
-                Some(super::ElementRef::Dialog(_)) => {
-                    return Err(failed("JavaScript dialog is no longer active"));
-                }
-                _ => {
-                    return Err(failed(
-                        "A JavaScript dialog is blocking the requested page element",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        use maka_workspace_api::computer::BrowserStep as Step;
         let state = self
             .dialogs
             .as_ref()
@@ -882,51 +727,22 @@ impl super::Tab {
             .link
             .state
             .clone();
-        let selected = match action {
-            Action::SetValue { value, .. } if matches!(control, Some(DialogControl::Prompt)) => {
-                state.replace_prompt(&dialog.metadata.id, value)?;
-                return Ok(serde_json::Value::Null);
-            }
-            Action::TypeText { text, .. }
-                if dialog.metadata.kind == DialogType::Prompt
-                    && matches!(control, None | Some(DialogControl::Prompt)) =>
-            {
+        let action = match action {
+            Step::Type {
+                text, target: None, ..
+            } if dialog.metadata.kind == DialogType::Prompt => {
                 state.replace_prompt(&dialog.metadata.id, dialog.prompt_text + &text)?;
                 return Ok(serde_json::Value::Null);
             }
-            Action::Click { options, .. } => {
-                if options
-                    .mouse_button
-                    .is_some_and(|button| !matches!(button, MouseButton::Left))
-                {
-                    return Err(failed(
-                        "JavaScript dialog controls only support left clicks",
-                    ));
+            Step::Press { keys, .. } => match keys.to_lowercase().as_str() {
+                "escape" | "esc" => DialogAction::Dismiss,
+                "enter" | "return" if dialog.metadata.kind == DialogType::Alert => {
+                    DialogAction::Dismiss
                 }
-                control
-            }
-            Action::PressKey { key, .. } => match key.to_lowercase().as_str() {
-                "return" | "enter" => Some(if matches!(control, Some(DialogControl::Dismiss)) {
-                    DialogControl::Dismiss
-                } else {
-                    DialogControl::Accept
-                }),
-                "escape" | "esc" => Some(DialogControl::Dismiss),
-                _ => None,
+                "enter" | "return" => DialogAction::Accept,
+                _ => return Err(failed("Use Enter or Escape for JavaScript dialogs")),
             },
-            _ => None,
-        };
-        let action = match selected {
-            Some(DialogControl::Dismiss) => DialogAction::Dismiss,
-            Some(DialogControl::Accept) if dialog.metadata.kind == DialogType::Alert => {
-                DialogAction::Dismiss
-            }
-            Some(DialogControl::Accept) => DialogAction::Accept,
-            _ => {
-                return Err(failed(
-                    "A JavaScript dialog is active; interact with its controls first",
-                ));
-            }
+            _ => return Err(failed("A JavaScript dialog is active")),
         };
         let text = if matches!(action, DialogAction::Accept)
             && dialog.metadata.kind == DialogType::Prompt
@@ -1013,153 +829,5 @@ impl super::Tab {
         self.refs.clear();
         self.frame = None;
         Ok(serde_json::Value::Null)
-    }
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod iframe_effect_tests {
-    use super::*;
-    use crate::{BrowserEffectScope, BrowserHostEffects, HostEffectFactory, HostEffectFuture};
-    use cua_driver_core::browser::cdp_ws::{CdpConnection, CdpEvent};
-    use futures_util::{SinkExt, StreamExt};
-    use serde_json::{Value, json};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::tungstenite::Message;
-
-    #[derive(Default)]
-    struct Host {
-        ordinary: Mutex<Vec<HostEffectFuture>>,
-        scoped: Mutex<Vec<HostEffectFactory>>,
-    }
-    impl BrowserHostEffects for Host {
-        fn spawn(&self, pending: HostEffectFuture) -> Result<(), ToolError> {
-            self.ordinary.lock().unwrap().push(pending);
-            Ok(())
-        }
-        fn spawn_scoped_guarded(
-            &self,
-            factory: HostEffectFactory,
-            _: Box<dyn FnOnce(ToolError) + Send>,
-        ) -> Result<(), ToolError> {
-            self.scoped.lock().unwrap().push(factory);
-            Ok(())
-        }
-    }
-    struct Server(tokio::task::JoinHandle<()>);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    struct OpaqueScope;
-    impl BrowserEffectScope for OpaqueScope {
-        fn check_session_preparation(
-            &self,
-            _: crate::BrowserPreparationBinding,
-            _: CancellationToken,
-        ) -> crate::AuthorizationFuture {
-            panic!("an unadmitted transport cannot promote a fixture Host scope");
-        }
-    }
-
-    #[tokio::test]
-    async fn iframe_setup_selects_scoped_admission_without_promoting_unadmitted_transport() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let mut server = Server(tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut wire = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = wire.next().await {
-                if message.is_close() {
-                    break;
-                }
-                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-                sent.send(request.clone()).unwrap();
-                if wire
-                    .send(Message::Text(
-                        json!({"id":request["id"],"result":{}}).to_string().into(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-        let connection = CdpConnection::connect_bounded(&format!("ws://{address}"), usize::MAX)
-            .await
-            .unwrap();
-        let socket = crate::browser::Cdp {
-            connection: Arc::new(connection),
-            dialogs: None,
-            extension_context: None,
-            preparation: crate::browser::extension::PreparationTransport::NotRequired,
-        };
-        let mut old = socket.clone();
-        old.preparation = crate::browser::extension::PreparationTransport::Unadmitted;
-        let host = Arc::new(Host::default());
-        let captured: Arc<Mutex<Option<Arc<dyn BrowserHostEffects>>>> =
-            Arc::new(Mutex::new(Some(host.clone())));
-        let observed = Dialogs::default();
-        let mut children = std::collections::HashMap::new();
-        let event = |session: &str| CdpEvent {
-            method: "Target.attachedToTarget".into(),
-            params: json!({"sessionId":session,"targetInfo":{"type":"iframe"}}),
-            session_id: None,
-            source_target_id: None,
-            params_json: None,
-        };
-        route_event(
-            event("unadmitted-child"),
-            &mut children,
-            &old,
-            &observed,
-            &captured,
-        );
-        assert!(host.ordinary.lock().unwrap().is_empty());
-        let factories = std::mem::take(&mut *host.scoped.lock().unwrap());
-        assert_eq!(factories.len(), 2);
-        for factory in factories {
-            assert!(matches!(
-                factory(Arc::new(OpaqueScope)).await,
-                Err(ToolError::Failed(_))
-            ));
-        }
-        assert!(
-            requests.try_recv().is_err(),
-            "new opaque admission cannot bypass an unadmitted extension transport"
-        );
-
-        // This positive half is explicitly a generic CDP wire fixture. It proves
-        // fixed request routing, not actual extension preparation or Host DB grants.
-        route_event(
-            event("current-child"),
-            &mut children,
-            &socket,
-            &observed,
-            &captured,
-        );
-        assert!(host.scoped.lock().unwrap().is_empty());
-        let futures = std::mem::take(&mut *host.ordinary.lock().unwrap());
-        assert_eq!(futures.len(), 2);
-        for (pending, method) in futures
-            .into_iter()
-            .zip(["Target.setAutoAttach", "Page.enable"])
-        {
-            tokio::time::timeout(Duration::from_secs(2), pending)
-                .await
-                .unwrap()
-                .unwrap();
-            let request = requests.recv().await.unwrap();
-            assert_eq!(request["method"], method);
-            assert_eq!(request["sessionId"], "current-child");
-        }
-        assert!(requests.try_recv().is_err());
-        server.0.abort();
-        let _ = (&mut server.0).await;
     }
 }

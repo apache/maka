@@ -7,7 +7,7 @@ starting after an NSH update is a bug in NSH, never in the app.
 
 This page is the contract and how it is enforced. It holds from the first release recorded in
 `nsh-compat` ("Releasing") on, and for good, whatever the version number says; earlier versions made no promises.
-No release is recorded yet, 0.3.0 through 0.7.0 included: the first one recorded starts the contract.
+No release is recorded yet, 0.3.0 through 0.8.0 included: the first one recorded starts the contract.
 
 ## What apps depend on
 
@@ -67,17 +67,29 @@ good, whatever the version number says. Between releases, and before the first c
    `serde_ignored`, values through `serde_path_to_error`, removed and read again), the
    `from_json_lenient` of `tailwind::Theme`, `nsh_base::Theme` and `StatusBarSetting`,
    `url_scheme::schemes_from_json_lenient` and `AppLinks::from_json_lenient` (a web link it cannot read whole is left out whole, so nothing left out widens what opens the app), the bundler's `resolve`, `Capabilities::from_json_lenient` (a capability or `http` grant it cannot read is not granted, so
-   nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing,
+   nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing, an `nsh.json` that cannot be read,
    NSH's own `Info.plist` keys, a minimum system version (`MinimumOSVersion`, `LSMinimumSystemVersion`) that is no
-   version string or is below the runtime's, an Android `targetSdk` below the minimum, and an `Info.plist`
+   version string or is below the runtime's, an Android `targetSdk` below the minimum, an Android `minSdk` below the
+   minimum or above `targetSdk`, an `android.screenOrientation` that is not an Android `android:screenOrientation` value,
+   and an `Info.plist`
    translation (`<platform>.infoPlistStrings`) whose language is no `.lproj` name, whose form is not a language's
    object of strings, or whose key the package's `Info.plist` has no string for are errors: a package
-   declaring a lower system than the one its app needs would install where it cannot run, and the system never
+   declaring a lower system than the one its app needs would install where it cannot run, an unknown orientation stops
+   `aapt2`, and the system never
    shows a misspelled language or key, while a missing usage description ends the app when it asks for access.
 7. **The only exception is security**: a capability that cannot be kept safe may be closed. A pull request of
    `nsh-compat` adds what it removes to that repository's `closed.txt`, each with its reason (`<entry> -- <reason>`,
    the entry as the checks report the break: `[<module>] <path>`, `<file>: <Name>`, `<file>: <Name>.<member>` or
    `tailwind <class>`), and the release notes say why. It is the only list of removals there will ever be.
+
+### Carousel slide indices on reversed tracks
+
+From v0.4.0 through v0.9.0, `Carousel.index` and `onChange` counted physical stops.
+Changing the track direction could select a different slide at the same index. Arrow keys
+also used the surface direction when the track was reversed locally. A single index could
+therefore identify different slides within one interaction. Both now count slides in
+view-tree order in either direction. Apps that supplied `rtl ? count - 1 - index : index`
+to compensate should pass `index` directly and use the index from `onChange` directly.
 
 ## How it is enforced
 
@@ -143,6 +155,11 @@ A new API comes with its case: a module `tests/compat/cases/<domain>/<case>.tsx`
 that uses it and shows its result, added to the domain's `App.tsx`, and steps in the domain's `script.txt` after
 `tap id:case-<case>` that check the result, with a `covers <item>` step for each part. A rename before the API is
 released renames it in the cases and scripts too.
+
+The Rust extension directory case links its native module into the Android host. It checks the loaded app's data
+and cache directories in startup calls and tasks, including agreement with `process.dataDir` and
+`nsh_core::prelude::data_dir()`. Run it with `nsh test tests/compat/rust/app-dirs --target android`. To see the
+default app directories on the same device, run `nsh run tests/compat/rust/app-dirs --target android`.
 
 ### Releasing
 

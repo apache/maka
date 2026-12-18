@@ -81,6 +81,7 @@ fn player() -> impl IntoElement {
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `src` | `video(url)` | `string` | | 视频的 URL（在 Rust 中也可以是资源的 `uri`：`video(CLIP.uri)`）。 |
+| `poster` | `.poster(url)` | `string` | | 视频加载时显示的图片，直到第一帧就绪。 |
 | `paused` | `.paused(..)` | `boolean` | `false` | 暂停播放。 |
 | `muted` | `.muted(..)` | `boolean` | `false` | 静音。 |
 | `volume` | `.volume(..)` | `number` | `1` | 0..1。 |
@@ -128,7 +129,7 @@ video(url)
 ## 能力声明
 
 应用声明了[能力](../docs/sandbox-and-capabilities.md)时，视频源从 `network` 允许的主机加载；指向其他主机的视频源显示为空视图，并触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。本地文件（绝对路径或
-`file:` URL）只有在 `fs.read` 包含它时才能在桌面上播放，在移动端和 Web 上不会播放；相对路径只在 Web 上作为页面的路径播放。
+`file:` URL）只有在 `fs.read` 包含它时才能在桌面、iOS 和 Android 上播放，在 Web 上不会播放；相对路径只在 Web 上作为页面的路径播放。
 
 ## 平台说明
 

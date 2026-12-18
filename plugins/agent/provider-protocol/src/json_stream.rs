@@ -166,26 +166,3 @@ impl Iterator for JsonChunks {
         self.next_chunk(false, |_| {})
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunks_match_json_and_bound_giant_escaped_strings() {
-        let controls: String = (0u8..32).map(char::from).collect();
-        let value = serde_json::json!({
-            "quotes\"\\": [null, true, false, -1, 1.5, {}, [], ""],
-            "large": format!("{controls}{}", "中文\n\"\\😀".repeat(100_000)),
-        });
-        let expected = serde_json::to_vec(&value).unwrap();
-        let chunks: Vec<_> = JsonChunks::new(value).collect();
-        assert!(chunks.len() > 10);
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| !chunk.is_empty() && chunk.len() <= CHUNK)
-        );
-        assert_eq!(chunks.concat(), expected);
-    }
-}

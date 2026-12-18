@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 
 use super::{
     clear_document::clear_document,
-    code_block::{CodeBlockOptions, code_block_keymap, fence_language},
+    code_block::{
+        CODE_BLOCK_HIGHLIGHT, CodeBlockHighlightOptions, CodeBlockOptions,
+        code_block_highlight_plugin_with, code_block_keymap, fence_language,
+    },
     core_keymap::core_keymap as core_bindings,
     extension::{Extension, GlobalAttributes},
     helpers::{set_hard_break, update_attribute},
@@ -404,9 +407,10 @@ pub fn mark_rules(schema: &Schema, name: &str) -> Vec<InputRule> {
     if name == "code" {
         // Tiptap's finder: the backticks alone (the character before
         // stays), not after another backtick.
+        let code_re = regex("`([^`]+)`$");
         return vec![
-            mark_input_rule(regex("`([^`]+)`$"), ty, None).with_finder(|text| {
-                let captures = regex("`([^`]+)`$").captures(text)?;
+            mark_input_rule(code_re.clone(), ty, None).with_finder(move |text| {
+                let captures = code_re.captures(text)?;
                 let start = captures.get(0)?.start();
                 if text[..start].ends_with('`') {
                     return None;
@@ -651,6 +655,37 @@ fn set_horizontal_rule(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeTyp
         dispatch(tr);
     }
     true
+}
+
+/// `codeBlockHighlight` (like Tiptap's `CodeBlockLowlight`, but beside
+/// `codeBlock` rather than in its place): code blocks colored by their
+/// `language` with the highlighting `TextView`'s code blocks have, its
+/// syntaxes and palette. Part of [`starter_kit`]; `{ codeBlockHighlight:
+/// false }` leaves code plain. Needs feature `highlight`. Its option
+/// `defaultLanguage` (Tiptap's) colors the blocks that name no language;
+/// without it they stay plain.
+pub fn code_block_highlight() -> Extension {
+    code_block_highlight_with(CodeBlockHighlightOptions::default())
+}
+
+/// [`code_block_highlight`] with the language of blocks that name none:
+/// `options.detect_language` (the app's guess from the code) and then
+/// `options.default_language` (the extension's `defaultLanguage`, which
+/// `configure` can still set). The language is the view's; the document
+/// keeps none.
+pub fn code_block_highlight_with(options: CodeBlockHighlightOptions) -> Extension {
+    Extension::new(CODE_BLOCK_HIGHLIGHT)
+        .with_options(json!({ "defaultLanguage": options.default_language }))
+        .add_plugins(move |cx| {
+            let mut options = options.clone();
+            options.default_language = cx
+                .options
+                .get("defaultLanguage")
+                .and_then(Value::as_str)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned);
+            vec![code_block_highlight_plugin_with(options)]
+        })
 }
 
 /// `codeBlock` with Tiptap's options (`exitOnTripleEnter`,
@@ -1084,8 +1119,10 @@ pub fn list_keymap() -> Extension {
 
 /// `table` (prosemirror-tables' table, as Tiptap's `Table`) with the
 /// options `HTMLAttributes` (written on `<table>`), `resizable` (true),
-/// `cellMinWidth` (25), `lastColumnResizable` (true) and
-/// `allowTableNodeSelection` (false): Tab and Shift-Tab between cells
+/// `cellMinWidth` (25), `lastColumnResizable` (true),
+/// `allowTableNodeSelection` (false) and `fullWidth` (false: true makes the
+/// table at least as wide as the editor's text, its columns without a width
+/// sharing the room, else its last column taking it): Tab and Shift-Tab between cells
 /// (Tab in the last cell adds a row), Backspace and Delete deleting the
 /// table when all its cells are selected, and the plugins repairing tables
 /// and editing in them (`tables::fix_tables_plugin`,
@@ -1099,6 +1136,7 @@ pub fn table() -> Extension {
             "cellMinWidth": 25,
             "lastColumnResizable": true,
             "allowTableNodeSelection": false,
+            "fullWidth": false,
         }))
         .add_keyboard_shortcuts(|_| table_keys())
         .add_plugins(|cx| {
@@ -1163,6 +1201,13 @@ pub fn table_kit() -> Extension {
     })
 }
 
+/// `details`: a block that folds its content away behind a summary line
+/// (`<details><summary>`), the summary edited in place. Not part of
+/// [`starter_kit`]: an app that does not add it leaves it out.
+pub fn details_kit() -> Extension {
+    crate::rich_editor::details::extension()
+}
+
 /// The starter kit's extensions with their option keys (Tiptap's
 /// StarterKit names, `document` for the `doc` node), in the order the
 /// starter schema has its types.
@@ -1174,6 +1219,7 @@ pub fn starter_kit_extensions() -> Vec<(&'static str, Extension)> {
         ("horizontalRule", horizontal_rule()),
         ("heading", heading()),
         ("codeBlock", code_block()),
+        ("codeBlockHighlight", code_block_highlight()),
         ("text", text()),
         ("image", image()),
         ("hardBreak", hard_break()),
@@ -1231,6 +1277,7 @@ pub fn builtin(name: &str) -> Option<Extension> {
         "doc" | "document" => return Some(document()),
         "undoRedo" => return Some(history()),
         "tableKit" => return Some(table_kit()),
+        "details" => return Some(details_kit()),
         _ => {}
     }
     starter_kit_extensions()

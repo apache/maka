@@ -23,7 +23,7 @@ use maka_plugin_core::terminal::{
     TerminalSize,
     display::{Assembly, Display, Part},
 };
-use maka_process::terminal::{Screen, display::Viewport};
+use maka_process::terminal::{Screen, display::View};
 use maka_workspace_api::terminal::OutputEvent as Output;
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
@@ -35,6 +35,15 @@ pub struct TerminalGrid {
     content: Content,
     after: u64,
     transfer: Option<Assembly>,
+}
+
+impl TerminalGrid {
+    pub(super) fn view(&self) -> View<'_> {
+        match &self.content {
+            Content::Live(live) => View::Live(&live.screen),
+            Content::Settled(display) => View::Settled(display),
+        }
+    }
 }
 
 enum Content {
@@ -194,33 +203,6 @@ impl TerminalGrid {
             Output::Unavailable { .. } => live.status = Status::Unavailable,
         }
         Ok(json!({"after": self.after, "status": live.status.name()}))
-    }
-
-    /// Capture only the requested physical rows. Offset zero follows the bottom;
-    /// positive offsets scroll upward. A taller presentation fits the current
-    /// original PTY height until its own resize is observed in the raw stream.
-    pub fn display(&self, offset: u32, rows: u16) -> Result<JsonValue, String> {
-        let (viewport, status) = match &self.content {
-            Content::Live(live) => (
-                live.screen.viewport(
-                    offset as usize,
-                    usize::from(rows.min(live.screen.size().rows())),
-                )?,
-                live.status.name(),
-            ),
-            Content::Settled(display) => (
-                Viewport::from_display(
-                    display,
-                    offset as usize,
-                    usize::from(rows.min(display.metadata.size.rows())),
-                )?,
-                "settled",
-            ),
-        };
-        let mut value = serde_json::to_value(viewport).map_err(|error| error.to_string())?;
-        value["after"] = json!(self.after);
-        value["status"] = json!(status);
-        Ok(value)
     }
 
     /// Receive the original readDisplay parts privately. Only a complete End

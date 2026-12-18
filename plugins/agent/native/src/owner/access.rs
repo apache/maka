@@ -19,8 +19,6 @@
 
 //! Live authority for one actual driver and accepted Root work scope.
 mod computer;
-#[cfg(test)]
-pub(super) use computer::preview_fixture;
 mod model;
 
 use super::*;
@@ -60,8 +58,10 @@ pub(crate) async fn reserved_sandbox_floor(
 
 pub(crate) struct RunAccess {
     pub(super) owner: Weak<Owner>,
+    pub(super) progress: std::sync::OnceLock<std::sync::Weak<super::worker_progress::Run>>,
     execution: ExecutionIdentity,
     spec: Arc<RunSpec>,
+    spec_ref: std::sync::OnceLock<ContentRef>,
     claim: DriverClaim,
     _work: SessionStore,
     custody: Arc<dyn WorkCustody>,
@@ -95,6 +95,7 @@ impl Owner {
             .session_for_work(custody.as_ref(), &spec.session_id)
             .map_err(|error| error.to_string())?;
         Ok(Arc::new(RunAccess {
+            progress: Default::default(),
             owner: Arc::downgrade(self),
             execution: ExecutionIdentity {
                 session_id: spec.session_id.clone(),
@@ -102,6 +103,7 @@ impl Owner {
                 run_id: claim.run(),
             },
             spec,
+            spec_ref: Default::default(),
             claim,
             _work: work,
             custody,
@@ -126,7 +128,8 @@ impl Owner {
             return Err("agent_run_access_mismatch".into());
         }
         self.store
-            .session_for_work(custody.as_ref(), &execution.session_id)
+            .session_for_work_async(custody.as_ref(), &execution.session_id)
+            .await
             .map_err(|error| error.to_string())?;
         access
             .live_configuration()
@@ -202,10 +205,13 @@ impl RunAccess {
         }
         Ok(original.is_empty())
     }
+    pub(super) fn worker_progress(&self) -> Option<Arc<super::worker_progress::Run>> {
+        self.progress.get()?.upgrade()
+    }
     pub(crate) fn claim(&self) -> &maka_agent_state::DriverClaim {
         &self.claim
     }
-    fn owner(&self) -> Result<Arc<Owner>, String> {
+    pub(in crate::owner) fn owner(&self) -> Result<Arc<Owner>, String> {
         self.owner
             .upgrade()
             .ok_or_else(|| "agent_run_owner_closed".into())
@@ -221,6 +227,13 @@ impl RunAccess {
             .store
             .data_writer_for_work(self.custody.as_ref(), &self.execution.session_id)
             .map_err(|error| error.to_string())
+    }
+    /// Bot sessions are restricted to Maka resource URIs for Read/VideoView
+    /// (never local workspace disk paths).
+    pub(crate) fn resources_only(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.settings.bot && owner.bot.is(&self.execution.session_id))
     }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
@@ -275,6 +288,11 @@ impl RunAccess {
             .store
             .checkpoint_execution()
             .map(|execution| execution.grant().permissions.sandbox.clone());
+        let private_path_protection = self
+            .owner()
+            .map_err(ToolError::Failed)?
+            .private_path_protection
+            .clone();
         let approved = if file_approvals {
             self.spec.filesystem_approval_ceiling.clone()
         } else {
@@ -316,6 +334,15 @@ impl RunAccess {
                     .transpose()
                     .map_err(|error| error.to_string())?;
             }
+            if !matches!(base, Sandbox::Disabled) {
+                base = base
+                    .intersect(&private_path_protection)
+                    .map_err(|error| error.to_string())?;
+                approval = approval
+                    .map(|sandbox| sandbox.intersect(&private_path_protection))
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+            }
             Ok((base, approval))
         })
         .await
@@ -348,6 +375,32 @@ impl RunAccess {
         self.driver_view(false).await
     }
 
+    pub(crate) async fn driver_tool_admission(
+        &self,
+        key: ToolKey,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<(Option<maka_agent_state::fold::Tool>, Option<u64>), String> {
+        let owner = self.owner()?;
+        Self::check_owner_live_ref(&owner)?;
+        owner
+            .store
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let admission = owner
+            .durable
+            .driver_tool_admission(&self.claim, self.spec_ref.get().cloned(), key, verify_owned)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some((spec, spec_ref)) = admission.verified_spec {
+            if spec != *self.spec {
+                return Err("agent_run_spec_mismatch".into());
+            }
+            let _ = self.spec_ref.set(spec_ref);
+        }
+        Ok((admission.tool, admission.admission_revision))
+    }
+
     /// Read the Run frontier under this physical claim even after Stop, so
     /// callers can distinguish a stopped Run from a persistence failure or
     /// finish recording original-work fences before termination.
@@ -355,8 +408,7 @@ impl RunAccess {
         self.driver_view(true).await
     }
 
-    async fn driver_view(&self, allow_stopped: bool) -> Result<RunView, String> {
-        let owner = self.owner()?;
+    fn check_owner_live_ref(owner: &Owner) -> Result<(), String> {
         if owner
             .store
             .checkpoint_execution()
@@ -367,9 +419,21 @@ impl RunAccess {
         if owner.stop.is_cancelled() {
             return Err("agent_run_owner_closed".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn check_owner_live(&self) -> Result<(), String> {
+        let owner = self.owner()?;
+        Self::check_owner_live_ref(&owner)
+    }
+
+    async fn driver_view(&self, allow_stopped: bool) -> Result<RunView, String> {
+        let owner = self.owner()?;
+        Self::check_owner_live_ref(&owner)?;
         owner
             .store
-            .session_for_work(self.custody.as_ref(), &self.execution.session_id)
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
+            .await
             .map_err(|error| error.to_string())?;
         let view = if allow_stopped {
             owner.durable.original_driver_frontier(&self.claim).await
@@ -383,33 +447,70 @@ impl RunAccess {
         Ok(view)
     }
 
-    pub(super) async fn observation_configuration(
+    pub(super) async fn live_authority_fast(
         &self,
-    ) -> Result<ResolvedConfiguration, ToolError> {
+        allow_stopped: bool,
+        provider_tool: Option<maka_agent_state::ProviderToolLookup>,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<
+        (
+            ResolvedConfiguration,
+            maka_agent_state::LiveAuthority<StoredSessionConfiguration>,
+        ),
+        ToolError,
+    > {
         let owner = self.owner().map_err(ToolError::Failed)?;
+        if !allow_stopped
+            && owner
+                .store
+                .checkpoint_execution()
+                .is_some_and(|e| e.cancellation().is_cancelled())
+        {
+            return Err(ToolError::Failed("Session execution is draining".into()));
+        }
         if owner.stop.is_cancelled() {
             return Err(ToolError::Failed("agent_run_owner_closed".into()));
         }
         owner
             .store
-            .session_for_work(self.custody.as_ref(), &self.execution.session_id)
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        let view = owner
-            .durable
-            .original_driver_frontier(&self.claim)
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        if view.spec != *self.spec {
-            return Err(ToolError::Failed("agent_run_spec_mismatch".into()));
+        if !owner.owns(&self.execution.session_id) {
+            return Err(ToolError::Failed("agent_session_unavailable".into()));
         }
-        self.current_configuration().await
-    }
-    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
-        let owner = self.owner().map_err(ToolError::Failed)?;
-        let session = owner
-            .session(&self.execution.session_id)
+        let mut authority = owner
+            .durable
+            .check_live_authority::<StoredSessionConfiguration>(
+                &self.claim,
+                allow_stopped,
+                self.spec_ref.get().cloned(),
+                self.execution.session_id.clone(),
+                provider_tool,
+                verify_owned,
+            )
             .await
-            .map_err(ToolError::Failed)?;
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
+        if let Some((spec, spec_ref)) = authority.verified_spec.take() {
+            if spec != *self.spec {
+                return Err(ToolError::Failed("agent_run_spec_mismatch".into()));
+            }
+            let _ = self.spec_ref.set(spec_ref);
+        }
+        let session = authority
+            .session
+            .take()
+            .ok_or_else(|| ToolError::Failed("agent_session_unavailable".into()))?;
+        let session = resolve_session(session).map_err(ToolError::Failed)?;
+        let current = self.apply_session_configuration(&owner, session)?;
+        Ok((current, authority))
+    }
+
+    fn apply_session_configuration(
+        &self,
+        owner: &Owner,
+        session: SessionRecord<ResolvedConfiguration>,
+    ) -> Result<ResolvedConfiguration, ToolError> {
         if session.archived {
             return Err(ToolError::Failed("Run session is archived".into()));
         }
@@ -419,7 +520,17 @@ impl RunAccess {
         {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
         }
+        // Any non-external-CLI Run (native model or service executor) on an auto-promoted
+        // external session stays within the pre-external native access bound.
+        if !is_external_backend_spec(&self.spec.backend)
+            && let Some(native_access) = current.native_access_before_external
+        {
+            current.permissions.access = native_access;
+        }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
+        current.host_capabilities = current
+            .host_capabilities
+            .intersect(self.spec.host_capabilities);
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());
         // These controls are granted by the registered Bot's identity.
         if let Some(tools) = &mut current.tools
@@ -434,10 +545,27 @@ impl RunAccess {
             .approval
             .allows(maka_sandbox::ApprovalKind::Permissions);
         if let Some(execution) = owner.store.checkpoint_execution() {
+            current.host_capabilities = HostCapabilities::default();
             current.tools =
                 intersect_tools(current.tools, execution.grant().permissions.tools.clone());
         }
         Ok(current)
+    }
+
+    pub(super) async fn observation_configuration(
+        &self,
+    ) -> Result<ResolvedConfiguration, ToolError> {
+        self.live_authority_fast(true, None, None)
+            .await
+            .map(|(current, _)| current)
+    }
+    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
+        let owner = self.owner().map_err(ToolError::Failed)?;
+        let session = owner
+            .session(&self.execution.session_id)
+            .await
+            .map_err(ToolError::Failed)?;
+        self.apply_session_configuration(&owner, session)
     }
 
     pub(super) fn select_live_tools(
@@ -447,12 +575,7 @@ impl RunAccess {
     ) -> maka_tools::ToolCatalog {
         let excluded: Vec<_> = catalog
             .definitions()
-            .filter(|tool| {
-                configuration
-                    .tools
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&tool.name))
-            })
+            .filter(|tool| !configuration.allows_tool(&tool.name))
             .map(|tool| tool.name.as_str())
             .collect();
         let catalog = catalog.excluding(&excluded);
@@ -463,7 +586,10 @@ impl RunAccess {
         }
     }
 
-    pub(crate) async fn check_context(&self, context: &ToolCallContext) -> Result<(), ToolError> {
+    pub(crate) async fn check_context(
+        &self,
+        context: &ToolCallContext,
+    ) -> Result<ResolvedConfiguration, ToolError> {
         if context.execution != self.execution
             || context
                 .custody
@@ -474,8 +600,7 @@ impl RunAccess {
                 "Tool call does not hold this driver's original work capability".into(),
             ));
         }
-        self.live_configuration().await?;
-        Ok(())
+        self.live_configuration().await
     }
 
     pub(crate) async fn require_execution(&self) -> Result<(), ToolError> {
@@ -490,19 +615,85 @@ impl RunAccess {
         &self,
         context: &ToolCallContext,
         name: &str,
-    ) -> Result<(), ToolError> {
-        self.check_context(context).await?;
-        let configuration = self.live_configuration().await?;
-        if configuration
-            .tools
-            .as_ref()
-            .is_some_and(|allowed| !allowed.iter().any(|tool| tool == name))
-        {
+    ) -> Result<ResolvedConfiguration, ToolError> {
+        let configuration = self.check_context(context).await?;
+        if !configuration.allows_tool(name) {
             return Err(ToolError::Failed(
                 "Tool is outside this Run's current permission ceiling".into(),
             ));
         }
-        Ok(())
+        Ok(configuration)
+    }
+
+    pub(super) async fn check_call_origin_fast(
+        &self,
+        context: &ToolCallContext,
+        tool_name: Option<&str>,
+    ) -> Result<(AuthorizationObligation, ResolvedConfiguration), ToolError> {
+        use maka_agent_facts::tool_call::ToolOrigin;
+        if context.execution != self.execution
+            || context
+                .custody
+                .as_ref()
+                .is_none_or(|custody| !Arc::ptr_eq(custody, &self.custody))
+        {
+            return Err(ToolError::Failed(
+                "Tool call does not hold this driver's original work capability".into(),
+            ));
+        }
+        if let ToolOrigin::Provider { link } = &context.call.origin {
+            if link.run != self.execution.run_id {
+                return Err(ToolError::Failed("agent_tool_origin_mismatch".into()));
+            }
+            let tool = ToolKey {
+                attempt: link.attempt,
+                call: context.call.tool_call_id.clone(),
+            };
+            let operation = format!("{}:{}", tool.attempt, tool.call);
+            if context.operation_id != operation {
+                return Err(ToolError::Failed(
+                    "agent_obligation_operation_mismatch".into(),
+                ));
+            }
+            let (current, authority) = self
+                .live_authority_fast(
+                    false,
+                    Some(maka_agent_state::ProviderToolLookup {
+                        attempt: link.attempt,
+                        call_id: context.call.tool_call_id.clone(),
+                    }),
+                    None,
+                )
+                .await?;
+            if let Some(name) = tool_name
+                && !current.allows_tool(name)
+            {
+                return Err(ToolError::Failed(
+                    "Tool is outside this Run's current permission ceiling".into(),
+                ));
+            }
+            let (attempt, original) = authority
+                .provider_tool
+                .ok_or_else(|| ToolError::Failed("agent_tool_obligation_missing".into()))?;
+            if attempt.is_none_or(|attempt| attempt.step != link.step) {
+                return Err(ToolError::Failed("agent_tool_origin_mismatch".into()));
+            }
+            let original = original
+                .ok_or_else(|| ToolError::Failed("agent_tool_obligation_missing".into()))?;
+            if original.accepted.is_some()
+                || original.prohibited_before_host.is_some()
+                || matches!(original.decision, Some(ToolDecision::Rejected { .. }))
+            {
+                return Err(ToolError::Failed("agent_tool_obligation_settled".into()));
+            }
+            return Ok((AuthorizationObligation::Tool { tool }, current));
+        }
+        if let Some(name) = tool_name {
+            self.check_tool(context, name).await?;
+        }
+        let target = self.target_for_context(context).await?;
+        let current = self.live_configuration().await?;
+        Ok((target, current))
     }
 
     pub(crate) async fn target_for_context(
@@ -649,11 +840,7 @@ impl RunAccess {
             .live_configuration()
             .await
             .map_err(|error| error.to_string())?;
-        if configuration
-            .tools
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&descriptor.name))
-        {
+        if !configuration.allows_tool(&descriptor.name) {
             return Err("agent_external_tool_outside_permission_ceiling".into());
         }
         if let Some(diagnostic) = descriptor
@@ -851,6 +1038,9 @@ impl RunAccess {
             if binding != approval {
                 return Err("agent_interaction_binding_conflict".into());
             }
+            if let Some(p) = self.worker_progress() {
+                p.interaction(&original);
+            }
             return Ok(original);
         }
         loop {
@@ -867,7 +1057,12 @@ impl RunAccess {
                 )
                 .await
             {
-                Ok(record) => return Ok(record),
+                Ok(record) => {
+                    if let Some(p) = self.worker_progress() {
+                        p.interaction(&record);
+                    }
+                    return Ok(record);
+                }
                 Err(maka_event_log::StoreError::RevisionConflict { .. }) => continue,
                 Err(error) => return Err(error.to_string()),
             }
@@ -979,6 +1174,14 @@ impl RunAccess {
                 ));
             }
         }
+        let owner = self.owner().map_err(ToolError::Failed)?;
+        let through = owner
+            .durable
+            .session_history(owner.run_owner(), self.execution.session_id.clone())
+            .capture()
+            .await
+            .map_err(|error| ToolError::Persistence(error.to_string()))?
+            .through_sequence;
         let mut record = InteractionRecord {
             execution: self.execution.clone(),
             request_id,
@@ -989,7 +1192,7 @@ impl RunAccess {
                 service: service.into(),
                 method: method.into(),
                 binding: binding.into(),
-                through: view.revision,
+                through,
             },
             outcome: None,
         };
@@ -1060,8 +1263,9 @@ impl Access for RunAccess {
     }
     fn live_configuration(&self) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
         Box::pin(async move {
-            self.fresh().await.map_err(ToolError::Failed)?;
-            self.current_configuration().await
+            self.live_authority_fast(false, None, None)
+                .await
+                .map(|(current, _)| current)
         })
     }
     fn permission_grants<'a>(
@@ -1111,15 +1315,23 @@ impl Interactions for RunAccess {
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<InteractionRecord>, String>> {
         Box::pin(async move {
-            Ok(self
+            let record = self
                 .owner()?
                 .durable
                 .interactions()
                 .read(&self.execution.session_id, request_id)
                 .await
                 .map_err(|error| error.to_string())?
-                .filter(|record| record.execution == self.execution))
+                .filter(|record| record.execution == self.execution);
+            Ok(record)
         })
+    }
+    fn settled(&self, record: &InteractionRecord) {
+        if record.execution == self.execution
+            && let Some(run) = self.worker_progress()
+        {
+            run.interaction(record);
+        }
     }
     fn establish<'a>(
         &'a self,
@@ -1152,12 +1364,17 @@ impl Interactions for RunAccess {
                 InteractionOutcome::Closure { .. } => {}
                 _ => return Err("agent_producer_cannot_answer".into()),
             }
-            self.owner()?
+            let closed = self
+                .owner()?
                 .durable
                 .interactions()
                 .commit_outcome(&record.execution.session_id, request_id, outcome)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if let Some(p) = self.worker_progress() {
+                p.interaction(&closed);
+            }
+            Ok(closed)
         })
     }
 }

@@ -105,7 +105,7 @@ fn main() {
     );
 
     // The release channel the build is published on: the nightly workflow
-    // sets `nightly`, `nsh update` stays on it. Anything else is `stable`.
+    // sets `nightly`, `nsh upgrade` stays on it. Anything else is `stable`.
     println!("cargo:rerun-if-env-changed=NSH_CHANNEL");
     let nightly = env::var("NSH_CHANNEL").as_deref() == Ok("nightly");
     println!(

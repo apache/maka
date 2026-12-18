@@ -6,7 +6,18 @@ order: 15
 
 # Global APIs
 
-Besides the ECMAScript standard library, an NSH app's JS environment has a set of standard globals: `fetch` with `Headers`, `Request` and `Response`; the Streams Standard; `URL` and `URLSearchParams`; `TextEncoder` / `TextDecoder`; `Blob`, `File` and `FormData`; `EventTarget`, `Event` and `AbortController`; timers, `requestAnimationFrame` and `console`; and `Intl` for number and date formatting. They are implemented natively in Rust, follow the WHATWG standards, and need no import, so the many JavaScript libraries built on these standards (HTTP clients, URL and encoding helpers, stream utilities) work unchanged.
+NSH apps get a set of standard globals without any import. They are implemented natively in Rust, follow the WHATWG standards, and sit on top of the ECMAScript standard library:
+
+- `fetch` with `Headers`, `Request` and `Response`
+- the Streams Standard
+- `URL` and `URLSearchParams`
+- `TextEncoder` / `TextDecoder`
+- `Blob`, `File` and `FormData`
+- `EventTarget`, `Event` and `AbortController`
+- timers, `requestAnimationFrame` and `console`
+- `Intl`, for number, date and relative time formatting
+
+Because they follow the standards, JavaScript libraries built on them (HTTP clients, URL and encoding helpers, stream utilities) work unchanged.
 
 This page lists every global an app has. These are the TSX environment's: Rust code uses Rust's standard library, crates.io and NSH's services of `nsh_core::prelude` instead (`fetch`, timers, tasks; see [Building with Rust](../docs/rust.md)), named in the table's Rust column. UI is built with [elements](../elements/index.md) and the app's own components, and everything else an app uses comes from the [modules](./index.md) it imports.
 
@@ -22,7 +33,7 @@ The TypeScript declarations of all of these are generated into `.nsh/types/nsh/g
 | [Text encoding](#text-encoding) | `TextEncoder`, `TextDecoder` | `str::as_bytes`, `String::from_utf8` |
 | [Blobs and form data](#blobs-and-form-data) | `Blob`, `File`, `FormData` | `Vec<u8>` bodies of `HttpRequest` |
 | [Fetch](#fetch) | `fetch`, `Headers`, `Request`, `Response` | `fetch`, `HttpRequest`, `HttpResponse` |
-| [Number and date formatting](#number-and-date-formatting) | `Intl.NumberFormat`, `Intl.DateTimeFormat`, `toLocaleString` | `format!` and crates.io's formatting crates, with `locale()` |
+| [Number and date formatting](#number-and-date-formatting) | `Intl.NumberFormat`, `Intl.DateTimeFormat`, `Intl.ListFormat`, `Intl.RelativeTimeFormat`, `toLocaleString` | `format!` and crates.io's formatting crates, with `locale()` |
 | [Streams](#streams) | `ReadableStream`, `WritableStream`, `TransformStream`, readers, writers, controllers, `ByteLengthQueuingStrategy`, `CountQueuingStrategy`, `TextEncoderStream`, `TextDecoderStream` | `fetch` gives the whole body; `background` tasks run long-lived connections on native targets |
 
 Native hosts also provide `Buffer`, `crypto`, `process` and `WebSocket`; see [Standard modules](./standard-modules.md) for their modules, permissions and resource limits.
@@ -66,10 +77,7 @@ function requestAnimationFrame(callback: (time: number) => void): number;
 function cancelAnimationFrame(id: number): void;
 ```
 
-Rust: `set_timeout(delay, f)` and `set_interval(period, f)` return a `Spawned` handle whose `cancel()` clears them, `timer(delay).await` waits in a task, and `request_animation_frame(f)` / `next_frame().await` give the next frame's time; all of them end with the component that made them. Timers behave as in browsers: a missing, negative or non-finite delay is 0, the returned id is a positive integer, and clearing an unknown id does nothing. `handler` must be a function (string handlers are not evaluated). Timers do not clamp nested delays to 4 ms.
-
-> [!WARNING]
-> The extra `...args` of `setTimeout` / `setInterval` are declared but currently not passed to the handler. Use a closure instead: `setTimeout(() => save(id), 100)`.
+Rust: `set_timeout(delay, f)` and `set_interval(period, f)` return a `Spawned` handle whose `cancel()` clears them, `timer(delay).await` waits in a task, and `request_animation_frame(f)` / `next_frame().await` give the next frame's time; all of them end with the component that made them. Timers behave as in browsers: the extra `...args` after the delay are passed to `handler` (every time, for an interval), a missing, negative or non-finite delay is 0, the returned id is a positive integer, and clearing an unknown id does nothing. `handler` must be a function (string handlers are not evaluated). Timers do not clamp nested delays to 4 ms.
 
 `requestAnimationFrame` callbacks run once, at the next frame the engine produces, all with the same `performance.now()` time. A callback that requests another frame is called at the following frame, so the usual loop works:
 
@@ -673,7 +681,7 @@ for await (const line of res.body!.pipeThrough(new TextDecoderStream()).pipeThro
 
 ## Number and date formatting
 
-QuickJS has no `Intl` of its own; NSH adds one, formatting in Rust: `Intl.NumberFormat`, `Intl.DateTimeFormat` and `Intl.getCanonicalLocales`, and the `toLocaleString` of numbers and BigInts and `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` of dates, which take the same `locales` and `options`. Their declarations are TypeScript's own (the `ES2023` library), so they are not in `globals.d.ts`.
+QuickJS has no `Intl` of its own; NSH adds one, formatting in Rust: `Intl.NumberFormat`, `Intl.DateTimeFormat`, `Intl.ListFormat`, `Intl.RelativeTimeFormat` and `Intl.getCanonicalLocales`, and the `toLocaleString` of numbers and BigInts and `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` of dates, which take the same `locales` and `options`. Their declarations are TypeScript's own (the `ES2023` library), so they are not in `globals.d.ts`.
 
 ```ts
 (1234567.891).toLocaleString();                                              // "1,234,567.891" (en-US)
@@ -682,14 +690,19 @@ new Intl.NumberFormat("en", { notation: "compact" }).format(1_500_000);      // 
 new Intl.NumberFormat("en", { style: "percent", signDisplay: "exceptZero" }).format(0.042); // "+4%"
 new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });   // "09:05"
 new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(date); // "Oct 16, 2026, 3:04 PM"
+new Intl.ListFormat("en", { type: "conjunction" }).format(["apples", "oranges", "pears"]);  // "apples, oranges, and pears"
+new Intl.RelativeTimeFormat("en", { numeric: "auto" }).format(-1, "day");    // "yesterday"
+new Intl.RelativeTimeFormat("tr").format(-5, "minute");                      // "5 dakika önce"
 ```
 
 Without `locales`, the locale the app shows is used: the device's region format (iOS `NSLocale.currentLocale`, Android `Locale.getDefault()`; `en-US` in `nsh test` and on the web), or the one `setLocale` (`nsh/i18n`) set.
 
-- **Numbers**: the `decimal`, `percent`, `currency` (`currencyDisplay` `symbol`, `narrowSymbol`, `code`) and `unit` (common units: lengths, masses, durations, data sizes, temperatures, speeds) styles; `minimumIntegerDigits`, `minimum` / `maximumFractionDigits`, `minimum` / `maximumSignificantDigits`, `roundingPriority`, `trailingZeroDisplay`, `useGrouping`, `signDisplay`; `standard`, `scientific`, `engineering` and `compact` notation (`compactDisplay` `short` / `long`). Rounding is half away from zero, on the number as written (`1.005` rounds to `1.01`, as in browsers). `format` also takes BigInts and decimal strings, exactly. `formatToParts` and `resolvedOptions` work as in browsers.
+- **Numbers**: the `decimal`, `percent`, `currency` (`currencyDisplay` `symbol`, `narrowSymbol`, `code`) and `unit` (common units: lengths, masses, durations, data sizes, temperatures, speeds, in the language's words and plural: `1小时`, `2 Stunden`, `5 часов`) styles; `minimumIntegerDigits`, `minimum` / `maximumFractionDigits`, `minimum` / `maximumSignificantDigits`, `roundingPriority`, `trailingZeroDisplay`, `useGrouping`, `signDisplay`; `standard`, `scientific`, `engineering` and `compact` notation (`compactDisplay` `short` / `long`). Rounding is half away from zero, on the number as written (`1.005` rounds to `1.01`, as in browsers). `format` also takes BigInts and decimal strings, exactly. `formatToParts` and `resolvedOptions` work as in browsers.
 - **Dates**: `weekday`, `year`, `month` (`numeric`, `2-digit`, `short`, `long`, `narrow`), `day`, `hour`, `minute`, `second`, `fractionalSecondDigits`, `hour12` / `hourCycle`, `timeZoneName` and `dateStyle` / `timeStyle`, in the Gregorian calendar. `timeZone` takes the zone of local time (the one `resolvedOptions().timeZone` gives by default: on a device `localeSettings().timeZone`, in a browser the browser's), `UTC`, an offset (`"+08:00"`) or a zone `nsh.json`'s `timeZones` lists ([Time zones](../docs/i18n.md#time-zones)); other zone names throw a `RangeError`.
-- **Locales**: the runtime formats English (`en-US` and its regional variants: `en-GB`, `en-IN`, ...) itself; the data of other languages comes with the app, the ones `nsh.json`'s `locales` lists or, without it, those of its translations ([I18n](../docs/i18n.md#numbers-and-dates)). Native Shell has data for German, French, Spanish, Italian, Portuguese, Dutch, Russian, Swedish, Polish, Turkish, Indonesian, Vietnamese, Thai, Hindi, Chinese, Japanese and Korean, with their regional variants (`de-CH`, `es-MX`, `pt-PT`, `zh-TW`, ...), a table of common data rather than the whole of CLDR, so details can differ from a browser's output. A locale without data falls back to the next one asked for, then the device's, then `en-US`; Russian, Swedish, Polish, Turkish, Indonesian, Vietnamese, Thai and Hindi dates have no month names (their months are written as numbers, their weekdays in English). Digits are always Latin.
-- **Not there**: `Intl.Collator` (`String.prototype.localeCompare` is QuickJS's, which ignores the locale), `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter` and `Intl.Locale`; `currencySign: "accounting"` and `currencyDisplay: "name"` format as `standard` and `code`.
+- **Lists**: `type` `conjunction` (the default: `apples, oranges, and pears`), `disjunction` (`tea or coffee`) or `unit` (`10 m`), in the `long` (default), `short` or `narrow` style; `format` and `formatToParts` take an array of strings, and `resolvedOptions` reports the resolved locale, `type` and `style`. The separators are the language's (CLDR's list patterns), so Turkish writes `Ali, Ayşe ve Mehmet` and Japanese `Ali、Ayşe、Mehmet`.
+- **Relative times**: `format`, `formatToParts` and `resolvedOptions` for `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter` and `year` (their plurals too), in `style` `long`, `short` or `narrow`. `numeric: "always"` writes the count ("3 minutes ago", "in 2 days"); `numeric: "auto"` writes the named time where the language has one ("yesterday", "tomorrow", "now") and the count otherwise. The number is the language's own, and its plural follows the language. An unknown unit, style or numeric value, or a value that is not finite, throws a `RangeError`.
+- **Locales**: the runtime formats English (`en-US` and its regional variants: `en-GB`, `en-IN`, ...) itself; the data of other languages comes with the app, the ones `nsh.json`'s `locales` lists or, without it, those of its translations ([I18n](../docs/i18n.md#numbers-and-dates)). Native Shell has data for German, French, Spanish, Persian, Italian, Portuguese, Dutch, Russian, Swedish, Polish, Turkish, Indonesian, Vietnamese, Thai, Hindi, Chinese, Japanese and Korean, with their regional variants (`de-CH`, `es-MX`, `pt-PT`, `zh-TW`, `fa-AF`, ...), a table of common data rather than the whole of CLDR, so details can differ from a browser's output. A locale without data falls back to the next one asked for, then the device's, then `en-US`. Digits are Latin, except Persian's own (`۱۲۳`), which `resolvedOptions().numberingSystem` reports as `arabext`. Dari (`fa-AF`) shares Persian's digits and separators and has month names of its own. A tag's `-u-nu-` extension chooses the numbering system, as in a browser: `fa-u-nu-latn` writes `1,234.56`, `en-US-u-nu-arab` `١٬٢٣٤٫٥٦`, with the language's separators and signs, in numbers, dates and relative times; `resolvedOptions().numberingSystem` names the system and `locale` the tag with it. One of the 78 systems CLDR has digits for is honored; one it spells by rules (`-u-nu-roman`) is ignored.
+- **Not there**: `Intl.Collator` (`String.prototype.localeCompare` is QuickJS's, which ignores the locale), `PluralRules`, `DisplayNames`, `Segmenter` and `Intl.Locale`; `currencySign: "accounting"` and `currencyDisplay: "name"` format as `standard` and `code`; `NumberFormat`'s `numberingSystem` option (the tag's extension is honored).
 
 ## Performance
 

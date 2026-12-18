@@ -1168,13 +1168,16 @@ impl NodeType {
 
     /// Whether `content` is valid content for it, its marks included.
     pub fn valid_content(&self, content: &Fragment) -> bool {
-        match self
-            .content_match()
+        self.valid_sequence(content) && content.iter().all(|c| self.allows_marks(c.marks()))
+    }
+
+    /// Whether the sequence of `content`'s child types matches its content
+    /// expression, marks aside: the half of [`NodeType::valid_content`]
+    /// that depends only on the children's types.
+    pub(crate) fn valid_sequence(&self, content: &Fragment) -> bool {
+        self.content_match()
             .match_fragment(content, 0, content.child_count())
-        {
-            Some(m) if m.valid_end() => content.iter().all(|c| self.allows_marks(c.marks())),
-            _ => false,
-        }
+            .is_some_and(|m| m.valid_end())
     }
 
     /// Fails when `content` is not valid content for it.

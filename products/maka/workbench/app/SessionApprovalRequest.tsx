@@ -24,9 +24,8 @@ import type {
   Permissions,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { CapabilityRequest } from './CapabilityRequest';
-import { ComputerAppRequest } from './ComputerAppRequest';
 import { tr } from './locale';
-import { bodyTextStyle, C, captionTextStyle } from './ui';
+import { bodyTextStyle, C, captionTextStyle, radius } from './ui';
 
 export function interactionPermissions(value: Permissions): string {
   const paths = value.filesystem.map(
@@ -59,15 +58,6 @@ function decisionSummary(answer: SessionApprovalAnswer): string {
       });
     case 'client_capability':
       return tr('Capability allowed');
-    case 'computer_app':
-      return tr('Application access allowed · {scope}', {
-        scope:
-          answer.decision === 'once'
-            ? tr('This call')
-            : answer.decision === 'session'
-              ? tr('This session')
-              : tr('Always'),
-      });
   }
 }
 
@@ -78,10 +68,9 @@ export function SessionApprovalRequest(props: {
   const request = props.child.request;
   const answer = props.answer;
   const capability = request.kind === 'client_capability' ? request : null;
-  const computerApp = request.kind === 'computer_app' ? request : null;
   return (
     <View style={{ gap: 16 }}>
-      <View style={{ gap: 8, padding: 12, backgroundColor: C.panel, borderRadius: 8 }}>
+      <View style={{ gap: 8, padding: 12, backgroundColor: C.panel, borderRadius: radius(8) }}>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Proposed child decision')}</Text>
         <Text style={[{ ...bodyTextStyle, color: C.text }, { userSelect: 'text' }]}>
           {decisionSummary(answer)}
@@ -100,9 +89,6 @@ export function SessionApprovalRequest(props: {
           sessionId={props.child.execution.sessionId}
           showSessionId={false}
         />
-      </If>
-      <If when={computerApp}>
-        <ComputerAppRequest request={computerApp!} />
       </If>
       <If when={props.child.outcome}>
         <Text style={{ ...bodyTextStyle, color: C.warning }}>

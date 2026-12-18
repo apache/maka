@@ -56,3 +56,7 @@ pub fn resolve(
         .map(|model| entry::resolve(row, model, default))
         .collect())
 }
+
+pub fn is_chat_capable(row: &ConnectionCatalogEntry, model: &ModelInfo) -> bool {
+    entry::resolve(row, model, None).can_use_as_chat_default
+}

@@ -9,7 +9,7 @@ order: 2.1
 `nsh` exports `List`: a virtualized list on a native scroll view. Only the rows near the viewport exist, and their cells are reused as you scroll. Which rows exist, where they are, columns, sticky headers and viewability are all computed natively, so scrolling a list of ten thousand items runs no JS except the row bindings that change when a cell is reused.
 
 ```ts
-import { List, type ListProps, type ViewToken, type ViewabilityConfig } from "nsh";
+import { List, type ListProps, type ReadonlyListSource, type ViewToken, type ViewabilityConfig } from "nsh";
 ```
 
 See [Lists](../docs/lists.md) for the guide and [`<List>`](../elements/list.md) for the element's props.
@@ -61,7 +61,7 @@ element takes, which go to the list's scroll view.
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `each` | `readonly T[]` | (required) | The items. Pass a signal's value (`each={items()}`) to follow changes; inserting items above the visible rows keeps those rows in place. |
+| `each` | `readonly T[] \| ReadonlyListSource<T>` | (required) | The items, or an immutable indexed snapshot (`{ length, at(index), spliceFrom?(previous) }`) that reads only rendered and viewable rows without scanning keys. Pass a signal's value (`each={items()}`) to follow changes; inserting items above the visible rows keeps those rows in place. |
 | `children` | `(item: () => T, index: () => number) => JSX.Element` | (required) | Renders one row (see above). |
 | `estimatedItemSize` | `number` | `50` | The size of rows not measured yet, in points, along the list's axis. Close estimates make the scroll indicator and `scrollToIndex` more accurate. |
 | `numColumns` | `number` | `1` | Items per row (vertical lists): a grid. |
@@ -83,6 +83,18 @@ element takes, which go to the list's scroll view.
 
 `ListSlot` is a component (`Header`) or an element (`<Header />`).
 
+```ts
+interface ReadonlyListSource<T> {
+  /** Row count: an integer in `[0, 4194304]` (2^22). Capped below `u32::MAX`
+   * because native list layout keeps dense per-row geometry (~12 bytes/row),
+   * whereas a snapshot object occupies constant JS memory. */
+  readonly length: number;
+  at(index: number): T;
+  /** The changed span in a prior non-empty snapshot, or `undefined` to replace that snapshot. */
+  spliceFrom?(previous: readonly T[] | ReadonlyListSource<T>): readonly [at: number, removed: number, inserted: number] | undefined;
+}
+```
+
 ### Loading, refreshing and viewability
 
 | Prop | Type | Default | Description |
@@ -91,6 +103,7 @@ element takes, which go to the list's scroll view.
 | `loadMoreThreshold` | `number` | `1` | How close to the end (in viewport lengths) `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `() => void` | | Called when the start comes within `loadMoreAtStartThreshold` viewports after the user or a scroll command moved the list: load what comes before the first item. |
 | `loadMoreAtStartThreshold` | `number` | `1` | How close to the start (in viewport lengths) `onLoadMoreAtStart` fires. |
+| `onPrefetch` | `(e: { first: number; last: number }) => void` | | Called as rows come within a few rows past the rendered ones, in the direction the list scrolls: items `first` to `last` are next. |
 | `refreshing` | `boolean` | | The pull-to-refresh spinner shows. |
 | `onRefresh` | `() => void` | | Enables pull to refresh; set `refreshing` while you load. |
 | `refreshIndicator` | `{ height: number }` | | The app draws its own pull-to-refresh indicator, `height` tall, in place of the spinner. |
@@ -107,6 +120,8 @@ interface ViewToken<T> {
 }
 
 interface ViewabilityConfig {
+  /** Points covered at each viewport edge along the scroll axis. Defaults to zero. */
+  viewportInset?: Partial<Edges>;
   /** How much of the viewport an item must cover to count as viewable, from 0 to 1. */
   viewAreaCoverageThreshold?: number;
   /** How much of an item must be visible, from 0 to 1. Without either threshold, any visible pixel counts. */
@@ -136,7 +151,7 @@ interface ViewabilityConfig {
 | `contentOffset` | `{ x?, y? }` | | Where it starts. |
 | `keyboardShouldPersistTaps` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | Whether a tap dismisses the keyboard (`"never"`: the tap only dismisses it). |
 | `keyboardDismissMode` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging dismisses the keyboard. |
-| `scrollEventThrottle` | `number` | | Minimum milliseconds between `onScroll` events (at most one per frame anyway). |
+| `scrollEventThrottle` | `number` | | Minimum milliseconds between `onScroll` events within a phase. Before a subscribed drag, momentum or scroll-end event, the view reports any pending movement. |
 | `scrollValue` | `AnimatedValue` | | A [animated value](./nsh.md#animation) fed with the scroll offset (main axis) on the UI thread, for scroll-linked effects. |
 
 ### Scroll events
@@ -144,6 +159,7 @@ interface ViewabilityConfig {
 | Event | Payload | When |
 |---|---|---|
 | `onScroll` | `ScrollEvent`: `{ offset, contentSize, size, zoomScale }` | While scrolling. |
+| `onContentSizeChange` | `{ size }`: `{ width, height }` | The laid-out content's size changed, after visible rows finish measuring. |
 | `onScrollDragStart` | `{ offset }` | A drag starts. |
 | `onScrollDragEnd` | `{ offset }` | The finger lifts. |
 | `onMomentumStart` | `{ offset }` | A glide starts after the drag. |

@@ -9,6 +9,7 @@ mod animation;
 mod app;
 
 mod canvas;
+mod control_characters;
 mod controls;
 mod data_table;
 mod degraded;
@@ -29,6 +30,7 @@ mod pointer;
 mod popup;
 mod scroll;
 mod search;
+mod stand_in;
 mod tooltip;
 
 /// The platform's accent in a terminal of true color on a dark page (the

@@ -97,8 +97,12 @@ A bottom sheet can rest at several heights, as a map's or a player's panel does:
 part shows. A drag moves it between them, following the finger; a release springs it to the nearest detent, or on to
 the next one in the direction of a flick. Below the smallest, `closeOnSwipe` closes it as without detents; without
 `closeOnSwipe` it comes back. On iOS a scroll inside it hands the downward drag over once it is at its top, so a list
-at the largest detent scrolls first and then brings the sheet down. Mouse drags move it the same way on the desktops
-and the web.
+at the largest detent scrolls first and then brings the sheet down. On Android, an upward drag in a vertical
+`Scroll` or `List` brings the sheet to the largest detent first, then scrolls the content. A downward drag scrolls
+the content back to the top first, then lowers the sheet. Both happen in the same gesture; a scroll fling does
+not move the sheet. Mouse drags move the sheet on the desktops and the web.
+
+On the web, with a player configured with `dialogs: "viewport"`, detents use the dialog's presented viewport height.
 
 Without `detent`, the sheet keeps its own detent, starting from `defaultDetent` (the smallest by default). With
 `detent`, the app owns it: change it in `onDetentChange({ detent })`, which reports each detent the user moves it
@@ -145,25 +149,33 @@ detent meanwhile.
 
 ## The software keyboard
 
-On native Android, the Sheet's modal window already excludes the whole IME. The sheet or drawer restores only the part shared with the bottom safe area, so its existing safe-area padding sits behind the keyboard; it does not apply a second keyboard lift. Its title and close button stay on screen and its content ends above the keyboard as on the other platforms, which move the panel within the full-height presentation. This offset belongs to the Sheet's modal root; other popups keep their own presentation and keyboard handling.
-
 While the software keyboard is up, a panel that reaches the bottom of the screen (a bottom sheet, a drawer at the left
 or right) ends at the keyboard's top instead of the screen's bottom, and moves with the keyboard as it comes and goes,
 on the keyboard's own curve. Pad the panel's bottom by the safe area (`pb-[env(safe-area-inset-bottom)]`, Rust
 `.pb_safe_area()`), as without a keyboard: that padding then sits behind the keyboard, so the panel's content ends
-right above it, the larger of the safe area and the keyboard. Lifted by the keyboard, a bottom sheet stays below the
-status bar, however tall its content. A `maxHeight` in `popupStyle` takes the place of that limit: a lower one
-subtracts the room the keyboard takes past the safe area (`keyboardFrame().height - safeArea().bottom`) itself, as
-in `windowSize().height - safeArea().top - Math.max(0, keyboardFrame().height - safeArea().bottom) - 24`. Menus,
-selects and date pickers that a phone shows as sheets do the same, and a `maxHeight` in their `popupStyle` or
-`popupClass` takes the place of their limit the same way.
+right above it, the larger of the safe area and the keyboard. This is the same on iOS, Android and the web: one sheet
+needs no platform-specific code.
+
+Lifted by the keyboard, a bottom sheet stays below the status bar, however tall its content. The sheet's own
+`maxHeight` (`popupStyle={{ maxHeight: "92%" }}`, a `max-h-*` class) applies as long as it fits between the status bar
+and the keyboard; a taller one gives way to that room while the keyboard is up and comes back when it goes down. Let
+the content shrink to the panel (`max-h-full` on it, a `Scroll` with `shrink` inside) so the header stays on screen and
+the rest scrolls.
+
+Inside the lifted panel `env(keyboard-inset-height)` reads 0: the panel already stands on the keyboard, so content
+padded by it (`pb-[env(keyboard-inset-height)]`, as a page avoids the keyboard) is not lifted a second time. Menus,
+selects and date pickers that a phone shows as sheets keep their own limit, and a `maxHeight` in their `popupStyle` or
+`popupClass` takes its place: a lower one subtracts the room the keyboard takes past the safe area
+(`keyboardFrame().height - safeArea().bottom`) itself.
 
 ## Screen readers and keyboard focus
 
 A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is. Screen readers hear it as a dialog named
 by `accessibilityLabel` (give it the sheet's title) and keep to it while it shows. On the desktops and the web, the
-keyboard focus leaves what is under it as it opens, Tab goes round the stops in its panel, and the focus goes back
-where it was as it closes. To start with the focus on a control in the panel, focus it in `onOpen`.
+keyboard focus goes to the first enabled control in its panel as it opens, Tab goes round the stops in its panel, and
+the focus goes back where it was as it closes. To start with the focus on another control, give a field `autoFocus` or
+focus it in `onOpen`. With `autoFocus={false}` no control has the focus until Tab moves it into the panel, as with
+a [Dialog](./dialog.md#keyboard-focus).
 
 ## Native sheets
 
@@ -180,11 +192,13 @@ on iOS), use a [Dialog](./dialog.md) with `presentation="pageSheet"`.
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape and the Android back button close it. |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | A press on the backdrop closes it. |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `false` | A bottom panel follows downward dragging and closes on a sufficient release. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | Desktops and the web: opening it gives the keyboard focus to the first control in its panel. With `false` no control has the focus until Tab moves it in. |
 | `detents` | `.detents(..)` | `SheetDetent[]` | `[]` | The heights a bottom sheet rests at: `"medium"`, `"large"`, `{ height }`, `{ fraction }`. |
 | `detent` | `.detent(..)` | `SheetDetent` | none | The detent it rests at, controlled by the app. |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | the smallest | The detent it rests at first, without `detent`. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | Shows a grabber at the top of the panel. |
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the grabber. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | Visual content rendered inside the grabber, separate from its touch and accessibility frame. |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | What screen readers call the grabber. |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows at the bottom of the panel; with detents, at the bottom of what shows. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the footer. |

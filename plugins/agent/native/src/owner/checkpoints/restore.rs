@@ -167,27 +167,12 @@ impl Owner {
                     .validate_restore_source(&source)
                     .await
                     .map_err(failure)?;
-                let root = owner.store.owned_root().map_err(failure)?;
-                let parent = workspace::observed(
-                    owner.workspace_roots.clone(),
-                    &input.parent,
-                    owner.home.as_deref(),
-                    root.canonical_path().to_owned(),
-                )
-                .await?
-                .ok_or("agent_directory_unavailable")?;
+                let excluded = owner.private_exclusions()?;
+                let parent = workspace::observed(&input.parent, owner.home.as_deref(), &excluded)
+                    .await?
+                    .ok_or("agent_directory_unavailable")?;
                 let path = std::path::PathBuf::from(&parent.path);
-                if path.starts_with(root.control_directory())
-                    || path.starts_with(&owner.managed_worktrees)
-                {
-                    return Err("agent_directory_unavailable".into());
-                }
-                let parent_directory = workspace::open_directory(
-                    &owner.workspace_roots,
-                    &parent,
-                    root.canonical_path(),
-                )
-                .await?;
+                let parent_directory = workspace::open_directory(&parent, &excluded).await?;
                 let parent_for_identity = parent_directory
                     .try_clone()
                     .map_err(|_| "agent_directory_unavailable")?;
@@ -262,6 +247,9 @@ impl Owner {
                 let mut candidate = stored.configuration;
                 candidate.workspace = binding;
                 candidate.permissions = input.permissions;
+                candidate.host_capabilities = Default::default();
+                candidate.host_capability_ceiling = Some(Default::default());
+                candidate.native_access_before_external = None;
                 candidate.backend = Some(input.backend);
                 let current = owner.session(&session.id).await?;
                 candidate.boundary_revision = current
@@ -374,6 +362,9 @@ impl<S: maka_event_log::writeback::Statement> maka_event_log::writeback::Stateme
         self.inner = self.inner.prepare()?;
         Ok(self)
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.inner.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.inner.retain();
         retained.push(self.admission.clone());
@@ -381,7 +372,7 @@ impl<S: maka_event_log::writeback::Statement> maka_event_log::writeback::Stateme
         retained
     }
     fn execute(
-        self,
+        &self,
         c: &rusqlite::Connection,
     ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, StoreError> {
         self.admission.quiescence.validate(c)?;

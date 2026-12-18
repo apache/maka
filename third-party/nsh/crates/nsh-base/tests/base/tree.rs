@@ -618,6 +618,20 @@ fn typeahead_selects_the_next_row_whose_label_starts_with_what_was_typed() {
 }
 
 #[test]
+fn space_while_typing_does_not_expand_and_after_a_pause_it_does() {
+    let mut app = start(props());
+    enter(&mut app);
+    key(&mut app, "d");
+    see(&mut app, "selected:docs");
+    key(&mut app, "space");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!log(&app).contains("expand=docs"), "{}", log(&app));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    key(&mut app, "space");
+    see(&mut app, "expanded:src,docs");
+}
+
+#[test]
 fn the_tree_is_one_stop_and_tab_comes_back_to_the_selection() {
     let mut app = start(props());
     enter(&mut app);
@@ -1210,5 +1224,232 @@ fn the_header_scrolls_with_the_rows_and_empty_shows_while_no_item_does() {
         first.bounds.origin.y,
         header.bounds.origin.y + header.bounds.size.height,
         "the first row is under the header"
+    );
+}
+
+#[test]
+fn expandable_empty_folder_expands_by_press_and_keyboard_without_acting() {
+    #[component]
+    fn LazyTree() -> impl IntoElement {
+        let items = signal(vec![
+            TreeItem::new("empty", "Empty").expandable(true),
+            TreeItem::new("lazy", "Lazy").expandable(true),
+            TreeItem::new("README.md", "README.md"),
+        ]);
+        let expanded = signal(Vec::<SharedString>::new());
+        let selected = signal(String::new());
+        let actions = signal(Vec::<String>::new());
+        view()
+            .child(text(move || {
+                format!(
+                    "expanded:{}",
+                    expanded
+                        .get()
+                        .iter()
+                        .map(SharedString::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }))
+            .child(text(move || format!("selected:{}", selected.get())))
+            .child(text(move || format!("actions:{}", actions.get().join(","))))
+            .child(
+                tree()
+                    .items(move || items.get())
+                    .expanded(move || expanded.get())
+                    .on_selected_change(move |id: &SharedString| selected.set(id.to_string()))
+                    .on_expanded_change(move |ids: &Vec<SharedString>| {
+                        expanded.set(ids.clone());
+                        if ids.iter().any(|id| id == "lazy") {
+                            items.update(|list| {
+                                if list[1].children.is_empty() {
+                                    list[1]
+                                        .children
+                                        .push(TreeItem::new("lazy/child.rs", "child.rs"));
+                                }
+                            });
+                        }
+                    })
+                    .on_action(move |id: &SharedString| {
+                        actions.update(|list| list.push(id.to_string()));
+                    })
+                    .render_item(|e: &TreeEntry| {
+                        let kind = if e.folder { "dir" } else { "file" };
+                        text(format!("{kind}:{}", e.label))
+                    })
+                    .w(px(300.0))
+                    .h(px(300.0)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LazyTree>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    // Empty expandable items render as folders, while items without children or
+    // expandable=true remain leaves.
+    see(&mut app, "dir:Empty");
+    see(&mut app, "dir:Lazy");
+    see(&mut app, "file:README.md");
+
+    // Keyboard Right expands an empty folder; a second Right stays on it
+    // (does not jump to the next sibling); Return collapses it without acting.
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:empty").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:expanded:empty").unwrap();
+    app.press_key("right").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    see(&mut app, "selected:empty");
+    app.press_key("enter").unwrap();
+    app.wait_for("text:expanded:").unwrap();
+    see(&mut app, "actions:");
+
+    // Pressing an empty expandable folder expands it so the app can load its
+    // children lazily without firing onAction.
+    app.press("role:treeitem[Lazy]").unwrap();
+    app.wait_for("text:expanded:lazy").unwrap();
+    see(&mut app, "file:child.rs");
+    see(&mut app, "actions:");
+
+    // Return on a leaf still fires onAction.
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:lazy/child.rs").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:actions:lazy/child.rs").unwrap();
+}
+
+/// A panic message the reactive runtime caught on any thread since the
+/// hook went in (a binding's panic is caught and only logged).
+fn catch_disposed_reads() -> Arc<AtomicUsize> {
+    static HITS: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    HITS.get_or_init(|| {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let into = hits.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            if message.contains("after its owner was disposed") {
+                into.fetch_add(1, Ordering::SeqCst);
+            }
+            previous(info);
+        }));
+        hits
+    })
+    .clone()
+}
+
+/// #4616: a controlled tree whose folders show a `Loading…` child until
+/// the app swaps in the loaded children a moment after `onExpand`;
+/// expanding and collapsing roots must never read a disposed row's state.
+#[test]
+fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_row() {
+    fn node(
+        loaded: &HashMap<String, Vec<(String, String)>>,
+        path: &str,
+        label: &str,
+        depth: usize,
+    ) -> TreeItem {
+        let mut item = TreeItem::new(path.to_owned(), label.to_owned());
+        match loaded.get(path) {
+            None if depth < 4 => {
+                item = item
+                    .child(TreeItem::new(format!("{path}::__loading"), "Loading…").disabled(true));
+            }
+            None => {}
+            Some(children) if depth < 4 => {
+                for (p, l) in children {
+                    item = item.child(node(loaded, p, l, depth + 1));
+                }
+            }
+            Some(_) => {}
+        }
+        item
+    }
+
+    #[component]
+    fn Lazy() -> impl IntoElement {
+        let expanded = signal(Vec::<SharedString>::new());
+        let selected = signal(None::<SharedString>);
+        let loaded = signal(HashMap::<String, Vec<(String, String)>>::new());
+        tree()
+            .items(move || {
+                loaded.with(|l| {
+                    vec![
+                        node(l, "C:\\", "System (C:)", 0),
+                        node(l, "F:\\", "Local Disk (F:)", 0),
+                    ]
+                })
+            })
+            .expanded(move || Some(expanded.get()))
+            .selected(move || selected.get())
+            .on_expanded_change(move |ids: &Vec<SharedString>| expanded.set(ids.clone()))
+            .on_expand(move |id: &SharedString| {
+                if id.ends_with("::__loading") {
+                    return;
+                }
+                let path = id.to_string();
+                set_timeout(Duration::from_millis(10), move || {
+                    loaded.update(|l| {
+                        l.insert(
+                            path.clone(),
+                            vec![
+                                (format!("{path}repos"), "repos".into()),
+                                (format!("{path}docs"), "docs".into()),
+                            ],
+                        );
+                    });
+                });
+            })
+            .on_selected_change(move |id: &SharedString| {
+                if !id.ends_with("::__loading") {
+                    selected.set(Some(id.clone()));
+                }
+            })
+            .w(px(300.0))
+            .h(px(400.0))
+    }
+
+    let hits = catch_disposed_reads();
+    let before = hits.load(Ordering::SeqCst);
+    let mut app = launch(nsh_testing::windowed_root::<Lazy>());
+    app.wait_for("role:treeitem[System (C:)]").unwrap();
+    for root in [
+        "Local Disk (F:)",
+        "System (C:)",
+        "Local Disk (F:)",
+        "System (C:)",
+    ] {
+        let row = format!("role:treeitem[{root}]");
+        app.press(&row).unwrap();
+        app.wait_for("role:treeitem[repos]").unwrap();
+        assert!(app.screen().accessibility_state(&row).unwrap().expanded == Some(true));
+        single_press_pause(&mut app);
+        app.press(&row).unwrap();
+        app.wait_for_gone("role:treeitem[repos]", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(&row).unwrap().expanded,
+            Some(false)
+        );
+        assert!(app.screen().selected(&row).unwrap());
+        single_press_pause(&mut app);
+    }
+    assert_eq!(rows(&app), 2);
+    assert_eq!(
+        hits.load(Ordering::SeqCst) - before,
+        0,
+        "a row read its state after it was disposed"
     );
 }

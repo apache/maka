@@ -36,11 +36,14 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-                    D2D1_PIXEL_FORMAT,
+                    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+                ID2D1Bitmap1,
             },
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
@@ -108,6 +111,8 @@ pub(crate) struct VideoItem {
     props: RefCell<Option<VideoProps>>,
     /// The last frame.
     frame: RefCell<Option<Frame>>,
+    /// The image shown until the first frame.
+    poster: RefCell<Option<crate::image::CanvasBitmap>>,
     /// The video's size in pixels.
     natural: Cell<(u32, u32)>,
     /// The frame client runs.
@@ -153,6 +158,7 @@ impl VideoItem {
             status: Status::default(),
             props: RefCell::new(None),
             frame: RefCell::new(None),
+            poster: RefCell::default(),
             natural: Cell::new((0, 0)),
             pumping: Cell::new(false),
             want_frame: Cell::new(None),
@@ -179,6 +185,9 @@ impl VideoItem {
         let toggled = reopened || old.as_ref().is_none_or(|o| o.paused != p.paused);
         *self.props.borrow_mut() = Some(p.clone());
         self.status.playing.set(!p.paused);
+        if reopened || old.as_ref().is_none_or(|o| o.poster != p.poster) {
+            self.show_poster(surface, p.poster.as_deref(), p.resize_mode);
+        }
         let engine = self.engine.borrow().clone();
         if let Some(engine) = engine {
             // SAFETY: calls on a live engine, from the thread that made it.
@@ -203,6 +212,38 @@ impl VideoItem {
             }
         }
         surface.invalidate();
+    }
+
+    /// Shows `source` (an image) under the video until its first frame.
+    fn show_poster(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        source: Option<&str>,
+        _mode: ResizeMode,
+    ) {
+        self.poster.borrow_mut().take();
+        // The first frame is there: it replaces the poster.
+        if self.status.loaded.get() {
+            return;
+        }
+        let Some(source) = source else { return };
+        let scale = surface.scale();
+        let serial = self.serial.get();
+        let weak = Rc::downgrade(self);
+        let name = source.to_owned();
+        crate::image::load_bitmap(surface, source, scale, move |result| match result {
+            Ok(bitmap) => {
+                if let Some(item) = weak.upgrade()
+                    && item.serial.get() == serial
+                {
+                    *item.poster.borrow_mut() = Some(bitmap);
+                    if let Some(surface) = item.surface() {
+                        surface.invalidate();
+                    }
+                }
+            }
+            Err(message) => log::warn!("video poster {name}: {message}"),
+        });
     }
 
     /// Opens `source` (or nothing).
@@ -253,7 +294,11 @@ impl VideoItem {
     /// a removal animation).
     pub(crate) fn close(&self) {
         self.serial.set(self.serial.get() + 1);
-        if let Some(engine) = self.engine.borrow_mut().take() {
+        // Take the engine out first: `Shutdown` pumps the thread's messages,
+        // and a paint dispatched there reads `self.engine` for the controls,
+        // so no borrow may be held across these calls (#3758).
+        let engine = self.engine.borrow_mut().take();
+        if let Some(engine) = engine {
             // SAFETY: calls on a live engine; it is not used afterwards.
             unsafe {
                 let _ = engine.Pause();
@@ -278,6 +323,80 @@ impl VideoItem {
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
         }
+    }
+
+    pub(crate) fn capture_frame(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        request: &str,
+        time: Option<f64>,
+    ) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter.emit(EventKind::FrameCapture, || {
+                EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(msg)),
+                ])
+            });
+        };
+        let _ = time;
+        let Some(engine) = self.engine.borrow().clone() else {
+            emit_err("video player is not ready");
+            return;
+        };
+        if self.frame.borrow().as_ref().is_none_or(|f| !f.filled) {
+            let _ = self.transfer(&engine);
+        }
+        let Some((bitmap, (w, h))) = self
+            .frame
+            .borrow()
+            .as_ref()
+            .filter(|f| f.filled && f.size.0 > 0 && f.size.1 > 0)
+            .map(|f| (f.bitmap.clone(), f.size))
+        else {
+            emit_err("no decoded video frame available yet");
+            return;
+        };
+        let pixels = match read_video_bitmap(&bitmap, (w, h)) {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                emit_err(&err);
+                return;
+            }
+        };
+        let mut control = None;
+        surface.control(|c| control = Some(c.clone()));
+        let Some(control) = control else {
+            return;
+        };
+        let id = self.id;
+        let req = request.to_owned();
+        let encode_and_send = move || {
+            let payload = match crate::canvas::encode_bgra_png(&pixels, w, h) {
+                Ok(png) => EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    (
+                        "uri",
+                        PayloadValue::Str(nsh_core::platform::clipboard::data_uri(
+                            "image/png",
+                            &png,
+                        )),
+                    ),
+                    ("width", PayloadValue::Number(f64::from(w))),
+                    ("height", PayloadValue::Number(f64::from(h))),
+                ]),
+                Err(err) => EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(err)),
+                ]),
+            };
+            control.dispatch_event(id, EventKind::FrameCapture, payload);
+        };
+        let _ = std::thread::Builder::new()
+            .name("nsh-video-frame".into())
+            .spawn(encode_and_send);
     }
 
     fn set_buffering(&self, buffering: bool) {
@@ -345,6 +464,9 @@ impl VideoItem {
                 }
             }
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY | MF_MEDIA_ENGINE_EVENT_SEEKED => {
+                if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY {
+                    self.poster.borrow_mut().take();
+                }
                 self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
                 self.pump(surface);
             }
@@ -637,6 +759,27 @@ impl Hosted for VideoItem {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let (w, h) = size;
         cx.push_clip_rect(0.0, 0.0, w, h);
+        if let Some(poster) = &*self.poster.borrow()
+            && let Some(bitmap) = poster.frame.bitmap(cx.dc)
+        {
+            let natural = (
+                poster.frame.size().0 as f32 / poster.scale,
+                poster.frame.size().1 as f32 / poster.scale,
+            );
+            let (x, y, fw, fh) = fit(self.resize_mode(), natural, size);
+            // SAFETY: a Direct2D call between BeginDraw and EndDraw, with a
+            // bitmap of the context's device.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &bitmap,
+                    Some(&rect_f(x, y, fw, fh)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
         if let Some(frame) = &*self.frame.borrow()
             && frame.filled
             && frame.generation == gfx::generation()
@@ -817,6 +960,10 @@ thread_local! {
     static MANAGER: RefCell<Option<(IMFDXGIDeviceManager, u32, u64)>> = const { RefCell::new(None) };
 }
 
+pub(super) fn clear_thread_cache() {
+    let _ = MANAGER.try_with(|slot| slot.borrow_mut().take());
+}
+
 /// The thread's DXGI device manager, holding the current device.
 fn device_manager() -> Result<IMFDXGIDeviceManager> {
     let gfx = gfx::get()?;
@@ -941,6 +1088,56 @@ fn make_frame(gfx: &gfx::Gfx, size: (u32, u32), generation: u64) -> Result<Frame
             generation,
             filled: false,
         })
+    }
+}
+
+/// Copies a video frame's Direct2D bitmap into packed opaque straight-BGRA bytes.
+fn read_video_bitmap(
+    bitmap: &ID2D1Bitmap1,
+    (w, h): (u32, u32),
+) -> std::result::Result<Vec<u8>, String> {
+    let gfx = gfx::get().map_err(|e| format!("graphics device unavailable: {e}"))?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let size = D2D_SIZE_U {
+        width: w,
+        height: h,
+    };
+    // SAFETY: COM calls on live objects belonging to this UI thread's device.
+    unsafe {
+        let dc = gfx
+            .device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| format!("failed to create D2D context: {e}"))?;
+        let cpu = dc
+            .CreateBitmap(size, None, 0, &props)
+            .map_err(|e| format!("failed to allocate staging bitmap: {e}"))?;
+        cpu.CopyFromBitmap(None, bitmap, None)
+            .map_err(|e| format!("failed to copy video frame: {e}"))?;
+        let mapped = cpu
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| format!("failed to map video frame: {e}"))?;
+        let row = (w as usize) * 4;
+        let pitch = mapped.pitch as usize;
+        let mut data = Vec::with_capacity(row * (h as usize));
+        for y in 0..(h as usize) {
+            let src = std::slice::from_raw_parts(mapped.bits.add(y * pitch), row);
+            data.extend_from_slice(src);
+        }
+        let _ = cpu.Unmap();
+        // D2D1_ALPHA_MODE_IGNORE does not guarantee alpha bytes are 255.
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(data)
     }
 }
 

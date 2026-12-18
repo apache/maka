@@ -1,20 +1,28 @@
 //! Tables in the view: a table node is a grid whose items are its cells
 //! (rows have no view: the walk of the tree flattens them), each placed at
 //! its slots of the table's map, the columns as wide as their `colwidth`
-//! (else sized by their content, at least `cellMinWidth`), the rows at least
+//! (else sized by their content, at least `cellMinWidth`; with `fullWidth`
+//! the table is at least as wide as the editor's text and those columns share
+//! what the sized ones leave, or the last column takes it when every column
+//! has a width), the rows at least
 //! their `height`. Over the content box: the handles resizing columns and
 //! rows on their right and bottom borders, the current cell's column and
 //! row grips (on the table's top and left borders), which select and drag
-//! a column or row, and the line showing where it drops. The
+//! a column or row (a press let go before it drags is reported to the
+//! app), and the line showing where it drops. The
 //! gestures are the content box's own presses and drags, so they take
 //! nothing from its selecting: a press on a handle or a grip starts one.
 
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
 use nsh_core::prelude::*;
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use super::{
+    RichEditorEvent, RichEditorTableMenu,
     controller::{BlockItem, Rv, Tree},
-    geometry::{Geometry, Hit},
+    geometry::{DOC, Geometry, Hit},
     parts::Part,
     render::part,
 };
@@ -22,11 +30,12 @@ use crate::{
     rich_editor::{
         commands::BoxCommand,
         model::{Node, ResolvedPos},
-        state::{Selection, TextSelection},
+        state::{EditorState, Selection, TextSelection},
         tables::{
-            Axis, CellSelection, TableMap, TableRole, cell_around, column_widths,
+            Axis, CellSelection, Rect, TableMap, TableRole, cell_around, column_widths,
+            column_widths_in,
             commands::{move_table_column, move_table_row, set_column_width, set_row_height},
-            find_table, is_cell, next_cell, selection_cell, table_role,
+            find_table, is_cell, next_cell_in, selection_cell, table_role,
         },
     },
     theme,
@@ -108,6 +117,9 @@ pub(crate) struct TableGesture {
     pub(crate) shift: Point<Points>,
     /// The scroll offset at the press.
     pub(crate) scroll: Points,
+    /// A grip's press that has not dragged past `DRAG_SLOP` and was not
+    /// taken away: its release reports `onTableMenu`.
+    pub(crate) grip_press: bool,
 }
 
 /// What a table gesture shows while it lasts.
@@ -146,25 +158,78 @@ fn track_px(value: Points) -> String {
     format!("{}px", (value.0 * 10.0).round() / 10.0)
 }
 
-/// Saved or dragged widths take precedence. Other columns fit their content
-/// up to a readable line length.
-pub(crate) fn column_tracks(table: &Node, preview: Option<(usize, Points)>) -> String {
+/// Whether the table fills the width it is given (`fullWidth`).
+fn full_width(table: &Node) -> bool {
+    table
+        .ty()
+        .spec()
+        .extra
+        .get("fullWidth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether column `col` of `table`, `drawn` wide, takes the room the
+/// others leave in a `fullWidth` table: the last column, every other one
+/// sized, and either without a width or drawn wider than its width. A drag
+/// narrowing it shows nothing. As wide as its width (the table overflows),
+/// it does not, and narrowing it narrows the table.
+fn stretched_with(table: &Node, widths: &[Option<Points>], col: usize, drawn: Points) -> bool {
     let (min, _, _) = options(table);
-    column_widths(table)
-        .into_iter()
+    full_width(table)
+        && col + 1 == widths.len()
+        && widths[..col].iter().all(Option::is_some)
+        && widths[col].is_none_or(|w| drawn - w.max(min) > px(0.5))
+}
+
+#[cfg(test)]
+fn stretched(table: &Node, col: usize, drawn: Points) -> bool {
+    stretched_with(table, &column_widths(table), col, drawn)
+}
+
+fn column_tracks_with(
+    table: &Node,
+    col_widths: &[Option<Points>],
+    preview: Option<(usize, Points)>,
+) -> String {
+    let (min, _, _) = options(table);
+    let full = full_width(table);
+    let all_sized = col_widths
+        .iter()
+        .enumerate()
+        .all(|(i, width)| matches!(preview, Some((col, _)) if col == i) || width.is_some());
+    let last = col_widths.len().saturating_sub(1);
+    col_widths
+        .iter()
         .enumerate()
         .map(|(i, width)| {
             let width = match preview {
                 Some((col, w)) if col == i => Some(w),
-                _ => width,
+                _ => *width,
             };
             match width {
+                Some(w) if full && all_sized && i == last => {
+                    format!("minmax({},auto)", track_px(w.max(min)))
+                }
                 Some(w) => track_px(w.max(min)),
+                None if full => "minmax(min-content,auto)".to_owned(),
                 None => "fit-content(20rem)".to_owned(),
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Saved or dragged widths take precedence. Other columns fit their content
+/// up to a readable line length, or, in a `fullWidth` table, share the room
+/// left: the grid is as wide as the scroll view and an `auto` maximum
+/// stretches into its free space (`fit-content` does not), while the
+/// `min-content` minimum keeps a column that cannot wrap whole, overflowing
+/// the grid so the table scrolls. A `fullWidth` table whose every column
+/// has a width gives the room left to its last column, its width the
+/// least it takes: the table never gets narrower than the editor's text.
+pub(crate) fn column_tracks(table: &Node, preview: Option<(usize, Points)>) -> String {
+    column_tracks_with(table, &column_widths(table), preview)
 }
 
 /// The grid's rows: at least each row's `height` (the preview's for the
@@ -193,25 +258,224 @@ pub(crate) fn row_tracks(table: &Node, preview: Option<(usize, Points)>) -> Stri
 
 /// Where a cell sits in its table's grid: its first column and row lines
 /// and the lines it ends at (1-based, as CSS counts them).
-pub(crate) fn placement(doc: &Node, cell_pos: usize) -> Option<(i16, i16, i16, i16)> {
-    let at = doc.resolve(cell_pos).ok()?;
-    let depth = at.depth.checked_sub(1)?;
-    let table = at.node(depth);
-    let map = TableMap::get(table);
-    let rect = map.try_find_cell(cell_pos - at.start(depth))?;
+pub(crate) type GridLines = (i16, i16, i16, i16);
+
+/// The placement of a cell the map does not place.
+const UNPLACED: GridLines = (1, 2, 1, 2);
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread placed a table's cells: what the tests
+    /// count to see an edit outside a table leave it alone.
+    static PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where each cell of a table sits in its grid, by its block's id. Equal
+/// after an edit that leaves the table's shape alone (text typed in a
+/// cell), so that edit places none of its cells again.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CellPlacements(FxHashMap<u64, GridLines>);
+
+fn place_cells(
+    map: &TableMap,
+    table: &Node,
+    cells: &[BlockItem],
+) -> (FxHashMap<u64, Rect>, CellPlacements) {
+    #[cfg(test)]
+    PLACED.with(|n| n.set(n.get() + 1));
+    let map_cells = map.cells_slice();
+    let mut rect_idx = 0usize;
     let line = |n: usize| i16::try_from(n + 1).unwrap_or(i16::MAX);
-    Some((
-        line(rect.left),
-        line(rect.right),
-        line(rect.top),
-        line(rect.bottom),
-    ))
+    let mut placed = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
+    let mut rects = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
+    let mut blocks = cells.iter();
+    // Offsets in the table's content, as the map's: its first row at 0.
+    let mut row_pos = 0;
+    for row in table.content().iter() {
+        let mut cell_pos = row_pos + 1;
+        for cell in row.content().iter() {
+            let Some(block) = blocks.next() else {
+                break;
+            };
+            while rect_idx < map_cells.len() && map_cells[rect_idx].0 < cell_pos {
+                rect_idx += 1;
+            }
+            // A tree synced to a newer document than the node the
+            // table's block holds yet has other cells: the block is
+            // given the new node next, which runs this again.
+            if block.node.ptr_eq(cell)
+                && let Some(&(p, rect)) = map_cells.get(rect_idx)
+                && p == cell_pos
+            {
+                rects.insert(block.id, rect);
+                placed.insert(
+                    block.id,
+                    (
+                        line(rect.left),
+                        line(rect.right),
+                        line(rect.top),
+                        line(rect.bottom),
+                    ),
+                );
+            }
+            cell_pos += cell.node_size();
+        }
+        row_pos += row.node_size();
+    }
+    (rects, CellPlacements(placed))
+}
+
+impl CellPlacements {
+    /// The placements of `table`'s cells, whose blocks are `cells`: the
+    /// tree's children of the table, its cells row after row (the tree is
+    /// synced before the table's block is given its node).
+    #[cfg(test)]
+    pub(crate) fn of(table: &Node, cells: &[BlockItem]) -> CellPlacements {
+        let map = TableMap::compute(table);
+        place_cells(&map, table, cells).1
+    }
+
+    /// Where the cell of block `id` sits.
+    pub(crate) fn get(&self, id: u64) -> Option<GridLines> {
+        self.0.get(&id).copied()
+    }
+}
+
+/// Cached per-table view data built in one pass per table node change:
+/// its map (seeded from `EditorState::table_map`), column widths, per-cell
+/// rects, and CSS grid placements.
+pub(crate) struct TableData {
+    pub(crate) node: Node,
+    pub(crate) map: Arc<TableMap>,
+    pub(crate) widths: Vec<Option<Points>>,
+    pub(crate) rects: FxHashMap<u64, Rect>,
+    pub(crate) placements: Rc<CellPlacements>,
+}
+
+impl TableData {
+    pub(crate) fn build(st: &EditorState, node: &Node, cells: &[BlockItem]) -> Self {
+        let map = st.table_map(node);
+        let widths = column_widths_in(&map, node);
+        let (rects, placements) = place_cells(&map, node, cells);
+        Self {
+            node: node.clone(),
+            map,
+            widths,
+            rects,
+            placements: Rc::new(placements),
+        }
+    }
+
+    pub(crate) fn ensure(
+        latest: &Rc<RefCell<Option<Rc<TableData>>>>,
+        tree: &Tree,
+        st: &EditorState,
+        id: u64,
+        node: &Node,
+    ) -> Rc<TableData> {
+        if let Some(d) = latest.borrow().as_ref()
+            && d.node.ptr_eq(node)
+        {
+            return d.clone();
+        }
+        let cells = tree
+            .children
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let data = Rc::new(Self::build(st, node, cells));
+        *latest.borrow_mut() = Some(data.clone());
+        data
+    }
+}
+
+/// Memoized table state shared across cell placements, grid column tracks,
+/// grips, and layout calculations.
+#[derive(Clone)]
+pub(crate) struct TableMemo {
+    pub(crate) latest: Rc<RefCell<Option<Rc<TableData>>>>,
+    pub(crate) placements: Memo<Rc<CellPlacements>>,
+    pub(crate) widths: Memo<Vec<Option<Points>>>,
+}
+
+fn table_memo(
+    item: ReadSignal<BlockItem>,
+    tree: Rc<RefCell<Tree>>,
+    st: Rc<RefCell<EditorState>>,
+) -> TableMemo {
+    let latest: Rc<RefCell<Option<Rc<TableData>>>> = Rc::default();
+    let placements = {
+        let tree = tree.clone();
+        let st = st.clone();
+        let latest = latest.clone();
+        computed(move || {
+            let it = item.get();
+            TableData::ensure(&latest, &tree.borrow(), &st.borrow(), it.id, &it.node)
+                .placements
+                .clone()
+        })
+    };
+    let widths = {
+        let latest = latest.clone();
+        computed(move || {
+            let it = item.get();
+            TableData::ensure(&latest, &tree.borrow(), &st.borrow(), it.id, &it.node)
+                .widths
+                .clone()
+        })
+    };
+    TableMemo {
+        latest,
+        placements,
+        widths,
+    }
+}
+
+impl Rv {
+    /// Memoizes a drawn table's data under its block `id` for its cells,
+    /// grid tracks and controls to share while the table's block scope
+    /// lasts.
+    pub(crate) fn track_table(&self, id: u64, item: ReadSignal<BlockItem>) {
+        let memo = table_memo(item, self.tree.clone(), self.st.clone());
+        let latest = memo.latest.clone();
+        self.table_views.borrow_mut().insert(id, memo);
+        let all = self.table_views.clone();
+        cleanup(move || {
+            let mut all = all.borrow_mut();
+            // A block of the table made again since keeps its own.
+            if all
+                .get(&id)
+                .is_some_and(|cur| Rc::ptr_eq(&cur.latest, &latest))
+            {
+                all.remove(&id);
+            }
+        });
+    }
+
+    /// Cached [`TableData`] for mounted table `id` (`node`), building it
+    /// once (seeded from `st.table_map(node)`) when stale or missing.
+    pub(crate) fn table_data(
+        &self,
+        tree: &Tree,
+        st: &EditorState,
+        id: u64,
+        node: &Node,
+    ) -> Option<Rc<TableData>> {
+        let latest = self
+            .table_views
+            .borrow()
+            .get(&id)
+            .map(|m| m.latest.clone())?;
+        Some(TableData::ensure(&latest, tree, st, id, node))
+    }
 }
 
 /// A table's block: a grid, its top and left borders the theme's (every
 /// side in a terminal).
 pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let (cols_rv, rows_rv) = (rv.clone(), rv.clone());
+    let table_id = item.get_untracked().id;
+    let widths = rv.table_views.borrow().get(&table_id).map(|m| m.widths);
     let preview = computed(move || {
         let it = item.get();
         match cols_rv.table_preview.get() {
@@ -226,8 +490,15 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
     wrapper
         .grid()
         .self_start()
+        .style_when(move || full_width(&item.get().node), |s| s.w(relative(1.0)))
         .grid_template_columns(move || {
-            SharedString::from(column_tracks(&item.get().node, preview.get()))
+            let it = item.get();
+            match widths {
+                Some(w) => w.with(|widths| {
+                    SharedString::from(column_tracks_with(&it.node, widths, preview.get()))
+                }),
+                None => SharedString::from(column_tracks(&it.node, preview.get())),
+            }
         })
         .grid_template_rows(move || {
             let it = item.get();
@@ -258,35 +529,24 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
 pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let first = item.get_untracked();
     let header = table_role(first.node.ty()) == Some(TableRole::HeaderCell);
+    let table_id = first.parent & !(1 << 62);
     let min_width = rv
-        .block_pos(first.parent)
+        .block_pos(table_id)
         .and_then(|pos| rv.st.borrow().doc().node_at(pos))
         .map_or(px(0.0), |table| options(&table).0);
-    let place_rv = rv.clone();
+    // Its table's block, which this cell's block is inside, keeps them
+    // (`Rv::track_table`): the cell reads its own, and only a change of
+    // the table's shape moves it.
+    let placements = rv.table_views.borrow().get(&table_id).map(|m| m.placements);
+    let cell_id = first.id;
     let at = computed(move || {
-        place_rv.doc_rev.get();
-        let it = item.get();
-        let Some(pos) = place_rv.block_pos(it.id) else {
-            return (1, 2, 1, 2);
-        };
-        let state = place_rv.st.borrow();
-        placement(state.doc(), pos).unwrap_or((1, 2, 1, 2))
+        placements
+            .and_then(|p| p.with(|p| p.get(cell_id)))
+            .unwrap_or(UNPLACED)
     });
-    let selected_rv = rv.clone();
-    let selected = move || {
-        selected_rv.sel_rev.get();
-        let it = item.get();
-        let state = selected_rv.st.borrow();
-        let Some(cells) = state.selection().as_custom::<CellSelection>() else {
-            return false;
-        };
-        selected_rv.doc_rev.get();
-        selected_rv
-            .block_pos(it.id)
-            .is_some_and(|pos| cells.contains_cell(pos))
-    };
+    let selected_cells = rv.selected_cells;
+    let selected = move || selected_cells.with(|s| s.contains(&cell_id));
     let overlay_rv = rv.clone();
-    let cell_id = item.get_untracked().id;
     let hover = rv.hovered_table_cell;
     wrapper
         .when(is_desktop(), |v| {
@@ -597,33 +857,6 @@ fn contains(b: &Bounds<Points>, p: Point<Points>) -> bool {
         && p.y < b.origin.y + b.size.height
 }
 
-/// The cells of column `col` (row `row`) of the table at `table`, as a
-/// column (row) selection.
-fn line_selection(doc: &Node, table: usize, axis: Axis, index: usize) -> Option<Selection> {
-    let node = doc.node_at(table)?;
-    let map = TableMap::get(&node);
-    let start = table + 1;
-    let (first, last) = match axis {
-        Axis::Horizontal => (
-            map.map.get(index)?,
-            map.map.get((map.height - 1) * map.width + index)?,
-        ),
-        Axis::Vertical => (
-            map.map.get(index * map.width)?,
-            map.map.get(index * map.width + map.width - 1)?,
-        ),
-    };
-    let (a, b) = (
-        doc.resolve(start + first).ok()?,
-        doc.resolve(start + last).ok()?,
-    );
-    match axis {
-        Axis::Horizontal => CellSelection::col_selection(a, b),
-        Axis::Vertical => CellSelection::row_selection(a, b),
-    }
-    .map(Into::into)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ActiveGrips {
     table: u64,
@@ -632,12 +865,62 @@ struct ActiveGrips {
 }
 
 impl Rv {
-    fn grips_for_cell(&self, cell: &ResolvedPos) -> Option<ActiveGrips> {
+    /// The cells of column `col` (row `row`) of the table at `table`, as a
+    /// column (row) selection.
+    fn line_selection(
+        &self,
+        state: &EditorState,
+        table: usize,
+        axis: Axis,
+        index: usize,
+    ) -> Option<Selection> {
+        let doc = state.doc();
+        let node = doc.node_at(table)?;
+        let map = {
+            let tree = self.tree.borrow();
+            tree.id_at(table)
+                .and_then(|id| self.table_data(&tree, state, id, &node))
+                .map(|d| d.map.clone())
+                .unwrap_or_else(|| state.table_map(&node))
+        };
+        let start = table + 1;
+        let (first, last) = match axis {
+            Axis::Horizontal => (
+                map.map.get(index)?,
+                map.map.get((map.height - 1) * map.width + index)?,
+            ),
+            Axis::Vertical => (
+                map.map.get(index * map.width)?,
+                map.map.get(index * map.width + map.width - 1)?,
+            ),
+        };
+        let (a, b) = (
+            doc.resolve(start + first).ok()?,
+            doc.resolve(start + last).ok()?,
+        );
+        match axis {
+            Axis::Horizontal => CellSelection::col_selection_in(a, b, &node, start, map),
+            Axis::Vertical => CellSelection::row_selection_in(a, b, &node, start, map),
+        }
+        .map(Into::into)
+    }
+
+    fn grips_for_cell(&self, state: &EditorState, cell: &ResolvedPos) -> Option<ActiveGrips> {
         let depth = cell.depth.checked_sub(1)?;
         let start = cell.start(depth);
         let table = cell.node(depth);
-        let id = self.tree.borrow().id_at(start.checked_sub(1)?)?;
-        let rect = TableMap::get(table).try_find_cell(cell.pos.checked_sub(start)?)?;
+        let tree = self.tree.borrow();
+        let id = tree.id_at(start.checked_sub(1)?)?;
+        let rect = if let Some(data) = self.table_data(&tree, state, id, table)
+            && let Some(cell_id) = tree.id_at(cell.pos)
+            && let Some(&rect) = data.rects.get(&cell_id)
+        {
+            rect
+        } else {
+            state
+                .table_map(table)
+                .try_find_cell(cell.pos.checked_sub(start)?)?
+        };
         Some(ActiveGrips {
             table: id,
             col: rect.left,
@@ -652,12 +935,12 @@ impl Rv {
             .get_untracked()
             .and_then(|id| self.block_pos(id))
             .and_then(|pos| state.doc().resolve(pos).ok())
-            .and_then(|pos| self.grips_for_cell(&pos))
+            .and_then(|pos| self.grips_for_cell(&state, &pos))
         {
             return Some(cell);
         }
         find_table(state.selection().resolved_head())?;
-        self.grips_for_cell(&selection_cell(&state)?)
+        self.grips_for_cell(&state, &selection_cell(&state)?)
     }
 
     pub(crate) fn clear_table_hover_outside(&self, at: Point<Points>) {
@@ -716,14 +999,34 @@ impl Rv {
             .or_else(|| geo.hit(at))
     }
 
+    /// How far left and right the tables whose rows run across `y` (in
+    /// the content box) reach as scrolled sideways: past the content box's
+    /// edges when wider than it. None when no table's rows do.
+    pub(crate) fn table_reach(&self, y: Points) -> Option<(Points, Points)> {
+        let geo = self.geo.borrow();
+        geo.table_scroll
+            .keys()
+            .filter_map(|id| {
+                let origin = geo.origin(*id)?;
+                let (_, grid) = geo.frames.get(id)?;
+                (y >= origin.y && y < origin.y + grid.size.height)
+                    .then(|| (origin.x, origin.x + grid.size.width))
+            })
+            .reduce(|(left, right), (l, r)| (left.min(l), right.max(r)))
+    }
+
     /// The tables as laid out, from their cells' frames.
     pub(crate) fn table_layouts(&self) -> Vec<TableLayout> {
+        let st = self.st.borrow();
         let tree = self.tree.borrow();
         let geo = self.geo.borrow();
         let mut out: Vec<TableLayout> = tree
             .tables
             .iter()
-            .filter_map(|(id, node)| layout_of(&tree, &geo, *id, node))
+            .filter_map(|(id, node)| {
+                let data = self.table_data(&tree, &st, *id, node);
+                layout_of(&tree, &geo, &st, *id, node, data.as_deref())
+            })
             .collect();
         crate::sort::sort_by_key(&mut out, |t| t.pos);
         out
@@ -731,7 +1034,11 @@ impl Rv {
 
     /// Table `id` (`node`) as laid out.
     fn table_layout(&self, id: u64, node: &Node) -> Option<TableLayout> {
-        layout_of(&self.tree.borrow(), &self.geo.borrow(), id, node)
+        let st = self.st.borrow();
+        let tree = self.tree.borrow();
+        let geo = self.geo.borrow();
+        let data = self.table_data(&tree, &st, id, node);
+        layout_of(&tree, &geo, &st, id, node, data.as_deref())
     }
 
     /// Table `id`'s revision of its layout, which [`Self::table_moved`]
@@ -760,10 +1067,16 @@ impl Rv {
                 return;
             }
             let tree = self.tree.borrow();
-            let inner = tree.table_holders.get(&id).map_or(&[][..], Vec::as_slice);
+            let inner = tree.table_holders.get(&id).into_iter().flatten().copied();
+            let document = (id == DOC)
+                .then_some(tree.tables.as_slice())
+                .into_iter()
+                .flatten()
+                .map(|(table, _)| *table);
             [id].into_iter()
                 .chain(parent)
-                .chain(inner.iter().copied())
+                .chain(inner)
+                .chain(document)
                 .filter_map(|table| revs.get(&table).copied())
                 .collect()
         };
@@ -797,15 +1110,20 @@ impl Rv {
                     });
                 }
             }
-            if !t.resizable || !is_desktop() || !contains(&t.bounds, at) {
+            if !t.resizable || !is_desktop() {
                 continue;
             }
+            // The bands `resize_handles` draws: across the table, centered on
+            // each border, so the last column's and row's reach past its edge.
+            let b = t.bounds;
             let near = |edge: Points, v: Points| (edge - v).0.abs() <= HANDLE;
+            let in_height = at.y >= b.top() && at.y < b.bottom();
+            let in_width = at.x >= b.left() && at.x < b.right();
             for (c, (left, right)) in t.cols.iter().enumerate() {
                 if c + 1 == t.cols.len() && !t.last_column_resizable {
                     continue;
                 }
-                if near(*right, at.x) {
+                if in_height && near(*right, at.x) {
                     return Some(TableDrag::ColWidth {
                         table: t.pos,
                         col: c,
@@ -816,7 +1134,7 @@ impl Rv {
                 }
             }
             for (r, (top, bottom)) in t.rows.iter().enumerate() {
-                if near(*bottom, at.y) {
+                if in_width && near(*bottom, at.y) {
                     return Some(TableDrag::RowHeight {
                         table: t.pos,
                         row: r,
@@ -830,29 +1148,78 @@ impl Rv {
     }
 
     /// A press starting table gesture `drag`: a grip selects its column or
-    /// row at once; the rest happens as it drags (desktops: a finger's
-    /// press is a tap).
+    /// row at once; the rest happens as it drags, and on desktops a grip let
+    /// go before it dragged reports its press. On touch screens a press is a
+    /// tap and reports at once.
     pub(crate) fn start_table_drag(&self, drag: TableDrag, at: Point<Points>, page: Point<Points>) {
-        let doc = self.session.state().doc().clone();
+        let state = self.session.state();
         let selection = match drag {
             TableDrag::MoveCol { table, from, .. } => {
-                line_selection(&doc, table, Axis::Horizontal, from)
+                self.line_selection(&state, table, Axis::Horizontal, from)
             }
             TableDrag::MoveRow { table, from, .. } => {
-                line_selection(&doc, table, Axis::Vertical, from)
+                self.line_selection(&state, table, Axis::Vertical, from)
             }
             _ => None,
         };
         if let Some(selection) = selection {
             self.set_pointer_selection(selection, false);
         }
+        let shift = Point::new(at.x - page.x, at.y - page.y);
         if is_desktop() {
             *self.table_gesture.borrow_mut() = Some(TableGesture {
                 drag,
-                shift: Point::new(at.x - page.x, at.y - page.y),
+                shift,
                 scroll: self.scroll_y.get_untracked(),
+                grip_press: matches!(drag, TableDrag::MoveCol { .. } | TableDrag::MoveRow { .. }),
             });
+        } else {
+            self.report_table_menu(drag, shift, px(0.0));
         }
+    }
+
+    /// The platform took the pointer from a table gesture: its release is
+    /// no press of a grip.
+    pub(crate) fn cancel_table_press(&self) {
+        if let Some(gesture) = self.table_gesture.borrow_mut().as_mut() {
+            gesture.grip_press = false;
+        }
+    }
+
+    /// Reports `onTableMenu` for the grip `drag` pressed: `shift` is
+    /// the press in the content less the press in the root, `scrolled` the
+    /// scroll since the press.
+    fn report_table_menu(&self, drag: TableDrag, shift: Point<Points>, scrolled: Points) {
+        let (table, row, column) = match drag {
+            TableDrag::MoveCol { table, from, .. } => (table, None, Some(from)),
+            TableDrag::MoveRow { table, from, .. } => (table, Some(from), None),
+            _ => return,
+        };
+        // A grip the document lost while it was held (its table or line
+        // gone) has no place for a menu: no press.
+        let Some(grip) = self
+            .table_layouts()
+            .into_iter()
+            .find(|t| t.pos == table)
+            .and_then(|t| match (row, column) {
+                (_, Some(col)) => col_grip(&t, col),
+                (Some(row), None) => (row < t.rows.len()).then(|| row_grip(&t, row)),
+                (None, None) => None,
+            })
+        else {
+            return;
+        };
+        let bounds = Bounds::new(
+            Point::new(grip.origin.x - shift.x, grip.origin.y - shift.y - scrolled),
+            grip.size,
+        );
+        self.cx
+            .emit(RichEditorEvent::TableMenu(RichEditorTableMenu {
+                table: table as u32,
+                row: row.map(|r| r as u32),
+                column: column.map(|c| c as u32),
+                bounds,
+            }));
     }
 
     /// Whether a table gesture is under way.
@@ -870,6 +1237,17 @@ impl Rv {
             page.x + gesture.shift.x,
             page.y + gesture.shift.y + scrolled,
         );
+        // Past the slop in any direction, a grip's press is a drag.
+        if gesture.grip_press
+            && let TableDrag::MoveCol { press, .. } | TableDrag::MoveRow { press, .. } =
+                gesture.drag
+            && (at.x - press.x).0.hypot((at.y - press.y).0) >= DRAG_SLOP
+        {
+            // Both: the stored gesture too, since the moves below may return
+            // before `gesture` is written back.
+            gesture.grip_press = false;
+            self.cancel_table_press();
+        }
         let preview = match &mut gesture.drag {
             TableDrag::ColWidth {
                 table,
@@ -947,6 +1325,27 @@ impl Rv {
         }
     }
 
+    /// Whether column `col` of the table at `table`, `drawn` wide, is
+    /// stretched into a `fullWidth` table's room ([`stretched`]).
+    fn stretched(&self, table: usize, col: usize, drawn: Points) -> bool {
+        let state = self.session.state();
+        let Some(node) = state.doc().node_at(table) else {
+            return false;
+        };
+        let tree = self.tree.borrow();
+        if let Some(id) = tree.id_at(table)
+            && let Some(data) = self.table_data(&tree, &state, id, &node)
+        {
+            return stretched_with(&node, &data.widths, col, drawn);
+        }
+        stretched_with(
+            &node,
+            &column_widths_in(&state.table_map(&node), &node),
+            col,
+            drawn,
+        )
+    }
+
     /// A table gesture ended: the width, height or move it previewed, as
     /// one change.
     pub(crate) fn table_release(&self) {
@@ -961,13 +1360,20 @@ impl Rv {
         if !self.editable() {
             return;
         }
+        if gesture.grip_press {
+            let scrolled = self.scroll_y.get_untracked() - gesture.scroll;
+            self.report_table_menu(gesture.drag, gesture.shift, scrolled);
+            return;
+        }
         let command: Option<BoxCommand> = match (gesture.drag, preview) {
             (
                 TableDrag::ColWidth {
                     table, col, start, ..
                 },
                 Some(TablePreview::ColWidth { width, .. }),
-            ) if width != start => Some(set_column_width(Some(table), col, Some(width))),
+            ) if width != start && !(width < start && self.stretched(table, col, start)) => {
+                Some(set_column_width(Some(table), col, Some(width)))
+            }
             (
                 TableDrag::RowHeight {
                     table, row, start, ..
@@ -1013,16 +1419,12 @@ impl Rv {
     /// The box around a cell selection's cells (none for other
     /// selections).
     pub(crate) fn cells_box(&self) -> Option<Bounds<Points>> {
-        let positions = {
-            let state = self.st.borrow();
-            state
-                .selection()
-                .as_custom::<CellSelection>()?
-                .cell_positions()
-        };
+        let state = self.st.borrow();
+        let cells = state.selection().as_custom::<CellSelection>()?;
         let tree = self.tree.borrow();
         let geo = self.geo.borrow();
-        positions
+        cells
+            .positions()
             .iter()
             .filter_map(|pos| {
                 let id = tree.id_at(*pos)?;
@@ -1056,7 +1458,19 @@ impl Rv {
                 return None;
             }
         }
-        let next = next_cell(&cell, Axis::Vertical, dir)?;
+        let depth = cell.depth.checked_sub(1)?;
+        let table_pos = cell.start(depth).checked_sub(1)?;
+        let table = cell.node(depth);
+        let next = {
+            let state = self.st.borrow();
+            let tree = self.tree.borrow();
+            let map = tree
+                .id_at(table_pos)
+                .and_then(|id| self.table_data(&tree, &state, id, table))
+                .map(|d| d.map.clone())
+                .unwrap_or_else(|| state.table_map(table));
+            next_cell_in(&map, &cell, Axis::Vertical, dir)?
+        };
         let frame = {
             let tree = self.tree.borrow();
             let geo = self.geo.borrow();
@@ -1105,24 +1519,41 @@ fn index_at(lines: &[(Points, Points)], v: Points) -> Option<usize> {
 }
 
 /// Table `table_id` (`table_node`) as laid out, from its cells' frames.
-fn layout_of(tree: &Tree, geo: &Geometry, table_id: u64, table_node: &Node) -> Option<TableLayout> {
+fn layout_of(
+    tree: &Tree,
+    geo: &Geometry,
+    st: &EditorState,
+    table_id: u64,
+    table_node: &Node,
+    data: Option<&TableData>,
+) -> Option<TableLayout> {
     let table_pos = tree.pos(table_id)?;
     let (Some(origin), Some((_, frame))) = (geo.origin(table_id), geo.frames.get(&table_id)) else {
         return None;
     };
     let bounds = Bounds::new(origin, frame.size);
-    let map = TableMap::get(table_node);
+    let fallback_map;
+    let map = match data {
+        Some(d) => &*d.map,
+        None => {
+            fallback_map = st.table_map(table_node);
+            &*fallback_map
+        }
+    };
     let start = table_pos + 1;
     let mut lefts = vec![None; map.width];
     let mut rights = vec![None; map.width];
     let mut tops = vec![None; map.height];
     let mut bottoms = vec![None; map.height];
     for cell in tree.children.get(&table_id).into_iter().flatten() {
-        let Some(rect) = tree
-            .pos(cell.id)
-            .and_then(|p| p.checked_sub(start))
-            .and_then(|p| map.try_find_cell(p))
-        else {
+        let rect = match data {
+            Some(d) => d.rects.get(&cell.id).copied(),
+            None => tree
+                .pos(cell.id)
+                .and_then(|p| p.checked_sub(start))
+                .and_then(|p| map.try_find_cell(p)),
+        };
+        let Some(rect) = rect else {
             continue;
         };
         let (Some(o), Some((_, f))) = (geo.origin(cell.id), geo.frames.get(&cell.id)) else {
@@ -1133,6 +1564,16 @@ fn layout_of(tree: &Tree, geo: &Geometry, table_id: u64, table_node: &Node) -> O
         tops[rect.top] = Some(o.y);
         bottoms[rect.bottom - 1] = Some(o.y + f.size.height);
     }
+    // Columns past a `fullWidth` grid's box (wider than the editor) are
+    // still the table's: its bounds reach the last cell's right edge.
+    let right = rights
+        .iter()
+        .flatten()
+        .fold(bounds.origin.x + bounds.size.width, |a, &r| a.max(r));
+    let bounds = Bounds::new(
+        bounds.origin,
+        Size::new(right - bounds.origin.x, bounds.size.height),
+    );
     let cols = edges(
         &lefts,
         &rights,
@@ -1200,9 +1641,34 @@ fn edges(
 mod tests {
     use super::*;
     use crate::rich_editor::{
+        extensions::{ExtensionManager, kit},
         model::{Attrs, Fragment},
-        tables::test_util::{cell_pos, doc, p, schema, table, td, tds, tr},
+        tables::test_util::{at, doc, first_table, grid, in_cell, p, schema, table, td, tds, tr},
     };
+
+    /// The blocks of `table`'s cells, row after row, as the tree gives
+    /// them: in box `table_id`, with ids from `first` on.
+    fn cell_blocks(table: &Node, table_id: u64, first: u64) -> Vec<BlockItem> {
+        table
+            .content()
+            .iter()
+            .flat_map(|row| row.content().iter().cloned().collect::<Vec<_>>())
+            .zip(first..)
+            .map(|(node, id)| BlockItem {
+                id,
+                node,
+                parent: table_id,
+            })
+            .collect()
+    }
+
+    /// `doc` with `x` typed at `pos`.
+    fn typed_at(doc: &Node, pos: usize) -> Node {
+        let state = at(doc.clone(), pos);
+        let mut tr = state.tr();
+        tr.insert_text("x", Some(pos), None);
+        state.apply(tr).unwrap().doc().clone()
+    }
 
     #[test]
     fn tracks_follow_widths_and_heights() {
@@ -1238,16 +1704,643 @@ mod tests {
     }
 
     #[test]
+    fn a_full_width_tables_last_sized_column_takes_the_room_left() {
+        let manager = ExtensionManager::with_core(vec![
+            kit::starter_kit(),
+            kit::table_kit().configure(serde_json::json!({ "table": { "fullWidth": true } })),
+        ])
+        .unwrap();
+        let s = manager.schema().clone();
+        let cell = |text: &str, width: Option<u32>| {
+            let attrs = width.map(|w| {
+                let mut a = Attrs::new();
+                a.insert("colwidth".into(), serde_json::json!([w]));
+                a
+            });
+            let para = s
+                .node(
+                    "paragraph",
+                    None,
+                    Fragment::from(vec![s.text(text, vec![])]),
+                    vec![],
+                )
+                .unwrap();
+            s.node("tableCell", attrs, Fragment::from(vec![para]), vec![])
+                .unwrap()
+        };
+        let table_of = |cells: Vec<Node>| {
+            let row = s
+                .node("tableRow", None, Fragment::from(cells), vec![])
+                .unwrap();
+            s.node("table", None, Fragment::from(vec![row]), vec![])
+                .unwrap()
+        };
+        let mixed = table_of(vec![cell("a", Some(120)), cell("b", None)]);
+        assert_eq!(
+            column_tracks(&mixed, None),
+            "120px minmax(min-content,auto)"
+        );
+        // Resizing the last column without a width: the room still goes to it.
+        assert_eq!(
+            column_tracks(&mixed, Some((1, px(90.0)))),
+            "120px minmax(90px,auto)"
+        );
+        let all = table_of(vec![cell("a", Some(120)), cell("b", Some(80))]);
+        assert_eq!(column_tracks(&all, None), "120px minmax(80px,auto)");
+        // Drawn wider than its width, or without one, the last column takes
+        // the room left: narrowing it shows nothing, a drag saves nothing.
+        assert!(stretched(&all, 1, px(200.0)) && stretched(&mixed, 1, px(200.0)));
+        // As wide as its width (the table overflows), narrowing it shows.
+        assert!(!stretched(&all, 1, px(80.0)));
+        assert!(!stretched(&all, 0, px(200.0)));
+        let first_unsized = table_of(vec![cell("a", None), cell("b", Some(80))]);
+        assert!(!stretched(&first_unsized, 1, px(200.0)));
+        assert!(!stretched(
+            &table(vec![tr(vec![td("a"), td("b")])]),
+            1,
+            px(200.0)
+        ));
+        assert_eq!(
+            column_tracks(&all, Some((0, px(150.0)))),
+            "150px minmax(80px,auto)"
+        );
+    }
+
+    #[test]
     fn cells_are_placed_at_their_slots() {
-        let d = doc(vec![table(vec![
+        let t = table(vec![
             tr(vec![tds("a", 2, 1), tds("b", 1, 2)]),
             tr(vec![td("c"), td("d")]),
+        ]);
+        let placed = CellPlacements::of(&t, &cell_blocks(&t, 1, 10));
+        assert_eq!(placed.get(10), Some((1, 3, 1, 2)));
+        assert_eq!(placed.get(11), Some((3, 4, 1, 3)));
+        assert_eq!(placed.get(12), Some((1, 2, 2, 3)));
+        assert_eq!(placed.get(13), Some((2, 3, 2, 3)));
+    }
+
+    #[test]
+    fn typing_outside_a_table_neither_maps_it_nor_places_its_cells_again() {
+        use std::cell::Cell;
+
+        use nsh_core::element::{create_root, reactive::Runtime};
+
+        const TABLE: u64 = 1;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let tree: Rc<RefCell<Tree>> = Rc::default();
+        let d = doc(vec![
+            p("before"),
+            grid(&[&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"]]),
+        ]);
+        let st = Rc::new(RefCell::new(at(d.clone(), 2)));
+        // What the view does with a document: the walk gives the table's
+        // cells their blocks, then its block its node (`each` gives it
+        // only a node that is not the one it has).
+        let table_item = |d: &Node| {
+            let node = first_table(d);
+            tree.borrow_mut()
+                .children
+                .insert(TABLE, cell_blocks(&node, TABLE, 10));
+            BlockItem {
+                id: TABLE,
+                node,
+                parent: DOC,
+            }
+        };
+        let item = signal(table_item(&d));
+        let give = |d: &Node| {
+            *st.borrow_mut() = at(d.clone(), 2);
+            let next = table_item(d);
+            if item.get_untracked() != next {
+                item.set(next);
+            }
+        };
+        let placed = || PLACED.with(Cell::get);
+        let before = placed();
+        TableMap::reset_compute_count();
+        let runs: Rc<Vec<Cell<usize>>> = Rc::new((0..9).map(|_| Cell::new(0)).collect());
+        let (owner, cells) = create_root(|| {
+            let memo = table_memo(item.read_only(), tree.clone(), st.clone());
+            let placements = memo.placements;
+            (0..9)
+                .map(|i| {
+                    let runs = runs.clone();
+                    computed(move || {
+                        runs[i].set(runs[i].get() + 1);
+                        placements.with(|p| p.get(10 + i as u64))
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let read = || cells.iter().map(|c| c.get()).collect::<Vec<_>>();
+        let reruns = || runs.iter().map(Cell::get).sum::<usize>();
+        assert_eq!(read()[4], Some((2, 3, 2, 3)));
+        assert_eq!((placed() - before, reruns()), (1, 9));
+        assert_eq!(TableMap::compute_count(), 1);
+
+        // Typing before the table: its node, and so its block, stays.
+        // Nothing maps the table or places a cell.
+        let outside = typed_at(&d, 2);
+        assert!(first_table(&outside).ptr_eq(&first_table(&d)));
+        give(&outside);
+        read();
+        assert_eq!((placed() - before, reruns()), (1, 9));
+        assert_eq!(TableMap::compute_count(), 1);
+
+        // Typing in a cell: the table is mapped once, and its cells, which
+        // stay where they were, are not placed again.
+        let inside = typed_at(&outside, in_cell(&outside, "e"));
+        give(&inside);
+        assert_eq!(read()[4], Some((2, 3, 2, 3)));
+        assert_eq!((placed() - before, reruns()), (2, 9));
+        assert_eq!(TableMap::compute_count(), 2);
+
+        // A change of its shape moves the cells it moves.
+        let merged = doc(vec![
+            p("xbefore"),
+            table(vec![
+                tr(vec![tds("a", 2, 1), td("c")]),
+                tr(vec![td("d"), td("xe"), td("f")]),
+                tr(vec![td("g"), td("h"), td("i")]),
+            ]),
+        ]);
+        give(&merged);
+        let now = read();
+        assert_eq!(now[0], Some((1, 3, 1, 2)));
+        assert_eq!(now[1], Some((3, 4, 1, 2)));
+        assert_eq!(placed() - before, 3);
+        assert_eq!(TableMap::compute_count(), 3);
+        owner.dispose();
+    }
+
+    #[test]
+    fn whole_table_cell_selection_contains_cell_zero_extra_computes() {
+        let d = doc(vec![grid(&[
+            &["a0", "a1", "a2", "a3"],
+            &["b0", "b1", "b2", "b3"],
+            &["c0", "c1", "c2", "c3"],
+            &["d0", "d1", "d2", "d3"],
         ])]);
-        let at = |text| placement(&d, cell_pos(&d, text)).unwrap();
-        assert_eq!(at("a"), (1, 3, 1, 2));
-        assert_eq!(at("b"), (3, 4, 1, 3));
-        assert_eq!(at("c"), (1, 2, 2, 3));
-        assert_eq!(at("d"), (2, 3, 2, 3));
+        let table = first_table(&d);
+        let first = crate::rich_editor::tables::test_util::cell_pos(&d, "a0");
+        let last = crate::rich_editor::tables::test_util::cell_pos(&d, "d3");
+
+        TableMap::reset_compute_count();
+        let sel = CellSelection::create(&d, first, Some(last)).unwrap();
+        let cells = sel.as_custom::<CellSelection>().unwrap();
+        assert_eq!(TableMap::compute_count(), 1);
+
+        let positions = cells.cell_positions();
+        assert_eq!(positions.len(), 16);
+        for &pos in &positions {
+            assert!(cells.contains_cell(pos));
+            assert!(!cells.contains_cell(pos + 1));
+        }
+        let mut visited = 0;
+        cells.for_each_cell(|_, _| visited += 1);
+        assert_eq!(visited, 16);
+        assert!(cells.is_row_selection());
+        assert!(cells.is_col_selection());
+        let _ = cells.rect();
+        assert_eq!(cells.positions(), positions.as_slice());
+        assert_eq!(table.child_count(), 4);
+        assert_eq!(TableMap::compute_count(), 1);
+    }
+
+    #[test]
+    fn typing_inside_table_with_fix_table_can_and_view_computes_once() {
+        use crate::rich_editor::{
+            state::{EditorStateConfig, TextSelection},
+            tables::{
+                commands::{
+                    HeaderKind, add_column_after, add_column_before, add_row_after, add_row_before,
+                    delete_column, delete_row, merge_cells, set_cell_attr, split_cell,
+                    toggle_header,
+                },
+                fix_tables_plugin,
+            },
+        };
+
+        let d = doc(vec![grid(&[&["a", "b"], &["c", "d"]])]);
+        let pos = in_cell(&d, "a");
+        let state = EditorState::create(
+            EditorStateConfig::new(schema())
+                .doc(d.clone())
+                .selection(TextSelection::create(&d, pos, None))
+                .plugins(vec![fix_tables_plugin()]),
+        )
+        .unwrap();
+
+        let mut tr = state.tr();
+        tr.insert_text("x", Some(pos), None);
+
+        TableMap::reset_compute_count();
+        let next = state.apply(tr).unwrap();
+
+        let cmds: [BoxCommand; 10] = [
+            add_column_before(),
+            add_column_after(),
+            delete_column(),
+            add_row_before(),
+            add_row_after(),
+            delete_row(),
+            merge_cells(),
+            split_cell(),
+            toggle_header(HeaderKind::Row),
+            set_cell_attr("colwidth".into(), Value::Null),
+        ];
+        for cmd in &cmds {
+            let _ = cmd(&next, None);
+        }
+
+        let table = first_table(next.doc());
+        let mut tree = Tree::default();
+        tree.children.insert(1, cell_blocks(&table, 1, 10));
+        let latest: Rc<RefCell<Option<Rc<TableData>>>> = Rc::default();
+        let data = TableData::ensure(&latest, &tree, &next, 1, &table);
+        assert_eq!(data.rects.len(), 4);
+        assert_eq!(TableMap::compute_count(), 1);
+    }
+
+    #[test]
+    fn typing_outside_table_computes_zero() {
+        use crate::rich_editor::{
+            state::{EditorStateConfig, TextSelection},
+            tables::fix_tables_plugin,
+        };
+
+        let d = doc(vec![p("before"), grid(&[&["a", "b"], &["c", "d"]])]);
+        let state = EditorState::create(
+            EditorStateConfig::new(schema())
+                .doc(d.clone())
+                .selection(TextSelection::create(&d, 2, None))
+                .plugins(vec![fix_tables_plugin()]),
+        )
+        .unwrap();
+        let table = first_table(state.doc());
+        let mut tree = Tree::default();
+        tree.children.insert(1, cell_blocks(&table, 1, 10));
+        let latest: Rc<RefCell<Option<Rc<TableData>>>> = Rc::default();
+        let _ = TableData::ensure(&latest, &tree, &state, 1, &table);
+
+        TableMap::reset_compute_count();
+        let mut tr = state.tr();
+        tr.insert_text("x", Some(2), None);
+        let next = state.apply(tr).unwrap();
+        let next_table = first_table(next.doc());
+        assert!(next_table.ptr_eq(&table));
+        let _ = TableData::ensure(&latest, &tree, &next, 1, &next_table);
+        assert_eq!(TableMap::compute_count(), 0);
+    }
+
+    #[test]
+    fn cell_selection_drag_steps_on_unchanged_doc_compute_once() {
+        use crate::rich_editor::tables::cell_selection_between;
+
+        let d = doc(vec![grid(&[
+            &["a0", "a1", "a2"],
+            &["b0", "b1", "b2"],
+            &["c0", "c1", "c2"],
+        ])]);
+        let mut state = at(d.clone(), in_cell(&d, "a0"));
+        let anchor = in_cell(&d, "a0");
+
+        TableMap::reset_compute_count();
+        for target in ["a1", "b1", "b2", "c2"] {
+            let sel = cell_selection_between(&state, anchor, in_cell(&d, target)).unwrap();
+            let mut tr = state.tr();
+            tr.set_selection(sel);
+            state = state.apply(tr).unwrap();
+        }
+        assert_eq!(TableMap::compute_count(), 1);
+    }
+
+    #[test]
+    fn layout_of_with_table_data_computes_zero_extra() {
+        let d = doc(vec![grid(&[&["a", "b"], &["c", "d"]])]);
+        let state = at(d.clone(), in_cell(&d, "a"));
+        let table = first_table(&d);
+        let cells = cell_blocks(&table, 1, 10);
+        let mut tree = Tree::default();
+        tree.positions.insert(1, (0, 0));
+        let mut row_pos = 0;
+        let mut next_id = 10;
+        for row in table.content().iter() {
+            let mut cell_pos = row_pos + 1;
+            for cell in row.content().iter() {
+                tree.positions.insert(next_id, (1 + cell_pos, 0));
+                next_id += 1;
+                cell_pos += cell.node_size();
+            }
+            row_pos += row.node_size();
+        }
+        tree.children.insert(1, cells);
+
+        let mut geo = Geometry::default();
+        geo.frames.insert(
+            1,
+            (
+                None,
+                Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(200.0), px(80.0))),
+            ),
+        );
+        for (i, id) in (10..14).enumerate() {
+            let x = px((i % 2) as f32 * 100.0);
+            let y = px((i / 2) as f32 * 40.0);
+            geo.frames.insert(
+                id,
+                (
+                    Some(1),
+                    Bounds::new(Point::new(x, y), Size::new(px(100.0), px(40.0))),
+                ),
+            );
+        }
+
+        let latest: Rc<RefCell<Option<Rc<TableData>>>> = Rc::default();
+        let data = TableData::ensure(&latest, &tree, &state, 1, &table);
+
+        TableMap::reset_compute_count();
+        let layout = layout_of(&tree, &geo, &state, 1, &table, Some(&data)).unwrap();
+        assert_eq!(layout.cols.len(), 2);
+        assert_eq!(layout.rows.len(), 2);
+        assert_eq!(TableMap::compute_count(), 0);
+    }
+
+    /// Keystroke cost on a 128x8 table across fix_tables, placements,
+    /// column_tracks, grips, and layout_of. Run with `--ignored --nocapture`
+    /// in release for the numbers.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_table_map_keystroke() {
+        use std::time::Instant;
+
+        use crate::rich_editor::{
+            state::{EditorStateConfig, TextSelection},
+            tables::{fix_tables, fix_tables_plugin},
+        };
+
+        let (rows, cols) = (128, 8);
+        let t = table(
+            (0..rows)
+                .map(|r| tr((0..cols).map(|c| td(&format!("r{r}c{c}"))).collect()))
+                .collect(),
+        );
+        let d = doc(vec![p("before"), t]);
+        let pos = in_cell(&d, "r64c4");
+        let base_state = EditorState::create(
+            EditorStateConfig::new(schema())
+                .doc(d.clone())
+                .selection(TextSelection::create(&d, pos, None))
+                .plugins(vec![fix_tables_plugin()]),
+        )
+        .unwrap();
+        let mut tr = base_state.tr();
+        tr.insert_text("x", Some(pos), None);
+        let typed_state = base_state.apply(tr).unwrap();
+        let typed = typed_state.doc().clone();
+        let table = first_table(&typed);
+        let table_start = typed.child(0).node_size() + 1;
+        let cells = cell_blocks(&table, 1, 10);
+
+        let mut tree = Tree::default();
+        tree.positions.insert(1, (table_start - 1, 0));
+        let mut geo = Geometry::default();
+        geo.frames.insert(
+            1,
+            (
+                None,
+                Bounds::new(Point::default(), Size::new(px(800.0), px(4096.0))),
+            ),
+        );
+        let mut positions = Vec::new();
+        let mut row_pos = 0;
+        let mut id = 10u64;
+        for (r, row) in table.content().iter().enumerate() {
+            let mut cell_pos = row_pos + 1;
+            for (c, cell) in row.content().iter().enumerate() {
+                positions.push(cell_pos);
+                tree.positions.insert(id, (table_start + cell_pos, 0));
+                tree.by_pos.push((table_start + cell_pos, id));
+                geo.frames.insert(
+                    id,
+                    (
+                        Some(1),
+                        Bounds::new(
+                            Point::new(px(c as f32 * 100.0), px(r as f32 * 32.0)),
+                            Size::new(px(100.0), px(32.0)),
+                        ),
+                    ),
+                );
+                id += 1;
+                cell_pos += cell.node_size();
+            }
+            row_pos += row.node_size();
+        }
+        tree.children.insert(1, cells.clone());
+        let active_rel = positions[64 * cols + 4];
+        let active_id = 10 + (64 * cols + 4) as u64;
+
+        let rounds = 20u32;
+        let time = |f: &mut dyn FnMut()| {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            start.elapsed() / rounds
+        };
+
+        let old = time(&mut || {
+            let _ = fix_tables(&typed_state, Some(&base_state));
+            let map = TableMap::compute(&table);
+            for &p in &positions {
+                let at = typed.resolve(table_start + p).unwrap();
+                std::hint::black_box((at.depth, map.try_find_cell(p)));
+            }
+            std::hint::black_box(column_tracks(&table, None));
+            std::hint::black_box(TableMap::get(&table).try_find_cell(active_rel));
+            std::hint::black_box(layout_of(&tree, &geo, &typed_state, 1, &table, None));
+        });
+
+        let new = time(&mut || {
+            let fresh = EditorState::create(
+                EditorStateConfig::new(schema())
+                    .doc(typed.clone())
+                    .selection(TextSelection::create(
+                        &typed,
+                        table_start + active_rel + 2,
+                        None,
+                    )),
+            )
+            .unwrap();
+            let _ = fix_tables(&fresh, Some(&base_state));
+            let latest: Rc<RefCell<Option<Rc<TableData>>>> = Rc::default();
+            let data = TableData::ensure(&latest, &tree, &fresh, 1, &table);
+            std::hint::black_box(column_tracks_with(&table, &data.widths, None));
+            std::hint::black_box(data.rects.get(&active_id));
+            std::hint::black_box(layout_of(&tree, &geo, &fresh, 1, &table, Some(&data)));
+        });
+
+        eprintln!("{rows}x{cols} keystroke: old={old:?} new={new:?}");
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_table_cell_selection() {
+        use std::time::Instant;
+
+        let (rows, cols) = (128, 8);
+        let t = table(
+            (0..rows)
+                .map(|r| tr((0..cols).map(|c| td(&format!("r{r}c{c}"))).collect()))
+                .collect(),
+        );
+        let d = doc(vec![t]);
+        let table = first_table(&d);
+        let table_start = 1;
+        let mut cell_positions = Vec::with_capacity(rows * cols);
+        let mut tree = Tree::default();
+        let mut geo = Geometry::default();
+        geo.frames.insert(
+            1,
+            (
+                None,
+                Bounds::new(Point::default(), Size::new(px(800.0), px(4096.0))),
+            ),
+        );
+        let mut row_pos = 0;
+        let mut id = 10u64;
+        for (r, row) in table.content().iter().enumerate() {
+            let mut pos = row_pos + 1;
+            for (c, cell) in row.content().iter().enumerate() {
+                let abs = table_start + pos;
+                cell_positions.push(abs);
+                tree.by_pos.push((abs, id));
+                geo.frames.insert(
+                    id,
+                    (
+                        Some(1),
+                        Bounds::new(
+                            Point::new(px(c as f32 * 100.0), px(r as f32 * 32.0)),
+                            Size::new(px(100.0), px(32.0)),
+                        ),
+                    ),
+                );
+                id += 1;
+                pos += cell.node_size();
+            }
+            row_pos += row.node_size();
+        }
+
+        let rounds = 20u32;
+        let time = |f: &mut dyn FnMut()| {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            start.elapsed() / rounds
+        };
+
+        for (label, anchor, head) in [
+            ("2x2", cell_positions[0], cell_positions[cols + 1]),
+            (
+                "whole",
+                cell_positions[0],
+                cell_positions[cell_positions.len() - 1],
+            ),
+        ] {
+            let old = time(&mut || {
+                let map = TableMap::get(&table);
+                let rect = map.rect_between(anchor - table_start, head - table_start);
+                for &abs in &cell_positions {
+                    let m = TableMap::get(&table);
+                    let r = m.rect_between(anchor - table_start, head - table_start);
+                    let found = m
+                        .cells_in_rect(r)
+                        .into_iter()
+                        .any(|p| table_start + p == abs);
+                    std::hint::black_box(found);
+                }
+                let box_union = map
+                    .cells_in_rect(rect)
+                    .into_iter()
+                    .filter_map(|p| {
+                        let cid = tree.id_at(table_start + p)?;
+                        Some(geo.frames.get(&cid)?.1)
+                    })
+                    .reduce(|a, b| a.union(&b));
+                std::hint::black_box(box_union);
+            });
+
+            let new = time(&mut || {
+                let sel = CellSelection::create(&d, anchor, Some(head)).unwrap();
+                let cells = sel.as_custom::<CellSelection>().unwrap();
+                for &abs in &cell_positions {
+                    std::hint::black_box(cells.contains_cell(abs));
+                }
+                let box_union = cells
+                    .positions()
+                    .iter()
+                    .filter_map(|&p| {
+                        let cid = tree.id_at(p)?;
+                        Some(geo.frames.get(&cid)?.1)
+                    })
+                    .reduce(|a, b| a.union(&b));
+                std::hint::black_box(box_union);
+            });
+
+            eprintln!("{rows}x{cols} cell_selection ({label}): old={old:?} new={new:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_table_can_toolbar() {
+        use std::time::Instant;
+
+        use crate::rich_editor::{
+            state::{EditorStateConfig, TextSelection},
+            tables::commands::{
+                HeaderKind, add_column_after, add_column_before, add_row_after, add_row_before,
+                delete_column, delete_row, merge_cells, split_cell, toggle_header,
+            },
+        };
+
+        let (rows, cols) = (128, 8);
+        let t = table(
+            (0..rows)
+                .map(|r| tr((0..cols).map(|c| td(&format!("r{r}c{c}"))).collect()))
+                .collect(),
+        );
+        let d = doc(vec![t]);
+        let pos = in_cell(&d, "r64c4");
+        let cmds: [BoxCommand; 9] = [
+            add_column_before(),
+            add_column_after(),
+            delete_column(),
+            add_row_before(),
+            add_row_after(),
+            delete_row(),
+            merge_cells(),
+            split_cell(),
+            toggle_header(HeaderKind::Row),
+        ];
+
+        let rounds = 20u32;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            let state = EditorState::create(
+                EditorStateConfig::new(schema())
+                    .doc(d.clone())
+                    .selection(TextSelection::create(&d, pos, None)),
+            )
+            .unwrap();
+            for cmd in &cmds {
+                std::hint::black_box(cmd(&state, None));
+            }
+        }
+        let elapsed = start.elapsed() / rounds;
+        eprintln!("{rows}x{cols} 9x toolbar can(): {elapsed:?}");
     }
 
     #[test]

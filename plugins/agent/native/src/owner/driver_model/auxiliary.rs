@@ -115,7 +115,10 @@ pub(in crate::owner) async fn prepare_completed(
     {
         return Err(unsupported("auxiliary-original-source-evidence"));
     }
-    if preparation::route_identity(&model.provider)? != frozen.route_identity {
+    let mut provider = model.provider.clone();
+    let provenance: Value = decode(history, cut, run, &request.provenance).await?;
+    validate_provider_input_policy(&provenance, &mut provider)?;
+    if preparation::route_identity(&provider)? != frozen.route_identity {
         return Err(unsupported("auxiliary-original-model-route"));
     }
     let options = request
@@ -124,17 +127,15 @@ pub(in crate::owner) async fn prepare_completed(
         .as_ref()
         .ok_or_else(|| unsupported("frozen-provider-options"))?;
     let definitions = surface.tools;
-    let original = preparation::restore_prompt_from(
-        io.clone(),
-        resources.clone(),
-        preparation::ContentSource::Live { history, cut },
-        run,
-        &frozen.prompt,
-        &frozen.prompt_chunks,
-        &frozen.layout,
-        cancellation,
-    )
-    .await?;
+    let original = frozen
+        .restore_prompt(
+            io.clone(),
+            resources.clone(),
+            preparation::ContentSource::Live { history, cut },
+            run,
+            cancellation,
+        )
+        .await?;
     let mut builder = match preparation::PromptBuilder::new(io, resources, cancellation).await {
         Ok(builder) => builder,
         Err(error) => return close_result(Err(error), &original).await,
@@ -167,7 +168,7 @@ pub(in crate::owner) async fn prepare_completed(
             .as_ref()
             .and_then(|context| context.codex.as_ref()),
         language: frozen.language,
-        provider: &model.provider,
+        provider: &provider,
         options,
         context_window: model
             .context

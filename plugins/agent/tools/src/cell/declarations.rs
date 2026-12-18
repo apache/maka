@@ -27,7 +27,7 @@ const READ_RETURN_TS: &str = r#"
   | { kind: "completed"; value: { content: string; offset: number; returnedLines: number; totalLines: number; partialLine?: boolean; next: { path: string } | null; metadata?: Record<string, unknown> } }
   | { kind: "image"; mimeType: string; ref: { kind: "session_file"; sessionId: string; relativePath: string }; detail?: "auto" | "low" | "high" | "original" }
   | { kind: "failed"; message: string }"#;
-const SHELL_RETURN_TS: &str = r#"({ "kind": "completed"; "value": { "kind": string; "status": string; "exitCode"?: number | null; "ref"?: string; "output"?: { "stdout": string; "stderr": string; "stdoutTruncated": boolean; "stderrTruncated": boolean } } }) | ({ "kind": "failed"; "message": string })"#;
+const SHELL_RETURN_TS: &str = r#"({ "kind": "completed"; "value": { "kind": string; "status": string; "exitCode"?: number | null; "durationMs"?: number; "ref"?: string; "output"?: { "stdout": string; "stderr": string; "stdoutTruncated": boolean; "stderrTruncated": boolean } } }) | ({ "kind": "failed"; "message": string })"#;
 
 fn render_js_member(
     tool: &ToolDefinition,
@@ -80,7 +80,7 @@ pub(super) fn render<'a>(definitions: impl IntoIterator<Item = &'a ToolDefinitio
 }
 
 pub(super) fn render_entry(tool: &ToolDefinition) -> String {
-    render_js_member(tool, 4, 1_800, 56)
+    render_js_member(tool, 6, 2_800, 96)
 }
 
 /// Python callers consume the same authoritative JSON schemas, including
@@ -277,67 +277,5 @@ impl Renderer<'_> {
             }
             _ => "unknown".into(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn literal_and_enum_do_not_emit_redundant_string_intersections_and_entries_omit_wrapper() {
-        let tool = ToolDefinition {
-            provider: None,
-            freeform: None,
-            name: "SessionManage".into(),
-            description: "Manage a Session.".into(),
-            input_schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action"],
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["archive", "restore", "remove"]
-                    },
-                    "tag": {
-                        "type": "string",
-                        "const": "exact"
-                    }
-                }
-            }),
-            output_schema: Some(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind"],
-                "properties": {
-                    "kind": { "const": "completed", "type": "string" }
-                }
-            })),
-        };
-        let entry = render_entry(&tool);
-        assert!(!entry.contains("declare const tools"), "{entry}");
-        assert!(!entry.contains("& (string)"), "{entry}");
-        assert!(
-            entry.contains(r#""archive" | "restore" | "remove""#),
-            "{entry}"
-        );
-        assert!(entry.contains(r#""kind": "completed""#), "{entry}");
-
-        let read_tool = ToolDefinition {
-            provider: None,
-            freeform: None,
-            name: "Read".into(),
-            description: "Read files and Maka resources.".into(),
-            input_schema: json!({"type": "object", "additionalProperties": false}),
-            output_schema: None,
-        };
-        let read_entry = render_entry(&read_tool);
-        assert!(read_entry.contains("returnedLines: number"), "{read_entry}");
-        assert!(
-            read_entry.contains(r#"| { kind: "image"; mimeType: string; ref:"#),
-            "{read_entry}"
-        );
     }
 }

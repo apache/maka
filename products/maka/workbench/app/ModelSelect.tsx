@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ModelSourceIcon } from './BrandIcon';
 import {
   batch,
   cleanup,
@@ -33,7 +34,7 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import type { AgentModelsPage } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ConversationHandle } from '../../../../plugins/agent/conversations/ui/Conversation';
 import { delayed } from './delayed';
@@ -44,6 +45,7 @@ import {
   availableSpeeds,
   effectiveThinkingLevel,
   effortCaption,
+  effortLabel,
   modelCaption,
   routeKey,
   sameBackend,
@@ -57,20 +59,29 @@ import {
   type ModelBackend,
   type ModelChoice,
 } from './modelSelection';
-import { SettingsSegmented } from './SettingsPage';
 import { createText, errorText, UiError } from './text';
+import { useToolbarCompact } from './composerToolbar';
 import {
+  Button,
   C,
   captionTextStyle,
+  composerToolbarChevronSize,
+  composerToolbarControlStyle,
   controlDisabledStyle,
   floatingStyle,
+  fontSizes,
+  fontWeights,
+  lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  quietFocusStyle,
+  radius,
   shortcut,
+  singleLineText,
+  stateLayer,
   textTooltip,
-  toolbarControlStyle,
 } from './ui';
 
 type SelectionAction = {
@@ -127,17 +138,22 @@ export function ModelSelect(props: {
   });
   const model = () => {
     const details = owner.modelDetails();
-    return details.kind === 'ready' && selectionForChoice(owner.backend(), details.choice)
-      ? details.choice.label
-      : modelCaption(owner.backend(), details);
+    if (details.kind === 'ready' && selectionForChoice(owner.backend(), details.choice)) {
+      return details.choice.hostName
+        ? `${details.choice.label} · ${details.choice.hostName}`
+        : details.choice.label;
+    }
+    return modelCaption(owner.backend(), details);
   };
+  const compactEffort = () => effortCaption(owner.backend(), owner.modelDetails());
   const modifiers = () =>
-    [
-      effortCaption(owner.backend(), owner.modelDetails()),
-      speedCaption(owner.backend(), owner.modelDetails()),
-    ]
+    [compactEffort(), speedCaption(owner.backend(), owner.modelDetails())]
       .filter(Boolean)
       .join(' · ');
+  const triggerLabel = () => {
+    const suffix = useToolbarCompact() ? '' : modifiers();
+    return suffix ? `${model()} · ${suffix}` : model();
+  };
   const tooltipLabel = () =>
     [modelCaption(owner.backend(), owner.modelDetails()), modifiers()].filter(Boolean).join(' · ');
   return (
@@ -148,11 +164,11 @@ export function ModelSelect(props: {
       align="end"
       offset={8}
       margin={8}
-      style={{ minWidth: 0, alignItems: 'flex-end' }}
+      style={{ minWidth: 0, flexShrink: 1, maxWidth: '100%', alignItems: 'flex-end' }}
       popupStyle={{
         ...floatingStyle(),
         width: platform.idiom === 'terminal' ? 420 : 340,
-        maxHeight: Math.min(380, Math.max(0, windowSize().height - 16)),
+        maxHeight: Math.min(480, Math.max(0, windowSize().height - 16)),
       }}
       trigger={
         <Button
@@ -165,7 +181,7 @@ export function ModelSelect(props: {
               : `${tooltipLabel()} · ${shortcut(tr(props.running?.() ? 'Model for queued and future messages' : 'Choose model and effort'), 'mod+g')}`,
           )}
           style={{
-            ...toolbarControlStyle,
+            ...composerToolbarControlStyle(),
             maxWidth: '100%',
             minWidth: 0,
             flexDirection: 'row',
@@ -173,40 +189,48 @@ export function ModelSelect(props: {
             alignItems: 'center',
             gap: platform.idiom === 'terminal' ? 8 : 4,
           }}
-          hoverStyle={{ backgroundColor: C.line }}
-          focusStyle={{ backgroundColor: C.line }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              minWidth: 0,
-              flexShrink: 1,
-            }}
+          <Text
+            style={[
+              {
+                ...captionTextStyle,
+                color: owner.backend() ? C.secondary : C.warning,
+                minWidth: 0,
+                flexShrink: 1,
+              },
+              singleLineText,
+            ]}
           >
-            <Text
-              style={[
-                {
-                  color: owner.backend() ? C.secondary : C.warning,
-                  fontSize: 13,
-                  minWidth: 0,
-                  flexShrink: 1,
-                },
-                { numberOfLines: 1 },
-              ]}
+            {triggerLabel()}
+          </Text>
+          <If when={useToolbarCompact() && Boolean(compactEffort())}>
+            <View
+              style={{
+                paddingHorizontal: 5,
+                borderRadius: radius(4),
+                backgroundColor: C.card,
+                maxWidth: 96,
+                flexShrink: 1,
+                minWidth: 0,
+              }}
             >
-              {model()}
-            </Text>
-            <If when={modifiers()}>
               <Text
-                style={[{ color: C.secondary, fontSize: 13, flexShrink: 0 }, { numberOfLines: 1 }]}
+                style={[
+                  {
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
+                    color: C.muted,
+                  },
+                  singleLineText,
+                ]}
               >
-                {` · ${modifiers()}`}
+                {compactEffort()}
               </Text>
-            </If>
-          </View>
-          <Icon name="down" color={C.muted} />
+            </View>
+          </If>
+          <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
         </Button>
       }
     >
@@ -264,7 +288,6 @@ function ModelMenu(props: {
   const refreshing = signal(false);
   const pending = signal(false);
   const saving = delayed(pending);
-  const effortOpen = signal(false);
   const error = createText();
   let alive = true;
   let generation = 0;
@@ -272,12 +295,18 @@ function ModelMenu(props: {
   let restartQueued = false;
   let pageSearch = '';
   let subscription: { close(): Promise<void> } | null = null;
-  let removeSearchKeys = () => {};
+  const searchFocused = signal(false);
   let list: ListRef | undefined;
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activate, { when: 'always' }));
+    cleanup(keymap.bind('escape', cancel, { when: 'always' }));
+  });
   cleanup(() => {
     alive = false;
     generation += 1;
-    removeSearchKeys();
     void subscription?.close();
   });
 
@@ -297,10 +326,6 @@ function ModelMenu(props: {
         thinkingLevel(selectionForChoice(owner.backend(), choice)) != null)
     );
   };
-  effect(() => {
-    if (effortOpen() && owner.modelDetails().kind === 'ready' && !hasEffortControls())
-      effortOpen.set(false);
-  });
 
   const action = (
     backend: ModelBackend,
@@ -321,7 +346,6 @@ function ModelMenu(props: {
       !sameBackend(request.expected, owner.backend())
     )
       return;
-    effortOpen.set(false);
     if (sameBackend(request.backend, request.expected)) return;
     pending.set(true);
     error.set('');
@@ -488,16 +512,9 @@ function ModelMenu(props: {
     if (choice) void submit(modelAction(choice));
   };
   const dismiss = () => {
-    effortOpen.set(false);
     if (active()) props.close(props.instance);
   };
-  const cancel = () => {
-    if (effortOpen()) {
-      effortOpen.set(false);
-      return;
-    }
-    dismiss();
-  };
+  const cancel = dismiss;
 
   const handle: ModelMenuHandle = {
     instance: props.instance,
@@ -512,17 +529,9 @@ function ModelMenu(props: {
       <View style={menuRowStyle()}>
         <Icon name="search" color={C.muted} />
         <Input
-          ref={(node) => {
-            removeSearchKeys();
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activate, { when: 'always', within: node }),
-              keymap.bind('escape', cancel, { when: 'always', within: node }),
-            ];
-            removeSearchKeys = () => unbind.forEach((remove) => remove());
-          }}
-          autoFocus
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           accessibilityLabel={tr('Search models and sources')}
           value={query()}
           readonly={saving()}
@@ -537,6 +546,9 @@ function ModelMenu(props: {
           placeholder={tr('Search models and sources…')}
           style={{
             ...captionTextStyle,
+            ...(platform.idiom === 'phone' || platform.idiom === 'pad'
+              ? { fontSize: 16, lineHeight: 22 }
+              : {}),
             flex: 1,
             minWidth: 0,
             color: C.text,
@@ -558,6 +570,7 @@ function ModelMenu(props: {
           style={{
             height: choices().length * ROW,
             minHeight: ROW,
+            maxHeight: Math.min(224, Math.max(ROW * 2, windowSize().height - 260)),
             flexShrink: 1,
           }}
         >
@@ -582,14 +595,13 @@ function ModelMenu(props: {
                       height: ROW,
                       backgroundColor:
                         choices()[index()] && routeId(choices()[index()]) === key()
-                          ? C.floatingRaised
+                          ? stateLayer('hover')
                           : undefined,
                     }}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
-                    <Icon name="bot" color={C.secondary} />
+                    <ModelSourceIcon choice={choice()} />
                     <View
                       style={[
                         {
@@ -605,7 +617,7 @@ function ModelMenu(props: {
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.text, flexShrink: 0, maxWidth: '70%' },
-                          { numberOfLines: 1 },
+                          singleLineText,
                         ]}
                       >
                         {choice().label}
@@ -613,15 +625,17 @@ function ModelMenu(props: {
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
-                          { numberOfLines: 1 },
+                          singleLineText,
                         ]}
                       >
-                        {choice().sourceName}
+                        {choice().hostName
+                          ? `${choice().hostName} · ${choice().sourceName}`
+                          : choice().sourceName}
                       </Text>
                     </View>
                     <View style={[{ width: 16 }, { pointerEvents: 'none' }]}>
                       <If when={checked()}>
-                        <Icon name="check" color={C.accent} />
+                        <Icon name="check" color={C.accentText} />
                       </If>
                     </View>
                   </Button>
@@ -642,99 +656,97 @@ function ModelMenu(props: {
         <Text style={noteStyle()}>{tr('No models match this search.')}</Text>
       </If>
       <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-      <Popover
-        open={effortOpen() && hasEffortControls()}
-        onOpenChange={({ open }) => {
-          if (!pending() && hasEffortControls()) effortOpen.set(open);
-          else if (!open) effortOpen.set(false);
+      <View
+        accessibilityLabel={tr('Choose reasoning effort')}
+        style={{
+          paddingHorizontal: 8,
+          paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
+          gap: platform.idiom === 'terminal' ? 0 : 6,
         }}
-        placement="left"
-        align="end"
-        offset={8}
-        margin={8}
-        style={{ alignSelf: 'stretch' }}
-        popupStyle={{
-          ...floatingStyle(),
-          width: 200,
-          maxHeight: Math.min(280, Math.max(0, windowSize().height - 16)),
-        }}
-        trigger={
-          <Button
-            disabled={pending() || !hasEffortControls()}
-            selected={effortOpen() && hasEffortControls()}
-            accessibilityLabel={tr('Choose reasoning effort')}
-            style={{
-              ...menuRowStyle(),
-              backgroundColor: effortOpen() && hasEffortControls() ? C.floatingRaised : undefined,
-            }}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
-            disabledStyle={!hasEffortControls() || saving() ? controlDisabledStyle : undefined}
-          >
-            <Icon name="thinking" color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-              {tr('Reasoning effort')}
-            </Text>
-            <Text
-              style={[{ ...captionTextStyle, color: C.muted, flexShrink: 1 }, { numberOfLines: 1 }]}
-            >
-              {hasEffortControls()
-                ? effortCaption(owner.backend(), owner.modelDetails()) || tr('Default')
-                : tr('Unsupported')}
-            </Text>
-            <Icon name="right" color={C.muted} />
-          </Button>
-        }
       >
-        <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Icon name="thinking" color={C.secondary} />
+          <Text style={[{ ...captionTextStyle, color: C.text, flex: 1 }, singleLineText]}>
+            {tr('Reasoning effort')}
+          </Text>
+          <Text style={[{ ...menuDetailTextStyle, color: C.muted, flexShrink: 1 }, singleLineText]}>
+            {hasEffortControls()
+              ? effortCaption(owner.backend(), owner.modelDetails()) || tr('Default')
+              : tr('Unsupported')}
+          </Text>
+        </View>
+        <If when={hasEffortControls()}>
           <Each<ModelChoice>
             of={readyChoice() ? [readyChoice()!] : []}
             key={(choice: ModelChoice) => routeId(choice)}
           >
             {(item) => (
-              <View>
-                <Each<string> of={item().thinkingLevels} key={(level: string) => level}>
-                  {(level) => {
-                    const checked = () =>
-                      effectiveThinkingLevel(owner.backend(), item()) === level();
-                    return (
-                      <Button
-                        disabled={pending()}
-                        accessibilityLabel={tr('Use effort {level}', { level: level() })}
-                        selected={checked()}
-                        onPress={inputAction(selectEffort, {
-                          ...action(
-                            withThinkingLevel(
-                              selectionForChoice(owner.backend(), item()) ?? item().selection,
-                              item().defaultThinkingLevel === level() ? null : level(),
-                            ),
-                          ),
-                          level: level(),
-                        })}
-                        style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
-                        focusStyle={menuRowHoverStyle()}
-                        disabledStyle={saving() ? controlDisabledStyle : undefined}
-                      >
-                        <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                          {level()}
-                        </Text>
-                        <View style={[{ width: 16 }, { pointerEvents: 'none' }]}>
-                          <If when={checked()}>
-                            <Icon name="check" color={C.accent} />
-                          </If>
-                        </View>
-                      </Button>
-                    );
+              <View style={{ gap: platform.idiom === 'terminal' ? 0 : 4 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    columnGap: platform.idiom === 'terminal' ? 8 : 4,
+                    rowGap: platform.idiom === 'terminal' ? 0 : 4,
                   }}
-                </Each>
+                >
+                  <Each<string> of={item().thinkingLevels} key={(level: string) => level}>
+                    {(level) => {
+                      const checked = () =>
+                        effectiveThinkingLevel(owner.backend(), item()) === level();
+                      const label = () => effortLabel(level());
+                      return (
+                        <Button
+                          surface="filled"
+                          fill={checked() ? C.cardRaised : C.card}
+                          disabled={pending()}
+                          accessibilityLabel={tr('Use effort {level}', { level: label() })}
+                          selected={checked()}
+                          onPress={inputAction(selectEffort, {
+                            ...action(
+                              withThinkingLevel(
+                                selectionForChoice(owner.backend(), item()) ?? item().selection,
+                                item().defaultThinkingLevel === level() ? null : level(),
+                              ),
+                            ),
+                            level: level(),
+                          })}
+                          style={{
+                            minHeight: platform.idiom === 'terminal' ? 16 : 26,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(6),
+                            justifyContent: 'center',
+                            alignItems: 'center',
+                            backgroundColor: checked() ? C.cardRaised : C.card,
+                            borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                            borderColor: checked() ? C.accent : C.lineSoft,
+                          }}
+                          focusVisibleStyle={quietFocusStyle()}
+                          disabledStyle={saving() ? controlDisabledStyle : undefined}
+                        >
+                          <Text
+                            style={[
+                              {
+                                ...menuDetailTextStyle,
+                                color: checked() ? C.accentText : C.secondary,
+                                fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
+                              },
+                              singleLineText,
+                            ]}
+                          >
+                            {label()}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
                 <If
                   when={
                     item().defaultThinkingLevel == null &&
                     thinkingLevel(selectionForChoice(owner.backend(), item())) != null
                   }
                 >
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
                   <Button
                     disabled={pending()}
                     accessibilityLabel={tr('Use provider settings')}
@@ -747,12 +759,21 @@ function ModelMenu(props: {
                         ),
                       ),
                     )}
-                    style={menuRowStyle()}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    style={{
+                      ...menuRowStyle(),
+                      minHeight: platform.idiom === 'terminal' ? 16 : 28,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 6,
+                      paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
+                    }}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                    <Text
+                      style={[
+                        { ...menuDetailTextStyle, color: C.secondary, flex: 1 },
+                        singleLineText,
+                      ]}
+                    >
                       {tr('Use provider settings')}
                     </Text>
                   </Button>
@@ -760,34 +781,88 @@ function ModelMenu(props: {
               </View>
             )}
           </Each>
-        </Scroll>
-      </Popover>
+        </If>
+      </View>
       <If when={speeds().length > 0}>
-        <SettingsSegmented
-          label={tr('Speed')}
-          value={serviceTier(owner.backend()) ?? ''}
-          choices={[
-            { value: '', title: tr('Default') },
-            ...speeds().map((tier) => ({
-              value: tier.id,
-              title: tier.name,
-            })),
-          ]}
-          disabled={pending()}
-          change={(value) => {
-            const current = owner.backend();
-            if (current?.kind === 'model')
-              void submit(action({ ...current, serviceTier: value || null }));
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
+            gap: platform.idiom === 'terminal' ? 0 : 6,
           }}
-        />
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={[{ ...captionTextStyle, color: C.text, flex: 1 }, singleLineText]}>
+              {tr('Speed')}
+            </Text>
+          </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              columnGap: platform.idiom === 'terminal' ? 8 : 4,
+              rowGap: platform.idiom === 'terminal' ? 0 : 4,
+            }}
+          >
+            <Each
+              of={[
+                { value: '', title: tr('Default') },
+                ...speeds().map((tier) => ({ value: tier.id, title: tier.name })),
+              ]}
+              key={(choice) => choice.value}
+            >
+              {(choice) => {
+                const checked = () => (serviceTier(owner.backend()) ?? '') === choice().value;
+                return (
+                  <Button
+                    surface="filled"
+                    fill={checked() ? C.cardRaised : C.card}
+                    disabled={pending()}
+                    selected={checked()}
+                    accessibilityLabel={choice().title}
+                    onPress={() => {
+                      const current = owner.backend();
+                      if (current?.kind === 'model')
+                        void submit(action({ ...current, serviceTier: choice().value || null }));
+                    }}
+                    style={{
+                      minHeight: platform.idiom === 'terminal' ? 16 : 26,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(6),
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      backgroundColor: checked() ? C.cardRaised : C.card,
+                      borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                      borderColor: checked() ? C.accent : C.lineSoft,
+                    }}
+                    focusVisibleStyle={quietFocusStyle()}
+                    disabledStyle={saving() ? controlDisabledStyle : undefined}
+                  >
+                    <Text
+                      style={[
+                        {
+                          ...menuDetailTextStyle,
+                          color: checked() ? C.accentText : C.secondary,
+                          fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
+                        },
+                        singleLineText,
+                      ]}
+                    >
+                      {choice().title}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
       </If>
       <Button
         disabled={pending()}
         accessibilityLabel={tr('Manage models')}
         onPress={inputAction(props.manage, null)}
         style={menuRowStyle()}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
+        focusVisibleStyle={menuRowHoverStyle()}
         disabledStyle={saving() ? controlDisabledStyle : undefined}
       >
         <Icon name="settings" color={C.secondary} />
@@ -802,11 +877,10 @@ function ModelMenu(props: {
           onPress={retryPolicy}
           accessibilityLabel={tr('Retry model policy')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
-          <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Retry')}</Text>
+          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
         </Button>
       </If>
       <If when={error()}>
@@ -823,11 +897,10 @@ function ModelMenu(props: {
           onPress={retryCatalog}
           accessibilityLabel={tr('Retry model catalog')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
-          <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Retry')}</Text>
+          <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
         </Button>
       </If>
       <If when={saving()}>

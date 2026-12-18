@@ -1,9 +1,9 @@
 //! Navigation and dialogs in Rust: the builders of TSX's `NavStack`,
 //! `NavPage` and `Dialog` of `nsh/base`, so both faces import them from the
-//! same layer. The elements are the core's host elements ([`Stack`],
-//! [`Screen`], [`Modal`]); these are where apps make them.
+//! same layer. The elements are the core's host elements ([`NavStack`],
+//! [`NavPage`], [`Dialog`]); these are where apps make them.
 
-use nsh_core::element::{AccessibilityRole, Accessible, Modal, Screen, Stack};
+use nsh_core::element::{AccessibilityRole, Accessible, Dialog, NavPage, NavStack};
 
 /// A native navigation stack (TSX: `NavStack`): its children are its
 /// [`nav_page`]s, bottom to top. Put a page in to push it, leave it out to
@@ -11,7 +11,7 @@ use nsh_core::element::{AccessibilityRole, Accessible, Modal, Screen, Stack};
 /// below keep their state. UINavigationController on iOS (swipe back, the
 /// system header), a stack with a toolbar and predictive back on Android,
 /// the app's `header` on the desktops and the web.
-pub fn nav_stack() -> Stack {
+pub fn nav_stack() -> NavStack {
     nsh_core::element::stack()
 }
 
@@ -20,7 +20,7 @@ pub fn nav_stack() -> Stack {
 /// the system header on iOS and Android. What it shows reads its insets
 /// below the header (`Scope::insets`). `on_dismiss` tells the app the user
 /// went back, for it to drop the route.
-pub fn nav_page() -> Screen {
+pub fn nav_page() -> NavPage {
     nsh_core::element::screen()
 }
 
@@ -35,6 +35,6 @@ pub fn nav_page() -> Screen {
 /// Screen readers hear it as a dialog ([`AccessibilityRole::Dialog`];
 /// `role` makes it an [`AccessibilityRole::AlertDialog`]) named by its
 /// `label`, its title, as the focus enters it.
-pub fn dialog() -> Modal {
+pub fn dialog() -> Dialog {
     nsh_core::element::modal().role(AccessibilityRole::Dialog)
 }

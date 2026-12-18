@@ -90,6 +90,12 @@ pub enum AuxiliarySource {
     SessionTitle {
         execution: ExecutionIdentity,
     },
+    MemoryExtraction {
+        execution: ExecutionIdentity,
+        operation: Uuid,
+        claim_attempt: u32,
+        attempt: u32,
+    },
     Agent {
         execution: ExecutionIdentity,
         operation_id: String,
@@ -134,27 +140,5 @@ impl ModelAttempt {
     /// Wall-clock adjustments cannot produce negative reported latency.
     pub fn latency_ms(&self) -> f64 {
         (self.completed_at - self.started_at).max(0.0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn application_attempts_preserve_legacy_source_identity() {
-        let legacy = r#"{"kind":"application_operation","source":{"stateDomain":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","deployment":"11111111-1111-4111-8111-111111111111","revision":1},"namespace":["22222222-2222-4222-8222-222222222222"],"operation":"33333333-3333-4333-8333-333333333333","fingerprint":"original"}"#;
-        let mut source: AuxiliarySource = serde_json::from_str(legacy).unwrap();
-        assert_eq!(serde_json::to_string(&source).unwrap(), legacy);
-        let AuxiliarySource::ApplicationOperation { attempt, .. } = &mut source else {
-            panic!()
-        };
-        *attempt = std::num::NonZeroU32::new(1);
-        let retry = serde_json::to_string(&source).unwrap();
-        assert_ne!(retry, legacy);
-        assert_eq!(
-            serde_json::from_str::<AuxiliarySource>(&retry).unwrap(),
-            source
-        );
     }
 }

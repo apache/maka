@@ -45,4 +45,5 @@ maka-processes-native.workspace = true
 maka-host-runtime.workspace = true
 maka-settings-native.workspace = true
 maka-skills-native.workspace = true
+maka-notes-native.workspace = true
 maka-web.workspace = true

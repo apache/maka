@@ -344,8 +344,7 @@ impl RootStore {
     /// parent descriptor or filesystem access is exposed by this observation.
     pub async fn workspace(&self, directory: Dir) -> Result<RootWorkspace, StoreError> {
         self.require_open()?;
-        let owner = self.log.owned_root()?;
-        let weak = Arc::downgrade(&owner);
+        let owner = self.log.root_owner_ref()?.clone();
         let log = self.log.scoped(self.log.clone());
         let workspace = log
             .connection
@@ -353,7 +352,7 @@ impl RootStore {
                 owner.validate_current()?;
                 node(&directory)?;
                 Ok(RootWorkspace {
-                    owner: weak,
+                    owner: Arc::downgrade(&owner),
                     directory: Arc::new(directory),
                 })
             })
@@ -422,20 +421,24 @@ impl SessionStore {
     pub(super) async fn workspace_work_pin(
         &self,
         workspace: Option<&RootWorkspace>,
-    ) -> Result<WorkspaceFence, StoreError> {
+    ) -> Result<(WorkspaceFence, Arc<root::RootOwner>), StoreError> {
         let owner = self.owner()?;
-        let access = match workspace {
-            Some(workspace) => {
-                workspace.validate(&owner.owned_root()?)?;
-                Access::Work(workspace.clone())
-            }
-            None => Access::UnknownWork,
-        };
+        let workspace = workspace.cloned();
         let gates = self.gates.clone();
         owner
             .scoped(owner.clone())
             .connection
-            .read(move |_| gates.workspaces.register(access))
+            .read(move |_| {
+                let authority = owner.owned_root()?;
+                let access = match workspace {
+                    Some(workspace) => {
+                        workspace.validate(&authority)?;
+                        Access::Work(workspace)
+                    }
+                    None => Access::UnknownWork,
+                };
+                Ok((gates.workspaces.register(access)?, authority))
+            })
             .await
     }
 }

@@ -62,6 +62,12 @@ impl Default for AppleMinimums {
     }
 }
 
+impl std::fmt::Display for AppleMinimums {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "iOS {}, macOS {}", self.ios, self.macos)
+    }
+}
+
 impl AppleMinimums {
     /// The minimums of the app whose `nsh.json` is `config`. A minimum the
     /// app sets is checked as packages check it; a section of another form
@@ -90,13 +96,7 @@ impl AppleMinimums {
     /// old default against the SDK's own version), and the C code may need
     /// a later system than the package declares, or fail to link.
     pub(crate) fn deployment_target(&self, triple: Option<&str>) -> Option<(&'static str, &str)> {
-        let platform = match triple {
-            Some(triple) if triple.contains("-apple-ios") => ApplePlatform::Ios,
-            Some(triple) if triple.contains("-apple-darwin") => ApplePlatform::Macos,
-            Some(_) => return None,
-            None if cfg!(target_os = "macos") => ApplePlatform::Macos,
-            None => return None,
-        };
+        let platform = ApplePlatform::of_triple(triple)?;
         Some(match platform {
             ApplePlatform::Ios => ("IPHONEOS_DEPLOYMENT_TARGET", &self.ios),
             ApplePlatform::Macos => ("MACOSX_DEPLOYMENT_TARGET", &self.macos),
@@ -359,6 +359,18 @@ const RESERVED_ENTITLEMENTS: [(&str, Owner); 3] = [
 ];
 
 impl ApplePlatform {
+    /// The Apple system a build for `triple` is for (`None`: this machine,
+    /// macOS): iOS, its simulator and Mac Catalyst are iOS.
+    pub(crate) fn of_triple(triple: Option<&str>) -> Option<Self> {
+        match triple {
+            Some(triple) if triple.contains("-apple-ios") => Some(ApplePlatform::Ios),
+            Some(triple) if triple.contains("-apple-darwin") => Some(ApplePlatform::Macos),
+            Some(_) => None,
+            None if cfg!(target_os = "macos") => Some(ApplePlatform::Macos),
+            None => None,
+        }
+    }
+
     /// Its key in `nsh.json`.
     pub(crate) fn key(self) -> &'static str {
         match self {
@@ -1004,6 +1016,67 @@ fn version(text: &str) -> Option<[u32; 3]> {
         numbers[i] = part.parse().ok()?;
     }
     Some(numbers)
+}
+
+/// Placeholder team prefix Xcode uses in simulated entitlements
+/// (`Simulated.xcent`) for ad-hoc signed iOS Simulator binaries.
+pub(crate) const SIMULATOR_TEAM_ID: &str = "FAKETEAMID";
+
+/// Whether `triple` targets the iOS Simulator (`aarch64-apple-ios-sim` or
+/// `x86_64-apple-ios`), never physical iOS devices (`aarch64-apple-ios`) or
+/// Mac Catalyst (`*-apple-ios-macabi`).
+pub(crate) fn is_ios_simulator_triple(triple: &str) -> bool {
+    matches!(triple, "aarch64-apple-ios-sim" | "x86_64-apple-ios")
+}
+
+/// `nsh.json` `<platform>.entitlements` as property list values.
+pub(crate) fn entitlements_from_map(
+    entries: &serde_json::Map<String, serde_json::Value>,
+    platform: ApplePlatform,
+) -> anyhow::Result<plist::Dictionary> {
+    entitlements(entries, platform)
+}
+
+/// Builds the simulated entitlements property list embedded in an iOS Simulator
+/// binary's Mach-O `__TEXT,__entitlements` section: the app's `ios.entitlements`
+/// (`base`), plus `application-identifier` (`FAKETEAMID.<bundle_id>`) and
+/// `keychain-access-groups` so Apple Keychain APIs (`SecItem*`) work on the
+/// simulator without `-34018` (`errSecMissingEntitlement`).
+///
+/// When `base` already declares `keychain-access-groups`, its entries stay in
+/// order (preserving the app's default Keychain access group) and the app
+/// identifier is appended if not already listed.
+pub(crate) fn simulator_entitlements(
+    bundle_id: &str,
+    mut base: plist::Dictionary,
+) -> anyhow::Result<plist::Dictionary> {
+    const KEYCHAIN_GROUPS: &str = "keychain-access-groups";
+    let app_id = format!("{SIMULATOR_TEAM_ID}.{bundle_id}");
+    base.insert(
+        "application-identifier".to_owned(),
+        plist::Value::String(app_id.clone()),
+    );
+    match base.remove(KEYCHAIN_GROUPS) {
+        None => {
+            base.insert(
+                KEYCHAIN_GROUPS.to_owned(),
+                plist::Value::Array(vec![plist::Value::String(app_id)]),
+            );
+        }
+        Some(plist::Value::Array(mut groups))
+            if groups.iter().all(|group| group.as_string().is_some()) =>
+        {
+            let default_group = plist::Value::String(app_id);
+            if !groups.contains(&default_group) {
+                groups.push(default_group);
+            }
+            base.insert(KEYCHAIN_GROUPS.to_owned(), plist::Value::Array(groups));
+        }
+        Some(_) => {
+            bail!("nsh.json ios.entitlements: `{KEYCHAIN_GROUPS}` is not an array of strings");
+        }
+    }
+    Ok(base)
 }
 
 /// `nsh.json` `<platform>.entitlements` as property list values.
@@ -1722,11 +1795,19 @@ mod tests {
             "aarch64-apple-ios-macabi",
         ] {
             assert_eq!(
+                ApplePlatform::of_triple(Some(triple)),
+                Some(ApplePlatform::Ios)
+            );
+            assert_eq!(
                 minimums.deployment_target(Some(triple)),
                 Some(("IPHONEOS_DEPLOYMENT_TARGET", IOS_MINIMUM))
             );
         }
         for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            assert_eq!(
+                ApplePlatform::of_triple(Some(triple)),
+                Some(ApplePlatform::Macos)
+            );
             assert_eq!(
                 minimums.deployment_target(Some(triple)),
                 Some(("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM))
@@ -2099,5 +2180,86 @@ mod tests {
         assert!(!covers(&Value::Integer(1.into()), &"1".into()));
         assert!(needs_profile("com.apple.developer.associated-domains"));
         assert!(!needs_profile("com.apple.security.app-sandbox"));
+    }
+
+    #[test]
+    fn ios_simulator_triples_exclude_device_and_catalyst() {
+        assert!(is_ios_simulator_triple("aarch64-apple-ios-sim"));
+        assert!(is_ios_simulator_triple("x86_64-apple-ios"));
+        assert!(!is_ios_simulator_triple("aarch64-apple-ios"));
+        assert!(!is_ios_simulator_triple("aarch64-apple-ios-macabi"));
+        assert!(!is_ios_simulator_triple("x86_64-apple-ios-macabi"));
+        assert!(!is_ios_simulator_triple("aarch64-apple-darwin"));
+    }
+
+    #[test]
+    fn simulator_entitlements_sets_defaults_and_merges_custom_keys() {
+        let basic = simulator_entitlements("com.acme.notes", plist::Dictionary::new()).unwrap();
+        assert_eq!(
+            basic["application-identifier"],
+            plist::Value::String("FAKETEAMID.com.acme.notes".into())
+        );
+        assert_eq!(
+            basic["keychain-access-groups"],
+            plist::Value::Array(vec!["FAKETEAMID.com.acme.notes".into()])
+        );
+
+        let mut custom = plist::Dictionary::new();
+        custom.insert(
+            "com.apple.security.application-groups".into(),
+            plist::Value::Array(vec!["group.com.acme.notes".into()]),
+        );
+        custom.insert(
+            "keychain-access-groups".into(),
+            plist::Value::Array(vec!["TEAMID.com.acme.shared".into()]),
+        );
+        let merged = simulator_entitlements("com.acme.notes", custom).unwrap();
+        assert_eq!(
+            merged["application-identifier"],
+            plist::Value::String("FAKETEAMID.com.acme.notes".into())
+        );
+        // Custom groups keep their order (preserving the app's default group),
+        // with the simulated app identifier appended once.
+        assert_eq!(
+            merged["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.acme.notes".into(),
+            ])
+        );
+        assert_eq!(
+            merged["com.apple.security.application-groups"],
+            plist::Value::Array(vec!["group.com.acme.notes".into()])
+        );
+
+        // No duplicate when the app identifier is already listed.
+        let mut dup = plist::Dictionary::new();
+        dup.insert(
+            "keychain-access-groups".into(),
+            plist::Value::Array(vec!["FAKETEAMID.com.acme.notes".into()]),
+        );
+        let deduped = simulator_entitlements("com.acme.notes", dup).unwrap();
+        assert_eq!(
+            deduped["keychain-access-groups"],
+            plist::Value::Array(vec!["FAKETEAMID.com.acme.notes".into()])
+        );
+
+        // Non-array or non-string keychain-access-groups is rejected clearly.
+        let mut bad = plist::Dictionary::new();
+        bad.insert("keychain-access-groups".into(), "not-an-array".into());
+        let err = simulator_entitlements("com.acme.notes", bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("keychain-access-groups"), "{err}");
+
+        let mut bad_item = plist::Dictionary::new();
+        bad_item.insert(
+            "keychain-access-groups".into(),
+            plist::Value::Array(vec![plist::Value::Integer(1.into())]),
+        );
+        let err = simulator_entitlements("com.acme.notes", bad_item)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("keychain-access-groups"), "{err}");
     }
 }

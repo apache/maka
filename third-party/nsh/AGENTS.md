@@ -16,7 +16,9 @@ Rust owns the runtime, reactive graph, layout and renderer; QuickJS runs app cod
   An app's Rust UI set is linked into generated hosts, never into the CLI.
 - `crates/gpui/` is a separate workspace with its own dependencies and lockfile.
   Root workspace checks do not build it. Desktop standalone backends are AppKit,
-  Win32 and GTK; GPUI serves embedding. iOS uses UIKit, Android native views, web HTML.
+  Win32 and GTK; GPUI serves embedding only and does not follow them feature for
+  feature. Check [its scope](docs/dev/gpui.md#scope) before changing or reviewing
+  `crates/gpui`. iOS uses UIKit, Android native views, web HTML.
 - Check [CONTRIBUTING.md](CONTRIBUTING.md), especially scope and API design, before
   reviewing implementation. New directions require maintainer agreement first;
   app-specific functionality belongs in the app's Rust/native extension points.
@@ -33,12 +35,30 @@ comments before editing. Read only the relevant sections of these reference page
 | Build, platform prerequisites, packaging, signing, native testing | [Commands](docs/dev/commands.md) |
 | PRs, reviews, CI scheduling, caches, parallel work | [Workflow](docs/dev/workflow.md) |
 | Public names and compatibility | [API naming](docs/dev/api-naming.md), [compatibility](docs/dev/compatibility.md) |
+| User docs and website copy | [Writing user docs](docs/dev/writing-docs.md) |
 | Platform code | [Pitfalls](docs/dev/pitfalls.md) and the platform's dev page |
 | Hot paths | [Performance baselines](docs/dev/performance.md) |
 
 These pages are references, not recursive instruction imports. `CLAUDE.md` imports
 only this file. Keep automatically loaded instructions small; do not import the
 reference collection wholesale. Paths in the references are repository-relative.
+
+## Core design record (`longbridge/nsh-docs`)
+
+The design behind NSH's core mechanisms lives in the private repository
+[`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs): key algorithms, inner data
+structures and protocols, formats and ABIs, tuning, thresholds and performance analyses, and
+the reasoning and alternatives behind them. This is a required step, not an optional one:
+
+- Before changing an area, read its nsh-docs page (`dev/<page>.md`) when you have access.
+- A change that adds or alters a core mechanism, or an investigation that measures and explains
+  one, updates nsh-docs in the same piece of work, whoever asked for it: commit it straight to
+  the `main` branch of nsh-docs (no pull request) alongside this one. This repository keeps the
+  contributor-level summary
+  ([repository map](docs/dev/repository-map.md#two-homes-for-documentation)).
+- Every pull request fills in `## Design record`: the nsh-docs commit, or
+  `None` with one line on why nothing at that level changed. Contributors without access
+  write `Maintainers`, and the maintainer who merges records it.
 
 ## Constraints to keep in mind
 
@@ -89,13 +109,13 @@ Platform crates can compile as **empty crates on the wrong target**. Check chang
 platform code on its real target, using [commands](docs/dev/commands.md):
 
 ```sh
-cargo clippy -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra --target aarch64-apple-ios-macabi --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/speech
+cargo clippy -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra --target aarch64-apple-ios-macabi --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech
 cargo xtask clippy-android
 cargo clippy -p nsh-platform-linux -p nsh-linux-host -p nsh-linux-app --all-targets
-cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app -p nsh-extra --all-targets --features nsh-platform-macos/dev,nsh-extra/location,nsh-extra/speech
+cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app -p nsh-extra --all-targets --features nsh-platform-macos/dev,nsh-extra/location,nsh-extra/share,nsh-extra/speech
 cargo clippy -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app -p nsh-extra --all-targets --features nsh-extra/speech
 cargo clippy -p nsh-platform-web --target wasm32-unknown-unknown --features compiler
-cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/speech
+cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech
 cargo clippy --manifest-path crates/gpui/Cargo.toml --all-targets --features nsh-platform-gpui/dev
 cargo test --manifest-path crates/gpui/Cargo.toml
 cargo +nightly fmt --manifest-path crates/gpui/Cargo.toml --all
@@ -133,6 +153,9 @@ cargo +nightly fmt --manifest-path crates/gpui/Cargo.toml --all
 5. **Text**: measurements are cached per constraint (`TextContext.cache`); platforms cache font objects (`FontCache`).
 6. **Changes to hot paths come with before / after `nsh test --trace` timings and item counts**, compared with the baselines
    in `docs/dev/performance.md` (update them when they move).
+7. **Changes to window showing, frame scheduling or scrolling come with `examples/bench/jank/jank.py` results** from before and
+   after the change, on each desktop the change touches. The jank benchmark does not run in CI, so the PR is where a startup
+   wait or a long frame gets caught.
 
 ## Delivery
 

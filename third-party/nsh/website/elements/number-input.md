@@ -7,13 +7,20 @@ demo: el-number-input
 
 # NumberInput
 
-A number input holds a number the user types or steps: a quantity, a price, a size. It owns its behavior: its field
-takes a number, or the text on the way to one (`-`, `1.`), and refuses anything else, other keyboards' digits and signs
-included; its buttons, Up and Down and a screen reader's increment and decrement step the number by `step`, keeping its
-decimals, and stop at `min` and `max`; leaving the field holds a typed number to them. The look is the app's: a
-`NumberInput` has no colors, sizes, borders, icons or strings of its own. It is made of the decrement button, the field
-between the app's `prefix` and `suffix`, and the increment button (or the field between them and a column with both
-buttons, `controlsRight`), and the app styles each part and fills the buttons.
+A number input holds a number that the user types or steps, such as a quantity, a price or a size.
+
+`NumberInput` handles the behavior:
+
+- The field accepts a number, or text on the way to one (`-`, `1.`). It refuses anything else, including digits and
+  signs from other keyboards.
+- The buttons, Up, Down and a screen reader's increment and decrement change the number by `step`. They keep the
+  step's decimals and stop at `min` and `max`.
+- When the field loses focus, a typed number is clamped to `min` and `max`.
+
+Your app owns the look. A `NumberInput` has no colors, sizes, borders, icons or strings of its own. Its parts are the
+decrement button, the field between your `prefix` and `suffix`, and the increment button. With `controlsRight`, the
+field comes first and both buttons sit in a column after it. You style each part and fill the buttons.
+
 
 ```tsx tabs
 import { mount, signal, Text } from "nsh";
@@ -132,6 +139,7 @@ The field takes:
 | `readonly` | `.readonly(..)` | `boolean` | `false` | The text can be selected and copied but not changed, by typing or by steps; the buttons are disabled. |
 | `placeholder` | `.placeholder(..)` | `string` | none | Shown while the field is empty. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the field, when no visible label names it. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `controlsRight` | `.controls_right(..)` | `boolean` | `false` | Both buttons in a column on the right of the field, the increment over the decrement. Read when the input is made. |
 | `inputClass`, `inputStyle` | `.input_style(\|s\| ..)` | `string`, `StyleProp<InputStyle>` | none | The field: its box and its text (`color`, `fontSize`, `textAlign`, `placeholderColor`, `caretColor`). |
 | `decrementButtonClass`, `decrementButtonStyle` | `.decrement_button_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The decrement button. |

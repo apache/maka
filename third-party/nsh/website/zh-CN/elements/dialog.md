@@ -104,6 +104,7 @@ fn example() -> impl IntoElement {
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape 和 Android 返回键在原生侧关闭它。 |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | 按下背景层时关闭它。 |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `true` | 下滑 sheet（iOS、手机浏览器）时在原生侧关闭它。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | 桌面平台和 Web：打开时把键盘焦点交给它的第一个控件。设为 `false` 时，用户按 Tab 之前，里面没有控件获得焦点。见[键盘焦点](#键盘焦点)。 |
 | `detents` | `.detents(vec![SheetDetent::Medium, SheetDetent::Large])` | `SheetDetent[]` | `[]` | iOS sheet（`pageSheet`、`formSheet`）停靠的高度，取值和 [`Sheet`](./sheet.md) 的 `SheetDetent` 一样：`"medium"`（约半屏）、`"large"`、以点为单位的 `{ height }`，或占 large 高度比例的 `{ fraction }`。不设时为系统的全高。见[半屏 sheet](#半屏-sheet)。 |
 | `detent` | `.detent(..)` | `SheetDetent` | | 停靠的档位：值变化时移到该档。用户拖到别处而 app 不跟时，sheet 停在用户拖到的那档。 |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的一档 | 没有 `detent` 时打开所在的档位。 |
@@ -192,6 +193,33 @@ dialog()
 ```
 
 每次尝试都会调用 `onCancel`，无论这些标志是否允许关闭。
+
+## 键盘焦点
+
+在桌面平台和 Web 上，打开对话框时键盘焦点会交给它的第一个控件，除非里面有控件自己取得焦点（输入框的 `autoFocus`、应用调用的 `focus()`）；对话框显示期间，Tab 在它的控件之间循环。
+
+`autoFocus={false}` 让对话框打开时不聚焦任何控件，用户按 Tab 进入。适用于由用户无法控制的内容触发的确认框，例如网页脚本请求打开一个链接：用户正在按的回车或空格不会直接确认。关闭时焦点照常还回去。手机上打开对话框本来就不移动焦点，这个属性在那里不起作用。
+
+```tsx tabs
+<Dialog
+  open={confirm()}
+  role="alertdialog"
+  accessibilityLabel="打开这个链接？"
+  autoFocus={false}
+  onOpenChange={(e) => confirm.set(e.open)}
+>
+  …
+</Dialog>
+```
+
+```rust tabs
+dialog()
+    .role(AccessibilityRole::AlertDialog)
+    .label("打开这个链接？")
+    .auto_focus(false)
+    .on_cancel(move || confirm.set(false))
+    .child(card())
+```
 
 ## 半屏 sheet
 

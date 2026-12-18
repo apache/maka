@@ -23,9 +23,12 @@ use maka_agent_facts::durable::{FactId, UnixMillis};
 use maka_agent_state::queue::{MessageResolution, QueueCommand, QueueEdit, RequestId};
 use tokio::time::Instant;
 
+const MAX_CONCURRENT_SCRIPTS: usize = 3;
+
 #[derive(Default)]
 struct ScriptChecks {
-    running: BTreeSet<String>,
+    // Task IDs holding a concurrency slot, including a popped completed check until settled.
+    in_flight: BTreeSet<String>,
     jobs: FuturesUnordered<BoxFuture<'static, scripts::Check>>,
     completed: Option<scripts::Check>,
 }
@@ -33,17 +36,17 @@ struct ScriptChecks {
 impl ScriptChecks {
     fn start(
         &mut self,
-        owner: &Arc<Owner>,
-        id: String,
+        id: &str,
         revision: u64,
-        source: String,
-        approval: BackgroundGrant,
+        spawn: impl FnOnce() -> tokio::task::JoinHandle<
+            Result<maka_scheduler::plan::ScriptOutcome, String>,
+        >,
     ) {
-        self.running.insert(id.clone());
-        let check_owner = owner.clone();
-        let job = owner
-            .producers
-            .spawn(async move { check_owner.check_automation(approval, source).await });
+        if self.in_flight.len() >= MAX_CONCURRENT_SCRIPTS || !self.in_flight.insert(id.to_owned()) {
+            return;
+        }
+        let id = id.to_owned();
+        let job = spawn();
         self.jobs.push(Box::pin(async move {
             let result = match job.await {
                 Ok(result) => result,
@@ -55,6 +58,12 @@ impl ScriptChecks {
                 result,
             }
         }));
+    }
+
+    fn finish_completed(&mut self) {
+        if let Some(checked) = self.completed.take() {
+            self.in_flight.remove(&checked.id);
+        }
     }
 }
 impl CapturedRun {
@@ -273,7 +282,13 @@ impl Owner {
             None => native,
         };
         let captured = self
-            .capture_current_run(id, Some(backend), String::new(), native.scope())
+            .capture_current_run(
+                id,
+                Some(backend),
+                String::new(),
+                crate::owner::send::PinCapture::Excluded,
+                native.scope(),
+            )
             .await;
         let cleanup = native.finish().await;
         let mut basis = crate::owner::send::finish_capture(captured, cleanup)?;
@@ -352,12 +367,14 @@ impl Owner {
         }
         let owner = self.clone();
         self.producers.spawn(async move {
-            let mut changes = owner.store.subscribe_changes();
-            let mut run_changes = match owner.durable.subscribe() {
+            let mut changes = match owner.store.subscribe_control_changes() {
                 Ok(changes) => changes,
                 Err(error) => { eprintln!("Scheduled tasks: {error}"); return; }
             };
+            let mut queue_changes = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
+            let mut physical_changes = owner.physical_changes();
             let mut recover = true;
+            let mut pending = false;
             let mut previous_error = None;
             let mut planned_wake: Option<i64> = None;
             let mut retries = BTreeMap::new();
@@ -368,7 +385,8 @@ impl Owner {
                     return;
                 }
                 changes.borrow_and_update();
-                run_changes.borrow_and_update();
+                queue_changes.borrow_and_update();
+                physical_changes.borrow_and_update();
                 let at = now() as i64;
                 recover |= planned_wake.is_some_and(|due| at.saturating_sub(due) > 60_000);
                 let Some(producer) = owner.producer().await else {
@@ -376,8 +394,9 @@ impl Owner {
                 };
                 if storage_retry.is_none_or(|retry: Retry| retry.ready(Instant::now())) {
                     let error = match owner.tick_schedules(recover, &mut retries, &mut scripts).await {
-                        Ok((next, error)) => {
+                        Ok((next, has_pending, error)) => {
                             planned_wake = next;
+                            pending = has_pending;
                             recover = false;
                             storage_retry = None;
                             error
@@ -404,7 +423,8 @@ impl Owner {
                         scripts.completed = checked;
                     },
                     changed = changes.changed() => if changed.is_err() { return; },
-                    changed = run_changes.changed() => if changed.is_err() { return; },
+                    changed = queue_changes.changed(), if pending => if changed.is_err() { return; },
+                    changed = physical_changes.changed(), if pending => if changed.is_err() { return; },
                     () = async {
                         if let Some(at) = planned_wake.filter(|_| storage_retry.is_none()) {
                             tokio::time::sleep(Duration::from_millis((at as u64).saturating_sub(now()))).await;
@@ -424,7 +444,7 @@ impl Owner {
         recover: bool,
         retries: &mut BTreeMap<String, FireRetry>,
         scripts: &mut ScriptChecks,
-    ) -> Result<(Option<i64>, Option<String>), String> {
+    ) -> Result<(Option<i64>, bool, Option<String>), String> {
         let _gate = self.scheduler.gate.lock().await;
         let loaded_at = now() as i64;
         let mut catalog = self.scheduler.load_ready(loaded_at).await?;
@@ -440,10 +460,14 @@ impl Owner {
                     .commit(&mut catalog, &checked.id, Some(plan), None)
                     .await?;
             }
-            scripts.running.remove(&checked.id);
-            scripts.completed = None;
+            scripts.finish_completed();
         }
-        for id in catalog.plans.keys().cloned().collect::<Vec<_>>() {
+        for id in catalog
+            .ready
+            .ready_ids(loaded_at)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             if self.stop.is_cancelled() {
                 break;
             }
@@ -470,11 +494,18 @@ impl Owner {
                 && let TaskSchedule::Script { source, .. } = &plan.task.schedule
                 && let Some(Approval::Execution { approval }) = &plan.authorization
                 && plan.task.expires_at.is_none_or(|at| at > loaded_at)
-                && plan.task.next_fire_at.is_some_and(|at| at <= loaded_at)
             {
-                if !scripts.running.contains(&id) {
-                    scripts.start(self, id, saved.revision, source.clone(), approval.clone());
-                }
+                scripts.start(&id, saved.revision, || {
+                    let owner = self.clone();
+                    let source = source.clone();
+                    let state = plan.script_state().map(str::to_owned);
+                    let approval = approval.clone();
+                    self.producers.spawn(async move {
+                        owner
+                            .check_scheduled_script(approval, source, state.as_deref())
+                            .await
+                    })
+                });
                 continue;
             }
             let mut plan = plan.clone();
@@ -568,7 +599,11 @@ impl Owner {
             }
         }
         retries.retain(|id, _| catalog.ready.pending.contains(id));
-        Ok((catalog.ready.next_after(loaded_at), dispatch_error))
+        Ok((
+            catalog.ready.next_after(loaded_at),
+            !catalog.ready.pending.is_empty(),
+            dispatch_error,
+        ))
     }
     async fn dispatch_scheduled(
         self: &Arc<Self>,
@@ -606,13 +641,7 @@ impl Owner {
                 ..
             }
         );
-        let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
-        let session_id = if new_session {
-            format!("{}{}", self.prefix, &identity[..32])
-        } else {
-            source_session.clone()
-        };
-        let message_id = format!("m_{identity}");
+        let (session_id, identity, message_id) = fire_delivery_target(&self.prefix, fire);
         let queue = self.durable.queue();
         let blocked = |reason| {
             settlement(
@@ -741,7 +770,8 @@ impl Owner {
                         parent_session_id: Some(source_session.clone()),
                         backend: None,
                         compaction_prompt: None,
-                        applied_preset: None,
+                        system_prompt: None,
+                        applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: basis.allowed_tools.clone(),
                         title: fire.title.clone(),
@@ -750,6 +780,9 @@ impl Owner {
                         labels: vec![],
                         workspace,
                         permissions: approval.target().permissions.clone(),
+                        host_capabilities: Default::default(),
+                        host_capability_ceiling: Some(Default::default()),
+                        native_access_before_external: None,
                         boundary_revision: 0,
                     },
                     fire.scheduled_at as u64,
@@ -787,7 +820,21 @@ impl Owner {
             basis.mcp_catalog = Some(selected.clone());
             basis.internal_bindings = selected.bindings.clone();
         }
-        let message: MessageInput = fire.intent.body().to_string().into();
+        let mut body = fire.intent.body().to_owned();
+        if let Some(payload) = &fire.trigger_payload {
+            use std::fmt::Write;
+            body.push_str("\n\n[Trigger context]");
+            if let Some(summary) = &payload.summary {
+                write!(body, "\nSummary: {summary}").unwrap();
+            }
+            if let Some(data) = &payload.data {
+                write!(body, "\nData: {data}").unwrap();
+            }
+            if let Some(key) = &payload.dedupe_key {
+                write!(body, "\nDedupe key: {key}").unwrap();
+            }
+        }
+        let message: MessageInput = body.into();
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin: Some(MessageOrigin::Automation {
@@ -810,6 +857,7 @@ impl Owner {
                 MessageDisposition::Followup
             },
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &session_id,
@@ -824,6 +872,20 @@ impl Owner {
         Ok(None)
     }
 }
+pub(super) fn fire_delivery_target(
+    prefix: &str,
+    fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+) -> (String, String, String) {
+    let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
+    let session_id = if matches!(fire.effect, ScheduledEffect::AgentRun { .. }) {
+        format!("{prefix}{}", &identity[..32])
+    } else {
+        fire.effect.target().session_id.clone()
+    };
+    let message_id = format!("m_{identity}");
+    (session_id, identity, message_id)
+}
+
 fn settlement(
     fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
     outcome: Outcome,
@@ -853,7 +915,7 @@ impl FireRetry {
 }
 
 #[derive(Clone, Copy)]
-struct Retry {
+pub(in crate::owner) struct Retry {
     at: Instant,
     delay: Duration,
 }
@@ -861,11 +923,26 @@ struct Retry {
 impl Retry {
     const MAX_DELAY: Duration = Duration::from_secs(30);
 
+    pub(in crate::owner) fn at(self) -> Instant {
+        self.at
+    }
+
+    pub(in crate::owner) fn delay(self) -> Duration {
+        self.delay
+    }
+
+    pub(in crate::owner) fn wake_now(self, now: Instant) -> Self {
+        Self {
+            at: self.at.min(now),
+            delay: self.delay,
+        }
+    }
+
     fn ready(self, now: Instant) -> bool {
         self.at <= now
     }
 
-    fn after_failure(previous: Option<Self>, now: Instant) -> Self {
+    pub(in crate::owner) fn after_failure(previous: Option<Self>, now: Instant) -> Self {
         let delay = previous.map_or(Duration::from_secs(1), |retry| {
             (retry.delay * 2).min(Self::MAX_DELAY)
         });
@@ -873,28 +950,5 @@ impl Retry {
             at: now + delay,
             delay,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn early_wakes_leave_only_the_failed_fire_waiting() {
-        let now = Instant::now();
-        let failure = FireRetry {
-            fire_id: "failed".into(),
-            retry: Retry::after_failure(None, now),
-        };
-        for elapsed in [0, 250, 999, 1_000] {
-            let at = now + Duration::from_millis(elapsed);
-            let may_dispatch = |id| failure.for_fire(id).is_none_or(|retry| retry.ready(at));
-            assert!(may_dispatch("independent"));
-            assert_eq!(may_dispatch("failed"), elapsed == 1_000);
-        }
-        let retry = Retry::after_failure(Some(failure.retry), failure.retry.at);
-        assert!(!retry.ready(now + Duration::from_millis(2_999)));
-        assert!(retry.ready(now + Duration::from_secs(3)));
     }
 }

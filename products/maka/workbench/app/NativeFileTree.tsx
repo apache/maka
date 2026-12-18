@@ -18,9 +18,12 @@
  */
 
 import { type JSX, computed, effect, signal, Image, platform, Text, View } from 'nsh';
-import { Tree, type TreeItem } from 'nsh/base';
+import { Tree, type TreeEntry, type TreeItem } from 'nsh/base';
+import type { FileActions } from './fileActions';
+import { FileMenuItems } from './FileActionMenu';
+import { ContextMenu } from './Workbench';
 import { fileIcon } from './pierreIcons.js';
-import { C, DisclosureChevron } from './ui';
+import { C, DisclosureChevron, floatingStyle, focusRingColor, fontSizes, stateLayer } from './ui';
 import { Icon } from './Icon';
 
 export function NativeFileTree(props: {
@@ -31,6 +34,7 @@ export function NativeFileTree(props: {
   open(id: string): void;
   demand?(id: string): void;
   detail?(id: string): JSX.Element;
+  actions?(entry: TreeEntry): FileActions;
   selected?: string;
 }) {
   const open = computed(() => new Set(props.expanded));
@@ -48,12 +52,12 @@ export function NativeFileTree(props: {
       onAction={({ id }) => props.open(id)}
       style={{ flex: 1, minHeight: 0 }}
       listStyle={{ padding: 4 }}
-      itemClass="group rounded-md hover:bg-accent selected:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      itemClass={`group rounded-md hover:bg-[${stateLayer('hover')}] selected:bg-[${stateLayer('selected')}] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[${focusRingColor()}]`}
       itemStyle={{ height: 28 }}
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
         const image = !entry.folder && !more ? fileIcon(entry.label) : undefined;
-        return (
+        const row = (
           <View
             onLayout={more ? () => props.demand?.(entry.id) : undefined}
             style={{
@@ -81,7 +85,12 @@ export function NativeFileTree(props: {
             )}
             <Text
               style={[
-                { flex: 1, minWidth: 0, fontSize: 13, color: entry.disabled ? C.muted : C.text },
+                {
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: fontSizes.secondary,
+                  color: entry.disabled ? C.muted : C.text,
+                },
                 { numberOfLines: 1 },
               ]}
             >
@@ -89,6 +98,13 @@ export function NativeFileTree(props: {
             </Text>
             {props.detail?.(entry.id)}
           </View>
+        );
+        const actions = props.actions?.(entry);
+        if (!actions?.reveal && !actions?.openInDefaultApp) return row;
+        return (
+          <ContextMenu trigger={row} offset={4} margin={8} popupStyle={floatingStyle()}>
+            <FileMenuItems actions={actions} />
+          </ContextMenu>
         );
       }}
     />

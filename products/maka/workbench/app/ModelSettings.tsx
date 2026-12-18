@@ -19,18 +19,25 @@
 
 import {
   cleanup,
+  computed,
   effect,
   inputAction,
+  keyboardFrame,
+  keymap,
   platform,
+  safeArea,
+  Scroll,
   signal,
   Text,
   untracked,
   View,
   windowSize,
+  type InputRef,
+  type ViewRef,
   type Signal,
   type JSX,
 } from 'nsh';
-import { Button } from 'nsh/base';
+import { TitleBar } from 'nsh/base';
 import type {
   UiContext,
   UiContributionRef,
@@ -49,29 +56,72 @@ import type { SettingsOperations } from './settingsOperations';
 import { contributionTitle } from './plugins/context';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { dialogTop } from './chrome';
-import { InlineCallout, Toaster } from './Feedback';
-import { ModalDialog } from './ModalDialog';
-import { createToastStore } from './toastStore';
-import { SettingsButton, settingsGutter, settingsInset } from './SettingsPage';
+import { inlineTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
+import { InlineCallout } from './Feedback';
+import { hasOpenModalSurface } from './ModalDialog';
+import { toast } from './toastStore';
 import {
+  SettingsAnchorHighlightProvider,
+  SettingsAnchorProvider,
+  type AnchorRequest,
+} from './SettingsAnchor';
+import {
+  CHANNELS_SETTINGS_ID,
+  encodeChannelSearchTarget,
+  isChannelSettingsContribution,
+} from './channelSettingsCore';
+import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
+import {
+  SettingsSearch,
+  SettingsButton,
+  SettingsDraftFocusProvider,
+  SettingsWideProvider,
+  settingsColumnStyle,
+  settingsColumnWidth,
+  settingsGutter,
+  settingsInset,
+  settingsWideColumnWidth,
+} from './SettingsPage';
+import {
+  Button,
   C,
   compact,
   captionTextStyle,
   controlStyle,
-  controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  interactiveTransition,
+  quietActiveStyle,
+  radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
+  fontWeights,
+  pageTitleTextStyle,
 } from './ui';
 
-type Registration = { key: string; value: SettingsPageNavigation };
+const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
+  general: 'settings',
+  connections: 'cpu',
+  memory: 'thinking',
+  roles: 'bot',
+  skills: 'book',
+  mcp: 'link',
+  'web-search': 'search',
+  [CHANNELS_SETTINGS_ID]: 'conversation',
+  network: 'globe',
+  storage: 'folder',
+  'remote-access': 'inspector',
+  plugins: 'app',
+  'system-permissions': 'shield',
+  [quickToolsSettings]: 'command',
+};
+type Registration = { key: string; value: SettingsPageNavigation<JSX.Element> };
 type BackAction = { key: string | null; navigation: string | null };
 const matches = (item: UiContributionRef, route: SettingsRoute | null) =>
   route !== null && item.id === route.id && sameValue(item.instance.instance, route.instance);
 
-// Page navigation is registered by the rendered contribution. The dialog owns
-// focus and the original journal; pages own their forms and unsaved drafts.
+// Page navigation is registered by the rendered contribution. The shell owns
+// Escape navigation and the original journal; pages own their forms and unsaved drafts.
 export function ModelSettings(props: {
   context: UiContext<UiHost, JSX.Element>;
   input: SettingsViewInput;
@@ -94,14 +144,27 @@ export function ModelSettings(props: {
           tool.declaration.contract === quickToolView.id &&
           sameValue(tool.instance.instance, item.instance.instance),
       );
-  const pages = () => {
-    const shown = runtime.settings().filter((item) => !quickTool(item));
+  const pages = computed(() => {
+    const localTarget = props.input.isLocalTarget?.() ?? true;
+    const shown = runtime
+      .settings()
+      .filter(
+        (item) =>
+          !quickTool(item) &&
+          !isChannelSettingsContribution(item) &&
+          (localTarget ||
+            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
+          (item.id !== 'system-permissions' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            (platform.os === 'macos' && platform.idiom !== 'terminal')),
+      );
     return [
       ...shown.filter((item) => item.id !== quickToolsSettings),
       ...shown.filter((item) => item.id === quickToolsSettings),
     ];
-  };
-  const contributed = () => pages().find((item) => matches(item, props.route()));
+  });
+  const contributed = computed(() => pages().find((item) => matches(item, props.route())));
   const page = () => {
     const registered = navigation();
     return registered && registered.key === contributed()?.key ? registered.value : null;
@@ -111,17 +174,49 @@ export function ModelSettings(props: {
   cleanup(() => {
     alive = false;
   });
+  const pending = signal<SearchDestination | null>(null);
   effect(() => {
     if (!runtime.ready() || contributed()) return;
-    const fallback = pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
+    const requested = props.route();
+    const channelMatch = requested
+      ? runtime
+          .settings()
+          .find((item) => isChannelSettingsContribution(item) && matches(item, requested))
+      : undefined;
+    const channelsRoute: SettingsRoute = {
+      instance: props.context.instance,
+      id: CHANNELS_SETTINGS_ID,
+    };
+    const channelsPage = channelMatch
+      ? (pages().find((item) => matches(item, channelsRoute)) ??
+        pages().find((item) => item.id === CHANNELS_SETTINGS_ID))
+      : undefined;
+    if (channelMatch && channelsPage) {
+      pending.set({
+        page: channelsPage.key,
+        id: encodeChannelSearchTarget(channelMatch.key, null),
+        title: '',
+        group: '',
+        keywords: [],
+      });
+    }
+    const fallback =
+      channelsPage ??
+      resolveSettingsPage(pages(), requested, (item) => matches(item, requested)) ??
+      pages().find((item) => matches(item, props.defaultRoute)) ??
+      pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
   const leave = (next: () => void) => {
+    if (hasOpenModalSurface()) return;
     const current = page();
     if (current?.leave) current.leave(next);
     else next();
   };
+  if (props.input.attach) {
+    cleanup(props.input.attach({ leave, busy }));
+  }
   const choose = (request: { from: string | null; to: string }) => {
     const valid = () =>
       alive &&
@@ -136,9 +231,171 @@ export function ModelSettings(props: {
         operations.error.set('');
         operations.notice.set('');
       }
+      anchor.set(null);
+      pending.set(null);
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
+  const query = signal('');
+  const composing = signal(false);
+  const field = signal<InputRef | null>(null);
+  const cursor = signal(0);
+  const anchor = signal<AnchorRequest | null>(null);
+  const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
+  const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
+  const resultNodes = new Map<string, ViewRef>();
+  const catalog = computed(() =>
+    pages().flatMap((item) => {
+      const title = contributionTitle(item);
+      const declared = item.declaration;
+      const names =
+        declared.kind === 'settings'
+          ? [
+              declared.title.fallback,
+              ...Object.values(declared.title.translations ?? {}).filter(
+                (name): name is string => typeof name === 'string',
+              ),
+            ]
+          : [];
+      const root = { page: item.key, id: null, title, group: '', keywords: [item.id, ...names] };
+      return [
+        root,
+        ...(runtime.settingsSearch?.(item) ?? []).map((child) => ({
+          ...child,
+          page: item.key,
+          group: child.group ?? title,
+          keywords: [...child.keywords, ...names],
+        })),
+      ];
+    }),
+  );
+  const results = computed(() => (query().trim() ? filterSettings(catalog(), query()) : []));
+  const resultKey = (row: SearchDestination) => JSON.stringify([row.page, row.id]);
+  const activeResult = () => results()[Math.min(cursor(), results().length - 1)];
+  const clearSearch = () => {
+    query.set('');
+    cursor.set(0);
+    field()?.blur();
+  };
+  const jump = (row: SearchDestination | undefined) => {
+    if (!row || busy() || composing() || hasOpenModalSurface()) return;
+    const from = contributed()?.key;
+    clearSearch();
+    leave(() => {
+      const target = pages().find((item) => item.key === row.page);
+      if (!alive || busy() || !target || contributed()?.key !== from) return;
+      anchor.set(null);
+      props.route.set({ instance: target.instance.instance, id: target.id });
+      pending.set(row);
+    });
+  };
+  effect(() => {
+    const row = pending();
+    const registration = navigation();
+    if (!row || contributed()?.key !== row.page || registration?.key !== row.page) return;
+    untracked(() => {
+      pending.set(null);
+      if (registration.value.nested()) registration.value.returnToRoot?.();
+      const id =
+        row.id === null
+          ? null
+          : registration.value.revealTarget
+            ? registration.value.revealTarget(row.id)
+            : row.id;
+      if (id) highlight(id);
+    });
+  });
+  const searchFocused = signal(false);
+  effect(() => {
+    const node = field();
+    if (
+      !props.input.opened() ||
+      !node ||
+      composing() ||
+      hasOpenModalSurface() ||
+      page()?.recording?.()
+    )
+      return;
+    cleanup(keymap.bind('mod+f', () => node.focus(), { when: 'always' }));
+    if (!searchFocused()) return;
+    const move = (delta: number) => {
+      cursor.set(Math.max(0, Math.min(results().length - 1, cursor() + delta)));
+      const row = activeResult();
+      if (row) resultNodes.get(resultKey(row))?.reveal({ vertical: 'nearest' });
+    };
+    for (const [key, delta] of [
+      ['up', -1],
+      ['down', 1],
+    ] as const)
+      cleanup(keymap.bind(key, () => move(delta), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
+  });
+  const searchBox = () => (
+    <View style={{ paddingHorizontal: terminal || !rail() ? 8 : 12, gap: 4 }}>
+      <SettingsSearch
+        label={tr('Search settings')}
+        composing={composing.set}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
+        value={query()}
+        ref={(node) => field.set(node)}
+        change={(value) => {
+          cursor.set(0);
+          query.set(value);
+        }}
+        onSubmit={() => jump(activeResult())}
+      />
+      <If when={Boolean(query().trim())}>
+        <Scroll
+          style={{ maxHeight: 180, flexShrink: 1 }}
+          contentStyle={{ gap: terminal ? 0 : 2, paddingTop: terminal ? 0 : 2 }}
+        >
+          <Each of={results()} key={resultKey}>
+            {(row) => (
+              <Button
+                ref={(node) => {
+                  const key = resultKey(row());
+                  resultNodes.set(key, node);
+                  cleanup(() => resultNodes.delete(key));
+                }}
+                surface="subtle"
+                selected={activeResult() === row()}
+                selectedStyle={selectedRowStyle()}
+                onPress={() => jump(row())}
+                style={{
+                  ...interactiveTransition(),
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                  borderRadius: terminal ? 0 : radius(8),
+                }}
+              >
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.text },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {[row().group, row().title].filter(Boolean).join(' › ')}
+                </Text>
+              </Button>
+            )}
+          </Each>
+          <If when={!results().length}>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.muted,
+                paddingHorizontal: 8,
+                paddingVertical: 6,
+              }}
+            >
+              {tr('No matching settings')}
+            </Text>
+          </If>
+        </Scroll>
+      </If>
+    </View>
+  );
   let seenNavigation = props.input.navigation?.() ?? 0;
   effect(() => {
     const next = props.input.navigation?.() ?? 0;
@@ -147,15 +404,40 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
-      const targetRoute =
-        requestedPage === 'external-agents'
-          ? props.defaultRoute
-          : { instance: props.context.instance, id: requestedPage };
-      const target =
-        pages().find((item) => matches(item, targetRoute)) ??
-        pages().find((item) => item.id === requestedPage);
+      const targetRoute = {
+        instance: props.context.instance,
+        id:
+          requestedPage === 'external-agents'
+            ? 'connections'
+            : requestedPage === 'tray-menu'
+              ? 'general'
+              : requestedPage,
+      };
+      const target = resolveSettingsPage(pages(), targetRoute, (item) =>
+        matches(item, targetRoute),
+      );
       if (!target) return;
       const from = contributed()?.key ?? null;
+      if (requestedPage === 'tray-menu') {
+        const targetRow: SearchDestination = {
+          page: target.key,
+          id: 'tray-menu',
+          title: '',
+          group: '',
+          keywords: [],
+        };
+        leave(() => {
+          if (!alive || busy() || (contributed()?.key ?? null) !== from) return;
+          if (!operations.pending().length) {
+            operations.error.set('');
+            operations.notice.set('');
+          }
+          anchor.set(null);
+          props.route.set({ instance: target.instance.instance, id: target.id });
+          pending.set(targetRow);
+        });
+        return;
+      }
       if (from === target.key) {
         const current = page();
         if (current?.nested() && current.returnToRoot) {
@@ -189,8 +471,19 @@ export function ModelSettings(props: {
       return;
     if (page()?.back() ?? true) close();
   };
-  const cancel = (request: BackAction) => () => back(request);
-  const input = (contribution: UiContributionRef): SettingsPageInput => ({
+  const terminal = platform.idiom === 'terminal';
+  // Overlays (Select, Popover, Menu) take Escape ahead of JS keymaps in NSH;
+  // unbind while any main-window modal dialog is open so it owns Escape, and let
+  // desktop inputs blur on first Escape before navigating back.
+  effect(() => {
+    if (!props.input.opened() || hasOpenModalSurface()) return;
+    cleanup(
+      keymap.bind('escape', () => back(backAction()), {
+        when: terminal ? 'always' : 'notEditing',
+      }),
+    );
+  });
+  const input = (contribution: UiContributionRef): SettingsPageInput<JSX.Element> => ({
     settings: {
       attach(value) {
         const registration = { key: contribution.key, value };
@@ -204,191 +497,344 @@ export function ModelSettings(props: {
   const title = () =>
     page()?.title() ?? (contributed() ? contributionTitle(contributed()!) : tr('Settings'));
   const action = () => page()?.action?.() ?? null;
-  const settingsToasts = createToastStore();
+  const SETTINGS_NOTICE_TOAST_ID = 'settings.notice';
   let lastNotice = '';
   effect(() => {
     const message = operations.notice();
     if (!message) {
-      lastNotice = '';
+      if (lastNotice) {
+        lastNotice = '';
+        toast.dismiss(SETTINGS_NOTICE_TOAST_ID);
+      }
       return;
     }
     if (message === lastNotice) return;
     lastNotice = message;
-    settingsToasts.show({ id: 'settings.notice', tone: 'info', message });
+    toast.show({ id: SETTINGS_NOTICE_TOAST_ID, tone: 'info', message });
   });
   cleanup(() => {
-    settingsToasts.dispose();
+    if (lastNotice) toast.dismiss(SETTINGS_NOTICE_TOAST_ID);
+    if (!operations.pending().length) operations.notice.set('');
   });
-  const terminal = platform.idiom === 'terminal';
-  const iconButton = {
-    ...controlStyle,
-    width: 32,
-    paddingHorizontal: 8,
-    alignItems: 'center',
-  } as const;
-  return (
-    <ModalDialog
-      size="page"
-      height={800}
-      onCancel={cancel(backAction())}
-      outside={<Toaster store={settingsToasts} top={dialogTop(12)} right={16} />}
+  const iconButton = () =>
+    ({
+      ...controlStyle(),
+      width: 32,
+      ...(terminal ? { minHeight: 16, paddingVertical: 0, borderRadius: 0 } : {}),
+      paddingHorizontal: 8,
+      alignItems: 'center',
+    }) as const;
+  const backToApp = (fullWidth: boolean) => (
+    <Button
+      surface="subtle"
+      accessibilityLabel={tr('Back to app')}
+      disabled={busy()}
+      onPress={inputAction(close, null)}
       style={{
-        flexDirection: rail() ? 'row' : 'column',
-        padding: 0,
-        gap: 0,
-        // Shaped as a window: its pane sits 8 in, concentric with this corner.
-        borderRadius: compact() ? 12 : 24,
-        // The border takes a whole terminal row but only one point of layout:
-        // the rest of that row keeps the title off it and rows on whole cells.
-        paddingTop: terminal ? 15 : 0,
+        ...controlStyle(),
+        ...interactiveTransition(),
+        ...(terminal
+          ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
+          : { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius(8) }),
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'flex-start',
+        gap: 8,
+        ...(fullWidth ? { width: '100%' } : { flexShrink: 0 }),
       }}
+      disabledStyle={controlDisabledStyle}
     >
-      <View
-        style={{
-          flexDirection: rail() ? 'column' : 'row',
-          flexWrap: rail() ? 'nowrap' : 'wrap',
-          width: rail() ? 200 : '100%',
-          flexShrink: 0,
-          paddingHorizontal: rail() ? 12 : 8,
-          paddingTop: rail() ? (terminal ? 0 : 20) : 8,
-          paddingBottom: rail() ? 16 : 0,
-          gap: 2,
-        }}
+      <Icon name="back" color={C.secondary} />
+      <Text
+        style={[
+          {
+            ...captionTextStyle,
+            color: C.secondary,
+            ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
+          },
+          { numberOfLines: 1, textOverflow: 'ellipsis' },
+        ]}
       >
-        <If when={rail()}>
+        {tr('Back to app')}
+      </Text>
+    </Button>
+  );
+  const sectionButtons = () => (
+    <Each of={pages()} key={(item) => item.key}>
+      {(item) => (
+        <Button
+          accessibilityLabel={tr('Settings section {section}', {
+            section: contributionTitle(item()),
+          })}
+          disabled={busy()}
+          selected={contributed()?.key === item().key}
+          onPress={inputAction(choose, {
+            from: contributed()?.key ?? null,
+            to: item().key,
+          })}
+          style={{
+            ...controlStyle(),
+            ...interactiveTransition(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            gap: 8,
+            ...(terminal
+              ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
+              : {
+                  paddingHorizontal: rail() ? 8 : 12,
+                  paddingVertical: 6,
+                  borderRadius: radius(8),
+                }),
+          }}
+          selectedStyle={selectedRowStyle()}
+          hoverStyle={{
+            backgroundColor: stateLayer(contributed()?.key === item().key ? 'selected' : 'quiet'),
+          }}
+          activeStyle={quietActiveStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon
+            name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
+            size={16}
+            color={contributed()?.key === item().key ? C.text : C.secondary}
+            filled={contributed()?.key === item().key}
+          />
           <Text
+            style={[
+              {
+                minWidth: 0,
+                flexShrink: 1,
+                ...captionTextStyle,
+                fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
+                color: contributed()?.key === item().key ? C.text : C.secondary,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {contributionTitle(item())}
+          </Text>
+        </Button>
+      )}
+    </Each>
+  );
+  const hasOuterTopChrome = () => topChromeBar || Boolean(props.input.topChrome?.());
+  const useInlineTitleBar = () => inlineTitleBar && !props.input.topChrome?.();
+  const narrowBackBar = () => {
+    if (useInlineTitleBar()) {
+      return (
+        <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
+          <View
             style={{
-              ...captionTextStyle,
-              fontWeight: '600',
-              color: C.muted,
-              paddingHorizontal: 12,
-              paddingTop: 2,
-              paddingBottom: 12,
+              flex: 1,
+              flexDirection: 'row',
+              alignItems: 'center',
+              paddingHorizontal: 8,
             }}
           >
-            {tr('Settings')}
-          </Text>
-        </If>
-        <Each of={pages()} key={(item) => item.key}>
-          {(item) => (
-            <Button
-              accessibilityLabel={tr('Settings section {section}', {
-                section: contributionTitle(item()),
-              })}
-              disabled={busy()}
-              selected={contributed()?.key === item().key}
-              onPress={inputAction(choose, {
-                from: contributed()?.key ?? null,
-                to: item().key,
-              })}
-              style={{ ...controlStyle, paddingVertical: 6 }}
-              selectedStyle={{ backgroundColor: C.raised }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+            {backToApp(false)}
+          </View>
+        </TitleBar>
+      );
+    }
+    if (terminal) return null;
+    return (
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 8,
+          paddingTop: hasOuterTopChrome() ? 4 : 8,
+        }}
+      >
+        {backToApp(false)}
+      </View>
+    );
+  };
+  const wide = signal(false);
+  const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const headerGutter = () => (terminal ? 0 : windowSize().width < 640 ? 12 : settingsGutter);
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        flexDirection: rail() ? 'row' : 'column',
+        backgroundColor: terminal ? C.background : C.chrome,
+        paddingTop: insets().top,
+        paddingLeft: insets().left,
+        paddingRight: insets().right,
+        paddingBottom: bottomInset(),
+      }}
+    >
+      <If
+        when={rail()}
+        else={
+          <View
+            style={{
+              flexShrink: 0,
+              backgroundColor: terminal ? C.background : C.chrome,
+              ...(terminal ? { borderBottomWidth: 1, borderBottomColor: C.line } : {}),
+            }}
+          >
+            {narrowBackBar()}
+            {!terminal ? searchBox() : null}
+            <If
+              when={terminal}
+              else={
+                <Scroll
+                  horizontal
+                  style={{ flexShrink: 0 }}
+                  contentStyle={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    paddingHorizontal: 8,
+                    paddingTop: useInlineTitleBar() ? 0 : 4,
+                    paddingBottom: 8,
+                    gap: 4,
+                  }}
+                >
+                  {sectionButtons()}
+                </Scroll>
+              }
             >
-              <Text
+              <View
                 style={{
-                  ...captionTextStyle,
-                  lineHeight: terminal ? 16 : 20,
-                  fontWeight: contributed()?.key === item().key ? '500' : undefined,
-                  color: contributed()?.key === item().key ? C.text : C.secondary,
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  paddingHorizontal: 8,
+                  gap: 8,
                 }}
               >
-                {contributionTitle(item())}
-              </Text>
-            </Button>
-          )}
-        </Each>
-      </View>
+                {backToApp(false)}
+                {sectionButtons()}
+              </View>
+            </If>
+            {terminal ? searchBox() : null}
+          </View>
+        }
+      >
+        <View
+          style={{
+            width: 224,
+            flexShrink: 0,
+            backgroundColor: terminal ? C.background : C.chrome,
+            paddingTop: terminal ? 0 : useInlineTitleBar() ? 0 : hasOuterTopChrome() ? 4 : 12,
+            gap: terminal ? 0 : 8,
+            ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
+          }}
+        >
+          <If when={useInlineTitleBar()}>
+            <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
+              <View />
+            </TitleBar>
+          </If>
+          <View
+            style={{
+              paddingHorizontal: terminal ? 8 : 12,
+              ...(terminal ? { paddingBottom: 16 } : {}),
+            }}
+          >
+            {backToApp(true)}
+          </View>
+          {searchBox()}
+          <Scroll
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{
+              paddingHorizontal: terminal ? 8 : 12,
+              paddingBottom: terminal ? 16 : 12,
+              gap: terminal ? 0 : 2,
+            }}
+          >
+            {sectionButtons()}
+          </Scroll>
+        </View>
+      </If>
       <View
         style={{
           flex: 1,
           minWidth: 0,
           minHeight: 0,
-          margin: terminal ? 0 : 8,
-          marginLeft: terminal || rail() ? 0 : 8,
-          backgroundColor: terminal ? undefined : C.background,
-          borderRadius: terminal ? 0 : 16,
+          margin: terminal ? 0 : PANEL_INSET,
+          marginLeft: terminal || rail() ? 0 : PANEL_INSET,
+          marginTop: terminal ? 0 : hasOuterTopChrome() ? 0 : rail() ? PANEL_INSET : 0,
+          ...(terminal && rail() ? { paddingLeft: 16 } : {}),
+          backgroundColor: terminal ? undefined : C.panel,
+          borderRadius: terminal ? 0 : radius(12),
           overflow: 'hidden',
         }}
       >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            minHeight: terminal ? 16 : compact() ? 48 : 64,
-            paddingLeft: settingsGutter + settingsInset,
-            paddingRight: terminal ? 0 : 12,
-          }}
-        >
-          <If when={page()?.nested() ?? false}>
-            <Button
-              disabled={busy()}
-              accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
-              tooltip={textTooltip(() => tr('Back'))}
-              onPress={inputAction(back, backAction())}
-              style={{ ...iconButton, marginLeft: terminal ? 0 : -8 }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
-              disabledStyle={controlDisabledStyle}
+        <View desktop={rail() && useInlineTitleBar() ? windowDrag : undefined}>
+          <View
+            style={{
+              width: '100%',
+              ...(terminal ? {} : { maxWidth: columnMaxWidth(), alignSelf: 'center' as const }),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: terminal ? 16 : rail() ? 56 : 52,
+              paddingLeft: headerGutter() + settingsInset,
+              paddingRight: headerGutter(),
+            }}
+          >
+            <If when={page()?.nested() ?? false}>
+              <Button
+                disabled={busy()}
+                accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
+                tooltip={textTooltip(() => tr('Back'))}
+                onPress={inputAction(back, backAction())}
+                style={{
+                  ...iconButton(),
+                  ...interactiveTransition(),
+                  marginLeft: terminal ? 0 : -8,
+                }}
+              >
+                <Icon name="back" color={C.secondary} />
+              </Button>
+            </If>
+            {page()?.titleIcon?.()}
+            <Text
+              role="header"
+              style={[
+                {
+                  flex: 1,
+                  minWidth: 0,
+                  color: C.text,
+                  ...pageTitleTextStyle,
+                },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
-              <Icon name="back" color={C.secondary} />
-            </Button>
-          </If>
-          <Text
-            style={[
-              {
-                flex: 1,
-                minWidth: 0,
-                color: C.text,
-                fontWeight: '600',
-                fontSize: 18,
-                lineHeight: 24,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
-          >
-            {title()}
-          </Text>
-          <If when={action()}>
-            <SettingsButton
-              label={action()!.label}
-              disabled={operations.busy() || busy() || action()!.disabled}
-              onPress={() => action()?.run()}
-            />
-          </If>
-          <Button
-            disabled={busy()}
-            accessibilityLabel={tr('Close settings')}
-            tooltip={textTooltip(() => tr('Close settings'))}
-            onPress={inputAction(close, null)}
-            style={iconButton}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="close" color={C.secondary} />
-          </Button>
+              {title()}
+            </Text>
+            <If when={action()}>
+              <SettingsButton
+                label={action()!.label}
+                disabled={operations.busy() || busy() || action()!.disabled}
+                onPress={() => action()?.run()}
+              />
+            </If>
+          </View>
         </View>
         <If
           when={
-            (!operations.hasInlineError() && Boolean(operations.error())) ||
+            (!page()?.ownsError?.() && Boolean(operations.error())) ||
             operations.pending().length > 0
           }
         >
           <View
             style={{
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: settingsGutter,
-              paddingBottom: terminal ? 4 : 8,
+              ...settingsColumnStyle(wide()),
+              paddingBottom: terminal ? 0 : 8,
             }}
           >
             <InlineCallout
-              tone={!operations.hasInlineError() && operations.error() ? 'danger' : 'info'}
+              tone={!page()?.ownsError?.() && operations.error() ? 'danger' : 'info'}
               message={
-                (!operations.hasInlineError() && operations.error()) ||
+                (!page()?.ownsError?.() && operations.error()) ||
                 tr('Checking whether settings changes were applied…')
               }
             />
@@ -396,10 +842,20 @@ export function ModelSettings(props: {
         </If>
         <View style={{ flex: 1, minHeight: 0 }}>
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
-            {(item) => runtime.render(item(), { sessionId: null, input: input(item()) })}
+            {(item) => (
+              <SettingsWideProvider value={wide.set}>
+                <SettingsAnchorProvider value={() => anchor()}>
+                  <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
+                    <SettingsDraftFocusProvider value={{}}>
+                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                    </SettingsDraftFocusProvider>
+                  </SettingsAnchorHighlightProvider>
+                </SettingsAnchorProvider>
+              </SettingsWideProvider>
+            )}
           </Each>
         </View>
       </View>
-    </ModalDialog>
+    </View>
   );
 }

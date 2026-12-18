@@ -39,18 +39,28 @@ absent Never shown
 tap id:toggle
 expect Windows: main,inspector
 expect Inside inspector
+expect Content updates: 1 disposed: 0
+tap id:change-content
+expect Content updates: 2 disposed: 0
 tap id:rename
 expect Inside inspector
 # The app closed it: no onOpenChange.
 tap id:toggle
 expect Windows: main
 expect Open: false changes none events none
+expect Content updates: 2 disposed: 1
+tap id:change-content
+expect Content updates: 2 disposed: 1
 tap id:toggle
 expect Inside inspector
+expect Content updates: 3 disposed: 1
 tap id:close
 expect Windows: main
 expect Open: false changes false close events none
 absent Inside inspector
+expect Content updates: 3 disposed: 2
+tap id:change-content
+expect Content updates: 3 disposed: 2
 covers [nsh/desktop] Window
 # window-ref
 tap id:case-window-ref
@@ -61,10 +71,14 @@ expect Document
 tap id:close
 expect Result: closed null
 absent Document
+covers [nsh/desktop] Window
 # window-access
 tap id:case-window-access
 tap id:overlay
 expect Result: overlay ERR_ACCESS_DENIED windows hud
+tap id:box-none
+expect Result: box-none ERR_ACCESS_DENIED windows palette
+absent Palette
 tap id:many
 expect Result: fourth ERR_ACCESS_DENIED windows d
 expect a
@@ -73,8 +87,10 @@ absent d
 tap id:cleanup
 expect Result: closed
 tap id:outside
-expect Result: outside TypeError
+expect Result: outside TypeError, bar 0 0, state null null
 covers [nsh/desktop] currentWindow
+covers [nsh/desktop] titleBar
+covers [nsh/desktop] windowState
 # window-props
 tap id:case-window-props
 expect Document

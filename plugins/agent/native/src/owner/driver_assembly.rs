@@ -20,7 +20,7 @@ use super::*;
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{DriverExit, cleanup::Evidence};
 use maka_agent_facts::durable::*;
-use maka_agent_facts::execution::ToolMode;
+use maka_agent_facts::execution::{CodeLanguage, ToolMode};
 use maka_agent_state::fold::RunView;
 use serde::de::DeserializeOwned;
 
@@ -63,28 +63,32 @@ impl Owner {
         cache.push((reference, snapshot));
     }
 
+    pub(super) fn cached_selection_snapshot(
+        &self,
+        reference: &ContentRef,
+    ) -> Option<Arc<crate::tools::SelectionSnapshot>> {
+        let mut cache = self
+            .selection_cache
+            .lock()
+            .expect("selection snapshot cache poisoned");
+        cache
+            .iter()
+            .position(|(key, _)| key == reference)
+            .map(|index| {
+                let entry = cache.remove(index);
+                let snapshot = Arc::clone(&entry.1);
+                cache.push(entry);
+                snapshot
+            })
+    }
+
     pub(super) async fn selection_snapshot(
         &self,
         state: &maka_agent_state::Store,
         run: RunId,
         reference: &ContentRef,
     ) -> Result<Arc<crate::tools::SelectionSnapshot>, RunError> {
-        let cached = {
-            let mut cache = self
-                .selection_cache
-                .lock()
-                .expect("selection snapshot cache poisoned");
-            cache
-                .iter()
-                .position(|(key, _)| key == reference)
-                .map(|index| {
-                    let entry = cache.remove(index);
-                    let snapshot = Arc::clone(&entry.1);
-                    cache.push(entry);
-                    snapshot
-                })
-        };
-        if let Some(snapshot) = cached {
+        if let Some(snapshot) = self.cached_selection_snapshot(reference) {
             state.verify_owned_content(run, reference.clone()).await?;
             return Ok(snapshot);
         }
@@ -115,7 +119,7 @@ impl Owner {
             .await
             .map_err(|error| RestorationError {
                 stage: None,
-                cause: RunError::InvalidInput(error),
+                cause: RunError::InvalidInput(error.to_string()),
             })?;
         let current = self
             .mutable_session(&view.spec.session_id)
@@ -156,12 +160,19 @@ impl Owner {
                 .into());
             }
         };
+        if self.settings.bot {
+            self.bot.load().await.map_err(|error| RestorationError {
+                stage: Some(AuthorityStage::ToolBindings),
+                cause: RunError::InvalidInput(error.to_string()),
+            })?;
+        }
+        let is_bot = self.settings.bot && self.bot.is(&view.spec.session_id);
         let read_only_discovery = self.scheduler.investigation_profile(&view.spec.session_id)
             == Some(DiscoveryWorkerTools::ReadOnly);
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
-        let host_tools = !read_only_discovery && (model.is_some() || external_bridge);
+        let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
-            self.mcp_projects.base.clone()
+            self.mcp_projects.base_ready().await
         } else {
             let floor = self
                 .capture_sandbox(
@@ -204,7 +215,14 @@ impl Owner {
             } => request_fingerprint.unwrap_or_default(),
             _ => String::new(),
         };
+        let memory = match &view.spec.memory_projection {
+            Some(reference) => Some(Arc::new(self.run_content(view.run, reference).await?)),
+            None => None,
+        };
         let basis = CapturedRun {
+            automatic_memory_epoch: view.spec.automatic_memory_epoch,
+            memory_admission: view.spec.memory_admission,
+            memory,
             mcp_catalog: Some(catalog.clone()),
             mcp_revision: view.spec.mcp_revision.clone(),
             client_mcp: catalog.client_mcp,
@@ -248,7 +266,7 @@ impl Owner {
         mcp: &crate::mcp::Catalog,
         frozen: &crate::tools::SelectionSnapshot,
     ) -> Result<maka_tools::ToolCatalog, RunError> {
-        let mut live = self
+        let live = self
             .tool_catalog
             .for_run(
                 self.configuration.clone(),
@@ -256,14 +274,33 @@ impl Owner {
                 access.clone(),
             )
             .map_err(RunError::InvalidInput)?;
-        // Keep Goal tool visibility static across turns so starting or completing a Goal
-        // never mutates the tool catalog or exec.description prefix cache.
-        if self.settings.goals {
-            live = live
-                .with_always_visible(super::goal::tools::NAMES)
-                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
-        }
-        let live_tools = mcp.for_run(access, live).map_err(RunError::InvalidInput)?;
+        let live_tools = mcp
+            .for_run(access.clone(), live)
+            .map_err(RunError::InvalidInput)?;
+        let live_tools = self
+            .tool_providers
+            .for_run(access.clone(), &mcp.bindings, live_tools)
+            .map_err(RunError::InvalidInput)?;
+        let owner = access.owner().map_err(RunError::InvalidInput)?;
+        let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
+        let live_tools =
+            super::image_generation::bind_for_run(owner.clone(), access.clone(), live_tools)
+                .map_err(RunError::InvalidInput)?;
+        let live_tools = super::video_view::bind_for_run(owner.clone(), access.clone(), live_tools)
+            .map_err(RunError::InvalidInput)?;
+        let live_tools =
+            super::mcp::tools::bind_for_run(owner.clone(), access.clone(), &self.tools, live_tools)
+                .map_err(RunError::InvalidInput)?;
+        let live_tools = super::settings_tools::bind_for_run(
+            owner.clone(),
+            access.clone(),
+            &self.tools,
+            live_tools,
+        )
+        .map_err(RunError::InvalidInput)?;
+        let live_tools =
+            super::quick_tools_tools::bind_for_run(owner, access, &self.tools, live_tools)
+                .map_err(RunError::InvalidInput)?;
         // Keep the admitted tool declarations across Host activations.
         let direct_only: std::collections::BTreeSet<_> =
             live_tools.direct_only().names().into_iter().collect();
@@ -288,13 +325,22 @@ impl Owner {
                         != mcp.bindings.get(&definition.name)
             })
             .map(|definition| definition.name.as_str())
+            .chain(
+                self.memory_extraction_tool_names()
+                    .filter(|_| !can_mark_memory),
+            )
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP]
-            .into_iter()
-            .chain(discovery::VISIBLE_TOOLS.iter().copied())
-            .filter(|name| catalog.contains(name))
-            .collect();
+        let always_visible: Vec<_> = [
+            bot::SEND_USER,
+            bot::SLEEP,
+            super::image_generation::NAME,
+            super::video_view::NAME,
+        ]
+        .into_iter()
+        .chain(discovery::VISIBLE_TOOLS.iter().copied())
+        .filter(|name| catalog.contains(name))
+        .collect();
         catalog
             .with_always_visible(&always_visible)
             .map_err(|error| RunError::InvalidInput(error.to_string()))
@@ -318,6 +364,7 @@ impl Owner {
                     claim.clone(),
                     stage.clone(),
                     diagnostic.clone(),
+                    &self.revision.activation,
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
                 )
                 .await
@@ -335,16 +382,15 @@ impl Owner {
         view: RunView,
         claim: maka_agent_state::DriverClaim,
         cancellation: CancellationToken,
-    ) -> (
-        Result<DriverExit, RunError>,
-        maka_plugin_core::operation::OperationCleanup,
-    ) {
-        let mut scope_cleanup = maka_plugin_core::operation::OperationCleanup::Confirmed;
+    ) -> (Result<DriverExit, RunError>, driver_cleanup::ScopeCleanup) {
+        let mut scope_cleanup = driver_cleanup::ScopeCleanup::Confirmed;
         let result: Result<DriverExit, RunError> = async {
             if claim.run() != view.run || claim.purpose() != maka_agent_state::DriverPurpose::Business {
                 return Err(RunError::InvalidInput("not the admitted business driver claim".into()));
             }
-            self.require_execution_spec(&view.spec).await.map_err(RunError::InvalidInput)?;
+            self.require_execution_spec(&view.spec)
+                .await
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {
@@ -363,9 +409,12 @@ impl Owner {
                 }
             };
             let (lease, effects) = scope.accept(cancellation.clone());
-            scope_cleanup = maka_plugin_core::operation::OperationCleanup::Unconfirmed;
+            scope_cleanup = driver_cleanup::ScopeCleanup::Unconfirmed;
             let mut original_driver = None;
-            let mut cleanup_confirmed = false;
+            let mut preflight_cells: Option<Arc<driver_cells::RunCells>> = None;
+            let mut finish_state = driver_cleanup::ScopeCleanup::Unconfirmed;
+            let mut client_mcp = None;
+            let mut client_mcp_settlement = None;
             let mut preflight_stage = Some(AuthorityStage::WorkspaceScope);
             let mut publication_store = self.durable.clone();
             // Preserve the physical lease even if data preparation fails before the driver starts.
@@ -373,6 +422,11 @@ impl Owner {
             // inline through the cleanup and queue futures during history replay.
             let result = Box::pin(async {
                 let access = self.run_access(Arc::new(view.spec.clone()), claim.clone(), &lease).map_err(RunError::InvalidInput)?;
+                let _progress = current.configuration.parent_session_id.as_deref().map(|parent| {
+                    let run = worker_progress::Run::new(self.progress.group(parent), access.execution().clone());
+                    let _ = access.progress.set(Arc::downgrade(&run));
+                    run
+                });
                 let writer = self.store.data_writer_for_work(access.custody().as_ref(), &view.spec.session_id)?;
                 let state = self.durable.with_data_writer(writer)?;
                 publication_store = state.clone();
@@ -380,19 +434,24 @@ impl Owner {
                 let (basis, selection) = self.restored_data(&view).await.map_err(|failure| { preflight_stage = failure.stage; failure.cause })?;
                 preflight_stage = Some(AuthorityStage::ToolBindings);
                 let catalog = self.run_catalog(access.clone(), basis.mcp_catalog.as_ref().ok_or_else(|| RunError::InvalidInput("current MCP capability is unavailable".into()))?, &selection)?;
+                if let (Some(memory), Some(model)) = (&basis.memory, &basis.model) {
+                    preflight_stage = None;
+                    let tokens = self.tool_catalog.fixed_schema_tokens(model, basis.tool_discovery, catalog.definitions());
+                    memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens).map_err(RunError::InvalidInput)?;
+                }
                 preflight_stage = Some(AuthorityStage::BackendScope);
                 let cleanup = Evidence::default();
                 let workers = TaskTracker::new();
                 let (preview_sender, preview) = tokio::sync::watch::channel(None);
                 let mut original_external_effects = None;
                 let work_cancellation = cancellation.child_token();
-                let language = basis.model.as_ref().map(|model| model.code_language).unwrap_or_default();
+                let language = basis.model.as_ref().map_or(CodeLanguage::JavaScript, |model| model.code_language);
                 let mode = basis.model.as_ref().map(|model| model.tool_mode).unwrap_or_default();
                 let uses_maka_tools = basis.model.is_some() || basis.executor.as_ref().is_some_and(|executor| executor.selection.executor == "external");
                 let cells_enabled = uses_maka_tools && mode == ToolMode::CodeMode;
                 let cells = cells_enabled.then(|| driver_cells::RunCells::new(
                     self.clone(), access.clone(), self.code_executor.clone().with_language(language),
-                    workers.clone(), cleanup.clone(),
+                    cleanup.clone(),
                 )).transpose().map_err(RunError::Tool)?;
                 let backend = match (&basis.model, &basis.executor) {
                     (Some(accepted), None) => {
@@ -407,6 +466,7 @@ impl Owner {
                             source.with_pricing(pricing.clone())
                         } else { source };
                         let model = driver_model::DriverModel {
+                        memory: basis.memory.clone(),
                         state: state.clone(),
                         history: state.session_history(view.spec.owner.clone(), view.spec.session_id.clone()),
                         log: Arc::new(lease.store()),
@@ -415,25 +475,60 @@ impl Owner {
                         resources: self.services.model_preparation_resources(),
                         execution: access.execution().clone(),
                         cancellation: work_cancellation.clone(),
+                        activation_stop: self.stop.clone(),
                         cleanup: cleanup.clone(),
                         workers: workers.clone(),
                         original_cleanup: Default::default(),
                         conversation: Default::default(),
+                        replay_cache: Default::default(),
+                        handoffs: self.prompt_handoffs.clone(),
+                        video_view_enabled: catalog.contains(super::video_view::NAME),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
                     }
                     (None, Some(accepted)) => {
-                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view, cells.as_deref()).await? {
+                        preflight_cells = cells.clone();
+                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
                             return Ok(exit);
                         }
                         let mut backend = match self.executors.restore(accepted) {
                             Ok(backend) => backend,
                             Err(error @ crate::executor::RestoreError::Changed)
-                                if accepted.selection.executor == "external"
-                                    && accepted.selection.settings.runtime.as_deref() == Some("antigravity") => {
+                                if accepted.selection.executor == "external" => {
                                 preflight_stage = None;
+                                if let Some(cells) = cells.as_deref() {
+                                    use maka_agent_engine::ports::CellPorts;
+                                    let current = state.frontier(view.run).await?;
+                                    for cell in current.cells.values() {
+                                        if cell.owner.run() != Some(current.run) {
+                                            continue;
+                                        }
+                                        if cell.has_unsettled_effects()
+                                            && !(current.stopped && cell.settled_for_cancellation())
+                                        {
+                                            match cells.observe_original_cell(&current, cell).await {
+                                                Ok(_) | Err(RunError::Blocked(_)) => {}
+                                                Err(RunError::Tool(
+                                                    error @ (maka_agent_facts::tools::ToolError::OutcomeUnknown(_)
+                                                    | maka_agent_facts::tools::ToolError::OperationUnknown { .. }),
+                                                )) => {
+                                                    tracing::warn!(
+                                                        run = %current.run,
+                                                        cell = %cell.id,
+                                                        %error,
+                                                        "Original Cell child outcome is unavailable while retiring replaced executor"
+                                                    );
+                                                }
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(exit) = Engine::new(state.clone()).retire_replaced_native_executor(&claim, UnixMillis(now() as i64)).await? {
+                                    if matches!(&exit, DriverExit::Terminal { .. }) {
+                                        self.wake_notify.notify_one();
+                                    }
                                     return Ok(exit);
                                 }
                                 preflight_stage = Some(AuthorityStage::BackendScope);
@@ -444,16 +539,20 @@ impl Owner {
                         let effects = driver_external_effects::NativeExternalEffects::new(self.clone(), access.clone(), claim.clone(), cleanup.clone(), workers.clone(), cells.clone())?;
                         original_external_effects = Some(effects.clone());
                         if accepted.selection.executor == "external" {
-                            let current = access.live_configuration().await?;
-                            let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
-                            let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
-                                view.spec.session_id.clone(), tokio::runtime::Handle::current(),
-                            ));
-                            backend.bind_host_tools(crate::executor::external::HostTools {
-                                availability: maka_tools::availability::Availability::new(tools, loaded),
-                                code_language: language,
-                                effects: Arc::new(effects),
-                            });
+                            if view.external.as_ref().is_some_and(|task| task.admitted) {
+                                access.observation_configuration().await?;
+                            } else {
+                                let current = access.live_configuration().await?;
+                                let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
+                                let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
+                                    view.spec.session_id.clone(), tokio::runtime::Handle::current(),
+                                ));
+                                backend.bind_host_tools(crate::executor::external::HostTools {
+                                    availability: maka_tools::availability::Availability::new(tools, loaded),
+                                    code_language: language,
+                                    effects: Arc::new(effects),
+                                });
+                            }
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
@@ -474,6 +573,7 @@ impl Owner {
                     workers,
                 ));
                 original_driver = Some(driver.clone());
+                preflight_cells = None;
                 if let Some(effects) = original_external_effects { driver.attach_external_effects(effects)?; }
                 self.runs.state().await.controls.insert(
                     view.spec.session_id.clone(),
@@ -487,7 +587,21 @@ impl Owner {
                     },
                 );
                 self.runs.state().await.preparing.remove(&view.spec.session_id);
-                self.title_after_message(access.execution().clone(), access.custody().clone());
+                if let Some(title) = view
+                    .external
+                    .as_ref()
+                    .and_then(|task| task.session_title.as_deref())
+                {
+                    self.apply_executor_title(
+                        &access.execution().session_id,
+                        title,
+                        access.custody().as_ref(),
+                        &cancellation,
+                    )
+                    .await;
+                } else {
+                    self.title_after_message(access.execution().clone(), access.custody().clone());
+                }
                 preflight_stage = None;
                 let engine = Engine::new(state.clone());
                 let mut changes = state.subscribe()?;
@@ -578,17 +692,39 @@ impl Owner {
                     }
                 };
                 claim.deactivate();
+                // Before the next queued Run of this session can start.
+                if matches!(&driven, Ok(DriverExit::Terminal { .. }))
+                    && let driver::NativeBackend::Model { model, .. } = &driver.backend
+                {
+                    model.hand_off_prompt_prefix();
+                }
                 {
                     let mut runs = self.runs.state().await;
-                    if runs.controls.get(&view.spec.session_id).is_some_and(|control| control.execution.run_id == view.run) {
-                        runs.controls.remove(&view.spec.session_id);
+                    if runs
+                        .controls
+                        .get(&view.spec.session_id)
+                        .is_some_and(|control| control.execution.run_id == view.run)
+                        && let Some(control) = runs.controls.remove(&view.spec.session_id)
+                    {
+                        client_mcp = control.basis.client_mcp;
+                        client_mcp_settlement = client_mcp.map(|_| effects.settlement_observer());
+                        runs.finishing.insert(
+                            view.spec.session_id.clone(),
+                            FinishingRun {
+                                run: view.run,
+                                client_mcp,
+                                settlement: client_mcp_settlement.clone(),
+                            },
+                        );
                     }
                 }
-                if matches!(&driven, Ok(DriverExit::Terminal { .. })) {
-                    self.wake_notify.notify_one();
-                }
-                let cleaned = driver.finish().await;
-                cleanup_confirmed = cleaned.is_ok();
+                let terminal_exit = matches!(&driven, Ok(DriverExit::Terminal { .. }));
+                let cleaned = driver.finish(terminal_exit).await;
+                finish_state = match &cleaned {
+                    Ok(driver::Finish::Confirmed) => driver_cleanup::ScopeCleanup::Confirmed,
+                    Ok(driver::Finish::Pending) => driver_cleanup::ScopeCleanup::Pending,
+                    Err(_) => driver_cleanup::ScopeCleanup::Unconfirmed,
+                };
                 if let Err(error) = &cleaned {
                     tracing::error!(
                         run = %view.run,
@@ -598,11 +734,15 @@ impl Owner {
                         "Original driver finish left cleanup unconfirmed"
                     );
                 }
-                // Preserve an uncertain original batch alongside its cleanup state.
-                if !matches!(&driven, Err(RunError::PublicationUncertain { .. })) {
-                    cleaned?;
+                // Preserve any original driver failure alongside its cleanup state;
+                // unconfirmed cleanup is still enforced below via `finish_state`.
+                match driven {
+                    Ok(exit) => {
+                        cleaned?;
+                        Ok(exit)
+                    }
+                    Err(error) => Err(error),
                 }
-                driven
             })
             .await;
             let result = match (result, preflight_stage) {
@@ -612,31 +752,84 @@ impl Owner {
                 }
                 (result, _) => result,
             };
-            // Constructors before NativeDriver only assemble ports; none dispatch Run-owned work.
+            // Constructors before NativeDriver only assemble ports; preflight Cell
+            // observation must still prove its own VM/reader cleanup before releasing the Scope.
             // A pending canonical batch still owns its original payload independently of that proof.
-            if original_driver.is_none() && !matches!(&result, Err(RunError::PublicationUncertain { .. })) { cleanup_confirmed = true; }
+            if original_driver.is_none() && !matches!(&result, Err(RunError::PublicationUncertain { .. })) {
+                finish_state = match &preflight_cells {
+                    Some(cells) => {
+                        cells.coordinator.cancel();
+                        cells.join_original_workers().await;
+                        match cells.original_cleanup_confirmed().await {
+                            Ok(true) if !cells.has_original_workers() => {
+                                preflight_cells = None;
+                                driver_cleanup::ScopeCleanup::Confirmed
+                            }
+                            Ok(_) => driver_cleanup::ScopeCleanup::Unconfirmed,
+                            Err(error) => {
+                                tracing::error!(
+                                    run = %view.run,
+                                    session = %view.spec.session_id,
+                                    cleanup_error = %error,
+                                    "Preflight Cell cleanup remained unconfirmed"
+                                );
+                                driver_cleanup::ScopeCleanup::Unconfirmed
+                            }
+                        }
+                    }
+                    None => driver_cleanup::ScopeCleanup::Confirmed,
+                };
+            }
             let pending = match &result { Err(RunError::PublicationUncertain { publication, .. }) => Some(publication.clone()), _ => None };
-            if !cleanup_confirmed || pending.is_some() {
-                let _historical_failure = effects.seal();
-                self.retain_original_scope(
+            if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
+                let pending_teardown = finish_state == driver_cleanup::ScopeCleanup::Pending
+                    && pending.is_none()
+                    && match effects.seal() {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                run = %view.run,
+                                session = %view.spec.session_id,
+                                %error,
+                                "Original executor work effects failed before pending teardown"
+                            );
+                            false
+                        }
+                    };
+                if !pending_teardown {
+                    let _historical_failure = effects.seal();
+                }
+                self.retain_scope(
                     view.spec.session_id.clone(),
                     lease,
                     driver_cleanup::OriginalScope::Driver {
                         driver: original_driver,
+                        cells: preflight_cells,
                         effects,
                         state: publication_store,
                         pending,
                     },
+                    pending_teardown,
+                    client_mcp,
+                    client_mcp_settlement,
                 )
                 .await;
+                if pending_teardown {
+                    scope_cleanup = driver_cleanup::ScopeCleanup::Pending;
+                    return result;
+                }
                 return result.and(Err(RunError::CleanupUnconfirmed));
             }
             if let Err(error) = effects.settle().await {
-                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, effects, state: publication_store, pending: None }).await;
+                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, cells: preflight_cells, effects, state: publication_store, pending: None }).await;
                 return result.and(Err(RunError::Store(error)));
             }
+            drop(original_driver);
+            if let Err(error) = self.mcp_projects.prune().await {
+                tracing::warn!(error = %error, "MCP snapshot prune failed after Run cleanup");
+            }
             lease.finish();
-            scope_cleanup = maka_plugin_core::operation::OperationCleanup::Confirmed;
+            scope_cleanup = driver_cleanup::ScopeCleanup::Confirmed;
             result
         }.await;
         (result, scope_cleanup)

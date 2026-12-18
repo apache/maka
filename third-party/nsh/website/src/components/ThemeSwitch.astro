@@ -48,14 +48,28 @@ const icons = {
       sync();
     };
     sync();
+    // A page restored from the back/forward cache kept its old theme.
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      try {
+        const stored = localStorage.getItem('theme');
+        root.dataset.themePref = stored === 'light' || stored === 'dark' ? stored : 'system';
+      } catch {
+        return;
+      }
+      (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
+      sync();
+    });
     group.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-pref]');
       if (b) choose(b.dataset.pref!);
     });
     group.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       const i = buttons.findIndex((b) => b.dataset.pref === root.dataset.themePref);
-      const next = buttons[(i + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length];
+      const nextKey = root.dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
+      const next = buttons[(i + (e.key === nextKey ? 1 : buttons.length - 1)) % buttons.length];
       choose(next.dataset.pref!);
       next.focus();
       e.preventDefault();

@@ -1,28 +1,33 @@
-//! `nsh update`: replaces the installed distribution (`~/.nsh`,
+//! `nsh upgrade`: replaces the installed distribution (`~/.nsh`,
 //! `%LOCALAPPDATA%\nsh`, wherever the install script put it) with the latest
 //! release or nightly build on GitHub Releases, the same archives the install
 //! scripts download, checked against their `.sha256`.
 //!
 //! The channel a build is on is stamped at build time (`NSH_CHANNEL`, set by
-//! the release workflow's nightly run), so `nsh update` stays on it;
-//! naming a channel switches (`nsh update nightly`, as `rustup update
+//! the release workflow's nightly run), so `nsh upgrade` stays on it;
+//! naming a channel switches (`nsh upgrade nightly`, as `rustup update
 //! nightly`). The latest release is read from the redirect of
 //! `releases/latest` and the nightly's revision from its `nsh-release.json`,
 //! neither of them an API call, so no rate limit applies. The directory is
 //! swapped by `nsh_updater`'s installation, which also handles Windows'
 //! running executable; the components installed beside it
-//! (`crate::component`) are added again by the new nsh.
+//! (`crate::component`) are added again by the new nsh. NSH's home
+//! (`~/.nsh`) is by default the distribution's directory itself: what NSH
+//! keeps there and no release ships ([`HOME_ENTRIES`]) is set aside while
+//! the directory is replaced, then put back.
 
 use std::{
     fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context as _, bail};
 use nsh_updater::install::Installation;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use ureq::{config::ConfigBuilder, typestate::AgentScope};
 
 use crate::{runtime, ui};
 
@@ -32,6 +37,10 @@ const REPOSITORY: &str = "longbridge/nsh";
 const NIGHTLY: &str = "nightly";
 /// The nightly's description of itself, an asset of the release.
 const RELEASE_INFO: &str = "nsh-release.json";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A release channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -44,7 +53,7 @@ pub(crate) enum Channel {
 
 impl Channel {
     /// The channel this build was published on.
-    fn current() -> Channel {
+    pub(crate) fn current() -> Channel {
         if env!("NSH_CHANNEL") == "nightly" {
             Channel::Nightly
         } else {
@@ -59,6 +68,13 @@ impl Channel {
         }
     }
 }
+
+/// What NSH keeps in its home (`nsh_bundler::nshm::home`, by default the
+/// distribution's own directory, `~/.nsh`) and no release ships: the
+/// installed nshm, the builds they share, and the checkout `install.sh
+/// --source` builds from. Replacing the distribution keeps them, as the
+/// install scripts do.
+const HOME_ENTRIES: [&str; 3] = ["nshms", "builds", "source"];
 
 /// `nsh-release.json`.
 #[derive(Debug, Deserialize)]
@@ -84,7 +100,7 @@ struct Offer {
     newer: bool,
 }
 
-/// `nsh update [stable|nightly]`.
+/// `nsh upgrade [stable|nightly]`.
 pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
     let current = Channel::current();
     let channel = channel.unwrap_or(current);
@@ -93,6 +109,9 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
     let installation = Installation::directory(&root, &exe)
         .context("the nsh executable is not inside its distribution")?;
     installation.remove_leftovers();
+    let kept = kept_dir(&root)?;
+    // What an update that stopped before putting it back left aside.
+    put_back(&kept, &root)?;
     if !installation.can_install() {
         bail!(
             "cannot write next to {}; update it as the user who installed it",
@@ -136,9 +155,13 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
         download(&agent, &url, &archive, &step)?;
         step.finish();
         let step = ui::Step::start(format!("installing into {}", ui::path(&root)));
-        installation
+        set_aside(&root, &kept)?;
+        let installed = installation
             .install(&archive)
-            .with_context(|| format!("replace {}", root.display()))?;
+            .with_context(|| format!("replace {}", root.display()));
+        // Into the new distribution, or the old one if it stayed.
+        put_back(&kept, &root)?;
+        installed?;
         step.finish();
         anyhow::Ok(())
     })();
@@ -166,11 +189,18 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
             );
         }
     }
+    // The app here builds its nshm against the new nsh: in the
+    // background, before its next `nsh run`.
+    if let Ok(dir) = std::env::current_dir().and_then(|cwd| {
+        crate::nshm::app_dir(&cwd).map_err(|e| std::io::Error::other(e.to_string()))
+    }) {
+        crate::rust_app::spawn_prebuild(&exe, &dir);
+    }
     Ok(())
 }
 
 /// The distribution's directory holding `exe` (`<root>/bin/nsh`), or why
-/// `nsh update` leaves this nsh to whatever installed it.
+/// `nsh upgrade` leaves this nsh to whatever installed it.
 fn distribution(exe: &Path) -> anyhow::Result<PathBuf> {
     let text = exe.to_string_lossy().replace('\\', "/");
     let managers = [
@@ -203,6 +233,76 @@ fn distribution(exe: &Path) -> anyhow::Result<PathBuf> {
             ui::path(exe)
         ),
     }
+}
+
+/// Where [`HOME_ENTRIES`] wait while the distribution `root` is replaced:
+/// beside it (a rename needs the same volume), `.<name>-kept`.
+fn kept_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        bail!("{} has no parent directory", root.display());
+    };
+    let name = name.to_string_lossy();
+    Ok(parent.join(format!(".{}-kept", name.trim_start_matches('.'))))
+}
+
+/// Moves the [`HOME_ENTRIES`] of `root` into `kept`; on failure, moves back
+/// what it moved.
+fn set_aside(root: &Path, kept: &Path) -> anyhow::Result<()> {
+    let mut moved = Vec::new();
+    let result = (|| {
+        for name in HOME_ENTRIES {
+            let from = root.join(name);
+            if fs::symlink_metadata(&from).is_err() {
+                continue;
+            }
+            fs::create_dir_all(kept).with_context(|| format!("create {}", kept.display()))?;
+            fs::rename(&from, kept.join(name))
+                .with_context(|| format!("set {} aside", from.display()))?;
+            moved.push(name);
+        }
+        anyhow::Ok(())
+    })();
+    if result.is_err() {
+        for name in moved {
+            let _ = fs::rename(kept.join(name), root.join(name));
+        }
+        let _ = fs::remove_dir(kept);
+    }
+    result
+}
+
+/// Moves what [`set_aside`] put in `kept` back into `root`, then removes
+/// `kept`. Nothing to do without `kept`; an entry `root` already has (a
+/// release that ships it) is not overwritten, and `kept` stays with it.
+fn put_back(kept: &Path, root: &Path) -> anyhow::Result<()> {
+    let Ok(entries) = fs::read_dir(kept) else {
+        return Ok(());
+    };
+    let mut left = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", kept.display()))?;
+        let to = root.join(entry.file_name());
+        if fs::symlink_metadata(&to).is_ok() {
+            left.push(entry.path());
+            continue;
+        }
+        fs::rename(entry.path(), &to).with_context(|| {
+            format!(
+                "put {} back: move it to {} yourself",
+                entry.path().display(),
+                to.display()
+            )
+        })?;
+    }
+    if !left.is_empty() {
+        bail!(
+            "{} already exists; what was there before is kept in {}",
+            root.join(left[0].file_name().unwrap_or_default()).display(),
+            kept.display()
+        );
+    }
+    let _ = fs::remove_dir(kept);
+    Ok(())
 }
 
 /// The archive of this machine's platform.
@@ -242,10 +342,28 @@ pub(crate) fn asset_url(tag: &str, asset: &str) -> String {
     format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{asset}")
 }
 
+/// Timeouts shared by release and TypeScript downloads.
+pub(crate) fn download_config() -> ConfigBuilder<AgentScope> {
+    download_config_with_timeouts(CONNECT_TIMEOUT, RESPONSE_TIMEOUT, DOWNLOAD_TIMEOUT)
+}
+
+fn download_config_with_timeouts(
+    connect: Duration,
+    response: Duration,
+    total: Duration,
+) -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_recv_response(Some(response))
+        .timeout_per_read(Some(response))
+        .timeout_global(Some(total))
+}
+
 /// Errors as statuses, redirects not followed: `releases/latest` names the
 /// latest release in its `Location`.
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    download_config()
         .http_status_as_error(false)
         .max_redirects(0)
         .build()
@@ -377,7 +495,7 @@ pub(crate) fn download(
         });
     }
     file.sync_all()?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = crate::hex(&hasher.finalize());
     if actual != expected {
         bail!("the download of {url} does not match its SHA-256");
     }
@@ -386,7 +504,98 @@ pub(crate) fn download(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead as _, BufReader},
+        net::{SocketAddr, TcpListener},
+        thread::{self, JoinHandle},
+    };
+
     use super::*;
+
+    fn serve(response: &'static [u8], keep_open: bool) -> (SocketAddr, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(response).unwrap();
+            if keep_open {
+                // Wait for the client to close, with a deadline even if its timeout is broken.
+                let _ = stream.read(&mut [0]);
+            }
+            request
+        });
+        (address, server)
+    }
+
+    fn test_download_config() -> ConfigBuilder<AgentScope> {
+        download_config_with_timeouts(
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_secs(3),
+        )
+        .proxy(None)
+    }
+
+    #[test]
+    fn a_silent_proxy_times_out_while_connecting() {
+        let (address, server) = serve(b"", true);
+        let proxy = ureq::Proxy::new(&format!("http://{address}")).unwrap();
+        let agent = test_download_config().proxy(Some(proxy)).build().into();
+        let url = "https://127.0.0.1:1/archive";
+        let error = get(&agent, url).unwrap_err();
+        assert!(format!("{error:#}").contains(url));
+        assert!(
+            matches!(
+                error.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::Timeout(ureq::Timeout::Connect))
+            ),
+            "{error:#}"
+        );
+        assert_eq!(server.join().unwrap(), "CONNECT 127.0.0.1:1 HTTP/1.1");
+    }
+
+    #[test]
+    fn a_stalled_response_body_times_out_while_reading() {
+        let (address, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello", true);
+        let agent = test_download_config().build().into();
+        let response = get(&agent, &format!("http://{address}/archive")).unwrap();
+        let mut body = Vec::new();
+        let error = response
+            .into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<ureq::Error>()),
+                Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+            ),
+            "{error}"
+        );
+        assert_eq!(body, b"hello");
+        assert_eq!(server.join().unwrap(), "GET /archive HTTP/1.1");
+    }
+
+    #[test]
+    fn a_complete_response_body_is_read() {
+        let (address, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false);
+        let agent = test_download_config().build().into();
+        let response = get(&agent, &format!("http://{address}/archive")).unwrap();
+        assert_eq!(response.into_body().read_to_vec().unwrap(), b"hello");
+        assert_eq!(server.join().unwrap(), "GET /archive HTTP/1.1");
+    }
 
     #[test]
     fn the_latest_release_is_read_from_its_url() {
@@ -418,6 +627,88 @@ mod tests {
                 .to_string()
                 .contains("brew upgrade")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A distribution at `root`: `bin/nsh` and a runtime of `version`.
+    fn distribution_at(root: &Path, version: &str) {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("runtime")).unwrap();
+        fs::write(root.join("runtime/version"), version).unwrap();
+        let exe = root.join("bin/nsh");
+        fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upgrade_keeps_what_nsh_home_holds() {
+        let dir = std::env::temp_dir().join(format!("nsh-self-update-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join(".nsh");
+        distribution_at(&root, "old");
+        fs::write(root.join("README.md"), "old").unwrap();
+        fs::create_dir_all(root.join("nshms/icon@1.0.0")).unwrap();
+        fs::write(root.join("nshms/icon@1.0.0/nshm.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("builds/abc")).unwrap();
+        fs::create_dir_all(root.join("source/.git")).unwrap();
+        // The release, as `nsh-<host>.tar.gz` holds it: `nsh/...`.
+        let release = dir.join("release/nsh");
+        distribution_at(&release, "new");
+        let archive = dir.join("nsh.tar.gz");
+        let gz = flate2::write::GzEncoder::new(
+            fs::File::create(&archive).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        tar.append_dir_all("nsh", &release).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let installation = Installation::directory(&root, &root.join("bin/nsh")).unwrap();
+        let kept = kept_dir(&root).unwrap();
+        assert_eq!(kept, dir.join(".nsh-kept"));
+        set_aside(&root, &kept).unwrap();
+        installation.install(&archive).unwrap();
+        put_back(&kept, &root).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("runtime/version")).unwrap(),
+            "new"
+        );
+        // What the old release shipped and the new one does not goes.
+        assert!(!root.join("README.md").exists());
+        assert!(root.join("nshms/icon@1.0.0/nshm.json").is_file());
+        assert!(root.join("builds/abc").is_dir());
+        assert!(root.join("source/.git").is_dir());
+        assert!(!kept.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_interrupted_upgrade_set_aside_comes_back() {
+        let dir = std::env::temp_dir().join(format!("nsh-self-update-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("nsh");
+        distribution_at(&root, "new");
+        let kept = kept_dir(&root).unwrap();
+        assert_eq!(kept, dir.join(".nsh-kept"));
+        fs::create_dir_all(kept.join("nshms/a")).unwrap();
+        fs::create_dir_all(kept.join("builds")).unwrap();
+        fs::create_dir_all(root.join("builds/shipped")).unwrap();
+        // `builds` is in the way: kept, and said so.
+        let error = put_back(&kept, &root).unwrap_err().to_string();
+        assert!(error.contains("kept in"), "{error}");
+        assert!(root.join("nshms/a").is_dir());
+        assert!(kept.join("builds").is_dir());
+        fs::remove_dir_all(root.join("builds")).unwrap();
+        put_back(&kept, &root).unwrap();
+        assert!(root.join("builds").is_dir());
+        assert!(!kept.exists());
+        // Nothing set aside: nothing to do.
+        put_back(&kept, &root).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

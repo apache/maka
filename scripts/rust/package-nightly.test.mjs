@@ -19,16 +19,23 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
 import {
+  artifactNames,
+  buildAndPackageNightly,
   packageNightly,
   packNightlyNpmLaunchers,
   packNightlyNpmPlatform,
+  publishNightlyNpm,
+  releaseBuildEnv,
   renderInnoSetupScript,
+  renderInstallScript,
+  signMacReleaseArtifacts,
+  tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
 
@@ -70,11 +77,20 @@ test('renderInnoSetupScript configures per-user install and user PATH without el
     setupBaseName: 'Maka-nightly-windows-x64-setup',
     version: '0.2.0-nightly.20261121.7',
     iconPath: 'C:\\build\\maka.ico',
+    wizardSmallImagePath: 'C:\\build\\logo.png',
   });
   assert.match(script, /PrivilegesRequired=lowest/);
   assert.match(script, /DefaultDirName=\{localappdata\}\\Programs\\Maka/);
   assert.match(script, /UninstallFilesDir=\{localappdata\}\\Programs\\Maka-Uninstall/);
+  assert.match(script, /WizardStyle=modern dynamic/);
+  assert.match(script, /WizardSmallImageFile=C:\\build\\logo\.png/);
+  assert.match(script, /WizardSmallImageFileDynamicDark=C:\\build\\logo\.png/);
+  assert.match(script, /WizardSmallImageBackColor=clNone/);
+  assert.match(script, /WizardSmallImageBackColorDynamicDark=clNone/);
   assert.match(script, /AppUserModelID: "org\.apache\.maka\.desktop"/);
+  assert.match(script, /InitializeWizard\(\)/);
+  assert.match(script, /WizardForm\.TasksList\.Offset/);
+  assert.match(script, /WizardForm\.RunList\.Offset/);
   assert.match(script, /AddDirToUserPath/);
 });
 
@@ -108,6 +124,10 @@ test('packageNightly packages self-contained Maka.app tar.gz on macOS', {
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka$/m);
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka-python-worker/);
   assert.match(listing, /Maka\.app\/Contents\/Helpers\/Maka Host\.app\//);
+  assert.match(
+    listing,
+    /Maka\.app\/Contents\/Helpers\/Maka Host\.app\/Contents\/Resources\/Maka\.icns/,
+  );
   assert.match(listing, /Maka\.app\/Contents\/Resources\/THIRD_PARTY_NOTICES\.txt/);
 });
 
@@ -178,4 +198,413 @@ test('windowsTarExecutable resolves built-in System32 bsdtar rather than PATH ta
   );
   assert.equal(windowsTarExecutable({ SYSTEMROOT: 'C:\\WINNT' }), 'C:\\WINNT\\System32\\tar.exe');
   assert.equal(windowsTarExecutable({}), 'C:\\Windows\\System32\\tar.exe');
+});
+
+test('release channel uses versioned archive names and rejects prerelease versions', async (t) => {
+  assert.deepEqual(artifactNames('darwin-arm64', 'release', '0.3.0'), {
+    archiveName: 'Maka-0.3.0-macos-arm64.tar.gz',
+    installerName: 'Maka-0.3.0-macos-arm64.dmg',
+  });
+  assert.throws(
+    () => artifactNames('linux-x64-gnu', 'release', '0.3.0-nightly.20261125.1'),
+    /stable X\.Y\.Z/,
+  );
+
+  const root = await mkdtemp(join(tmpdir(), 'maka-pkg-release-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binDir = join(root, 'bin');
+  const outDir = join(root, 'out');
+  await mkdir(binDir, { recursive: true });
+  for (const name of ['maka', 'maka-desktop-shell', 'maka-python-worker']) {
+    await writeFile(join(binDir, name), '#!/bin/sh\necho ' + name + '\n');
+    await chmod(join(binDir, name), 0o755);
+  }
+  const notices = join(root, 'THIRD_PARTY_NOTICES.txt');
+  await writeFile(notices, 'Third-party notices');
+
+  const produced = await packageNightly({
+    target: 'linux-x64-gnu',
+    version: '0.3.0',
+    channel: 'release',
+    binary: join(binDir, 'maka'),
+    notices,
+    output: outDir,
+  });
+  assert.match(produced[0], /Maka-0\.3\.0-linux-x64\.tar\.gz$/);
+  const installScript = execFileSync('tar', ['-xOzf', produced[0], 'maka/install.sh'], {
+    encoding: 'utf8',
+  });
+  assert.doesNotMatch(installScript, /nightly/i);
+  assert.match(installScript, /Comment=Apache Maka \(incubating\)/);
+
+  const releaseIss = renderInnoSetupScript({
+    sourceDir: 'C:\\build\\Maka',
+    outputDir: 'C:\\out',
+    setupBaseName: 'Maka-0.3.0-windows-x64-setup',
+    version: '0.3.0',
+    iconPath: 'C:\\build\\maka.ico',
+    channel: 'release',
+  });
+  assert.doesNotMatch(releaseIss, /nightly/i);
+  assert.match(releaseIss, /AppVerName=Maka 0\.3\.0 \(incubating\)/);
+  assert.match(releaseIss, /UninstallDisplayName=Maka$/m);
+});
+
+test('buildAndPackageNightly validates channel at entry and releaseBuildEnv populates native version identity', async () => {
+  await assert.rejects(
+    () =>
+      buildAndPackageNightly({
+        target: 'linux-x64-gnu',
+        version: '0.3.0-nightly.20261125.1',
+        output: '/tmp/unused',
+        channel: 'release',
+      }),
+    /stable X\.Y\.Z/,
+  );
+  await assert.rejects(
+    () =>
+      buildAndPackageNightly({
+        target: 'linux-x64-gnu',
+        version: '0.3.0',
+        output: '/tmp/unused',
+        channel: 'bogus',
+      }),
+    /Unsupported distribution channel/,
+  );
+
+  const env = releaseBuildEnv({
+    baseEnv: { MAKA_UPDATE_PUBLIC_KEY: 'pub-key', MAKA_UPDATE_REPO: 'apache/maka' },
+    v8Env: { RUSTY_V8_ARCHIVE: '/tmp/v8.a' },
+    channel: 'release',
+    version: '0.3.0',
+  });
+  assert.equal(env.MAKA_UPDATE_CHANNEL, 'release');
+  assert.equal(env.MAKA_BUILD_VERSION, '0.3.0');
+  assert.equal(env.MAKA_NATIVE_PACKAGE_VERSION, '0.3.0');
+  assert.equal(env.MAKA_UPDATE_PUBLIC_KEY, 'pub-key');
+  assert.equal(env.MAKA_UPDATE_REPO, 'apache/maka');
+  assert.equal(env.RUSTY_V8_ARCHIVE, '/tmp/v8.a');
+});
+
+test('publishNightlyNpm verifies tarball integrity and dist-tag before skipping published packages', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-publish-npm-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const version = '0.3.0';
+  const platformFile = 'maka-agent-cli-linux-x64-gnu-' + version + '.tgz';
+  const launcherFile = 'maka-agent-cli-' + version + '.tgz';
+  const aliasFile = 'maka-agent-' + version + '.tgz';
+  await writeFile(join(dir, platformFile), 'platform-bytes');
+  await writeFile(join(dir, launcherFile), 'launcher-bytes');
+  await writeFile(join(dir, aliasFile), 'alias-bytes');
+
+  const platformIntegrity = await tarballIntegrity(join(dir, platformFile));
+
+  const launcherIntegrity = await tarballIntegrity(join(dir, launcherFile));
+
+  // Matching integrity + dist-tag skips already-published packages under both
+  // npm 12 array-wrapped --json output and npm 11 scalar/object --json output,
+  // and publishes unpublished packages (empty array or E404) in order.
+  const publishedCalls = [];
+  await publishNightlyNpm({
+    directory: dir,
+    version,
+    tag: 'latest',
+    provenance: true,
+    runNpm(args) {
+      if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu@0.3.0') {
+        return JSON.stringify([platformIntegrity]);
+      }
+      if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu') {
+        return JSON.stringify([{ latest: '0.3.0', nightly: '0.3.0-nightly.20261125.1' }]);
+      }
+      if (args[0] === 'view' && args[1] === '@maka-agent/cli@0.3.0') {
+        return JSON.stringify(launcherIntegrity);
+      }
+      if (args[0] === 'view' && args[1] === '@maka-agent/cli') {
+        return JSON.stringify({ latest: '0.3.0' });
+      }
+      if (args[0] === 'view') {
+        const err = new Error('404');
+        err.stderr = 'npm error code E404';
+        throw err;
+      }
+      publishedCalls.push(args);
+      return '';
+    },
+  });
+  assert.equal(publishedCalls.length, 1);
+  assert.match(publishedCalls[0][1], /maka-agent-0\.3\.0\.tgz$/);
+  assert.ok(publishedCalls[0].includes('--provenance'));
+
+  // Empty array from npm 12 view --json means unpublished and proceeds to publish.
+  const emptyArrayPublishes = [];
+  await publishNightlyNpm({
+    directory: dir,
+    version,
+    tag: 'latest',
+    runNpm(args) {
+      if (args[0] === 'view') return '[]';
+      emptyArrayPublishes.push(args);
+      return '';
+    },
+  });
+  assert.equal(emptyArrayPublishes.length, 3);
+
+  // Mismatched integrity fails explicitly instead of silently skipping.
+  await assert.rejects(
+    () =>
+      publishNightlyNpm({
+        directory: dir,
+        version,
+        tag: 'latest',
+        runNpm(args) {
+          if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu@0.3.0') {
+            return JSON.stringify(['sha512-different']);
+          }
+          throw new Error('unexpected call: ' + args.join(' '));
+        },
+      }),
+    /refusing to skip mismatched artifact/,
+  );
+
+  // Multi-entry view response fails explicitly instead of silently picking an entry.
+  await assert.rejects(
+    () =>
+      publishNightlyNpm({
+        directory: dir,
+        version,
+        tag: 'latest',
+        runNpm(args) {
+          if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu@0.3.0') {
+            return JSON.stringify([platformIntegrity, platformIntegrity]);
+          }
+          throw new Error('unexpected call: ' + args.join(' '));
+        },
+      }),
+    /Unexpected multi-entry npm view response/,
+  );
+
+  // Matching integrity with wrong dist-tag fails explicitly.
+  await assert.rejects(
+    () =>
+      publishNightlyNpm({
+        directory: dir,
+        version,
+        tag: 'latest',
+        runNpm(args) {
+          if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu@0.3.0') {
+            return JSON.stringify([platformIntegrity]);
+          }
+          if (args[0] === 'view' && args[1] === '@maka-agent/cli-linux-x64-gnu') {
+            return JSON.stringify([{ nightly: '0.3.0', latest: '0.2.0' }]);
+          }
+          throw new Error('unexpected call: ' + args.join(' '));
+        },
+      }),
+    /dist-tag "latest" points to "0\.2\.0"/,
+  );
+
+  // Non-404 registry failures propagate instead of falling through to npm publish.
+  await assert.rejects(
+    () =>
+      publishNightlyNpm({
+        directory: dir,
+        version,
+        tag: 'latest',
+        runNpm() {
+          const err = new Error('registry unavailable');
+          err.stderr = 'npm error code E503';
+          throw err;
+        },
+      }),
+    /registry unavailable/,
+  );
+});
+
+test('renderInstallScript emits valid shell for nightly and release channels and delegates CLI PATH setup', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-install-script-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const nightly = renderInstallScript({ channel: 'nightly' });
+  const release = renderInstallScript({
+    channel: 'release',
+    version: '0.3.0',
+    tag: 'v0.3.0-incubating',
+  });
+
+  assert.throws(
+    () => renderInstallScript({ channel: 'release', version: '0.3.0' }),
+    /requires a release tag/,
+  );
+  assert.doesNotMatch(release, /nightly/i);
+  assert.ok(release.includes('TAG="${MAKA_TAG:-v0.3.0-incubating}"'));
+  assert.ok(release.includes('Maka-0.3.0-macos-arm64.tar.gz'));
+  assert.ok(release.includes('Maka-0.3.0-linux-x64.tar.gz'));
+  assert.ok(release.includes('install-cli-path'));
+  assert.ok(nightly.includes('TAG="${MAKA_TAG:-nightly}"'));
+  assert.ok(nightly.includes('Maka-nightly-macos-arm64.tar.gz'));
+  assert.ok(nightly.includes('install-cli-path'));
+
+  const nightlyPath = join(dir, 'nightly.sh');
+  const releasePath = join(dir, 'release.sh');
+  await writeFile(nightlyPath, nightly, 'utf8');
+  await writeFile(releasePath, release, 'utf8');
+  execFileSync('sh', ['-n', nightlyPath]);
+  execFileSync('sh', ['-n', releasePath]);
+
+  // Execute the local Linux install.sh from a packaged tarball end-to-end in an isolated HOME.
+  const binDir = join(dir, 'bin');
+  const outDir = join(dir, 'out');
+  const extractDir = join(dir, 'extract');
+  const fakeHome = join(dir, 'home');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(extractDir, { recursive: true });
+  await mkdir(fakeHome, { recursive: true });
+  await writeFile(
+    join(binDir, 'maka'),
+    '#!/bin/sh\nprintf "%s\n" "$*" > "$HOME/maka-invoked.txt"\n',
+  );
+  await chmod(join(binDir, 'maka'), 0o755);
+  for (const name of ['maka-desktop-shell', 'maka-python-worker']) {
+    await writeFile(join(binDir, name), '#!/bin/sh\nexit 0\n');
+    await chmod(join(binDir, name), 0o755);
+  }
+  const notices = join(dir, 'THIRD_PARTY_NOTICES.txt');
+  await writeFile(notices, 'notices');
+
+  const [tarball] = await packageNightly({
+    target: 'linux-x64-gnu',
+    version: '0.3.0',
+    channel: 'release',
+    binary: join(binDir, 'maka'),
+    notices,
+    output: outDir,
+  });
+  execFileSync('tar', ['-xzf', tarball, '-C', extractDir]);
+  const installEnv = { ...process.env, HOME: fakeHome };
+  delete installEnv.MAKA_INSTALL_DIR;
+  execFileSync('sh', [join(extractDir, 'maka/install.sh')], {
+    env: installEnv,
+  });
+  const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
+  assert.equal(invoked.trim(), 'install-cli-path');
+});
+
+test('signMacReleaseArtifacts rejects non-Developer-ID identities and partial notarization credentials', async () => {
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        env: { MAKA_CODESIGN_IDENTITY: '-' },
+      }),
+    /Developer ID/,
+  );
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        requireNotarization: true,
+        env: {
+          MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+          APPLE_API_KEY: '/tmp/key.p8',
+        },
+      }),
+    /Notarization requires all three/,
+  );
+});
+
+test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atomically replaces the macOS archive', {
+  skip: process.platform !== 'darwin' && 'macOS tar/signing flow',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-sign-macos-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const srcStage = join(dir, 'src');
+  const outDir = join(dir, 'dist');
+  await mkdir(join(srcStage, 'Maka.app/Contents/MacOS'), { recursive: true });
+  await mkdir(outDir, { recursive: true });
+  const makaBin = join(srcStage, 'Maka.app/Contents/MacOS/maka');
+  await writeFile(makaBin, 'unsigned');
+  await chmod(makaBin, 0o755);
+  const tarPath = join(outDir, 'Maka-0.4.0-macos-arm64.tar.gz');
+  const dmgPath = join(outDir, 'Maka-0.4.0-macos-arm64.dmg');
+  await writeFile(dmgPath, 'unsigned-dmg');
+  execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', srcStage, 'Maka.app']);
+
+  const calls = [];
+  const result = await signMacReleaseArtifacts({
+    directory: outDir,
+    version: '0.4.0',
+    channel: 'release',
+    requireNotarization: true,
+    env: {
+      MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+      APPLE_API_KEY: '/tmp/AuthKey.p8',
+      APPLE_API_KEY_ID: 'KEY123',
+      APPLE_API_ISSUER: 'ISSUER123',
+    },
+    signBundle: async (appPath, opts) => {
+      calls.push(['sign', opts.identity, opts.executables]);
+      await writeFile(join(appPath, 'Contents/MacOS/maka'), 'signed-only');
+      await chmod(join(appPath, 'Contents/MacOS/maka'), 0o755);
+    },
+    createDmg: async (_appPath, stagedDmgPath, volumeName) => {
+      calls.push(['dmg', volumeName]);
+      await writeFile(stagedDmgPath, 'unsigned-rebuilt-dmg');
+    },
+    signDmg: async (stagedDmgPath, identity) => {
+      calls.push(['signDmg', identity, stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg')]);
+      await writeFile(stagedDmgPath, 'signed-dmg-bytes');
+    },
+    notarize: (stagedDmgPath, appPath) => {
+      calls.push([
+        'notarize',
+        stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg'),
+        appPath.endsWith('Maka.app'),
+      ]);
+      // Simulate stapler writing offline tickets to both DMG and Maka.app.
+      execFileSync('/bin/sh', [
+        '-c',
+        'printf "stapled-dmg" > "$1" && printf "stapled-ticket" > "$2/Contents/CodeResources.ticket"',
+        '--',
+        stagedDmgPath,
+        appPath,
+      ]);
+      return true;
+    },
+  });
+
+  assert.equal(result.notarized, true);
+  assert.deepEqual(calls, [
+    [
+      'sign',
+      'Developer ID Application: Apache Software Foundation (TEST)',
+      ['maka', 'maka-python-worker'],
+    ],
+    ['dmg', 'Maka 0.4.0'],
+    ['signDmg', 'Developer ID Application: Apache Software Foundation (TEST)', true],
+    ['notarize', true, true],
+  ]);
+
+  assert.equal(await readFile(result.installerPath, 'utf8'), 'stapled-dmg');
+  const verifyDir = join(dir, 'verify');
+  await mkdir(verifyDir, { recursive: true });
+  execFileSync('/usr/bin/tar', ['-xzf', result.archivePath, '-C', verifyDir]);
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/MacOS/maka'), 'utf8'),
+    'signed-only',
+  );
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/CodeResources.ticket'), 'utf8'),
+    'stapled-ticket',
+  );
+  assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
 });

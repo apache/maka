@@ -19,13 +19,14 @@
 //! Each file is highlighted with its own language (a [`Segment`] per file
 //! and side), so a file's syntax state never runs into the next file's.
 
-use std::{collections::HashSet, ops::Range};
+use std::ops::Range;
 
 use nsh_core::prelude::*;
 use ropey::Rope;
+use rustc_hash::FxHashSet;
 
 use super::{
-    DiffFile, DiffFileStatus, DiffHunk, DiffViewPart,
+    DiffFile, DiffFileStatus, DiffHunk, DiffSide, DiffViewPart,
     controller::Dv,
     layout::{self, Expansions, Header, Layout, Options, Row},
     model::{self, DiffModel, Hunk},
@@ -83,23 +84,40 @@ pub(crate) fn ready(segments: &[Segment]) -> bool {
 /// ready).
 pub(crate) fn make_highlighters(segments: &mut [Segment]) {
     for segment in segments {
-        segment.highlighter = segment
-            .syntax
-            .ready()
-            .then(|| Highlighter::with(&segment.syntax))
-            .flatten();
+        if segment.highlighter.is_none() && segment.syntax.ready() {
+            segment.highlighter = Highlighter::with(&segment.syntax);
+        }
     }
+}
+
+/// Reuses equal segments at the same index so any jobs out for them can
+/// still return their parsers.
+pub(super) fn retain_highlighters(before: &mut [Segment], after: &mut [Segment]) {
+    for (before, after) in before.iter_mut().zip(after) {
+        if before.highlighter.is_some()
+            && before.syntax.same(&after.syntax)
+            && before.rope == after.rope
+        {
+            after.highlighter = before.highlighter.take();
+        }
+    }
+}
+
+/// The segment joined line `line` belongs to.
+pub(crate) fn segment_at(segments: &[Segment], line: usize) -> Option<usize> {
+    let index = segments
+        .partition_point(|s| s.first <= line)
+        .checked_sub(1)?;
+    let segment = &segments[index];
+    (line < segment.first + segment.lines).then_some(index)
 }
 
 /// The tokens of joined line `line`, empty while it is not highlighted.
 pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, Token)> {
-    let at = segments.partition_point(|s| s.first <= line);
-    let Some(segment) = at.checked_sub(1).map(|i| &segments[i]) else {
+    let Some(index) = segment_at(segments, line) else {
         return Vec::new();
     };
-    if line >= segment.first + segment.lines {
-        return Vec::new();
-    }
+    let segment = &segments[index];
     segment
         .highlighter
         .as_ref()
@@ -108,15 +126,22 @@ pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, To
         .unwrap_or_default()
 }
 
-/// The parse (and a guess, for lines far past it) of each segment with
-/// lines in `lines`, up to the last of them and on past it, by segment
-/// index: the work [`finish`] takes back.
+/// The parse (and a guess, for lines far past it) of each `(segment, lines)`
+/// of `lines`, up to the lines' last one and on past it within the segment:
+/// the work [`finish`] takes back. The joined-line ranges are separate so a
+/// collapsed file between two visible ones is not parsed with them.
 pub(crate) fn work(
     segments: &mut [Segment],
-    lines: Range<usize>,
+    lines: &[(usize, Range<usize>)],
 ) -> Vec<(usize, Option<Guess>, Option<Job>)> {
     let mut work = Vec::new();
-    for (index, segment) in segments.iter_mut().enumerate() {
+    for &(index, ref lines) in lines {
+        if lines.start >= lines.end {
+            continue;
+        }
+        let Some(segment) = segments.get_mut(index) else {
+            continue;
+        };
         if !(segment.first < lines.end && lines.start < segment.first + segment.lines) {
             continue;
         }
@@ -195,8 +220,9 @@ pub(crate) struct Joined {
 }
 
 /// The files of `text`, a unified diff, joined; `language` (the prop) is
-/// every file's language, else each file's path decides its own.
-pub(crate) fn join(text: &str, language: Option<&str>) -> Joined {
+/// every file's language, else each file's path decides its own; with
+/// `ignore_whitespace`, changes only in whitespace are unchanged.
+pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) -> Joined {
     let files = match patch::parse_patch(text) {
         Ok(files) => files,
         Err(e) => {
@@ -209,7 +235,7 @@ pub(crate) fn join(text: &str, language: Option<&str>) -> Joined {
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        let model = DiffModel::compute(&old, &new);
+        let model = DiffModel::compute_with(&old, &new, ignore_whitespace);
         let mut headers = Vec::with_capacity(file.hunks.len());
         let places = file.hunks.iter().zip(firsts).zip(file.text_starts());
         for ((hunk, (old_first, new_first)), (old_line, new_line)) in places {
@@ -304,20 +330,37 @@ pub(crate) struct Files {
     sections: Vec<FileSection>,
     /// The paths of the collapsed files: they stay collapsed when a new
     /// patch still has them.
-    collapsed: HashSet<String>,
+    collapsed: FxHashSet<String>,
 }
 
 impl Files {
     /// Shows `sections` (none for two texts).
     pub(crate) fn set(&mut self, sections: Vec<FileSection>) {
-        self.collapsed
-            .retain(|path| sections.iter().any(|f| f.file.path.as_str() == path));
+        if !self.collapsed.is_empty() {
+            let paths: FxHashSet<&str> = sections.iter().map(|f| f.file.path.as_str()).collect();
+            self.collapsed.retain(|path| paths.contains(path.as_str()));
+        }
         self.sections = sections;
     }
 
     /// Whether the texts are a patch's files.
     pub(crate) fn any(&self) -> bool {
         !self.sections.is_empty()
+    }
+
+    /// The index of the file line `line` of `side`'s joined text belongs
+    /// to; `None` for two texts. A file with no lines on a side starts where
+    /// the next one does, so the last file that starts at or before `line`
+    /// is the one.
+    pub(crate) fn file_of(&self, side: DiffSide, line: usize) -> Option<usize> {
+        let starts = |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        let after = self.sections.partition_point(|s| starts(s) <= line);
+        after
+            .checked_sub(1)
+            .map(|at| self.sections[at].file.index as usize)
     }
 
     /// How many files there are.
@@ -428,9 +471,15 @@ impl Files {
     }
 
     fn section_of_hunk(&self, index: u32) -> Option<&FileSection> {
-        self.sections
-            .iter()
-            .find(|f| (f.file.first_hunk..f.file.first_hunk + f.file.hunks).contains(&index))
+        // Sections are ordered by non-decreasing `first_hunk`, with zero-hunk
+        // files preceding the file whose `first_hunk` matches them; the last
+        // section with `first_hunk <= index` is the only one that can hold it.
+        let i = self
+            .sections
+            .partition_point(|f| f.file.first_hunk <= index)
+            .checked_sub(1)?;
+        let f = &self.sections[i];
+        (index < f.file.first_hunk + f.file.hunks).then_some(f)
     }
 
     /// Gives `hunks` (of the joined model) their files, and their lines in
@@ -576,9 +625,51 @@ diff --git a/logo.png b/logo.png
 Binary files a/logo.png and b/logo.png differ
 ";
 
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn patch_updates_keep_colors_of_equal_segments() {
+        let mut before = join(PATCH, Some("rs"), false);
+        make_highlighters(&mut before.segments.0);
+        make_highlighters(&mut before.segments.1);
+        for side in [&mut before.segments.0, &mut before.segments.1] {
+            for segment in side {
+                let highlighter = segment.highlighter.as_mut().unwrap();
+                assert!(
+                    highlighter
+                        .highlight(&segment.rope, segment.lines, std::time::Duration::MAX,)
+                        .1
+                );
+            }
+        }
+        let mut after = join(&PATCH.replace("+TWO", "+let new = 1;"), Some("rs"), true);
+        retain_highlighters(&mut before.segments.0, &mut after.segments.0);
+        retain_highlighters(&mut before.segments.1, &mut after.segments.1);
+        assert!(
+            after
+                .segments
+                .0
+                .iter()
+                .all(|segment| segment.highlighter.is_some())
+        );
+        assert!(after.segments.1[0].highlighter.is_none());
+        assert!(after.segments.1[1].highlighter.is_some());
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_file_it_starts_in() {
+        let mut files = Files::default();
+        assert_eq!(files.file_of(DiffSide::Old, 0), None);
+        files.set(join(PATCH, None, false).sections);
+        // a.rs: old 0..5, new 0..6; c.txt: old 5..7, new 6..7.
+        assert_eq!(files.file_of(DiffSide::Old, 4), Some(0));
+        assert_eq!(files.file_of(DiffSide::Old, 5), Some(1));
+        assert_eq!(files.file_of(DiffSide::New, 5), Some(0));
+        assert_eq!(files.file_of(DiffSide::New, 6), Some(1));
+    }
+
     #[test]
     fn files_join_with_their_lines_and_hunks_in_order() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         assert_eq!(joined.sections.len(), 3);
         // a.rs: 5 old lines (3 + 2), 6 new; c.txt: 2 old, 1 new (its last
         // line given a line break in the joined text).
@@ -622,7 +713,7 @@ Binary files a/logo.png and b/logo.png differ
 
     #[test]
     fn rows_put_each_file_under_its_header_and_collapse() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
         let rows = files.rows(Layout::Unified, true);
@@ -672,19 +763,19 @@ Binary files a/logo.png and b/logo.png differ
     #[test]
     fn collapsed_files_stay_collapsed_while_the_patch_has_them() {
         let mut files = Files::default();
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         files.set_collapsed("c.txt", Some(true));
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         assert!(files.list()[1].collapsed);
         let one = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
-        files.set(join(one, None).sections);
-        files.set(join(PATCH, None).sections);
+        files.set(join(one, None, false).sections);
+        files.set(join(PATCH, None, false).sections);
         assert!(!files.list()[1].collapsed);
     }
 
     #[test]
     fn hunks_are_given_back_in_their_files() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
         let mut hunks: Vec<DiffHunk> = joined
@@ -725,7 +816,151 @@ Binary files a/logo.png and b/logo.png differ
 
     #[test]
     fn a_bad_patch_has_no_files() {
-        let joined = join("@@ -1,2 +1,2 @@\n-a\n", None);
+        let joined = join("@@ -1,2 +1,2 @@\n-a\n", None, false);
         assert!(joined.sections.is_empty() && joined.old.is_empty());
+    }
+
+    #[test]
+    fn section_of_hunk_skips_zero_hunk_files_and_retains_collapsed_paths() {
+        let patch = "\
+diff --git a/empty0.txt b/empty0.txt
+new file mode 100644
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-old_a
++new_a
+ keep
+diff --git a/empty1.txt b/empty1.txt
+rename from old_empty.txt
+rename to empty1.txt
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1,1 +1,1 @@
+-old_b
++new_b
+diff --git a/empty2.txt b/empty2.txt
+deleted file mode 100644
+";
+        let joined = join(patch, None, false);
+        let mut files = Files::default();
+        files.set(joined.sections);
+        assert_eq!(
+            files.section_of_hunk(0).map(|f| f.file.path.as_str()),
+            Some("a.rs")
+        );
+        assert_eq!(
+            files.section_of_hunk(1).map(|f| f.file.path.as_str()),
+            Some("b.rs")
+        );
+        assert!(files.section_of_hunk(2).is_none());
+
+        assert!(files.set_collapsed("a.rs", Some(true)).is_some());
+        assert!(files.set_collapsed("b.rs", Some(true)).is_some());
+        let next = join(
+            "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1,1 +1,1 @@\n-old_b\n+new_b\n",
+            None,
+            false,
+        );
+        files.set(next.sections);
+        assert_eq!(files.collapsed_file_of_hunk(0).as_deref(), Some("b.rs"));
+        assert!(!files.collapsed.contains("a.rs"));
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_files -- --ignored
+    /// --nocapture`: `Files::localize` and `Files::set` (with 50% collapsed
+    /// files) on synthetic 1 000- and 2 000-file patches (2 hunks per file).
+    #[test]
+    #[ignore]
+    fn bench_diff_files() {
+        use std::{fmt::Write, hint::black_box, time::Instant};
+
+        for n_files in [1_000usize, 2_000usize] {
+            let mut patch = String::with_capacity(n_files * 160);
+            for i in 0..n_files {
+                let _ = write!(
+                    patch,
+                    "diff --git a/src/dir_{d}/file_{i}.rs b/src/dir_{d}/file_{i}.rs\n\
+--- a/src/dir_{d}/file_{i}.rs\n\
++++ b/src/dir_{d}/file_{i}.rs\n\
+@@ -1,3 +1,3 @@\n\
+\x20keep1\n\
+-old_a_{i}\n\
++new_a_{i}\n\
+\x20keep2\n\
+@@ -20,3 +20,3 @@\n\
+\x20keep3\n\
+-old_b_{i}\n\
++new_b_{i}\n\
+\x20keep4\n",
+                    d = i / 50,
+                    i = i
+                );
+            }
+            let joined = join(&patch, None, false);
+            assert_eq!(joined.sections.len(), n_files);
+            assert_eq!(joined.model.hunks.len(), n_files * 2);
+            let hunks_template: Vec<DiffHunk> = joined
+                .model
+                .hunks
+                .iter()
+                .enumerate()
+                .map(|(index, h)| DiffHunk {
+                    index: index as u32,
+                    old_start: h.old.start as u32,
+                    old_lines: h.old.len() as u32,
+                    new_start: h.new.start as u32,
+                    new_lines: h.new.len() as u32,
+                    ..Default::default()
+                })
+                .collect();
+            let mut files = Files::default();
+            files.set(joined.sections);
+            for i in (0..n_files).step_by(2) {
+                files
+                    .collapsed
+                    .insert(format!("src/dir_{}/file_{i}.rs", i / 50));
+            }
+
+            for _ in 0..2 {
+                let mut h = hunks_template.clone();
+                files.localize(&mut h);
+                black_box(&h);
+            }
+            let mut loc_times = Vec::new();
+            for _ in 0..21 {
+                let mut h = hunks_template.clone();
+                let t0 = Instant::now();
+                files.localize(&mut h);
+                loc_times.push(t0.elapsed());
+                black_box(&h);
+            }
+            loc_times.sort();
+            let loc_med = loc_times[loc_times.len() / 2];
+
+            for _ in 0..2 {
+                let sections = std::mem::take(&mut files.sections);
+                files.set(sections);
+            }
+            let mut set_times = Vec::new();
+            for _ in 0..21 {
+                let sections = std::mem::take(&mut files.sections);
+                let t0 = Instant::now();
+                files.set(sections);
+                set_times.push(t0.elapsed());
+            }
+            set_times.sort();
+            let set_med = set_times[set_times.len() / 2];
+
+            println!(
+                "diff files ({n_files} files, {} hunks, {} collapsed): localize {:.3}ms, set {:.3}ms",
+                hunks_template.len(),
+                files.collapsed.len(),
+                loc_med.as_secs_f64() * 1000.0,
+                set_med.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }

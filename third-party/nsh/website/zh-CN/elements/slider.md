@@ -133,10 +133,12 @@ const price = signal<[number, number]>([200, 800]);
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 指针、键盘和屏幕阅读器都不能修改；`disabled:` 类作用于滑块及其部件。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器为滑块（范围时为终点的滑块）读出的内容。 |
 | `startAccessibilityLabel` | `.start_accessibility_label(..)` | `string` | `accessibilityLabel` | 屏幕阅读器为范围起点的滑块读出的内容。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），在每个滑块的名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `trackClass`、`trackStyle` | `.track_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 轨道：接收按压和拖动的区域。 |
 | `indicatorClass`、`indicatorStyle` | `.indicator_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 指示条：映射数值的滑轨。 |
 | `rangeClass`、`rangeStyle` | `.range_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 范围：从 `min` 到滑块（范围时在两个滑块之间），由滑块放置。 |
 | `thumbClass`、`thumbStyle` | `.thumb_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个滑块，以它的值为中心。 |
+| `renderThumb` | `.render_thumb(\|thumb: &SliderThumbContext\| ..)` | `(thumb: SliderThumbContext) => JSX.Element` | 无 | 每个滑块里的内容，按它是哪个滑块绘制（`{ start }`）：例如数值气泡。见[滑块里的内容](#滑块里的内容)。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 轨道之后的内容：标签、文字形式的数值。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 滑块本身：包住轨道和标签的列（或行）。 |
 
@@ -147,6 +149,20 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 用户要一个新值：按压轨道、拖动的一步、按键、屏幕阅读器的增加或减少。 |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | 修改结束：指针抬起，一次按键或屏幕阅读器的步进完成。每次修改一次。 |
 
+## Ref 方法
+
+可以通过 `nsh/base` 的 `SliderRef` 把键盘焦点移到滑块上。例如，音量浮层打开时调用 `volume.focus()`，
+用户就能直接用方向键调整音量。聚焦本身不会改变数值。控件禁用时，焦点留在原处。
+
+| TypeScript | Rust（`SliderApi`） | 聚焦目标 |
+|---|---|---|
+| `focus()` | `focus(None)` | 单值滑块，或按 Tab 进入范围控件时的第一个滑块（起点）。 |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | 范围的下限。 |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | 范围的上限。 |
+
+对于单值控件，三种调用都会聚焦同一个滑块。如需访问宿主视图，TypeScript 使用 `ref.node`，Rust 使用
+`ComponentRef::node()`。
+
 ## 部件
 
 | 部件 | 位于 | 样式 |
@@ -156,6 +172,7 @@ const price = signal<[number, number]>([200, 800]);
 | 指示条 | 轨道内 | `indicatorClass`、`indicatorStyle` |
 | 范围 | 指示条内，按数值放置 | `rangeClass`、`rangeStyle` |
 | 滑块（范围时两个） | 指示条内，以它的值为中心 | `thumbClass`、`thumbStyle` |
+| 滑块里的内容 | 滑块内，覆盖它的区域 | 它自己的元素（`renderThumb`） |
 | 标签 | 滑块控件内，轨道之后 | 它自己的元素（`children`） |
 
 轨道接收按压和拖动。指示条的长度就是数值范围，`min` 在它的起始边（垂直时在底部）；滑块把范围和滑块放在指示条上，无论大小，滑块都以它的值为中心。有两种布局：
@@ -165,12 +182,52 @@ const price = signal<[number, number]>([200, 800]);
 
 部件显示的状态：
 
-- 滑块：指针悬停时 `hover:`，拖动时 `active:`，获得键盘焦点时 `focus-visible:`（拖动之后也有 `focus:`），以及 `disabled:`。
+- 滑块：指针悬停时 `hover:`，拖动时 `active:`，按压它或按压轨道让它移动时 `data-dragging:`（从按下、尚未移动时起，到抬起为止），获得键盘焦点时
+  `focus-visible:`（拖动之后也有 `focus:`），以及 `disabled:`。每个滑块都是一个 `group`，所以它里面的内容可以用 `group-hover:`、`group-active:`、
+  `group-data-dragging:` 和 `group-focus-visible:`。
 - 轨道：按压轨道并拖动时 `active:`；它是一个 `group`，所以指示条、范围和滑块可以用 `group-hover:` 和 `group-active:`。
 - 每个部件：滑块禁用时 `disabled:`。
 
 滑块随数值移动，拖动时立即跟随。滑块各状态的动效由应用决定（例如 `transition` 让滑块在 `hover:` 和 `active:` 时变亮），
 `motion-reduce:` 为要求减少动效的用户保持静止。键盘焦点在滑块上：键盘把焦点移到滑块时，滑块的 `focus-visible:` 类给它加上焦点环；按下或拖动之后不显示。
+
+## 滑块里的内容
+
+`renderThumb` 在每个滑块里绘制内容：滑块上方显示数值的气泡、握把等。它得到的是自己画在哪个滑块里（范围起点的滑块 `start` 为
+`true`），而不是滑块的状态：内容通过 `group-*:` 类显示所在滑块自己的状态，所以范围的气泡只出现在指针所在、正在拖动（按压轨道时拖动较近的滑块）或键盘正在移动的那个滑块上方，另一个不显示。
+内容和滑块在与指针同一帧移动，状态变化由原生层处理，悬停、按压和拖动都不会重新绘制内容。内容排布在滑块的区域里、覆盖在滑块上（`absolute`
+的气泡相对滑块定位），并且不接收指针：滑块旁边的按压会到达轨道。读屏软件会跳过它：每个滑块自己告诉读屏软件它的标签和数值。
+
+```tsx
+const price = signal<[number, number]>([200, 800]);
+
+<Slider
+  value={price()}
+  onChange={({ value }) => price.set(value as [number, number])}
+  max={1000}
+  step={10}
+  accessibilityLabel="最高价格"
+  startAccessibilityLabel="最低价格"
+  trackClass="h-8 justify-center"
+  indicatorClass="h-1.5 rounded-full bg-muted"
+  rangeClass="rounded-full bg-primary"
+  thumbClass="size-4 rounded-full bg-background shadow"
+  renderThumb={({ start }) => (
+    <View class="absolute bottom-6 left-1/2 -translate-x-1/2 rounded-md bg-foreground px-1.5 py-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-data-dragging:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
+      <Text class="whitespace-nowrap text-xs text-background">{`¥${price()[start ? 0 : 1]}`}</Text>
+    </View>
+  )}
+/>;
+```
+
+文字跟随应用的值；在终端里滑块只显示它的字形。示例中的几处细节：
+
+- 范围的终点滑块绘制在起点滑块之上，它的内容也是。滑块上方的气泡不会碰到另一个滑块；但两个值相遇、两个气泡又同时显示时（指针在一个滑块上，
+  键盘焦点在另一个上），终点的气泡会盖住起点的。要让两个都看得见，可以把起点的气泡放在轨道下方：
+  ``class={`absolute ${start ? "top-6" : "bottom-6"} ...`}``。
+- `whitespace-nowrap` 让数值保持一行：气泡从滑块的区域定位，而滑块比文字窄。
+- 离内容最近的 `group` 是它所在的滑块，所以内容里的 `group-hover:` 跟随滑块。如果内容要跟随应用在滑块外面的 `group`
+  （例如指针移到卡片上时显示数值），就给它命名：卡片上写 `group/card`，内容里写 `group-hover/card:`。
 
 ## 键盘
 
@@ -183,14 +240,14 @@ const price = signal<[number, number]>([200, 800]);
 | Page Up、Page Down | 增加或减少范围的十分之一（沿刻度），至少一步。 |
 | Home、End | 滑块能到达的最低或最高处（范围的起点最高到终点）。 |
 
-在从右到左的布局里，横向滑块从右边开始，`min` 在右端：左键增加一步，右键减少一步，向左拖动增大数值。垂直滑块仍是右、上键增加一步。
+横向滑块跟随轨道的布局方向，包括从祖先继承的 `direction`。轨道从右到左时，`min` 在右端，左键增加一步，右键减少一步，向左拖动增大数值。垂直滑块仍是右、上键增加一步。
 
 每次改变数值的按键都先报告 `onChange`，再报告 `onChangeEnd`。按住方向键和翻页键会重复。只有在没有文本输入框正在编辑时，按键才会到达滑块。
 
 ## 无障碍
 
 - 每个滑块都是可调节元素（`"adjustable"`，在浏览器中是 slider），带有标签、数值和可取值的范围：范围的起点从 `min` 到终点，终点从起点到
-  `max`，所以屏幕阅读器可以读出和设置两个滑块。数值按步长的小数位读出（`2.5`）。
+  `max`，所以屏幕阅读器可以读出和设置两个滑块。数值按 `min`、`max` 和 `step` 的小数位读出（`2.5`）。`step` 为 `0` 时，改按范围的 1% 确定步长的小数位。
 - 屏幕阅读器的增加和减少操作（VoiceOver 的上下轻扫）像方向键一样让滑块走一步。
 - 滑块是这个控件面向屏幕阅读器的元素，由 `accessibilityLabel` 命名（范围的起点由 `startAccessibilityLabel` 命名）；子元素中可见的标签在它所在的位置读出。
 - `disabled` 时，屏幕阅读器报告滑块已变暗，滑块不接受操作。

@@ -36,9 +36,13 @@ fn invalid(message: &str) -> StoreError {
 
 /// Unpublished creations and retired Sessions never enter the live catalog.
 pub(crate) fn session_visible(db: &SqliteConnection, id: &str) -> Result<bool, StoreError> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM session_control s JOIN session_creations r ON r.session_id=s.id
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_control s JOIN session_creations r ON r.session_id=s.id
         WHERE s.id=?1 AND r.ready=1 AND r.visible=1
-        AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))", rusqlite::params![id], |row| row.get(0))?)
+        AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))",
+        )?
+        .query_row(rusqlite::params![id], |row| row.get(0))?)
 }
 
 pub(crate) fn require_snapshot(db: &SqliteConnection, expected: i64) -> Result<(), StoreError> {
@@ -316,6 +320,26 @@ impl RootStore {
             .root_catalog_records(vec![id.to_owned()], None)
             .await?
             .pop())
+    }
+
+    pub async fn get_sessions<T: DeserializeOwned + Send + 'static>(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, SessionRecord<T>>, StoreError> {
+        self.require_open()?;
+        if ids.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        for id in &ids {
+            crate::sessions::validate_id(id)?;
+        }
+        Ok(self
+            .log
+            .root_catalog_records(ids, None)
+            .await?
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect())
     }
 
     pub async fn session_is_available(&self, id: &str) -> Result<bool, StoreError> {

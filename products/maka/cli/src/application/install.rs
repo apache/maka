@@ -82,6 +82,20 @@ impl InstallUrl {
             let package =
                 tokio::task::spawn_blocking(move || Package::from_bundle(&bytes)).await??;
             let reference = package.application_ref();
+            let entries = package
+                .manifest()
+                .application
+                .as_ref()
+                .map(|decl| {
+                    let d = decl.declaration();
+                    maka_plugin_core::deployment::management::PackageEntries {
+                        host: d.host.is_some(),
+                        hosts: d.hosts.keys().cloned().collect(),
+                        ui: d.ui.is_some(),
+                        composition: d.composition.is_some(),
+                    }
+                })
+                .unwrap_or_default();
             if !packages
                 .iter()
                 .any(|old| old.application_ref() == reference)
@@ -100,6 +114,7 @@ impl InstallUrl {
             Ok::<_, HostError>(PackageInstalled {
                 source,
                 package: reference,
+                entries,
             })
         }
         .await;

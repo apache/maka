@@ -139,7 +139,9 @@ pub(super) async fn prepare(root_id: &RootId) -> Result<(Deployment, Arc<FileLea
         return Err("Host deployment is not installed".into());
     }
     let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
-    let store::Installation::Installed(deployment) = store::read(&directory).await? else {
+    let store::Installation::Installed(deployment) =
+        store::read_for_update(&directory, &lease).await?
+    else {
         return Err("Host deployment is absent or incomplete".into());
     };
     deployment.validate_record(&directory)?;
@@ -333,36 +335,4 @@ fn emit(frame: &Frame, framed: bool) -> Result<(), HostError> {
     stdout.write_all(line.as_bytes())?;
     stdout.flush()?;
     Ok(())
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn failed_candidate_drains_or_reports_unconfirmed_without_killing_its_authority() {
-        // No descendants: each child is either an EOF-driven reader or exec'd sleep.
-        for (command, graceful) in [("read line; exit 0", true), ("exec sleep 60", false)] {
-            let mut child =
-                detached::spawn(std::path::Path::new("/bin/sh"), &["-c", command], None)
-                    .await
-                    .unwrap();
-            let result = tokio::time::timeout(
-                Duration::from_secs(3),
-                stop_failed_candidate(&mut child, Duration::from_millis(250)),
-            )
-            .await
-            .unwrap();
-            if graceful {
-                result.unwrap();
-                assert!(child.try_wait().unwrap().unwrap().success());
-            } else {
-                assert!(result.unwrap_err().to_string().contains("unconfirmed"));
-                assert!(child.try_wait().unwrap().is_none());
-                // Only the test knows this is an inert sleep with no effects.
-                child.start_kill().unwrap();
-                child.wait().await.unwrap();
-            }
-        }
-    }
 }

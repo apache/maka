@@ -53,7 +53,7 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--fps`（`nsh run App.tsx --target windows --fps`、`nsh test --target windows --fps`、宿主的 `--fps`、Rust 应用在
 `run_app` 中用 `AppOptions { fps: true, .. }`、环境变量 `NSH_FPS=1`，或应用自己调用 `setFpsEnabled(true)`）每秒输出一行性能监视器读数（target `nsh::fps`）：显示的帧数与显示器刷新率、
-主线程每帧的耗时及其各阶段（`tick`、`drain`、`paint`、`present`、`canvas`）、引擎的 commit、CPU 和内存，格式与其他桌面平台一致
+主线程每帧的耗时及其各阶段（`tick`、`drain`、`paint`、`present`、`canvas`）、引擎的 commit、CPU 和内存，以及每帧重绘了窗口的多少（`drawn`：每帧重绘像素占窗口的平均比例；`whole`：整窗重绘的帧数），格式与其他桌面平台一致
 （毫秒，依次为 mean/p50/p95/max）。`nsh test --fps -v` 会显示这些读数，`examples/gallery/tools/perf.py` 会读取它们
 （[性能报告](./performance-report.md#windowswin32direct2d)）。请测量 release 构建；监视器关闭时没有任何开销。
 
@@ -65,6 +65,8 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 ```
 
 会写出一个目录、同样内容的压缩包，以及安装程序：
+
+文件和目录名使用应用名去掉 Windows 文件名禁止字符后的形式，末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀；显示元数据仍使用原始名称。
 
 ```text
 .nsh\out\<Name>\
@@ -82,9 +84,14 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序不需要管理员权限：它为当前用户安装到
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都不会动应用的数据。卸载程序会删除
-应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。`nsh.json`
+应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
+可执行文件。用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里用 `--nsh-unregister` 运行应用：它会删除同样的注册，然后退出，不打开窗口。`nsh.json`
 中的图标会直接嵌入可执行文件（资源管理器和任务栏都会显示它），不需要额外的工具；在其他系统上打包则保留默认图标。应用 id
 用于在任务栏中归组应用的窗口。`--run` 会在打包后启动应用。可执行文件没有签名：要分发，请用你自己的证书签名（`signtool`）。
+
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86_64 上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime\windows\nsh-windows-app.link\`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Visual Studio：链接器是
+`windows-linker` [组件](./installation.md#组件)，第一次打包时下载。链接失败时，应用使用预编译的运行器，包含所有部件。
 
 ## 嵌入 Win32 应用
 
@@ -141,6 +148,8 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的弹出窗口里，和系统菜单一样。弹出窗口属于你的顶层窗口并跟随它移动。
+
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
@@ -149,6 +158,14 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
 由 `#[native_module]` 生成），这样视图加载的 TSX 也能导入你的 Rust 组件和模块。
 
+## 在 Rust 中显示系统界面
+
+需要显示系统界面（菜单、对话框、分享浮出控件）的 Rust 代码，从发起调用的那个 surface 显示它。在主线程任务（`run_on_main_thread`）里，
+`nsh_platform_windows::presenting_window()` 是拥有没有元素作为锚点的界面的顶层窗口：surface 中用户所在的可见窗口；surface 不在任何可见窗口里时为
+`None`。NSH 自己绘制元素，元素没有自己的窗口：`element_bounds(node)` 给出这个 surface 中某个元素（元素 `ref` 的节点，即模块函数的
+`NodeRef` 参数；`ROOT_ID` 是 surface 的根）所在的窗口、它在该窗口客户区中的边界（单位为点），以及窗口的缩放比例，供在元素处弹出的菜单使用。
+两者都要在任务运行时读取。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或销毁 NSH 拥有的窗口，也不在其中绘制。
+
 ## Windows 上的差异
 
 运行环境是桌面环境：安全区和键盘高度为 0，`idiom()` 是桌面（`platform.idiom` 为 `"desktop"`），`os_version()`（`platform.version`）为 `"10.0"`
@@ -156,7 +173,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 减少动态效果跟随“动画效果”设置，区域设置跟随用户的区域格式。见[设备与环境](./device-and-environment.md)。
 
 鼠标停在视图上时，`cursor` 样式也会跟随更新。批次改变光标后，Windows 会在整个批次应用完成时，
-根据指针下方的视图显示新形状或应用 `"none"`。标题栏和调整窗口大小的边框使用系统光标。
+根据应用窗口客户区内指针下方的视图显示新形状或应用 `"none"`，包括应用拥有的独立窗口。
+移除设置了 `cursor: "grab"` 或 `"grabbing"` 的视图（例如拖动预览）也会刷新指针光标。
+标题栏和调整窗口大小的边框使用系统光标。
 
 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#窗口) 声明自己的窗口：每个都是顶层窗口，
 由应用的引擎绘制，并运行在应用唯一的 JS 运行时中，因此直接共享应用的 signal 和模块。普通窗口在任务栏有自己的按钮；
@@ -175,7 +194,7 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 | Ctrl+方向键、Home / End、Ctrl+Home / End，加 Shift；Ctrl+Backspace / Delete | 在输入框中按词和行移动、选择、删除，与其他 Windows 应用一致 |
 | Ctrl+Z、Ctrl+Y、Ctrl+X / C / V / A；Shift+Delete、Ctrl+Insert、Shift+Insert | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Ctrl+A / Ctrl+C 选择并复制 可选择的文本 |
 | 方向键；Page Up / Down、Space、Shift+Space；Home / End、Ctrl+Home / End | 滚动有焦点的视图所在或鼠标下方的滚动视图：一行、一页、到开头 / 结尾（输入框有焦点时不滚动） |
-| F11、Alt+F4 | 全屏、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
+| F11、Alt+F4 | 让有键盘焦点的窗口全屏（该窗口可调整大小并可最大化时）、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R、F5 | 重新加载最新的构建（`nsh run`） |
 
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车
@@ -187,7 +206,7 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 - **`WebView`**：位于 3D 变换（透视）视图内的网页不显示；网页上方的 `backdropFilter` 不会模糊网页。`baseUrl`
   只接受 `http(s)` 地址。自带窗口的原生组件始终位于 NSH 绘制的所有内容之上。
-- **视频**：只能播放已安装解码器支持的格式；没有封面图（poster）；开启 `controls` 时控制栏始终显示。
+- **视频**：只能播放已安装解码器支持的格式；开启 `controls` 时控制栏始终显示。
 - **`mixBlendMode` 和 `backdropFilter`** 会绘制，但在带 `filter` 或 3D 变换的视图内部不生效；`borderCurve: "continuous"`
   绘制为圆形圆角。
 - **文本**：头部和中间省略号只用于单行（多行时改为尾部省略号）；彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。

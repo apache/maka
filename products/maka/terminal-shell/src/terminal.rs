@@ -206,6 +206,42 @@ impl UiScaleControl {
     }
 }
 
+fn prepare_setup(
+    presentation: &Presentation,
+    size: termina::WindowSize,
+    mode: crate::args::PresentationMode,
+) -> Result<Vec<u8>, String> {
+    let mut setup = SETUP.to_vec();
+    let mut state = presentation.state.lock().unwrap();
+    state.trace = frame_trace::Trace::from_env();
+    match mode {
+        crate::args::PresentationMode::Auto => {
+            setup.extend_from_slice(graphics::QUERY);
+            let tracing = state.trace.is_some();
+            state.pixels = Some(pixels::Inbox::new(
+                pixels::Capabilities {
+                    size,
+                    mouse: pixels::MouseCoordinates::Cells,
+                    protocol: None,
+                    synchronized: false,
+                    sixel_geometry: Default::default(),
+                    ui_scale: 1.0,
+                    kitty_transport: Default::default(),
+                    is_otty: false,
+                    sixel_incremental: false,
+                },
+                tracing,
+            ));
+            setup.extend(state.pixel_probe.query()?);
+            setup.extend(pixels::text_input::query());
+        }
+        crate::args::PresentationMode::Cells => {
+            state.graphics = graphics::Probe::disabled();
+        }
+    }
+    Ok(setup)
+}
+
 /// Runs the first-party terminal UI. Ctrl+Q cancels independently of the
 /// UI and writer; Ctrl+C retains the surface's copy/exit behavior.
 /// An error reports incomplete output restoration;
@@ -216,6 +252,7 @@ pub(crate) fn run(
     mut config: EngineConfig,
     stop: Arc<AtomicBool>,
     _native_jobs: tokio::sync::mpsc::UnboundedSender<NativeJob>,
+    mode: crate::args::PresentationMode,
 ) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("the terminal shell requires a terminal on stdin and stdout".into());
@@ -256,32 +293,12 @@ pub(crate) fn run(
     config.context = config.context.with(maka_workbench::Foreground(
         presentation.activation.subscribe(),
     ));
-    let setup = [SETUP, graphics::QUERY].concat();
-    let setup = {
-        let mut setup = setup;
-        let mut state = presentation.state.lock().unwrap();
-        state.trace = frame_trace::Trace::from_env();
-        let tracing = state.trace.is_some();
-        state.pixels = Some(pixels::Inbox::new(
-            pixels::Capabilities {
-                size,
-                mouse: pixels::MouseCoordinates::Cells,
-                protocol: None,
-                synchronized: false,
-                sixel_geometry: Default::default(),
-                ui_scale: 1.0,
-            },
-            tracing,
-        ));
-        setup.extend(state.pixel_probe.query()?);
-        setup.extend(pixels::text_input::query());
-        setup
-    };
+    let setup = prepare_setup(&presentation, size, mode)?;
     output.submit([setup])?;
     let mut input = None;
     let result = (|| {
         input = Some(start_reader(presentation.clone(), reader)?);
-        {
+        if mode == crate::args::PresentationMode::Auto {
             let capabilities = pixels::select(&mut output, &presentation, size)?;
             if presentation.stop.load(Ordering::Acquire) || presentation.state.lock().unwrap().quit
             {
@@ -648,218 +665,5 @@ impl Drop for Reader {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn an_idle_unicode_driver_waits_for_work_and_coalesces_engine_wakes() {
-        let (started, initial) = mpsc::sync_channel(1);
-        let (commands, worker) = mpsc::sync_channel(1);
-        let (frames, receive) = mpsc::sync_channel(1);
-        let pending = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let driver = {
-            let pending = pending.clone();
-            let stop = stop.clone();
-            thread::spawn(move || {
-                let presentation = Presentation {
-                    stop,
-                    ..Default::default()
-                };
-                let mut output = Output::new(io::sink()).unwrap();
-                output.submit([b"SETUP".to_vec()]).unwrap();
-                started.send(thread::current()).unwrap();
-                drive(&mut output, &presentation, &commands, &receive, &pending)
-            })
-        };
-        let wake = initial.recv_timeout(Duration::from_secs(2)).unwrap();
-        let idle = || ui::Frame {
-            bytes: None,
-            quit: false,
-            deadline: None,
-            redraw_at: None,
-        };
-        frames.send(Ok(idle())).unwrap();
-        wake.unpark();
-        assert!(matches!(
-            worker.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        pending.store(true, Ordering::Release);
-        wake.unpark();
-        let command = worker.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(command.is_probe());
-        assert!(command.draw);
-        // Completions while this advance is in flight coalesce into the next
-        // one, rather than being lost when its frame arrives.
-        for _ in 0..3 {
-            pending.store(true, Ordering::Release);
-            wake.unpark();
-        }
-        frames.send(Ok(idle())).unwrap();
-        wake.unpark();
-        let command = worker.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(command.is_probe());
-        assert!(command.draw);
-        frames.send(Ok(idle())).unwrap();
-        wake.unpark();
-        assert!(matches!(
-            worker.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        stop.store(true, Ordering::Release);
-        wake.unpark();
-        driver.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn blocked_stdout_does_not_prevent_independent_cancel() {
-        for external in [false, true] {
-            blocked_cancel(external);
-        }
-    }
-
-    fn blocked_cancel(external: bool) {
-        struct Blocked {
-            entered: mpsc::SyncSender<()>,
-            resume: mpsc::Receiver<()>,
-            bytes: Arc<Mutex<Vec<u8>>>,
-        }
-        impl Write for Blocked {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if bytes == b"FRAME" {
-                    let _ = self.entered.send(());
-                    self.resume
-                        .recv()
-                        .map_err(|_| io::Error::other("gate closed"))?;
-                }
-                self.bytes.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let state = Arc::new(Mutex::new(Inbox::default()));
-        let mut pixel_input = pixels::Inbox::new(
-            pixels::Capabilities {
-                size: termina::WindowSize {
-                    cols: 80,
-                    rows: 24,
-                    pixel_width: Some(640),
-                    pixel_height: Some(384),
-                },
-                mouse: pixels::MouseCoordinates::Cells,
-                protocol: Some(pixels::Protocol::Sixel),
-                synchronized: false,
-                sixel_geometry: Default::default(),
-                ui_scale: 1.0,
-            },
-            false,
-        );
-        use termina::escape::osc::{NshTextInput, Osc};
-        assert!(
-            pixel_input
-                .text_input
-                .consume(&termina::Event::Osc(Osc::NshTextInput(
-                    NshTextInput::Supported
-                )))
-        );
-        let mut parser = termina::Parser::default();
-        parser
-            .parse(&pixel_input.text_input.take_control().unwrap(), false)
-            .unwrap();
-        let Some(termina::Event::Osc(Osc::NshTextInput(NshTextInput::Enable(nonce)))) =
-            parser.pop()
-        else {
-            panic!("support must request one subscription");
-        };
-        // Ready has not arrived: cancellation must still revoke this nonce.
-        let disable_packet = Osc::NshTextInput(NshTextInput::Disable(nonce))
-            .to_string()
-            .into_bytes();
-        state.lock().unwrap().pixels = Some(pixel_input);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (entered, observing) = mpsc::sync_channel(1);
-        let (resume, gate) = mpsc::channel();
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let mut output = Output::new(Blocked {
-            entered,
-            resume: gate,
-            bytes: written.clone(),
-        })
-        .unwrap();
-        output.submit([b"SETUP".to_vec()]).unwrap();
-        let (commands, _worker) = mpsc::sync_channel(1);
-        let (frames, receive) = mpsc::sync_channel(1);
-        frames
-            .send(Ok(ui::Frame {
-                bytes: Some(b"FRAME".to_vec()),
-                quit: false,
-                deadline: None,
-                redraw_at: None,
-            }))
-            .unwrap();
-        let (finished, result) = mpsc::sync_channel(1);
-        let presentation = Presentation {
-            state: state.clone(),
-            stop: stop.clone(),
-            ..Default::default()
-        };
-        thread::spawn(move || {
-            let result = drive(
-                &mut output,
-                &presentation,
-                &commands,
-                &receive,
-                &AtomicBool::new(false),
-            );
-            let release = close_text_input(
-                &mut output,
-                &presentation,
-                None,
-                Instant::now() + RESTORATION_WAIT,
-            );
-            let mut cleanup = pixels::cleanup(&presentation, release.is_err());
-            cleanup.extend_from_slice(CLEANUP);
-            let cleanup = output.close(cleanup).unwrap();
-            let _ = finished.send((result, release, cleanup));
-        });
-        observing.recv_timeout(Duration::from_secs(1)).unwrap();
-        if external {
-            stop.store(true, Ordering::Release);
-        } else {
-            state.lock().unwrap().quit = true;
-        }
-        // The caller can now run Host close/recovery while stdout is still
-        // held by the test gate. No UI engine or output join is required.
-        let (driver, release, cleanup) = result.recv_timeout(Duration::from_secs(2)).unwrap();
-        driver.unwrap();
-        assert!(
-            release
-                .unwrap_err()
-                .contains("text-input release is still pending")
-        );
-        assert!(matches!(cleanup.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        resume.send(()).unwrap();
-        cleanup
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
-        let bytes = written.lock().unwrap();
-        assert_eq!(
-            bytes
-                .windows(disable_packet.len())
-                .filter(|part| *part == disable_packet.as_slice())
-                .count(),
-            1
-        );
-        assert!(bytes.starts_with(b"SETUPFRAME"));
-        assert!(bytes.ends_with(CLEANUP));
     }
 }

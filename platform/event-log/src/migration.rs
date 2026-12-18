@@ -70,27 +70,96 @@ pub fn checksum(sql: &str) -> Vec<u8> {
     Sha384::digest(sql.as_bytes()).to_vec()
 }
 
+/// Progress snapshot emitted immediately before each pending migration runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub version: i64,
+    pub description: &'static str,
+}
+
+const CREATE_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+)";
+
 /// Validate the ledger and apply pending migrations atomically.
 ///
-/// The savepoint composes with an existing transaction without committing it.
+/// On an autocommit connection each pending migration commits in its own atomic
+/// transaction so an interrupted multi-migration upgrade resumes from the last
+/// committed version. Inside an active caller transaction, all pending
+/// migrations compose inside one savepoint without committing the outer
+/// transaction.
 ///
 /// # Errors
 /// Returns an error for dirty, unknown, or changed applied migrations, or when
 /// SQLite cannot execute or record a migration.
 pub fn run(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    run_with_progress(connection, migrations, |_| {})
+}
+
+/// Like [`run`], invoking `on_progress` immediately before each pending migration executes.
+pub fn run_with_progress(
+    connection: &Connection,
+    migrations: &[Migration],
+    mut on_progress: impl FnMut(&MigrationProgress),
+) -> Result<(), StoreError> {
     for configure in migrations.iter().filter_map(|m| m.configure) {
         configure(connection)?;
     }
-    connection.execute_batch("SAVEPOINT maka_schema_migrations")?;
-    let result = apply(connection, migrations).and_then(|()| {
-        connection.execute_batch("RELEASE maka_schema_migrations")?;
-        Ok(())
-    });
-    match result {
-        Ok(()) => Ok(()),
+    if !connection.is_autocommit() {
+        return run_in_savepoint(connection, "maka_schema_migrations", |conn| {
+            let pending = plan_pending(conn, migrations, true)?;
+            let total = pending.len();
+            for (completed, (migration, digest)) in pending.into_iter().enumerate() {
+                on_progress(&MigrationProgress {
+                    completed,
+                    total,
+                    version: migration.version,
+                    description: migration.description,
+                });
+                apply_one(conn, &migration, &digest)?;
+            }
+            Ok(())
+        });
+    }
+
+    let pending = plan_pending(connection, migrations, false)?;
+    let total = pending.len();
+    for (completed, (migration, digest)) in pending.into_iter().enumerate() {
+        on_progress(&MigrationProgress {
+            completed,
+            total,
+            version: migration.version,
+            description: migration.description,
+        });
+        run_in_immediate_transaction(connection, |conn| {
+            conn.execute_batch(CREATE_LEDGER_SQL)?;
+            apply_one(conn, &migration, &digest)
+        })?;
+    }
+    Ok(())
+}
+
+fn run_in_savepoint<T>(
+    connection: &Connection,
+    name: &str,
+    body: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    connection.execute_batch(&format!("SAVEPOINT {name}"))?;
+    match body(connection) {
+        Ok(value) => {
+            connection.execute_batch(&format!("RELEASE {name}"))?;
+            Ok(value)
+        }
         Err(error) => {
             connection
-                .execute_batch("ROLLBACK TO maka_schema_migrations; RELEASE maka_schema_migrations")
+                .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))
                 .map_err(|rollback| {
                     StoreError::Migration(format!(
                         "{error}; rolling back migrations failed: {rollback}"
@@ -101,48 +170,90 @@ pub fn run(connection: &Connection, migrations: &[Migration]) -> Result<(), Stor
     }
 }
 
-fn apply(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreError> {
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-            version BIGINT PRIMARY KEY,
-            description TEXT NOT NULL,
-            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            success BOOLEAN NOT NULL,
-            checksum BLOB NOT NULL,
-            execution_time BIGINT NOT NULL
-        )",
-    )?;
-    let dirty: Option<i64> = connection
-        .prepare_cached(
-            "SELECT version FROM _sqlx_migrations WHERE success = false ORDER BY version LIMIT 1",
-        )?
-        .query_row([], |row| row.get(0))
-        .optional()?;
-    if let Some(version) = dirty {
-        return Err(StoreError::Migration(format!(
-            "migration {version} is partially applied"
-        )));
+fn run_in_immediate_transaction<T>(
+    connection: &Connection,
+    body: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    match body(connection) {
+        Ok(value) => {
+            connection.execute_batch("COMMIT")?;
+            Ok(value)
+        }
+        Err(error) => {
+            if !connection.is_autocommit() {
+                connection.execute_batch("ROLLBACK").map_err(|rollback| {
+                    StoreError::Migration(format!(
+                        "{error}; rolling back migration failed: {rollback}"
+                    ))
+                })?;
+            }
+            Err(error)
+        }
     }
-    let applied = connection
-        .prepare_cached("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")?
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    for version in applied.keys() {
-        if !migrations
-            .iter()
-            .any(|migration| migration.version == *version)
-        {
+}
+
+fn plan_pending(
+    connection: &Connection,
+    migrations: &[Migration],
+    create_ledger: bool,
+) -> Result<Vec<(Migration, Vec<u8>)>, StoreError> {
+    let mut ordered = migrations.to_vec();
+    ordered.sort_by_key(|migration| migration.version);
+    for pair in ordered.windows(2) {
+        if pair[0].version == pair[1].version {
             return Err(StoreError::Migration(format!(
-                "applied migration {version} is missing from the available migrations"
+                "duplicate migration version {}",
+                pair[0].version
             )));
         }
     }
-    for migration in migrations {
-        let checksum = checksum(migration.sql);
+    if create_ledger {
+        connection.execute_batch(CREATE_LEDGER_SQL)?;
+    }
+    let ledger_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    let applied = if ledger_exists {
+        let dirty: Option<i64> = connection
+            .prepare_cached(
+                "SELECT version FROM _sqlx_migrations WHERE success = false ORDER BY version LIMIT 1",
+            )?
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        if let Some(version) = dirty {
+            return Err(StoreError::Migration(format!(
+                "migration {version} is partially applied"
+            )));
+        }
+        let applied = connection
+            .prepare_cached("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")?
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        for version in applied.keys() {
+            if ordered
+                .binary_search_by_key(version, |migration| migration.version)
+                .is_err()
+            {
+                return Err(StoreError::Migration(format!(
+                    "applied migration {version} is missing from the available migrations"
+                )));
+            }
+        }
+        applied
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut pending = Vec::new();
+    for migration in ordered {
+        let digest = checksum(migration.sql);
         if let Some(previous) = applied.get(&migration.version) {
-            if *previous != checksum {
+            if *previous != digest {
                 return Err(StoreError::Migration(format!(
                     "migration {} was previously applied with a different checksum",
                     migration.version
@@ -150,23 +261,32 @@ fn apply(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreE
             }
             continue;
         }
-        let started = Instant::now();
-        connection.execute_batch(migration.sql)?;
-        if let Some(data) = migration.data {
-            data(connection)?;
-        }
-        let execution_time = started.elapsed().as_nanos() as i64;
-        connection.execute(
-            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-             VALUES (?1, ?2, TRUE, ?3, ?4)",
-            params![
-                migration.version,
-                migration.description,
-                checksum,
-                execution_time
-            ],
-        )?;
+        pending.push((migration, digest));
     }
+    Ok(pending)
+}
+
+fn apply_one(
+    connection: &Connection,
+    migration: &Migration,
+    digest: &[u8],
+) -> Result<(), StoreError> {
+    let started = Instant::now();
+    connection.execute_batch(migration.sql)?;
+    if let Some(data) = migration.data {
+        data(connection)?;
+    }
+    let execution_time = started.elapsed().as_nanos() as i64;
+    connection.execute(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (?1, ?2, TRUE, ?3, ?4)",
+        params![
+            migration.version,
+            migration.description,
+            digest,
+            execution_time
+        ],
+    )?;
     Ok(())
 }
 
@@ -187,6 +307,36 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         run(&connection, &[BASE]).unwrap();
         connection
+    }
+
+    #[test]
+    fn applies_migrations_in_version_order_and_rejects_duplicates() {
+        let connection = Connection::open_in_memory().unwrap();
+        let out_of_order = [
+            Migration::sql(3, "third", "INSERT INTO log VALUES (3);"),
+            Migration::sql(
+                1,
+                "first",
+                "CREATE TABLE log(v INTEGER); INSERT INTO log VALUES (1);",
+            ),
+            Migration::sql(2, "second", "INSERT INTO log VALUES (2);"),
+        ];
+        run(&connection, &out_of_order).unwrap();
+        let values: Vec<i64> = connection
+            .prepare("SELECT v FROM log ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(values, [1, 2, 3]);
+
+        let dup = [
+            Migration::sql(1, "a", "SELECT 1;"),
+            Migration::sql(1, "b", "SELECT 1;"),
+        ];
+        let err = run(&Connection::open_in_memory().unwrap(), &dup).unwrap_err();
+        assert!(matches!(err, StoreError::Migration(_)), "{err:?}");
     }
 
     #[test]
@@ -396,5 +546,87 @@ mod tests {
             ledger_v2, 0,
             "failed data hook must not record ledger entry"
         );
+    }
+
+    #[test]
+    fn autocommit_commits_each_migration_and_resumes_with_progress() {
+        let connection = Connection::open_in_memory().unwrap();
+        let v1 = Migration::sql(
+            1,
+            "init",
+            "CREATE TABLE step_log(step INTEGER NOT NULL); INSERT INTO step_log VALUES (1);",
+        );
+        let v2_broken = Migration::sql(
+            2,
+            "broken",
+            "INSERT INTO step_log VALUES (2); INSERT INTO missing_table VALUES (0);",
+        );
+
+        let mut seen = Vec::new();
+        let err =
+            run_with_progress(&connection, &[v1, v2_broken], |p| seen.push(p.clone())).unwrap_err();
+        assert!(matches!(err, StoreError::Sqlite(_)), "{err:?}");
+        assert!(connection.is_autocommit());
+        assert_eq!(
+            seen,
+            vec![
+                MigrationProgress {
+                    completed: 0,
+                    total: 2,
+                    version: 1,
+                    description: "init"
+                },
+                MigrationProgress {
+                    completed: 1,
+                    total: 2,
+                    version: 2,
+                    description: "broken"
+                },
+            ]
+        );
+
+        // v1 committed durably; v2 rolled back atomically.
+        let rows: Vec<i64> = connection
+            .prepare("SELECT step FROM step_log ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [1]);
+
+        // Retrying resumes directly at v2 without re-running v1.
+        let v2_fixed = Migration::sql(2, "fixed", "INSERT INTO step_log VALUES (2);");
+        let v3 = Migration::sql(3, "third", "INSERT INTO step_log VALUES (3);");
+        let mut resumed = Vec::new();
+        run_with_progress(&connection, &[v1, v2_fixed, v3], |p| {
+            resumed.push(p.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            resumed,
+            vec![
+                MigrationProgress {
+                    completed: 0,
+                    total: 2,
+                    version: 2,
+                    description: "fixed"
+                },
+                MigrationProgress {
+                    completed: 1,
+                    total: 2,
+                    version: 3,
+                    description: "third"
+                },
+            ]
+        );
+        let rows: Vec<i64> = connection
+            .prepare("SELECT step FROM step_log ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [1, 2, 3]);
     }
 }

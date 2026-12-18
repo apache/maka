@@ -11,13 +11,20 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A host named `device` with bytecode `bytecode` serving `nsh/base`.
 fn host(device: &str, bytecode: &str) -> HostInfo {
-    HostInfo {
-        device: device.into(),
-        platform: HostPlatform::Android,
-        bytecode_version: bytecode.into(),
-        ui_sets: vec!["app/native".into(), "app/charts".into()],
-        tests: false,
-    }
+    let mut host = HostInfo::new(HostPlatform::Android);
+    host.device = device.into();
+    host.bytecode_version = bytecode.into();
+    host.ui_sets = vec!["app/native".into(), "app/charts".into()];
+    host
+}
+
+/// A host that takes test steps, and steps from `nsh test --attach` when
+/// `attach`.
+fn stepping_host(device: &str, bytecode: &str, attach: bool) -> HostInfo {
+    let mut host = host(device, bytecode);
+    host.tests = true;
+    host.attach = attach;
+    host
 }
 
 fn next_non_status(rx: &mpsc::Receiver<DevEvent>) -> DevEvent {
@@ -27,6 +34,7 @@ fn next_non_status(rx: &mpsc::Receiver<DevEvent>) -> DevEvent {
             | DevEvent::Disconnected
             | DevEvent::Building
             | DevEvent::Testing
+            | DevEvent::Attachable
             | DevEvent::Step { .. } => continue,
             event => return event,
         }
@@ -48,8 +56,16 @@ fn bundles_errors_and_logs_round_trip() {
         AppInfo {
             capabilities: Some("{\"statusBar\":true}".into()),
             id: Some("com.example.roundtrip".into()),
+            url_schemes: vec!["claim-test".into()],
             window: Some("{\"title\":\"Roundtrip\"}".into()),
             application: Some("{\"quitMode\":\"explicit\"}".into()),
+            extensions: vec![nsh_dev::protocol::DevExtension::new(
+                "com.example.roundtrip.tools",
+                "1.0.0",
+                2,
+                "1.4",
+                "export default () => {};",
+            )],
         },
         None,
         vec!["app/native".into()],
@@ -72,11 +88,18 @@ fn bundles_errors_and_logs_round_trip() {
             source_map,
             capabilities,
             app_id,
+            url_schemes,
             window,
             application,
             limits,
+            extensions,
         } => {
             assert_ne!(session, 0, "the server names its run");
+            assert_eq!(extensions.len(), 1);
+            assert_eq!(extensions[0].id, "com.example.roundtrip.tools");
+            assert_eq!(extensions[0].api, "1.4");
+            assert_eq!(extensions[0].source, "export default () => {};");
+            assert_eq!(url_schemes, ["claim-test"]);
             assert_eq!(window.as_deref(), Some("{\"title\":\"Roundtrip\"}"));
             assert_eq!(application.as_deref(), Some("{\"quitMode\":\"explicit\"}"));
             assert_eq!(limits.as_deref(), Some("memory=64MB,call=500ms"));
@@ -158,6 +181,141 @@ fn bundles_errors_and_logs_round_trip() {
         _ => None,
     });
     assert_eq!(gone.as_deref(), Some("test-device"));
+}
+
+/// A development build's hot update reaches the hosts while its bytecode
+/// compiles; a build of the same source keeps the last bytecode, also past
+/// a build error; one whose bytecode fails still went out as an update.
+#[test]
+fn a_hot_update_goes_out_before_its_bytecode_compiles() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server
+        .publish_hot(
+            "source v1".into(),
+            None,
+            AppInfo::default(),
+            None,
+            Vec::new(),
+            |_| Ok::<_, String>(vec![1]),
+        )
+        .unwrap();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(url, host("test-device", "bc-1"), move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    // The update is out before the bytecode compiles.
+    server.building();
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v2".into(), None)),
+            Vec::new(),
+            |source| {
+                assert_eq!(source, "source v2");
+                match next_non_status(&rx) {
+                    DevEvent::Patch {
+                        version: 2,
+                        base: 1,
+                        code,
+                        ..
+                    } => assert_eq!(code, "patch v2"),
+                    other => panic!("{other:?}"),
+                }
+                Ok::<_, String>(vec![2])
+            },
+        )
+        .unwrap();
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 2, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // The same source again, after a build error: its bytecode is kept.
+    server.publish_error("syntax error");
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(_)));
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("true".into(), None)),
+            Vec::new(),
+            |_| -> Result<Vec<u8>, String> { panic!("the same source compiled again") },
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 3,
+            base: 2,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 3, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // Bytecode that does not compile: the update went out, the error comes
+    // back, and the next build's update applies to it.
+    let err = server
+        .publish_hot(
+            "source v4".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v4".into(), None)),
+            Vec::new(),
+            |_| Err::<Vec<u8>, _>("no bytecode".to_owned()),
+        )
+        .unwrap_err();
+    assert_eq!(err, "no bytecode");
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 4,
+            base: 3,
+            ..
+        }
+    ));
+    server.publish_error(err);
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(m) if m == "no bytecode"));
+    server
+        .publish_hot(
+            "source v5".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v5".into(), None)),
+            Vec::new(),
+            |_| Ok::<_, String>(vec![5]),
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 5,
+            base: 4,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 5, bytes, ..
+        } => assert_eq!(bytes, [5]),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Build numbers start at 1 in each run of the server: a host still running
@@ -339,30 +497,28 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
     let (tx, rx) = mpsc::channel();
     let client = std::sync::Arc::new(std::sync::OnceLock::<DevClient>::new());
     let answering = client.clone();
-    let started = DevClient::start(
-        url,
-        HostInfo {
-            tests: true,
-            ..host("tester", "bc-1")
-        },
-        move |event| match event {
-            DevEvent::Step { id, step } => {
-                let outcome = match step {
-                    TestStep::Texts => StepOutcome::Done {
-                        value: serde_json::json!(["Hello"]),
-                    },
-                    other => StepOutcome::Failed {
-                        message: format!("cannot {other:?}"),
-                    },
-                };
-                answering.get().expect("client").step_done(id, outcome);
-            }
-            event => {
-                let _ = tx.send(event);
-            }
-        },
-    )
-    .unwrap();
+    let started =
+        DevClient::start(
+            url,
+            stepping_host("tester", "bc-1", false),
+            move |event| match event {
+                DevEvent::Step { id, step } => {
+                    let outcome = match step {
+                        TestStep::Texts => StepOutcome::Done {
+                            value: serde_json::json!(["Hello"]),
+                        },
+                        other => StepOutcome::Failed {
+                            message: format!("cannot {other:?}"),
+                        },
+                    };
+                    answering.get().expect("client").step_done(id, outcome);
+                }
+                event => {
+                    let _ = tx.send(event);
+                }
+            },
+        )
+        .unwrap();
     let _ = client.set(started);
     // Told of the test session before anything else of the server's.
     loop {
@@ -385,6 +541,186 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
         server.step(TestStep::Back, TIMEOUT),
         Err("cannot Back".into())
     );
+}
+
+/// A host on `server` that takes steps `nsh test --attach` sends, answering
+/// `texts` with its name, once it heard it may ([`DevEvent::Attachable`]).
+fn attached_host(
+    server: &DevServer,
+    device: &str,
+) -> std::sync::Arc<std::sync::OnceLock<DevClient>> {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let client = std::sync::Arc::new(std::sync::OnceLock::<DevClient>::new());
+    let answering = client.clone();
+    let (tx, rx) = mpsc::channel();
+    let name = device.to_owned();
+    let started =
+        DevClient::start(
+            url,
+            stepping_host(device, "bc-1", true),
+            move |event| match event {
+                DevEvent::Step { id, step } => {
+                    let outcome = match step {
+                        TestStep::Texts => StepOutcome::Done {
+                            value: serde_json::json!([name.clone()]),
+                        },
+                        other => StepOutcome::Failed {
+                            message: format!("cannot {other:?}"),
+                        },
+                    };
+                    answering.get().expect("client").step_done(id, outcome);
+                }
+                event => {
+                    let _ = tx.send(event);
+                }
+            },
+        )
+        .unwrap();
+    loop {
+        match rx.recv_timeout(TIMEOUT).expect("event") {
+            DevEvent::Attachable => break,
+            DevEvent::Connected => continue,
+            other => panic!("{other:?} before the server said it takes attached steps"),
+        }
+    }
+    let _ = client.set(started);
+    client
+}
+
+#[test]
+fn an_attached_session_drives_the_hosts_that_take_its_steps() {
+    use nsh_dev::{Attachment, protocol::TestStep};
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    let addr = server.local_addr();
+    server.set_attach_token(Some("secret".into()));
+    let _window = attached_host(&server, "window");
+    // A host that takes test steps but not attached ones (an older one).
+    let (tx, rx) = mpsc::channel();
+    let _page = DevClient::start(
+        format!("ws://{addr}{WS_PATH}"),
+        stepping_host("page", "bc-1", false),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while server.clients() < 2 {
+        assert!(std::time::Instant::now() < deadline, "the hosts never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (attached, hosts) = Attachment::connect(addr, "secret").unwrap();
+    let listed: Vec<(&str, bool)> = hosts.iter().map(|h| (h.device.as_str(), h.steps)).collect();
+    assert_eq!(listed, [("window", true), ("page", false)]);
+    assert_eq!(
+        attached.step(hosts[0].id, TestStep::Texts, TIMEOUT),
+        Ok(serde_json::json!(["window"]))
+    );
+    assert_eq!(
+        attached.step(hosts[0].id, TestStep::Back, TIMEOUT),
+        Err("cannot Back".into())
+    );
+    assert_eq!(
+        attached.step(hosts[1].id, TestStep::Texts, TIMEOUT),
+        Err("the host left, or takes no steps".into())
+    );
+    // The app keeps running after the attached session.
+    assert_eq!(
+        attached.step(hosts[0].id, TestStep::Quit, TIMEOUT),
+        Err("an attached session leaves the app running: it does not quit it".into())
+    );
+    // The host that takes no attached steps was never told it may.
+    assert!(
+        rx.try_iter()
+            .all(|e| !matches!(e, DevEvent::Attachable | DevEvent::Testing))
+    );
+}
+
+#[test]
+fn a_test_session_takes_no_attached_steps() {
+    use nsh_dev::Attachment;
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    server.set_attach_token(Some("secret".into()));
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        stepping_host("tester", "bc-1", true),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    )
+    .unwrap();
+    loop {
+        match rx.recv_timeout(TIMEOUT).expect("event") {
+            DevEvent::Testing => break,
+            DevEvent::Connected => continue,
+            other => panic!("{other:?} before the test session"),
+        }
+    }
+    // Its steps are the test's: an attached session sees it but cannot
+    // tell it it may take steps of its own.
+    let (_, hosts) = Attachment::connect(server.local_addr(), "secret").unwrap();
+    assert_eq!(hosts.len(), 1);
+}
+
+#[test]
+fn an_attached_session_comes_from_this_machine_and_no_web_page() {
+    use nsh_dev::protocol::ATTACH_PATH;
+    use tungstenite::client::IntoClientRequest;
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_attach_token(Some("secret".into()));
+    let addr = server.local_addr();
+    let mut request = format!("ws://{addr}{ATTACH_PATH}")
+        .into_client_request()
+        .unwrap();
+    // Even the dev server's own page, which `/ws` takes.
+    request
+        .headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
+    match tungstenite::connect(request) {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // A name rebound to this machine, as for the server's other paths.
+    let mut request = format!("ws://{addr}{ATTACH_PATH}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Host", "rebound.example".parse().unwrap());
+    match tungstenite::connect(request) {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn an_attached_session_needs_the_sessions_token() {
+    use nsh_dev::Attachment;
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    let addr = server.local_addr();
+    // A development session that takes no attached steps.
+    assert_eq!(
+        Attachment::connect(addr, "secret").err().as_deref(),
+        Some("this session takes no attached steps")
+    );
+    server.set_attach_token(Some("secret".into()));
+    // A wrong token, one of the same length, and none.
+    for token in ["guess", "secreT", ""] {
+        assert_eq!(
+            Attachment::connect(addr, token).err().as_deref(),
+            Some("the session's token differs: it was replaced or restarted"),
+            "{token:?}"
+        );
+    }
+    // The session's own.
+    assert!(Attachment::connect(addr, "secret").is_ok());
 }
 
 #[test]
@@ -418,31 +754,29 @@ fn a_traced_test_session_hears_the_batches_before_the_step_ends() {
     let (setup_tx, setup) = mpsc::channel();
     let client = std::sync::Arc::new(std::sync::OnceLock::<DevClient>::new());
     let answering = client.clone();
-    let started = DevClient::start(
-        url,
-        HostInfo {
-            tests: true,
-            ..host("tester", "bc-1")
-        },
-        move |event| match event {
-            DevEvent::TestSetup { trace, .. } => {
-                let _ = setup_tx.send(trace);
-            }
-            // A step's batch goes before its outcome.
-            DevEvent::Step { id, .. } => {
-                let client = answering.get().expect("client");
-                client.trace(vec!["Create { id: 2, kind: View }".into()]);
-                client.step_done(
-                    id,
-                    StepOutcome::Done {
-                        value: serde_json::Value::Null,
-                    },
-                );
-            }
-            _ => {}
-        },
-    )
-    .unwrap();
+    let started =
+        DevClient::start(
+            url,
+            stepping_host("tester", "bc-1", false),
+            move |event| match event {
+                DevEvent::TestSetup { trace, .. } => {
+                    let _ = setup_tx.send(trace);
+                }
+                // A step's batch goes before its outcome.
+                DevEvent::Step { id, .. } => {
+                    let client = answering.get().expect("client");
+                    client.trace(vec!["Create { id: 2, kind: View }".into()]);
+                    client.step_done(
+                        id,
+                        StepOutcome::Done {
+                            value: serde_json::Value::Null,
+                        },
+                    );
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
     let _ = client.set(started);
     assert!(
         setup.recv_timeout(TIMEOUT).expect("the setup"),
@@ -759,6 +1093,86 @@ fn a_site_deployed_under_a_path_is_served_there() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The head (status line and headers, lowercased) and the body of
+/// `GET path` with the `headers` (lines ending with `\r\n`), over a plain
+/// HTTP/1.1 connection.
+fn exchange(addr: std::net::SocketAddr, path: &str, headers: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let at = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    let head = String::from_utf8_lossy(&response[..at]).to_ascii_lowercase();
+    (head, response[at + 4..].to_vec())
+}
+
+/// Both servers read files by ranges with the same reader; the packaged
+/// site sends a precompressed copy only for a whole file.
+#[test]
+fn assets_and_a_packaged_site_answer_ranges() {
+    let dir = std::env::temp_dir().join(format!("nsh-dev-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<p>site</p>").unwrap();
+    std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+    // A precompressed copy, as `nsh package` writes them.
+    std::fs::write(dir.join("clip.mp4.br"), b"compressed").unwrap();
+
+    let server = DevServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        "bc-1",
+        Some(dir.clone()),
+        |_| {},
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert!(head.contains("content-length: 10"), "{head}");
+    assert_eq!(body, b"0123456789");
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "Range: bytes=2-5\r\n");
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 2-5/10"), "{head}");
+    assert_eq!(body, b"2345");
+    let (head, _) = exchange(addr, "/assets/clip.mp4", "Range: bytes=10-\r\n");
+    assert!(head.starts_with("http/1.1 416"), "{head}");
+    assert!(head.contains("content-range: bytes */10"), "{head}");
+    drop(server);
+
+    let site = nsh_dev::SiteServer::start("127.0.0.1:0".parse().unwrap(), dir.clone()).unwrap();
+    let addr = site.local_addr();
+    // The whole file: its precompressed copy, to a browser that takes it.
+    let (head, body) = exchange(addr, "/clip.mp4", "Accept-Encoding: br\r\n");
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert_eq!(body, b"compressed");
+    // A range: bytes of the file itself.
+    let (head, body) = exchange(
+        addr,
+        "/clip.mp4",
+        "Accept-Encoding: br\r\nRange: bytes=-4\r\n",
+    );
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 6-9/10"), "{head}");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert_eq!(body, b"6789");
+    let (head, body) = exchange(addr, "/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert_eq!(body, b"0123456789");
+    drop(site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A TCP relay in front of the server whose connection can be cut, as a
 /// phone's when it goes to the background or changes networks.
 struct Relay {
@@ -913,18 +1327,11 @@ fn tester(
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     let client = std::sync::Arc::new(std::sync::OnceLock::<DevClient>::new());
     let answering = client.clone();
-    let started = DevClient::start(
-        url,
-        HostInfo {
-            tests: true,
-            ..host("tester", "bc-1")
-        },
-        move |event| {
-            if let DevEvent::Step { id, step } = event {
-                answering.get().expect("client").step_done(id, answer(step));
-            }
-        },
-    )
+    let started = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, step } = event {
+            answering.get().expect("client").step_done(id, answer(step));
+        }
+    })
     .unwrap();
     let _ = client.set(started);
     let deadline = std::time::Instant::now() + TIMEOUT;
@@ -1087,4 +1494,195 @@ fn a_server_that_drops_each_session_at_once_is_retried_with_backoff() {
     let sessions = accepted.load(std::sync::atomic::Ordering::Relaxed);
     // 100 ms apart that would be ~30; backing off it is a handful.
     assert!((1..=8).contains(&sessions), "{sessions} sessions in 3 s");
+}
+
+#[test]
+fn scheme_claims_survive_source_bytecode_and_rebuilds_including_removal() {
+    let server =
+        DevServer::start("127.0.0.1:0".parse().unwrap(), "claims-bc", None, |_| {}).unwrap();
+    let publish = |schemes: Vec<String>| {
+        server.publish(
+            vec![1],
+            "export {};".into(),
+            None,
+            AppInfo {
+                url_schemes: schemes,
+                ..AppInfo::default()
+            },
+            None,
+            Vec::new(),
+        )
+    };
+    publish(vec!["claim-test".into()]);
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let mut clients = Vec::new();
+    let mut receivers = Vec::new();
+    for (device, bytecode, format) in [
+        ("same", "claims-bc", BundleFormat::Bytecode),
+        ("source", "older", BundleFormat::Source),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        clients.push(
+            DevClient::start(url.clone(), host(device, bytecode), move |event| {
+                let _ = tx.send(event);
+            })
+            .unwrap(),
+        );
+        assert!(
+            matches!(next_non_status(&rx), DevEvent::Bundle { version: 1, format: actual, url_schemes, .. } if actual == format && url_schemes == ["claim-test"])
+        );
+        receivers.push(rx);
+    }
+    publish(vec!["changed".into()]);
+    for rx in &receivers {
+        assert!(
+            matches!(next_non_status(rx), DevEvent::Bundle { version: 2, url_schemes, .. } if url_schemes == ["changed"])
+        );
+    }
+    publish(Vec::new());
+    for rx in &receivers {
+        assert!(
+            matches!(next_non_status(rx), DevEvent::Bundle { version: 3, url_schemes, .. } if url_schemes.is_empty())
+        );
+    }
+}
+
+/// A host that asks before reloading runs the first build as it comes,
+/// keeps the later ones until the developer reloads, then catches up
+/// through their hot updates; after a change to the app's Rust code its
+/// reload reaches the server.
+#[test]
+fn a_host_that_asks_before_reloading_waits_for_the_developer() {
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+    assert_eq!(server.prompting_clients(), 1);
+
+    // Two builds: one prompt each, nothing applied.
+    publish(&server, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    publish(&server, 3, Some("patch v3"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // Reload: both updates in order, then the latest bundle (which the app
+    // reached through them).
+    client.reload();
+    for (version, base) in [(2, 1), (3, 2)] {
+        match next_non_status(&rx) {
+            DevEvent::Patch {
+                version: v,
+                base: b,
+                ..
+            } => assert_eq!((v, b), (version, base)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 3, .. }
+    ));
+
+    // The app's Rust code changed: the host offers it, and its reload asks
+    // the server to start again.
+    server.restart_ready();
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    client.reload();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match events.recv_timeout(left).expect("reload") {
+            ClientEvent::Reload { device } => break assert_eq!(device, "mac"),
+            _ => continue,
+        }
+    }
+}
+
+/// A test session's host applies each build as it comes, though it asks
+/// in a development session.
+#[test]
+fn a_test_session_applies_each_build_at_once() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    let bundle = |rx: &mpsc::Receiver<DevEvent>| loop {
+        match next_non_status(rx) {
+            DevEvent::TestSetup { .. } => continue,
+            DevEvent::Bundle { version, .. } => break version,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(bundle(&rx), 1);
+    assert_eq!(server.prompting_clients(), 0);
+    publish(&server, 2, None);
+    assert_eq!(bundle(&rx), 2);
+}
+
+/// A session run with `--auto-reload`: a host that asks before reloading
+/// applies each build as it comes and shows no update prompt, and the
+/// server counts no prompting host, so a change to the app's Rust code
+/// starts the session again without waiting for one (#5606).
+#[test]
+fn auto_reload_applies_each_build_without_a_prompt() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_auto_reload(true);
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+    assert_eq!(server.prompting_clients(), 0);
+    publish(&server, 2, Some("patch v2"));
+    match next_non_status(&rx) {
+        DevEvent::Patch { version, base, .. } => assert_eq!((version, base), (2, 1)),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 2, .. }
+    ));
+    // Without a prompting host the session restarts at once; the server
+    // sends no restart prompt either.
+    server.restart_ready();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 }

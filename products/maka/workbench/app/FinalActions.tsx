@@ -25,16 +25,23 @@ import { toast } from './toastStore';
 import { cleanup, computed, inputAction, signal, Text, View } from 'nsh';
 import type { JSX } from 'nsh';
 import { useHost } from './host';
-import { sameValue } from '../../../../plugins/shared/value';
 import { sameHistoryRow, type Row } from './history';
-import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
+import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { MessageCopy } from './MessageCopy';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportButton,
+  resolveHistoryExportMessages,
+  type MessageExporter,
+} from './MessageExportMenu';
+import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
-import { Button } from 'nsh/base';
 import type { MessageMenu } from './messageMenu';
-import { forgetPassage, selectedPassage } from './sideQuestions';
+import type { MessageSelection } from './messageSelection';
 import { ExecutorTokenCounts, TurnUsage } from './TurnUsage';
 import {
+  Button,
   C,
   controlDisabledStyle,
   controlStyle,
@@ -43,6 +50,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   textTooltip,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 
 type Target = {
@@ -71,13 +80,19 @@ export function FinalActions(props: {
   /** Another action on this turn, after the fork. */
   extra?: JSX.Element;
   menu?: MessageMenu;
+  selection?: MessageSelection;
   compact?: boolean;
+  /** Quotes this reply or its selected passage into the current conversation's draft. */
+  quote?(quote: QuoteRef): boolean;
+  /** Quotes a selected passage and focuses its inline comment editor. */
+  comment?(quote: QuoteRef): boolean;
   /** Asks a side question beside this reply. */
   side?: {
-    ask(row: Row, passage: string | null): void;
-    /** Keeps a passage to ask about together with others. */
-    gather(row: Row, passage: string): void;
+    ask(row: Row, passage: string | null): boolean | void;
+    canAsk?(row: Row): boolean;
   };
+  exporter?: MessageExporter;
+  conversationTitle?: () => string | undefined;
 }) {
   const host = useHost();
   const pending = signal(false);
@@ -141,13 +156,14 @@ export function FinalActions(props: {
     }
   };
   const askLabel = () =>
-    selectedPassage(props.sessionId, props.row().turnId)
-      ? tr('Ask about the selection beside')
-      : tr('Ask beside');
+    props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
+  const canAskBeside = () =>
+    props.side !== undefined && target() !== null && props.side.canAsk?.(props.row()) !== false;
   const askBeside = (passage: string | null) => {
-    if (target() === null) return;
-    props.side?.ask(props.row(), passage);
-    forgetPassage();
+    if (!canAskBeside()) return;
+    if (props.side?.ask(props.row(), passage?.trim() ? passage : null) !== false) {
+      props.selection?.clear();
+    }
   };
   if (props.side)
     props.menu?.add({
@@ -156,27 +172,12 @@ export function FinalActions(props: {
       busy: () => false,
       // The menu holds the passage selected as it opened.
       action: () => {
-        if (target() === null) return null;
-        const passage = selectedPassage(props.sessionId, props.row().turnId);
+        if (!canAskBeside()) return null;
+        const passage = props.selection?.current() ?? null;
         return () => askBeside(passage);
       },
     });
-  if (props.side)
-    props.menu?.add({
-      kind: 'quote',
-      label: () => tr('Quote for a side question'),
-      busy: () => false,
-      action: () => {
-        if (target() === null) return null;
-        const passage = selectedPassage(props.sessionId, props.row().turnId);
-        return passage
-          ? () => {
-              props.side?.gather(props.row(), passage);
-              forgetPassage();
-            }
-          : null;
-      },
-    });
+
   if (props.fork)
     props.menu?.add({
       kind: 'fork',
@@ -194,14 +195,64 @@ export function FinalActions(props: {
       menu={props.menu}
     />
   );
+  const exporter =
+    props.exporter ??
+    createMessageExporter(
+      (current) =>
+        resolveHistoryExportMessages(host, props.row(), {
+          sessionId: props.sessionId,
+          ownerKey: props.ownerKey(),
+          through: props.through(),
+          conversationTitle: props.conversationTitle?.(),
+          current,
+        }),
+      props.conversationTitle,
+    );
+  const canExport = () => {
+    if (!isMessageExportSupported() || target() === null || exporter.selectMultiple?.active?.()) {
+      return false;
+    }
+    const current = props.row();
+    return (
+      current.text.trim().length > 0 ||
+      (current.attachments?.length ?? 0) > 0 ||
+      (current.totalBytes ?? 0) > 0
+    );
+  };
+  const exportAction = () => (
+    <If when={canExport()}>
+      <MessageExportButton
+        compact={props.compact}
+        disabled={target() === null}
+        exporter={exporter}
+      />
+    </If>
+  );
+  const quote = () =>
+    props.quote ? (
+      <MessageQuote
+        compact={props.compact}
+        menuOnly={props.compact}
+        row={props.row}
+        ownerKey={props.ownerKey}
+        sessionId={props.sessionId}
+        through={props.through}
+        menu={props.menu}
+        selection={props.selection}
+        quote={props.quote}
+        comment={props.comment}
+      />
+    ) : null;
   if (props.compact)
     return (
       <View style={{ maxWidth: '100%' }}>
         <CompactReplyFooter
           copy={copy()}
+          extra={exportAction()}
           at={props.row().timestamp}
           metrics={() => replyMetrics(props.row())}
         />
+        {quote()}
         {props.extra}
       </View>
     );
@@ -215,9 +266,8 @@ export function FinalActions(props: {
     )
       usage.set({ ...original, turnId: original.turnId });
   };
-  const closeUsage = (original: Target | null) => {
-    if (!alive || original === null || !sameValue(usage(), original)) return;
-    usage.set(null);
+  const closeUsage = () => {
+    if (alive) usage.set(null);
   };
   return (
     <View style={{ gap: 8, maxWidth: '100%' }}>
@@ -230,6 +280,7 @@ export function FinalActions(props: {
         }}
       >
         {copy()}
+        {exportAction()}
         <If when={props.fork !== undefined}>
           <IconButton
             label={tr('Fork from this turn')}
@@ -240,11 +291,15 @@ export function FinalActions(props: {
           />
         </If>
         {props.extra}
-        <If when={props.side !== undefined && target() !== null}>
+        {quote()}
+        <If when={canAskBeside()}>
           <IconButton
             label={askLabel()}
             icon="ask"
-            onPress={() => askBeside(selectedPassage(props.sessionId, props.row().turnId))}
+            focusable={props.selection?.current()?.trim() ? false : undefined}
+            {...(props.selection
+              ? props.selection.bindPress(askBeside)
+              : { onPress: () => askBeside(null) })}
           />
         </If>
         <If
@@ -258,27 +313,27 @@ export function FinalActions(props: {
                 target()?.turnId === undefined
               }
               onPress={inputAction(showUsage, target())}
-              style={{ ...controlStyle, paddingHorizontal: 8 }}
+              style={{ ...controlStyle(), paddingHorizontal: 8 }}
               hoverStyle={quietHoverStyle()}
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+              <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
                 {replyDetails(props.row()) ||
                   tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
               </Text>
             </Button>
           }
         >
-          <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+          <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
             {replyDetails(props.row()) || tr('Duration and token usage were not recorded.')}
           </Text>
         </If>
         <If when={reportedUsage()}>
           <ExecutorTokenCounts
             usage={reportedUsage()!}
-            style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+            style={{ color: C.muted, ...menuDetailTextStyle }}
           />
         </If>
       </View>
@@ -290,7 +345,7 @@ export function FinalActions(props: {
           promptCache={props.row().timing?.promptCache}
           turnId={usage()!.turnId}
           current={() => usage() !== null && owns(usage()!)}
-          close={inputAction(closeUsage, usage())}
+          close={closeUsage}
         />
       </If>
     </View>

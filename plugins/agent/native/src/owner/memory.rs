@@ -17,10 +17,39 @@
  * under the License.
  */
 
+mod automatic;
+mod automatic_controls;
+mod conversation;
+mod extraction;
+mod workflow;
+
 use super::*;
 use maka_agent_state::memory as stored;
 use maka_capabilities::call::{Identity, Scope};
 use maka_plugin_core::operation::RecoveryRef;
+use workflow::{ExtractionAuthority, ExtractionStage};
+
+use maka_event_log::{StoreError, connection::BoxFuture};
+use maka_fs_tools::workspace::project as filesystem;
+use stored::automatic::{CheckpointMemoryAuthority, CheckpointMemoryPolicy};
+
+pub(super) struct CheckpointPolicy(pub(super) Arc<maka_config::ConfigurationStore>);
+
+impl CheckpointMemoryPolicy for CheckpointPolicy {
+    fn acquire(&self) -> BoxFuture<'_, Result<CheckpointMemoryAuthority, StoreError>> {
+        Box::pin(async {
+            let authority = self
+                .0
+                .memory_authority()
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(CheckpointMemoryAuthority {
+                enabled_epoch: authority.enabled.then_some(authority.epoch),
+                guard: Arc::new(authority),
+            })
+        })
+    }
+}
 
 fn management(scope: &Scope) -> Result<(), String> {
     if !matches!(scope.identity, Identity::Native | Identity::Remote { .. }) {
@@ -29,20 +58,252 @@ fn management(scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
-async fn project_scope(
-    path: &std::path::Path,
-    observed: &maka_fs_tools::directory::Observation,
-) -> Result<String, String> {
-    let resolved = maka_fs_tools::workspace::project::resolve_selected(path)
-        .await
-        .map_err(|e| e.to_string())?;
-    if resolved.path != path || &resolved.observation != observed {
-        return Err("agent_memory_workspace_changed".into());
+async fn check_memory_consent(config: &maka_config::ConfigurationStore) -> Result<(), String> {
+    let (enabled, _) = config.memory_state().await.map_err(|e| e.to_string())?;
+    enabled
+        .then_some(())
+        .ok_or_else(|| "agent_memory_disabled".into())
+}
+
+struct MemoryProject {
+    path: std::path::PathBuf,
+    directory: cap_std::fs::Dir,
+}
+
+impl MemoryProject {
+    fn location(&self) -> Result<String, String> {
+        let resolved = filesystem::resolve_selected_sync(&self.path).map_err(|e| e.to_string())?;
+        if resolved.path != self.path
+            || !resolved
+                .observation
+                .matches(&self.directory)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("agent_memory_workspace_changed".into());
+        }
+        resolved.identity().map_err(|e| e.to_string())
     }
-    resolved.identity().map_err(|e| e.to_string())
+
+    fn verify(&self, expected: &str) -> Result<(), String> {
+        if self.location()? != expected {
+            return Err("agent_memory_workspace_changed".into());
+        }
+        Ok(())
+    }
+
+    async fn verify_location(self: &Arc<Self>, expected: &str) -> Result<(), String> {
+        let project = self.clone();
+        let expected = expected.to_owned();
+        tokio::task::spawn_blocking(move || project.verify(&expected))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+struct MemoryGeneration {
+    resolution: MemoryResolution,
+    origin: MemoryGenerationOrigin,
+    system: String,
+    prompt: String,
+    attempt: u32,
+    authority: Option<Arc<ExtractionAuthority>>,
+}
+
+#[derive(Clone)]
+enum MemoryGenerationOrigin {
+    Application {
+        reference: Box<RecoveryRef>,
+        dispatch: Box<maka_event_log::applications::operations::OperationDispatchScope>,
+    },
+    Automatic {
+        execution: ExecutionIdentity,
+        operation: Uuid,
+        claim_attempt: u32,
+    },
+}
+
+impl MemoryGenerationOrigin {
+    fn application(
+        reference: RecoveryRef,
+        dispatch: maka_event_log::applications::operations::OperationDispatchScope,
+    ) -> Self {
+        Self::Application {
+            reference: Box::new(reference),
+            dispatch: Box::new(dispatch),
+        }
+    }
+
+    fn operation(&self) -> Uuid {
+        match self {
+            Self::Application { reference, .. } => reference.operation,
+            Self::Automatic { operation, .. } => *operation,
+        }
+    }
+}
+
+const MEMORY_REPLY_TOKENS: u64 = 8192;
+
+fn memory_input_limit(
+    context: Option<&maka_agent_facts::context::ModelRequestContext>,
+    admitted: Option<u64>,
+) -> u64 {
+    // An unadvertised window still needs a finite per-stage token budget.
+    maka_agent_facts::context::effective_input_limit(
+        context.and_then(|c| c.model_context_window),
+        context.and_then(|c| c.context_window),
+    )
+    .or(admitted)
+    .unwrap_or(MEMORY_REPLY_TOKENS)
+}
+
+fn visible_reply_limit(
+    prompt: u64,
+    input: Option<u64>,
+    total: Option<u64>,
+    thinking: u64,
+    output: Option<u64>,
+) -> Result<u64, String> {
+    let available = total.map_or(u64::MAX, |window| {
+        window.saturating_sub(prompt).saturating_sub(thinking)
+    });
+    let visible = available
+        .min(output.unwrap_or(u64::MAX))
+        .min(MEMORY_REPLY_TOKENS);
+    if visible == 0 || input.is_some_and(|limit| prompt > limit) {
+        return Err(
+            "memory request exceeds the selected model input window; select a smaller range".into(),
+        );
+    }
+    Ok(visible)
 }
 
 impl Owner {
+    pub(super) fn check_pinned_model(
+        &self,
+        session: &str,
+        basis: &CapturedRun,
+    ) -> Result<(), String> {
+        if let (Some(memory), Some(model)) = (&basis.memory, &basis.model) {
+            let catalog = self.selected_tools(session, basis, model.editing_tools)?;
+            let tokens = self.tool_catalog.fixed_schema_tokens(
+                model,
+                basis.tool_discovery,
+                catalog.definitions(),
+            );
+            memory.check_admitted_window(model.input_limit, basis.behavior.as_ref(), tokens)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn memory_admission(
+        &self,
+        configuration: &ResolvedConfiguration,
+        user_run: bool,
+        policy: &RuntimePolicySnapshot,
+    ) -> maka_agent_facts::memory::MemoryAdmission {
+        use maka_agent_facts::memory::MemoryAdmission;
+        if !user_run
+            || configuration.incognito
+            || configuration.parent_session_id.is_some()
+            || configuration.tools.is_some()
+        {
+            return MemoryAdmission::Excluded;
+        }
+        if !policy.policy.memory.enabled || !policy.policy.memory.agent_read_enabled {
+            return MemoryAdmission::Disabled;
+        }
+        MemoryAdmission::Enabled
+    }
+
+    pub(super) async fn admit_memory(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+        user_run: bool,
+        policy: &RuntimePolicySnapshot,
+    ) -> Result<
+        (
+            maka_agent_facts::memory::MemoryAdmission,
+            Option<Arc<MemoryProjection>>,
+        ),
+        String,
+    > {
+        let admission = self.memory_admission(configuration, user_run, policy);
+        let memory = if admission == maka_agent_facts::memory::MemoryAdmission::Enabled {
+            self.capture_pinned(session, configuration, policy.revision)
+                .await?
+        } else {
+            None
+        };
+        Ok((admission, memory))
+    }
+
+    pub(super) async fn capture_pinned(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+        policy_revision: u64,
+    ) -> Result<Option<Arc<MemoryProjection>>, String> {
+        let capture = self
+            .pin_capture(session, configuration, policy_revision)
+            .await?;
+        self.store
+            .data_writer()
+            .map_err(|e| e.to_string())?
+            .query(capture)
+            .await
+            .map(|memory| memory.map(Arc::new))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn pin_capture(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+        policy_revision: u64,
+    ) -> Result<stored::pinned::ProjectionCapture, String> {
+        Ok(stored::pinned::ProjectionCapture {
+            scopes: stored::pinned::Capture {
+                project: self.project_memory_scope(session, configuration).await?,
+                personal: self.memory_scope(MemoryScope::Personal).await?,
+                at: now() as i64,
+            },
+            policy_revision,
+        })
+    }
+
+    pub(crate) async fn loaded_memories(
+        self: &Arc<Self>,
+        input: LoadedMemoriesRead,
+        scope: &Scope,
+    ) -> Result<Vec<LoadedMemory>, String> {
+        management(scope)?;
+        self.resource_work(scope, move |owner, _| {
+            Box::pin(async move {
+                owner.session(&input.session_id).await?;
+                let source = owner
+                    .durable
+                    .session_history(owner.run_owner(), input.session_id)
+                    .run_source(input.run_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Some(reference) = source.spec.memory_projection else {
+                    return Ok(Vec::new());
+                };
+                let projection: MemoryProjection = owner
+                    .run_content(source.run, &reference)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(projection
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.loaded)
+                    .collect())
+            })
+        })
+        .await
+    }
+
     pub(crate) fn memory_data(
         &self,
         scope: &Scope,
@@ -73,11 +334,15 @@ impl Owner {
                         session_id: selection.session_id.clone(),
                     })
                     .await?;
-                owner
-                    .store
-                    .data_writer()
-                    .map_err(|e| e.to_string())?
-                    .query(stored::CaptureEvidence { scope, selection })
+                let data = owner.store.data_writer().map_err(|e| e.to_string())?;
+                maka_agent_state::recall::ensure_session_caught_up(
+                    &data,
+                    &owner.run_owner(),
+                    &selection.session_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                data.query(stored::CaptureEvidence { scope, selection })
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -160,28 +425,119 @@ impl Owner {
         &self,
         requested: MemoryScope,
     ) -> Result<stored::Scope, String> {
-        let mut binding = None;
-        let location = match requested {
-            MemoryScope::Personal => "personal".into(),
+        Ok(self.observe_memory_scope(requested).await?.0)
+    }
+
+    async fn observe_memory_scope(
+        &self,
+        requested: MemoryScope,
+    ) -> Result<(stored::Scope, Option<filesystem::ResolvedProject>), String> {
+        match requested {
+            MemoryScope::Personal => Ok((
+                stored::Scope {
+                    namespace: serde_json::to_string(&self.run_owner())
+                        .map_err(|e| e.to_string())?,
+                    location: "personal".into(),
+                    binding: stored::ScopeBinding::Personal,
+                },
+                None,
+            )),
             MemoryScope::Project { session_id } => {
                 let session = self.session(&session_id).await?;
-                binding = Some((session_id, session.configuration.permission_basis()));
-                let workspace = &session.configuration.workspace;
-                let (path, _directory, observed) = workspace::open_workspace_observation(
-                    &self.workspace_roots,
-                    workspace,
-                    &self.managed_worktrees,
-                )
-                .await?;
-                project_scope(&path, &observed).await?
+                let scope = self
+                    .project_memory_scope(&session_id, &session.configuration)
+                    .await?;
+                Ok((scope, None))
             }
-        };
-        Ok(stored::Scope {
-            namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
-            location,
-            binding,
-        })
+            MemoryScope::RegisteredProject { project_id, path } => {
+                let (record, path, physical) = self
+                    .project_selection(project_id, &path)
+                    .await?
+                    .ok_or("agent_project_unavailable")?;
+                let scope = stored::Scope {
+                    namespace: serde_json::to_string(&self.run_owner())
+                        .map_err(|e| e.to_string())?,
+                    location: physical.identity().map_err(|e| e.to_string())?,
+                    binding: stored::ScopeBinding::RegisteredProject {
+                        id: record.id,
+                        identity: record.identity,
+                        path,
+                    },
+                };
+                Ok((scope, Some(physical)))
+            }
+        }
     }
+
+    pub(super) async fn project_memory_scope(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+    ) -> Result<stored::Scope, String> {
+        Ok(self.observed_project_scope(session, configuration).await?.0)
+    }
+
+    async fn observed_project_scope(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+    ) -> Result<(stored::Scope, MemoryProject), String> {
+        let selected = configuration.workspace.clone();
+        let managed = self.managed_worktrees.clone();
+        let (project, location) = tokio::task::spawn_blocking(move || {
+            let (path, directory, _) =
+                workspace::open_workspace_observation_sync(&selected, &managed)?;
+            let project = MemoryProject { path, directory };
+            let location = project.location()?;
+            Ok::<_, String>((project, location))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok((
+            stored::Scope {
+                namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
+                location,
+                binding: stored::ScopeBinding::Session {
+                    id: session.into(),
+                    basis: configuration.permission_basis(),
+                },
+            },
+            project,
+        ))
+    }
+
+    pub(super) async fn memory_read_access_for_session(
+        &self,
+        caller_session_id: &str,
+        requested: &MemoryScope,
+    ) -> Result<(), String> {
+        match requested {
+            MemoryScope::Personal => {}
+            MemoryScope::Project { session_id } if session_id == caller_session_id => {}
+            _ => return Err("agent_memory_scope_denied".into()),
+        }
+        let policy = self
+            .configuration
+            .runtime_policy()
+            .await
+            .map_err(|e| e.to_string())?
+            .policy
+            .memory;
+        if !policy.enabled || !policy.agent_read_enabled {
+            return Err("agent_memory_read_disabled".into());
+        }
+        let session = self.session(caller_session_id).await?;
+        if session.configuration.incognito {
+            return Err("agent_memory_incognito".into());
+        }
+        if session.configuration.parent_session_id.is_some()
+            || session.configuration.tools.is_some()
+        {
+            return Err("agent_memory_model_read_not_admitted".into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn memory_read_access(
         &self,
         scope: &Scope,
@@ -189,43 +545,53 @@ impl Owner {
     ) -> Result<(), String> {
         if let Some(execution) = scope.identity.agent() {
             let access = self.access_for_scope(scope).await?;
-            if matches!(requested,MemoryScope::Project{session_id} if session_id!=&execution.session_id)
-            {
-                return Err("agent_memory_scope_denied".into());
-            }
-            let policy = self
-                .configuration
-                .runtime_policy()
-                .await
-                .map_err(|e| e.to_string())?
-                .policy
-                .memory;
-            if !policy.enabled || !policy.agent_read_enabled {
-                return Err("agent_memory_read_disabled".into());
-            }
-            let session = self.session(&execution.session_id).await?;
-            if session.configuration.incognito {
-                return Err("agent_memory_incognito".into());
-            }
-            if session.configuration.parent_session_id.is_some()
-                || session.configuration.tools.is_some()
-                || !matches!(
-                    access.spec().origin,
-                    maka_agent_facts::durable::RunOrigin::Local
-                )
-            {
+            self.memory_read_access_for_session(&execution.session_id, requested)
+                .await?;
+            if !matches!(
+                access.spec().origin,
+                maka_agent_facts::durable::RunOrigin::Local
+            ) {
                 return Err("agent_memory_model_read_not_admitted".into());
             }
             return Ok(());
         }
         management(scope)
     }
+
     pub(crate) async fn memories(
         self: &Arc<Self>,
         input: MemoriesRead,
         scope: &Scope,
     ) -> Result<MemoryPage, String> {
         self.memory_read_access(scope, &input.scope).await?;
+        self.memory_records_page(input, stored::PageFilter::Active, scope)
+            .await
+    }
+
+    pub(crate) async fn memory_section(
+        self: &Arc<Self>,
+        input: MemorySectionRead,
+        scope: &Scope,
+    ) -> Result<MemoryPage, String> {
+        management(scope)?;
+        self.memory_records_page(
+            MemoriesRead {
+                scope: input.scope,
+                after: input.after,
+                limit: input.limit,
+            },
+            stored::PageFilter::Section(input.section),
+            scope,
+        )
+        .await
+    }
+
+    async fn memory_records_page(
+        self: &Arc<Self>,
+        input: MemoriesRead,
+        filter: stored::PageFilter,
+        scope: &Scope,
+    ) -> Result<MemoryPage, String> {
         if !(1..=100).contains(&input.limit) {
             return Err("agent_memory_page_limit".into());
         }
@@ -237,6 +603,7 @@ impl Owner {
                     .memory_data(&call)?
                     .query(stored::Page {
                         scope,
+                        filter,
                         after: input.after,
                         limit: input.limit + 1,
                     })
@@ -253,6 +620,7 @@ impl Owner {
         })
         .await
     }
+
     pub(crate) async fn memory(
         self: &Arc<Self>,
         input: MemoryRead,
@@ -263,46 +631,15 @@ impl Owner {
             Box::pin(async move {
                 owner.memory_read_access(&call, &input.scope).await?;
                 let scope = owner.memory_scope(input.scope).await?;
-                owner
+                let record = owner
                     .memory_data(&call)?
                     .query(stored::Read {
-                        scope,
+                        scope: scope.clone(),
                         id: input.id,
                     })
                     .await
-                    .map_err(|e| e.to_string())
-            })
-        })
-        .await
-    }
-    pub(crate) async fn pending_memories(
-        self: &Arc<Self>,
-        input: MemoriesRead,
-        call: &Scope,
-    ) -> Result<MemoryPage, String> {
-        management(call)?;
-        if !(1..=100).contains(&input.limit) {
-            return Err("agent_memory_page_limit".into());
-        }
-        self.resource_work(call, move |owner, call| {
-            Box::pin(async move {
-                let scope = owner.memory_scope(input.scope).await?;
-                let mut records = owner
-                    .memory_data(&call)?
-                    .query(stored::PendingPage(stored::Page {
-                        scope,
-                        after: input.after,
-                        limit: input.limit + 1,
-                    }))
-                    .await
                     .map_err(|e| e.to_string())?;
-                let next = if records.len() > input.limit as usize {
-                    records.pop();
-                    records.last().map(|r| r.id.clone())
-                } else {
-                    None
-                };
-                Ok(MemoryPage { records, next })
+                Ok(record)
             })
         })
         .await
@@ -381,8 +718,8 @@ impl Owner {
         dispatch: maka_event_log::applications::operations::OperationDispatchScope,
     ) -> Result<Result<stored::resolution::Commit, String>, String> {
         stored::resolution::validate(&input.writes).map_err(|e| e.to_string())?;
-        let project = matches!(&input.scope, MemoryScope::Project { .. });
-        let scope = self.memory_scope(input.scope).await?;
+        let project = !matches!(&input.scope, MemoryScope::Personal);
+        let (scope, observed) = self.observe_memory_scope(input.scope).await?;
         let mut source_scopes = Vec::new();
         for write in &input.writes {
             let reference = write.evidence.as_ref().or(match &write.edit {
@@ -405,19 +742,44 @@ impl Owner {
                 source_scopes.push(origin);
             }
         }
-        if let Some(resolution) = &input.resolution {
-            let session = self.scoped_session(call, &resolution.session_id).await?;
+        if let Some(session_id) = input
+            .resolution
+            .as_ref()
+            .and_then(|r| r.session_id.as_ref())
+        {
+            let session = self.scoped_session(call, session_id).await?;
             if session.configuration.incognito {
                 return Err("agent_memory_incognito".into());
             }
             source_scopes.push(
                 self.memory_scope(MemoryScope::Project {
-                    session_id: resolution.session_id.clone(),
+                    session_id: session_id.clone(),
                 })
                 .await?,
             );
         }
         let writer = self.memory_data(call)?;
+        if let Ok(expected_owner) =
+            serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace)
+        {
+            for write in &input.writes {
+                let reference = write.evidence.as_ref().or(match &write.edit {
+                    MemoryEdit::AddEvidence { reference, .. } => Some(reference),
+                    _ => None,
+                });
+                if let Some(reference) = reference {
+                    maka_agent_state::recall::ensure_session_caught_up_through(
+                        &writer,
+                        &expected_owner,
+                        &reference.session_id,
+                        Some(reference.sequence),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         for attempt in 0..2 {
             let snapshot = writer
                 .query(stored::resolution::Inspect {
@@ -430,24 +792,30 @@ impl Owner {
                 Some(decisions) => decisions,
                 None => {
                     let Some(resolution) = input.resolution.clone() else {
-                        return Ok(Err("semantic comparison requires resolution.sessionId and resolution.model".into()));
+                        return Ok(Err("semantic comparison requires resolution.model".into()));
                     };
                     let prompt = serde_json::to_string(
                         &serde_json::json!({"writes":input.writes,"snapshot":snapshot}),
                     )
                     .map_err(|e| e.to_string())?;
-                    if prompt.len() > 40000 {
-                        return Ok(Err("memory semantic input budget exceeded".into()));
-                    }
-                    self.memory_judgments(
-                        call,
-                        resolution,
-                        operation.clone(),
-                        dispatch.clone(),
-                        prompt,
-                        attempt,
-                    )
-                    .await?
+                    let text = self
+                        .generate_memory(
+                            call,
+                            MemoryGeneration {
+                                resolution,
+                                origin: MemoryGenerationOrigin::application(
+                                    operation.clone(),
+                                    dispatch.clone(),
+                                ),
+                                system: include_str!("memory/resolution-prompt.md").into(),
+                                prompt,
+                                attempt,
+                                authority: None,
+                            },
+                        )
+                        .await?;
+                    extraction::parse_json(&text)
+                        .map_err(|e| format!("invalid memory semantic response: {e}"))?
                 }
             };
             let current = writer
@@ -465,6 +833,14 @@ impl Owner {
                     "memory scope changed during both resolution attempts".into()
                 ));
             }
+            if let Some(project) = &observed
+                && filesystem::resolve_selected(&project.path)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    != *project
+            {
+                return Err("agent_memory_workspace_changed".into());
+            }
             return Ok(Ok(stored::resolution::Commit {
                 scope,
                 source_scopes,
@@ -477,41 +853,327 @@ impl Owner {
         }
         unreachable!()
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::project_scope;
-
-    #[tokio::test]
-    async fn project_scope_rejects_directory_replacement_after_authorization() {
-        let base = tempfile::tempdir().unwrap();
-        let path = base.path().join("selected");
-        std::fs::create_dir(&path).unwrap();
-        let (path, _held, observed) = maka_fs_tools::directory::capture_directory(&path).unwrap();
-        assert!(project_scope(&path, &observed).await.is_ok());
-        std::fs::rename(&path, base.path().join("original")).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert_eq!(
-            project_scope(&path, &observed).await.unwrap_err(),
-            "agent_memory_workspace_changed"
-        );
+    async fn memory_model_source(
+        &self,
+        model: ModelSelection,
+        session: String,
+        authority: Option<&ExtractionAuthority>,
+    ) -> Result<crate::model::Source, maka_agent_facts::tools::ToolError> {
+        if let Some(accepted) = authority.and_then(ExtractionAuthority::automatic_model) {
+            return crate::model::Source::restore(
+                self.configuration.clone(),
+                self.credentials.clone(),
+                accepted.clone(),
+                session,
+                self.revision.clone(),
+            )
+            .map_err(auxiliary::failed);
+        }
+        let source = crate::model::Source::select(
+            self.configuration.clone(),
+            self.catalog.clone(),
+            self.credentials.clone(),
+            model,
+            None,
+            session,
+            self.revision.clone(),
+        )
+        .await
+        .map_err(auxiliary::failed)?;
+        if let Some(authority) = authority {
+            authority
+                .authorize_route(&source.accepted)
+                .map_err(auxiliary::failed)?;
+        }
+        Ok(source)
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn project_scope_rejects_redirection_after_authorization() {
-        let base = tempfile::tempdir().unwrap();
-        let path = base.path().join("selected");
-        let other = base.path().join("other-project");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let (path, _held, observed) = maka_fs_tools::directory::capture_directory(&path).unwrap();
-        std::fs::rename(&path, base.path().join("original")).unwrap();
-        std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert_eq!(
-            project_scope(&path, &observed).await.unwrap_err(),
-            "agent_memory_workspace_changed"
-        );
+    async fn generate_memory(
+        self: &Arc<Self>,
+        parent: &Scope,
+        arguments: MemoryGeneration,
+    ) -> Result<String, String> {
+        let MemoryGeneration {
+            resolution,
+            origin,
+            system,
+            prompt,
+            attempt,
+            authority,
+        } = arguments;
+        let attempt_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let deadline = authority
+            .as_ref()
+            .map_or(attempt_deadline, |a| a.deadline.min(attempt_deadline));
+        use auxiliary::{failed, persistence};
+        use futures_util::FutureExt;
+        use maka_agent_facts::tools::ToolError;
+        use maka_model::{ModelRequest, prompt::Message};
+
+        let owned = maka_capabilities::call::Owned::new(parent.child().map_err(|e| e.to_string())?);
+        let scope = owned.scope();
+        let policy = self
+            .configuration
+            .runtime_policy()
+            .await
+            .map_err(|e| e.to_string())?;
+        let language = self.resolve_language(&policy);
+        let generation = async {
+            self.check_memory_resolution(&scope, resolution.session_id.as_deref())
+                .await?;
+            let runs = self.runs.lock().await;
+            if runs.closing {
+                return Err(failed("Agent owner closing"));
+            }
+            let mut call_ticket = scope.resources.reserve().map_err(failed)?;
+            let mut original_ticket = parent.resources.reserve().map_err(failed)?;
+            let mut owner_ticket = self.auxiliary.resources.reserve().map_err(failed)?;
+            let owner = self.clone();
+            let scope = scope.clone();
+            let session = resolution.session_id;
+            let model = resolution.model;
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.workers.spawn(async move {
+                call_ticket.start();
+                original_ticket.start();
+                owner_ticket.start();
+                let result = std::panic::AssertUnwindSafe(async {
+                    let cancellation = scope.cancellation.child_token();
+                    let _cancel = cancellation.clone().drop_guard();
+                    let operation = async {
+                        let key = session.clone().unwrap_or_else(|| format!("memory:{}", origin.operation()));
+                        let source = owner.memory_model_source(model, key, authority.as_deref()).await?;
+                        let source = match &owner.pricing {
+                            Some(pricing) => source.with_pricing(Arc::clone(pricing)),
+                            None => source,
+                        };
+                        let prepared = source.capture_auxiliary().await.map_err(failed)?;
+                        let messages = vec![
+                            Message::System {
+                                content: system,
+                                provider_options: None,
+                            },
+                            Message::user(prompt),
+                        ];
+                        let context = prepared.context.as_ref();
+                        let estimate = maka_agent_facts::context::measure::estimate(&messages);
+                        let visible = visible_reply_limit(
+                            estimate,
+                            authority.as_ref().map(|_| memory_input_limit(context, source.accepted.input_limit)).or_else(|| context.and_then(|c| c.context_window)),
+                            context.and_then(|c| c.model_context_window),
+                            maka_providers::api::fixed_thinking_tokens(&prepared.options),
+                            prepared.main_output_limit,
+                        )
+                        .map_err(failed)?;
+                        if authority.as_ref().and_then(|a| a.automatic_budget()).is_some_and(|budget| estimate > budget) {
+                            return Err(failed(workflow::AUTOMATIC_INPUT_EXCEEDED).into());
+                        }
+                        let quote = source.quote(&prepared).await.map_err(persistence)?;
+                        owner.check_memory_resolution(&scope, session.as_deref()).await?;
+                        let (execution, accounting_session) = match session {
+                            Some(id) => {
+                                let lease = owner.auxiliary_lease(&scope, &id).await.map_err(ToolError::from)?;
+                                (auxiliary::Execution::Prepared(auxiliary::IdleLease(Some(lease))), id)
+                            }
+                            None => (auxiliary::Execution::RootOnly, "agent:memory".to_owned()),
+                        };
+                        let authorize_send: maka_model::SendAuthorization = if let Some(authority) = authority {
+                            Arc::new(move || {
+                                let authority = Arc::clone(&authority);
+                                Box::pin(async move {
+                                    authority.check().await.map_err(maka_model::ModelError::LocalAuthorization)
+                                })
+                            })
+                        } else {
+                            let config = owner.configuration.clone();
+                            Arc::new(move || {
+                                let config = config.clone();
+                                Box::pin(async move {
+                                    check_memory_consent(&config).await.map_err(maka_model::ModelError::LocalAuthorization)
+                                })
+                            })
+                        };
+                        let binding = source.accepted.binding.clone();
+                        let purpose = maka_agent_facts::context::ModelPurpose::Main;
+                        let admission = match origin {
+                            MemoryGenerationOrigin::Application { reference, dispatch } => auxiliary::Admission::Operation {
+                                authorize_send: Some(authorize_send),
+                                final_answer_only: true,
+                                reference,
+                                attempt: std::num::NonZeroU32::new(attempt),
+                                scope: dispatch,
+                                execution,
+                                binding,
+                                purpose,
+                                session_id: accounting_session,
+                            },
+                            MemoryGenerationOrigin::Automatic { execution: source, operation, claim_attempt } => auxiliary::Admission::Source {
+                                source: maka_agent_facts::accounting::AuxiliarySource::MemoryExtraction { execution: source, operation, claim_attempt, attempt },
+                                authorize_send: Some(authorize_send),
+                                final_answer_only: true,
+                                execution,
+                                binding,
+                                purpose,
+                            },
+                        };
+                        owner
+                            .auxiliary
+                            .generate(
+                                ModelRequest {
+                                    operation: maka_agent_facts::context::ModelOperation::Inference,
+                                    language,
+                                    provider: prepared.provider,
+                                    prompt: messages.into(),
+                                    tools: Vec::new(),
+                                    tool_choice: Default::default(),
+                                    provider_options: prepared.options,
+                                    max_output_tokens: Some(visible),
+                                },
+                                cancellation.clone(),
+                                &owner.store,
+                                admission,
+                                quote,
+                            )
+                            .await
+                    };
+                    tokio::pin!(operation);
+                    let result = tokio::select! {
+                        biased;
+                        _ = owner.stop.cancelled() => { cancellation.cancel(); operation.await },
+                        result = &mut operation => result,
+                    };
+                    match result {
+                        Err(
+                            error @ (auxiliary::Error::Cleanup(_) | auxiliary::Error::Metadata(_)),
+                        ) => Err(error),
+                        Err(
+                            error @ auxiliary::Error::Tool(
+                                ToolError::Persistence(_) | ToolError::CleanupUnconfirmed(_),
+                            ),
+                        ) => Err(error),
+                        _ if cancellation.is_cancelled() => {
+                            Err(auxiliary::Error::Tool(ToolError::OutcomeUnknown(
+                                "Auxiliary generation cancelled; read its original receipt".into(),
+                            )))
+                        }
+                        Err(auxiliary::Error::Model(maka_model::ModelError::LocalAuthorization(cause)))
+                            if matches!(cause.as_str(), stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE | extraction::INFRASTRUCTURE_UNAVAILABLE) => Err(failed(cause).into()),
+                        Err(auxiliary::Error::Model(error)) if !error.cleanup_unconfirmed() => {
+                            match error.failure_cause() {
+                                Some(cause) => {
+                                    Err(failed(format!("memory model request failed: {cause:?}"))
+                                        .into())
+                                }
+                                None => Err(auxiliary::Error::Model(error)),
+                            }
+                        }
+                        result => result,
+                    }
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(auxiliary::Error::Tool(ToolError::CleanupUnconfirmed(
+                        "Auxiliary worker disappeared".into(),
+                    )))
+                });
+                let result = match result {
+                    Err(auxiliary::Error::Cleanup(error)) => {
+                        let message = error.to_string();
+                        let _ = reply.send(Err(ToolError::CleanupUnconfirmed(message.clone())));
+                        match error.wait_physical().await {
+                            Ok(auxiliary::PhysicalSettlement::Acknowledged) => {
+                                call_ticket.complete(Ok(()));
+                                original_ticket.complete(Ok(()));
+                                owner_ticket.complete(Ok(()));
+                            }
+                            Ok(auxiliary::PhysicalSettlement::MetadataFailure(failure)) => {
+                                let diagnostic = failure.to_string();
+                                call_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                                original_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                                owner_ticket.unconfirmed(diagnostic, failure);
+                            }
+                            Err(_) => {
+                                let error = Arc::new(error);
+                                call_ticket.unconfirmed(message.clone(), error.clone());
+                                original_ticket.unconfirmed(message.clone(), error.clone());
+                                owner_ticket.unconfirmed(message, error);
+                            }
+                        }
+                        return;
+                    }
+                    Err(auxiliary::Error::Metadata(failure)) => {
+                        let diagnostic = failure.to_string();
+                        call_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                        original_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                        owner_ticket.unconfirmed(diagnostic, failure.clone());
+                        let _ =
+                            reply.send(Err(ToolError::from(auxiliary::Error::Metadata(failure))));
+                        return;
+                    }
+                    result => result.map_err(ToolError::from),
+                };
+                let cleanup = match &result {
+                    Err(ToolError::CleanupUnconfirmed(error)) => Err(error.clone()),
+                    _ => Ok(()),
+                };
+                call_ticket.complete(cleanup.clone());
+                original_ticket.complete(cleanup.clone());
+                owner_ticket.complete(cleanup);
+                let _ = reply.send(result);
+            });
+            drop(runs);
+            result
+                .await
+                .map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?
+        };
+        let result = tokio::time::timeout_at(deadline, generation).await;
+        scope.cancellation.cancel();
+        owned.finish().await.map_err(|e| e.to_string())?;
+        let generation = result
+            .map_err(|_| "memory semantic resolution timed out")?
+            .map_err(|error| match error {
+                ToolError::Failed(cause)
+                    if matches!(
+                        cause.as_str(),
+                        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE
+                            | extraction::INFRASTRUCTURE_UNAVAILABLE
+                    ) =>
+                {
+                    cause
+                }
+                error => error.to_string(),
+            })?;
+        if generation.finish_reason != maka_agent_facts::model::ModelFinishReason::Stop {
+            return Err("memory semantic resolution incomplete".into());
+        }
+        Ok(generation.text)
+    }
+
+    async fn check_memory_resolution(
+        &self,
+        scope: &Scope,
+        session: Option<&str>,
+    ) -> Result<(), maka_agent_facts::tools::ToolError> {
+        if self.stop.is_cancelled() || scope.cancellation.is_cancelled() {
+            return Err(auxiliary::failed("memory resolution cancelled"));
+        }
+        if let Some(session) = session {
+            let session = self
+                .scoped_session(scope, session)
+                .await
+                .map_err(auxiliary::failed)?;
+            if session.configuration.incognito {
+                return Err(auxiliary::failed(
+                    "memory resolution cannot use an incognito session",
+                ));
+            }
+        } else if self.store.checkpoint_execution().is_some() {
+            return Err(auxiliary::failed("agent_memory_session_required"));
+        }
+        check_memory_consent(&self.configuration)
+            .await
+            .map_err(auxiliary::failed)
     }
 }

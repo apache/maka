@@ -27,7 +27,7 @@ Bug 反馈与具体改进提案请提交 [Issues](https://github.com/apache/maka
 
 ## 本地开发
 
-需要安装 Rust stable、Node.js 24+（CI 使用 26）、npm、`just`、`cargo-nextest`、`cargo-deny` 与 Python 3。Windows 环境需将 Git for Windows 自带的 `sh` 加入 `PATH`。
+需要安装 Rust stable、Node.js 24+（CI 使用 26）、npm、`just`、`cargo-nextest`、`cargo-deny` 与 Python 3。Windows 环境需将 Git for Windows 自带的 `sh` 以及 LLVM（支持 `wasm32` 目标的 `clang` 与 `libclang`，用于构建内嵌 NSH Web 资源与 `bindgen`）加入 `PATH`。
 
 ```sh
 just setup
@@ -45,8 +45,8 @@ cargo nextest run -p <crate> --lib
 
 ## 代码与文档约定
 
-- 子模块统一采用 `name.rs` + `name/` 目录结构。单元测试紧挨实现放置，集成测试放在 `tests/`。
-- 测试外部可观测行为与关键失败边界，不写源码字符串断言、重复夹具或硬编码 `sleep`。
+- 子模块统一采用 `name.rs` + `name/` 目录结构。遵循 [docs/testing-architecture.md](docs/testing-architecture.md)：优先用纯核属性/状态机不变量与真实边界黑盒验证替代白盒 mock 单元测试，一次性复现探针用完即删，不向仓库堆积脆弱测试脚手架。
+- 遵守受保护 Oracle 清单（[oracles/manifest.json](oracles/manifest.json)）并坚持“仅写外部暗坑高压线注释”原则（由零编译 `node scripts/ci.mjs check pr` 自动守护）。
 - 校验放在系统边界，内部信任类型契约；用枚举表达闭合状态机，通过 `schemars` 生成协议 schema。
 - 持久化数据采用向前、只追加的 `maka_event_log::migration::Migration` 演进（由 `scripts/rust/migrations.lock.json` 锁定已发布迁移）。旧表或落盘 JSON 需要改形时在迁移内通过 SQL 或 `Migration::with_data` 就地重写，不在业务代码里堆历史兼容分支，也不靠外部脚本；Recall/FTS 等派生索引允许丢弃重建。新增或改动持久化功能/格式时同步更新 `products/maka/cli/tests/upgrade_compat.rs`。
 - 业务策略留在插件内，由 Host 统一管理准入控制、能力句柄与资源回收。
@@ -59,6 +59,8 @@ PR 标题遵循 Conventional Commits，分支命名为 `<type>/<description>`。
 
 每份贡献都必须有明确的人类负责人对代码质量、来源合规与 [Apache-2.0](LICENSE) 许可负责。引入或改编第三方代码时，严格保留原始版权声明并核对[源码来源记录](docs/code-origin-audit.md)与[许可证头规范](.github/ASF_SOURCE_HEADERS.md)。
 
-若使用了生成式 AI 完成实质性的代码或文档编写，需在 PR 中注明工具名称，并在相关 commit 尾部保留 `Generated-by: <tool>` trailer（常规自动补全、拼写纠错和润色翻译不在此列）。
+AI 生成的实质性贡献须遵循 [ASF 生成式工具指南](https://www.apache.org/legal/generative-tooling.html)。若使用了生成式 AI 完成实质性的代码或文档编写，需在 PR 中注明工具名称，并在相关 commit 尾部保留 `Generated-by: <tool>` trailer（常规自动补全、拼写纠错和润色翻译不在此列）。
+
+在 Grok 使用条款得到澄清前（见 SpaceXSI [Acceptable Use Policy](https://spacexsi.com/legal/acceptable-use-policy) 与 [Discussion #5749](https://github.com/apache/maka/discussions/5749)），请勿使用 Grok 生成对 Maka 的贡献。
 
 Agent 可以提交代码和推送分支；合入受保护主干仍需通过 CI 检查并获得另一位人类 committer 的独立批准。

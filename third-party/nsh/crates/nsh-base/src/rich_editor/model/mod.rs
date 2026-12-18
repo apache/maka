@@ -64,6 +64,9 @@ pub(crate) fn object_attrs(object: &serde_json::Map<String, Value>) -> Attrs {
 
 /// The number of UTF-16 code units of `text`.
 pub fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
     text.chars().map(char::len_utf16).sum()
 }
 
@@ -71,6 +74,9 @@ pub fn utf16_len(text: &str) -> usize {
 /// end gives `text.len()`; one inside a surrogate pair rounds down to the
 /// start of its character, so the result is always a char boundary.
 pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
+    if text.is_ascii() {
+        return offset.min(text.len());
+    }
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
         let next = units + ch.len_utf16();
@@ -84,9 +90,27 @@ pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
 
 /// The part of `text` between the UTF-16 offsets `from` and `to`.
 pub(crate) fn utf16_slice(text: &str, from: usize, to: usize) -> &str {
-    let start = utf16_to_byte(text, from);
-    let end = utf16_to_byte(text, to.max(from));
-    &text[start..end]
+    let to = to.max(from);
+    if text.is_ascii() {
+        let len = text.len();
+        return &text[from.min(len)..to.min(len)];
+    }
+    let mut units = 0;
+    let mut start = None;
+    let mut end = text.len();
+    for (byte, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if start.is_none() && next > from {
+            start = Some(byte);
+        }
+        if next > to {
+            end = byte;
+            break;
+        }
+        units = next;
+    }
+    let start = start.unwrap_or(text.len());
+    &text[start..end.max(start)]
 }
 
 #[cfg(test)]
@@ -108,5 +132,20 @@ mod tests {
         assert_eq!(utf16_to_byte(s, 5), 9);
         assert_eq!(utf16_to_byte(s, 9), 9);
         assert_eq!(utf16_slice(s, 1, 4), "😀中");
+        assert_eq!(
+            utf16_slice(s, 2, 4),
+            "😀中",
+            "mid-surrogate start rounds down"
+        );
+        assert_eq!(utf16_slice(s, 1, 2), "", "mid-surrogate end rounds down");
+        assert_eq!(utf16_slice(s, 4, 2), "", "reversed bounds yield empty");
+
+        let ascii = "hello world";
+        assert_eq!(utf16_len(ascii), 11);
+        assert_eq!(utf16_to_byte(ascii, 5), 5);
+        assert_eq!(utf16_to_byte(ascii, 99), 11);
+        assert_eq!(utf16_slice(ascii, 6, 11), "world");
+        assert_eq!(utf16_slice(ascii, 6, 99), "world");
+        assert_eq!(utf16_slice(ascii, 8, 3), "");
     }
 }

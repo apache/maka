@@ -106,7 +106,42 @@ fn due_date() -> impl IntoElement {
 `onChange` 只报告完整的值，与 `gpui-base` 的 `Selected` 相同：按下的一天，或范围的结束日。
 
 - 不设 `range` 时，按下某一天就选中它。
-- 在 `range` 时，第一次按压开始范围，第二次结束范围，两者之间的日期都在范围内（每一天都是 `selected`，包括两端，见[条目](#items)）。第二次按在更早的一天上会从那一天重新开始范围，范围完整之后再按也一样。半个范围会一直显示，直到完整时才被报告。
+- 在 `range` 时，第一次按压开始范围，第二次结束范围，两者之间的日期都在范围内（每一天都是 `selected`，包括两端，见[条目](#items)）。第二次按在更早的一天上会从那一天重新开始范围，范围完整之后再按也一样。半个范围会一直显示，直到完整时 `onChange` 才报告它。
+
+在 `range` 时，用户每开始一个范围，`onChangeStart({ value })` 都会报告它，值为 `[start, null]`。范围还要显示在日历之外时就用它：日历上方的开始和结束输入框、一行摘要，或者要等结束日选好才能按的"应用"按钮。`onChange` 仍然只报告完整的范围。
+
+想把开始日放进自己的状态，就把 `value` 设为它。日历显示你设置的值，所以你下一次设置的值会替换掉这个开始日：一个把已应用范围放回去的"取消"会丢掉半个范围，下一次按压重新开始一个范围。
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { Button, Calendar, type CalendarValue } from "nsh/base";
+
+function TripDates() {
+  const applied = signal<CalendarValue>(["2026-10-05", "2026-10-07"]);
+  const draft = signal<CalendarValue>(applied());
+  const ends = () => {
+    const value = draft();
+    return Array.isArray(value) ? value : [null, null];
+  };
+  return (
+    <View class="gap-2">
+      <Text>{`${ends()[0] ?? "开始"} – ${ends()[1] ?? "结束"}`}</Text>
+      <Calendar
+        range
+        value={draft()}
+        onChangeStart={({ value }) => draft.set(value)}
+        onChange={({ value }) => draft.set(value)}
+      />
+      <Button onPress={() => draft.set(applied())}>
+        <Text>取消</Text>
+      </Button>
+      <Button disabled={ends()[1] === null} onPress={() => applied.set(draft())}>
+        <Text>应用</Text>
+      </Button>
+    </View>
+  );
+}
+```
 
 日历打开时显示值所在的月份（范围的开始日），没有值则显示今天所在的月份。
 
@@ -196,6 +231,7 @@ fn due_date() -> impl IntoElement {
 |---|---|---|---|---|
 | `value` | `.value(..)` | `CalendarValue` | 无 | 值，由应用持有。 |
 | `defaultValue` | `.default_value(..)` | `CalendarValue` | `null` | 没有 `value` 时的初始值。 |
+| `defaultMonth` | `.default_month(..)` | `string` | 今天所在的月 | 没有值时最初显示的月份，用该月内的一个 ISO 日期表示（`"2026-12-01"`）。有值时显示值所在的月。 |
 | `range` | `.range(..)` | `boolean` | `false` | 选择范围：第一次按压开始，第二次结束。 |
 | `numberOfMonths` | `.number_of_months(..)` | `number` | `1` | 并排显示几个月。 |
 | `firstDayOfWeek` | `.first_day_of_week(..)` | `number` | `0` | 每周的第一天，`0` 为星期日到 `6` 为星期六。 |
@@ -218,6 +254,7 @@ fn due_date() -> impl IntoElement {
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|value\| ..)` | 用户选出了一个完整的值：`{ value }`，一天或一个范围。设置 `value` 以跟随它。应用传入的 `value` 从不被报告。 |
+| `onChangeStart` | `.on_change_start(\|value\| ..)` | 在 `range` 时，用户开始了一个范围：`{ value }`，即 `[start, null]`。第二次按压结束范围后由 `onChange` 报告。把 `value` 设为它，开始日就由你持有（见[值](#value)）。 |
 
 <a id="parts"></a>
 
@@ -248,6 +285,18 @@ fn due_date() -> impl IntoElement {
 | Return、Space | 选中这一天。 |
 
 在从右到左的布局里，每周从右边开始，Left 是后一天，Right 是前一天；Up 和 Down 仍按周移动。按键到达禁用的日期时，会沿移动方向继续到下一个未禁用的日期（Home 和 End 朝离开的那一天方向回退）。移出显示的月份时会翻月。"上一个"、切换按钮、"下一个"、月份和年份接受按压。`gpui-base` 的日期只接受按压；这些按键是 NSH 的，参照 WAI-ARIA 的日期选择对话框。
+
+月份视图和年份视图也各是 Tab 的一站：落在显示的月份或年份上；当前这页年份里没有它时，落在这页的第一年。然后：
+
+| 按键 | 操作 |
+|---|---|
+| Left / Right | 前一个或后一个月份、年份。 |
+| Up / Down | 上一行或下一行同一位置的月份、年份。 |
+| Home / End | 本行的第一个或最后一个。 |
+| Page Up / Page Down | 仅年份视图：前一页或后一页（二十年）的同一位置，不超出 `yearRange`。 |
+| Return、Space | 选中它：回到日期视图，键盘落在日期的那一站上。 |
+
+在从右到左的布局里，Left 和 Right 与日期一样对调。移出当前这页年份时会翻页。
 
 <a id="accessibility"></a>
 

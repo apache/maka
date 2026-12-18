@@ -102,7 +102,7 @@ impl RootStore {
     where
         W: Serialize,
         B: FnOnce(Option<uuid::Uuid>) -> W,
-        F: FnOnce(BindingRef) -> Result<Value, StoreError> + Send + 'static,
+        F: Fn(BindingRef) -> Result<Value, StoreError> + Send + 'static,
     {
         self.require_open()?;
         self.validate_data_writer(writer)?;
@@ -172,9 +172,9 @@ impl Statement for CreationWorkspace {
         self.project = self.project.map(Statement::prepare).transpose()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<BindingRef>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<BindingRef>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
-        let (project_changed, project_notification) = if let Some(project) = self.project {
+        let (project_changed, project_notification) = if let Some(project) = &self.project {
             let expected = project.project_id().to_string();
             let project = project.execute(connection)?;
             let record = project
@@ -224,7 +224,7 @@ struct SessionCreation<F> {
 }
 impl<F> Statement for SessionCreation<F>
 where
-    F: FnOnce(BindingRef) -> Result<Value, StoreError> + Send + 'static,
+    F: Fn(BindingRef) -> Result<Value, StoreError> + Send + 'static,
 {
     type Value = SessionRecord;
     type Output = SessionRecord;
@@ -239,14 +239,17 @@ where
         self.workspace = self.workspace.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<SessionRecord>, StoreError> {
+    fn execute(
+        &self,
+        connection: &SqliteConnection,
+    ) -> Result<Prepared<SessionRecord>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
         let workspace = self.workspace.execute(connection)?;
         let configuration = (self.configuration)(workspace.value)?;
         validate_configuration(&configuration)?;
         let creation = WriteCreation {
             id: self.id.clone(),
-            fingerprint: self.fingerprint,
+            fingerprint: self.fingerprint.clone(),
             configuration,
             now: self.now,
         }
@@ -260,7 +263,7 @@ where
             notification: workspace
                 .notification
                 .combine(creation.notification)
-                .combine(Notification::METADATA.with_sessions([self.id])),
+                .combine(Notification::METADATA.with_sessions([self.id.clone()])),
         })
     }
     fn committed(value: SessionRecord) -> SessionRecord {

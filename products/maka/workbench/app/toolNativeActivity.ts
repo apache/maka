@@ -108,8 +108,6 @@ function goalState(state: unknown): string | null {
   }
 }
 
-const numberText = (value: number) => value.toLocaleString(currentLocale());
-
 function goalResult(value: unknown): ToolSection[] | null {
   const result = record(value);
   if (result?.current === null)
@@ -194,11 +192,15 @@ function scheduleArguments(value: unknown): ToolSection[] | null {
   const request = record(record(value)?.request);
   switch (request?.mode) {
     case 'list':
+    case 'get':
     case 'pause':
     case 'resume':
     case 'delete':
       return [];
-    case 'create': {
+    case 'test_script':
+      return section(tr('Script condition'), request.source);
+    case 'create':
+    case 'update': {
       const timezone = typeof request.timezone === 'string' ? request.timezone : undefined;
       const schedule = record(request.schedule);
       const time = scheduledTime(
@@ -315,15 +317,208 @@ function botResult(value: unknown): ToolSection[] | null {
       text:
         result.duplicate === true
           ? tr('Message already sent')
-          : tr('tool.sent_messages_count', {
-              count: result.count,
-              formatted: numberText(result.count),
-            }),
+          : tr('tool.sent_messages_count', { count: result.count }),
     },
   ];
 }
 
+export type ParsedVideoView = {
+  target: string | null;
+  fullPath: string | null;
+  duration: number | null;
+  window: [number, number] | null;
+  width: number | null;
+  height: number | null;
+  frameCount: number | null;
+  frameTimestamps: (number | null)[];
+  audioStatus: string | null;
+  hasMore: boolean;
+  backend: string | null;
+  hasResult: boolean;
+};
+
+export function formatVideoTimecode(seconds: number, precise = false): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const scale = precise ? 1000 : 10;
+  const totalTicks = Math.round(seconds * scale);
+  const frac = totalTicks % scale;
+  const totalSeconds = Math.floor(totalTicks / scale);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  const base =
+    hours > 0
+      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+      : `${minutes}:${String(secs).padStart(2, '0')}`;
+  if (frac === 0) return base;
+  const fracStr = precise ? String(frac).padStart(3, '0').replace(/0+$/, '') : String(frac);
+  return `${base}.${fracStr}`;
+}
+
+function videoBasename(raw: string): string {
+  const trimmed = raw.trim();
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+export function unwrapVideoViewResult(value: unknown): Record<string, unknown> | null {
+  const direct = record(value);
+  if (direct) return direct;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const first = record(value[0]);
+  if (first?.kind !== 'text' || typeof first.text !== 'string') return null;
+  const trimmed = first.text.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    return record(JSON.parse(trimmed)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseVideoView(argsValue: unknown, resultValue: unknown): ParsedVideoView {
+  const args = record(argsValue);
+  const res = unwrapVideoViewResult(resultValue);
+  const fullPath = typeof args?.path === 'string' && args.path.trim() ? args.path.trim() : null;
+  const fileName =
+    typeof res?.file_name === 'string' && res.file_name.trim() ? res.file_name.trim() : null;
+  const target = fileName ?? (fullPath ? videoBasename(fullPath) : null);
+
+  const duration =
+    typeof res?.duration_seconds === 'number' &&
+    Number.isFinite(res.duration_seconds) &&
+    res.duration_seconds > 0
+      ? res.duration_seconds
+      : null;
+
+  const rawWin = Array.isArray(res?.window_seconds) ? res.window_seconds : null;
+  const window: [number, number] | null =
+    rawWin &&
+    rawWin.length === 2 &&
+    typeof rawWin[0] === 'number' &&
+    typeof rawWin[1] === 'number' &&
+    Number.isFinite(rawWin[0]) &&
+    Number.isFinite(rawWin[1])
+      ? [rawWin[0], rawWin[1]]
+      : null;
+
+  const width =
+    typeof res?.width === 'number' && Number.isFinite(res.width) && res.width > 0
+      ? res.width
+      : null;
+  const height =
+    typeof res?.height === 'number' && Number.isFinite(res.height) && res.height > 0
+      ? res.height
+      : null;
+  const frameCount =
+    typeof res?.frame_count === 'number' && Number.isFinite(res.frame_count)
+      ? res.frame_count
+      : null;
+  const frameTimestamps: (number | null)[] = Array.isArray(res?.frame_timestamps)
+    ? res.frame_timestamps.map((v) =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null,
+      )
+    : [];
+  const audioStatus = typeof res?.audio_status === 'string' ? res.audio_status : null;
+  const hasMore = typeof res?.next_cursor === 'string' && res.next_cursor.length > 0;
+  const backend = typeof res?.backend === 'string' ? res.backend : null;
+
+  return {
+    target,
+    fullPath,
+    duration,
+    window,
+    width,
+    height,
+    frameCount,
+    frameTimestamps,
+    audioStatus,
+    hasMore,
+    backend,
+    hasResult: res !== null,
+  };
+}
+
 export const nativeToolPresentations: Record<string, ActivityPresentation> = {
+  'maka.agent.Builtin@1/VideoView': {
+    title: () => tr('Inspect video'),
+    icon: 'video',
+    arguments: (value) => {
+      const input = record(value);
+      if (!input) return null;
+      const start =
+        typeof input.start === 'number' && Number.isFinite(input.start) ? input.start : null;
+      const end = typeof input.end === 'number' && Number.isFinite(input.end) ? input.end : null;
+      const windowText =
+        start !== null || end !== null
+          ? `${formatVideoTimecode(start ?? 0)} – ${end !== null ? formatVideoTimecode(end) : '…'}`
+          : null;
+      return [...section(tr('Video'), input.path), ...section(tr('Window'), windowText)];
+    },
+    result: (value) => {
+      const info = parseVideoView(null, value);
+      if (!info.hasResult) return null;
+      const windowText = info.window
+        ? `${formatVideoTimecode(info.window[0])} – ${formatVideoTimecode(info.window[1])}${
+            info.duration ? ` / ${formatVideoTimecode(info.duration)}` : ''
+          }${info.hasMore ? ' →' : ''}`
+        : null;
+      const dims = info.width && info.height ? `${info.width}×${info.height}` : null;
+      const frames =
+        info.frameCount !== null && info.frameCount > 0
+          ? tr('{count} frames', { count: info.frameCount })
+          : null;
+      const durationOnly =
+        !info.window && info.duration ? formatVideoTimecode(info.duration) : null;
+      const audio = info.audioStatus === 'present' ? tr('Audio') : null;
+      const summary = [dims, durationOnly, frames, audio].filter(Boolean).join(' · ');
+      const sections = [
+        ...section(tr('Window'), windowText),
+        ...section(frames ? tr('Frames') : tr('Video'), summary || null),
+      ];
+      return sections.length > 0 ? sections : null;
+    },
+  },
+  'maka.agent.Builtin@1/GenerateImage': {
+    title: () => tr('Generate image'),
+    icon: 'image',
+    arguments: (value) => {
+      const input = record(value);
+      if (!input) return null;
+      return [
+        ...section(tr('Prompt'), input.prompt),
+        ...section(tr('Aspect ratio'), input.aspect_ratio),
+        ...section(tr('Saved to'), input.output_path),
+      ];
+    },
+    result: (value) => {
+      const result = record(value);
+      if (result) {
+        const model =
+          typeof result.displayName === 'string' && typeof result.connection === 'string'
+            ? `${result.displayName} · ${result.connection}`
+            : result.model;
+        const dims =
+          typeof result.width === 'number' && typeof result.height === 'number'
+            ? `${result.width}×${result.height}`
+            : null;
+        return [
+          ...section(tr('Model'), dims && typeof model === 'string' ? `${model} (${dims})` : model),
+          ...section(tr('Saved to'), result.savedPath),
+          ...section(tr('Revised prompt'), result.revisedPrompt),
+        ];
+      }
+      if (Array.isArray(value)) {
+        const text = value
+          .map((item) => record(item))
+          .filter((item) => item?.kind === 'text' && typeof item.text === 'string')
+          .map((item) => String(item!.text))
+          .join('\n');
+        return text ? [{ label: tr('Output'), text }] : [];
+      }
+      return null;
+    },
+  },
   'maka.agent.Builtin@1/CompactContext': {
     title: () => tr('Compact context'),
     icon: 'compaction',
@@ -442,10 +637,7 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
           label: tr('Find tools'),
           text:
             activated.length > 0
-              ? tr('tool.tools_made_available_count', {
-                  count: activated.length,
-                  formatted: numberText(activated.length),
-                })
+              ? tr('tool.tools_made_available_count', { count: activated.length })
               : tr('No additional tools found'),
         },
       ];

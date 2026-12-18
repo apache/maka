@@ -11,6 +11,8 @@ import { List } from "nsh";
 
 function App() {
   const items = signal(["Apple", "Banana", "Cherry"]);
+  const indexedFirst = { length: 2, at: (i: number) => (i === 0 ? "Idx B" : "Idx C") };
+  const indexed = signal(indexedFirst as { length: number; at(i: number): string; spliceFrom?(prev: unknown): readonly [number, number, number] | undefined });
   const color = signal("#ff0000");
   const cleaned = signal(0);
   let separators = 0;
@@ -83,6 +85,24 @@ function App() {
         {(item) => (
           <View style={{ height: 40 }}>
             <Text>Long {item()}</Text>
+          </View>
+        )}
+      </List>
+      <View
+        testID="prepend-indexed"
+        style={{ position: "absolute", left: 4, top: 4, width: 1, height: 1 }}
+        onPress={() =>
+          indexed.set({
+            length: 3,
+            at: (i: number) => ["Idx A", "Idx B", "Idx C"][i],
+            spliceFrom: (prev: unknown) => (prev === indexedFirst ? [0, 0, 1] : undefined),
+          })
+        }
+      />
+      <List testID="indexed" each={indexed()} style={{ height: 60 }}>
+        {(item) => (
+          <View style={{ height: 20 }}>
+            <Text>{item()}</Text>
           </View>
         )}
       </List>

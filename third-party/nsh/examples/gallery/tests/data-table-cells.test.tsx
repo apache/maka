@@ -24,3 +24,12 @@ test("a cell's own views hear the pointer come and go under the hit layer", asyn
   await app.hover("text:Person 4");
   await app.waitFor("text:/log=enter 2,leave 2,enter 4,leave 4$/");
 });
+
+test("a cell the app draws from its row's other fields follows them", async () => {
+  const app = await open("./fixtures/data-table-row-fields.tsx", desktop);
+  await app.waitFor("Note x0");
+  await app.press("id:swap");
+  await app.waitFor("Note y0");
+  await app.waitFor("Note y1");
+  expect(app.texts().some((t) => t.startsWith("Note x"))).toBe(false);
+});

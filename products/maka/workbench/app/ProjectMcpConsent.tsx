@@ -18,16 +18,20 @@
  */
 
 import { inputAction, Scroll, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { InlineCallout } from './Feedback';
 import {
-  C,
+  Button,
   bodyTextStyle,
+  C,
   captionTextStyle,
   controlDisabledStyle,
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
+  lineWidth,
+  sheetStyle,
+  fontWeights,
 } from './ui';
 import { tr } from './locale';
 import type { ComposerProjectMcp as Owner } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -46,13 +50,10 @@ export function ProjectMcp(props: { owner: Owner }) {
             padding: 12,
             gap: 8,
             marginBottom: 8,
-            backgroundColor: C.card,
-            borderWidth: 1,
-            borderColor: C.line,
-            borderRadius: 12,
+            ...sheetStyle(12),
           }}
         >
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
             {tr('Trust project MCP configuration?')}
           </Text>
           <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
@@ -60,7 +61,7 @@ export function ProjectMcp(props: { owner: Owner }) {
           </Text>
           <Text style={{ ...captionTextStyle, color: C.warning }}>
             {tr(
-              'These servers run outside the conversation sandbox and can run commands as your user or contact remote services. Full-access sessions can call their tools without further confirmation.',
+              'These servers run outside the conversation sandbox and can run commands as your user or contact remote services. Once loaded, this session can call their tools.',
             )}
           </Text>
           <Scroll
@@ -115,29 +116,31 @@ export function ProjectMcp(props: { owner: Owner }) {
               accessibilityLabel={tr('Trust configuration')}
               onPress={inputAction(owner.trust, proposal().revision)}
               style={{
-                ...controlStyle,
-                borderWidth: 1,
+                ...controlStyle(),
+                borderWidth: lineWidth(),
                 borderColor: C.line,
                 backgroundColor: C.raised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={C.raised}
+              focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.accent }}>
+              <Text
+                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText }}
+              >
                 {owner.pending() ? tr('Saving trust…') : tr('Trust configuration')}
               </Text>
             </Button>
             <Button
               disabled={owner.pending()}
-              accessibilityLabel={tr('Cancel')}
-              onPress={owner.dismiss}
-              style={controlStyle}
-              hoverStyle={controlHoverStyle()}
+              accessibilityLabel={tr("Don't load")}
+              onPress={inputAction(owner.decline, proposal().revision)}
+              style={controlStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr("Don't load")}</Text>
             </Button>
           </View>
         </View>

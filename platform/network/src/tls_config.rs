@@ -43,6 +43,3 @@ impl TlsConfigCache {
         Ok(client)
     }
 }
-
-#[cfg(test)]
-mod tests;

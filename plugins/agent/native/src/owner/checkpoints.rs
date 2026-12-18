@@ -19,6 +19,7 @@
 
 //! Authorized history publication and bounded reads through the Agent service.
 use super::*;
+mod handoff;
 mod load;
 mod restore;
 mod session;
@@ -79,7 +80,6 @@ impl Owner {
         }
         let physical = if capture_workspace {
             let directory = workspace::open_workspace(
-                &self.workspace_roots,
                 &session.configuration.workspace,
                 &self.managed_worktrees,
             )
@@ -136,8 +136,10 @@ impl Owner {
                         archived_only: false,
                         include_archived: true,
                     },
-                    needs_you_only: false,
+                    activity: maka_agent_state::session_catalog::ActivityFilter::All,
                     side: maka_agent_state::session_catalog::SideQuestions::Any,
+                    exclude_incognito: false,
+                    grouped_only: false,
                 },
                 1,
             )
@@ -374,6 +376,9 @@ fn publication(value: storage::Publication) -> CheckpointPublication {
     };
     CheckpointPublication {
         state,
+        continuation: maka_agent_facts::history_snapshot::Continuation::Unavailable {
+            reason: maka_agent_facts::history_snapshot::ContinuationRejection::NotCertified,
+        },
         cleanup_pending: value.cleanup_pending,
         workspace: None,
     }

@@ -27,10 +27,10 @@ use maka_plugin_core::{
     contract::Availability,
     deployment::management::{
         BindingCandidate, BindingCandidatesPage, BindingCandidatesRead, BindingConsumer,
-        CompositionChange, CompositionEdit, ManagedImport, PackageSettingsPage,
+        CompositionChange, CompositionEdit, ManagedExport, ManagedImport, PackageSettingsPage,
         PackageSettingsRead,
     },
-    package::{Declaration, EntryDeclaration, PackageRef},
+    package::{Declaration, PackageRef},
 };
 
 fn declaration<'a>(packages: &'a [Package], reference: &PackageRef) -> Result<&'a Declaration> {
@@ -41,22 +41,38 @@ fn declaration<'a>(packages: &'a [Package], reference: &PackageRef) -> Result<&'
         .map(|declaration| declaration.declaration())
         .ok_or_else(|| "application package unavailable".into())
 }
-fn host_entry<'a>(packages: &'a [Package], reference: &PackageRef) -> Result<&'a EntryDeclaration> {
-    declaration(packages, reference)?
-        .host
-        .as_ref()
-        .ok_or_else(|| "Host entry unavailable".into())
+fn package_imports<'a>(
+    packages: &'a [Package],
+    reference: &PackageRef,
+    use_package: &PackageUse,
+) -> Result<&'a BTreeMap<String, maka_plugin_core::contract::Import>> {
+    let decl = declaration(packages, reference)?;
+    match use_package {
+        PackageUse::Host | PackageUse::HostEntry(_) => decl
+            .host_entry(use_package.host_entry().flatten())
+            .map(|entry| &entry.imports)
+            .ok_or_else(|| "Host entry unavailable".into()),
+        PackageUse::Ui => decl
+            .ui
+            .as_ref()
+            .map(|entry| &entry.imports)
+            .ok_or_else(|| "UI entry unavailable".into()),
+        PackageUse::Composition => decl
+            .composition
+            .as_ref()
+            .map(|entry| &entry.imports)
+            .ok_or_else(|| "composition unavailable".into()),
+    }
 }
 fn package_schema<'a>(
     declaration: &'a Declaration,
-    use_package: PackageUse,
+    use_package: &PackageUse,
 ) -> Result<std::borrow::Cow<'a, Value>> {
     use std::borrow::Cow;
     match use_package {
-        PackageUse::Host => Ok(Cow::Borrowed(
+        PackageUse::Host | PackageUse::HostEntry(_) => Ok(Cow::Borrowed(
             &declaration
-                .host
-                .as_ref()
+                .host_entry(use_package.host_entry().flatten())
                 .ok_or("Host entry unavailable")?
                 .configuration,
         )),
@@ -139,6 +155,36 @@ fn defaults(schema: &Value) -> Value {
     }
     Value::Object(values)
 }
+fn rejects_unknown_properties(schema: &Value) -> bool {
+    let root = settings::resolved(schema, schema, None);
+    root.get("additionalProperties") == Some(&Value::Bool(false))
+        && root
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_none_or(|patterns| patterns.is_empty())
+}
+
+fn schema_declared_properties(schema: &Value) -> Option<&serde_json::Map<String, Value>> {
+    settings::resolved(schema, schema, None)
+        .get("properties")
+        .and_then(Value::as_object)
+}
+
+fn reconcile_values_for_schema(values: &mut BTreeMap<String, Value>, next_schema: &Value) {
+    if rejects_unknown_properties(next_schema) {
+        if let Some(properties) = schema_declared_properties(next_schema) {
+            values.retain(|key, _| properties.contains_key(key));
+        } else {
+            values.clear();
+        }
+    }
+    if let Some(default_values) = defaults(next_schema).as_object() {
+        for (key, value) in default_values {
+            values.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+}
+
 fn candidate_key(candidate: &BindingCandidate) -> &str {
     match candidate {
         BindingCandidate::Bound { key, .. } | BindingCandidate::Package { key, .. } => key,
@@ -195,7 +241,7 @@ impl Manager {
         }
         let loaded = self.source_at(request.source).await?;
         let plan = loaded.plan();
-        let (entry, configuration, current) = match &request.consumer {
+        let (imports, configuration, current) = match &request.consumer {
             BindingConsumer::Root { name } => {
                 let mut declarations = maka_plugin_core::package::Packages::default();
                 for package in loaded.packages() {
@@ -225,8 +271,13 @@ impl Manager {
                     .values()
                     .find(|i| i.path == [name.clone()])
                     .ok_or("consumer unavailable")?;
+                let imports = instance
+                    .host_entry()
+                    .map(|e| &e.imports)
+                    .or_else(|| instance.ui_entry().map(|e| &e.imports))
+                    .ok_or("consumer entry unavailable")?;
                 (
-                    instance.host_entry().ok_or("Host consumer required")?,
+                    imports,
                     instance
                         .configuration
                         .as_object()
@@ -240,20 +291,26 @@ impl Manager {
                         .unwrap_or_default(),
                 )
             }
-            BindingConsumer::Package { package } => (
-                host_entry(loaded.packages(), package)?,
+            BindingConsumer::Package {
+                package,
+                use_package,
+            } => (
+                package_imports(
+                    loaded.packages(),
+                    package,
+                    use_package.as_ref().unwrap_or(&PackageUse::Host),
+                )?,
                 BTreeMap::new(),
                 vec![],
             ),
         };
-        let import = entry
-            .imports
+        let import = imports
             .get(&request.import)
             .ok_or("consumer import unavailable")?;
-        let compatible = |export: &maka_plugin_core::contract::Export| {
-            export.availability == Availability::Required
-                && import.contract.accepts(&export.contract)
-        };
+        let compatible =
+            |availability: Availability, contract: &maka_plugin_core::contract::Contract| {
+                availability == Availability::Required && import.contract.accepts(contract)
+            };
         let mut candidates = vec![];
         for instance in plan.instances().values().filter(|i| !i.disabled) {
             if matches!(&request.consumer, BindingConsumer::Root { name } if instance.path == [name.clone()])
@@ -261,7 +318,10 @@ impl Manager {
                 continue;
             }
             for (name, export) in &instance.exports {
-                if compatible(&export.declaration) {
+                let effective = instance
+                    .effective_export_contract(name)
+                    .unwrap_or(&export.declaration.contract);
+                if compatible(export.declaration.availability, effective) {
                     let label = format!("{} / {name}", instance.path.join(" / "));
                     candidates.push(BindingCandidate::Bound {
                         key: format!("instance:{label}"),
@@ -281,7 +341,10 @@ impl Manager {
             }
         }
         for observed in &loaded.source().remote_exports {
-            if compatible(&observed.declaration) {
+            if compatible(
+                observed.declaration.availability,
+                &observed.declaration.contract,
+            ) {
                 let remote = &observed.capability;
                 let key = format!(
                     "remote:{}:{}:{}",
@@ -309,34 +372,44 @@ impl Manager {
         }
         if request.include_packages {
             for package in loaded.packages() {
-                if let Some(entry) = package
-                    .manifest()
-                    .application
-                    .as_ref()
-                    .and_then(|application| application.host.as_ref())
-                {
-                    for (name, export) in &entry.exports {
-                        if compatible(export) {
-                            let reference = package.application_ref();
-                            let label = if package.manifest().display_name.trim().is_empty() {
-                                reference.id.clone()
-                            } else {
-                                package.manifest().display_name.clone()
-                            };
-                            candidates.push(BindingCandidate::Package {
-                                presentation: package.manifest().presentation(),
-                                key: format!(
-                                    "package:{}:{}:{name}",
-                                    reference.id, reference.revision
-                                ),
-                                label: if entry.exports.len() == 1 {
-                                    label
-                                } else {
-                                    format!("{label} / {name}")
-                                },
-                                package: reference,
-                                export: name.clone(),
-                            });
+                if let Some(application) = package.manifest().application.as_ref() {
+                    for (host_name, entry) in application.all_host_entries() {
+                        for (name, export) in &entry.exports {
+                            if compatible(export.availability, &export.contract) {
+                                let reference = package.application_ref();
+                                let base_label =
+                                    if package.manifest().display_name.trim().is_empty() {
+                                        reference.id.clone()
+                                    } else {
+                                        package.manifest().display_name.clone()
+                                    };
+                                let key = match host_name {
+                                    Some(host) => format!(
+                                        "package:{}:{}:{host}:{name}",
+                                        reference.id, reference.revision
+                                    ),
+                                    None => format!(
+                                        "package:{}:{}:{name}",
+                                        reference.id, reference.revision
+                                    ),
+                                };
+                                let label = match (host_name, entry.exports.len() == 1) {
+                                    (Some(host), true) => format!("{base_label} ({host})"),
+                                    (Some(host), false) => {
+                                        format!("{base_label} ({host}) / {name}")
+                                    }
+                                    (None, true) => base_label,
+                                    (None, false) => format!("{base_label} / {name}"),
+                                };
+                                candidates.push(BindingCandidate::Package {
+                                    presentation: package.manifest().presentation(),
+                                    key,
+                                    label,
+                                    package: reference,
+                                    host_entry: host_name.map(str::to_owned),
+                                    export: name.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -378,7 +451,7 @@ impl Manager {
             .as_ref()
             .map(|declaration| declaration.declaration())
             .ok_or("application package unavailable")?;
-        let root_schema = package_schema(declaration, request.use_package)?;
+        let root_schema = package_schema(declaration, &request.use_package)?;
         let mut configuration = defaults(&root_schema);
         if !request.changes.is_empty() {
             settings::apply(&mut configuration, &request.changes)?;
@@ -393,9 +466,11 @@ impl Manager {
             fields.drain(..=index);
         }
         let (fields, next) = settings::settings_page(fields)?;
-        let imports = match request.use_package {
-            PackageUse::Host => Some(&declaration.host.as_ref().unwrap().imports),
-            PackageUse::Ui => None,
+        let imports = match &request.use_package {
+            PackageUse::Host | PackageUse::HostEntry(_) => declaration
+                .host_entry(request.use_package.host_entry().flatten())
+                .map(|entry| &entry.imports),
+            PackageUse::Ui => Some(&declaration.ui.as_ref().unwrap().imports),
             PackageUse::Composition => Some(&declaration.composition.as_ref().unwrap().imports),
         }
         .into_iter()
@@ -403,7 +478,23 @@ impl Manager {
         .map(|(name, import)| ManagedImport {
             name: name.clone(),
             contract: import.contract.name.clone(),
-            cardinality: import.cardinality,
+            version: import.contract.version,
+            cardinality: import.cardinality.into(),
+        })
+        .collect();
+        let exports = match &request.use_package {
+            PackageUse::Host | PackageUse::HostEntry(_) => declaration
+                .host_entry(request.use_package.host_entry().flatten())
+                .map(|entry| &entry.exports),
+            PackageUse::Ui | PackageUse::Composition => None,
+        }
+        .into_iter()
+        .flatten()
+        .filter(|(_, export)| export.availability == Availability::Required)
+        .map(|(name, export)| ManagedExport {
+            name: name.clone(),
+            contract: export.contract.name.clone(),
+            version: export.contract.version,
         })
         .collect();
         serde_json::to_value(PackageSettingsPage {
@@ -413,6 +504,7 @@ impl Manager {
             fields,
             next,
             imports,
+            exports,
         })
         .map_err(|e| e.to_string())
     }
@@ -461,7 +553,7 @@ impl Manager {
                             return Err("instance name already exists".into());
                         }
                         let declaration = declaration(&packages, &package)?;
-                        let schema = package_schema(declaration, use_package)?;
+                        let schema = package_schema(declaration, &use_package)?;
                         let mut configuration = defaults(&schema);
                         if !changes.is_empty() {
                             settings::apply(&mut configuration, &changes)?;
@@ -478,7 +570,9 @@ impl Manager {
                         };
                         let (configuration, parameters) = match use_package {
                             PackageUse::Composition => (Values::default(), values),
-                            PackageUse::Host | PackageUse::Ui => (values, Values::default()),
+                            PackageUse::Host | PackageUse::HostEntry(_) | PackageUse::Ui => {
+                                (values, Values::default())
+                            }
                         };
                         source.input.instances.insert(
                             name,
@@ -496,6 +590,7 @@ impl Manager {
                     }
                     CompositionChange::Update {
                         name,
+                        package,
                         configuration,
                         bindings,
                     } => {
@@ -503,6 +598,50 @@ impl Manager {
                             .instances
                             .get(&name)
                             .ok_or("instance root unavailable")?;
+                        if let Some(next_package) = package {
+                            let Some(local) = source.input.instances.get_mut(&name) else {
+                                return Err(format!(
+                                    "cannot replace package for baseline instance {name}"
+                                ));
+                            };
+                            next_package.validate().map_err(|error| error.to_string())?;
+                            let current_package = match &node.package {
+                                maka_plugin_core::package::PackageSelection::Pinned { package } => {
+                                    package
+                                }
+                                maka_plugin_core::package::PackageSelection::Current => {
+                                    return Err("instance package is not pinned".into());
+                                }
+                            };
+                            if next_package.id != current_package.id {
+                                return Err(format!(
+                                    "cannot change package id for instance {name}: expected {}, got {}",
+                                    current_package.id, next_package.id
+                                ));
+                            }
+                            let next_declaration = declaration(&packages, &next_package)?;
+                            let next_schema = package_schema(next_declaration, &node.use_package)?;
+                            let next_imports =
+                                package_imports(&packages, &next_package, &node.use_package)?;
+                            local.package = next_package.into();
+                            local
+                                .bindings
+                                .retain(|import_name, _| next_imports.contains_key(import_name));
+                            match node.use_package {
+                                PackageUse::Composition => {
+                                    reconcile_values_for_schema(
+                                        &mut local.parameters.values,
+                                        &next_schema,
+                                    );
+                                }
+                                PackageUse::Host | PackageUse::HostEntry(_) | PackageUse::Ui => {
+                                    reconcile_values_for_schema(
+                                        &mut local.configuration.values,
+                                        &next_schema,
+                                    );
+                                }
+                            }
+                        }
                         match node.use_package {
                             PackageUse::Composition => {
                                 if let Some(local) = source.input.instances.get_mut(&name) {
@@ -519,7 +658,7 @@ impl Manager {
                                         .extend(configuration);
                                 }
                             }
-                            PackageUse::Host | PackageUse::Ui => {
+                            PackageUse::Host | PackageUse::HostEntry(_) | PackageUse::Ui => {
                                 if !configuration.is_empty() {
                                     source
                                         .input
@@ -584,3 +723,6 @@ impl Manager {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;

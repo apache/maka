@@ -155,6 +155,13 @@ pub(crate) struct Surfaces {
     fence: Option<Fence>,
 }
 
+// SAFETY: the handles are NT handles, valid in the whole process and usable
+// from any thread, and Direct3D 12's objects (the fence) are free-threaded;
+// a view's textures move to the render thread of its GPU views
+// (`crate::gpu`) whole, behind a mutex, and are used by one thread at a
+// time.
+unsafe impl Send for Surfaces {}
+
 /// No shared texture can be made: the device is not Direct3D 12's, or it
 /// refused one (the view reads its frames back then).
 #[derive(Debug)]
@@ -228,12 +235,16 @@ impl Surfaces {
         let Some(newest) = newest else {
             return false;
         };
+        let chosen_serial = self.slots[newest].serial;
         for (i, s) in self.slots.iter().enumerate() {
-            if i != newest && s.state.load(Ordering::Acquire) == state::DONE {
+            if i != newest
+                && s.serial <= chosen_serial
+                && s.state.load(Ordering::Acquire) == state::DONE
+            {
                 s.state.store(state::IDLE, Ordering::Release);
             }
         }
-        if self.slots[newest].serial <= shown_serial {
+        if chosen_serial <= shown_serial {
             self.slots[newest]
                 .state
                 .store(state::IDLE, Ordering::Release);
@@ -406,6 +417,7 @@ fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> O
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
+            wgpu::TextureUses::UNINITIALIZED,
         )
     };
     Some(Slot {

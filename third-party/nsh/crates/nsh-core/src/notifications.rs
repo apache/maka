@@ -228,3 +228,76 @@ mod tests {
         assert_eq!(Notification::sound_resource_name("ding"), "ding");
     }
 }
+
+/// Where Windows keeps an app's notification registration under
+/// `HKEY_CURRENT_USER`, derived from the app's id: `nsh-platform-windows`
+/// writes these keys, and `nsh package`'s uninstaller (and
+/// `--nsh-unregister`) removes them. Not public API.
+#[doc(hidden)]
+pub mod windows_registry {
+    /// The argument a Windows app built with `run_app` takes to remove its
+    /// notification registration and exit, for installers' uninstall steps.
+    pub const UNREGISTER_ARG: &str = "--nsh-unregister";
+
+    /// The key of the app's AppUserModelID registration.
+    pub fn app_key(id: &str) -> String {
+        format!("Software\\Classes\\AppUserModelId\\{id}")
+    }
+
+    /// The COM class that hears toast presses: derived from the id, so each
+    /// app has its own and a run finds what an earlier one registered. A
+    /// version 4 layout, in the RFC 4122 variant.
+    pub fn class_id(id: &str) -> u128 {
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+        const BASIS: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
+        let hash = format!("nsh.notifications:{id}")
+            .bytes()
+            .fold(BASIS, |hash, byte| {
+                (hash ^ u128::from(byte)).wrapping_mul(PRIME)
+            });
+        (hash & !(0xF_u128 << 76) & !(0x3_u128 << 62)) | (0x4_u128 << 76) | (0x2_u128 << 62)
+    }
+
+    /// The class as registry keys write it: `{XXXXXXXX-XXXX-...}`.
+    pub fn class_key(id: &str) -> String {
+        let bits = class_id(id);
+        format!(
+            "{{{:08X}-{:04X}-{:04X}-{:04X}-{:012X}}}",
+            (bits >> 96) as u32,
+            (bits >> 80) as u16,
+            (bits >> 64) as u16,
+            (bits >> 48) as u16,
+            bits & 0xFFFF_FFFF_FFFF,
+        )
+    }
+
+    /// The class's key, whose `LocalServer32` starts the app on a press.
+    pub fn class_registry_key(id: &str) -> String {
+        format!("Software\\Classes\\CLSID\\{}", class_key(id))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keys_are_derived_from_the_id() {
+            let class = class_key("com.example.hopper");
+            assert_eq!(class.len(), 38);
+            assert!(class.starts_with('{') && class.ends_with('}'));
+            // Version 4, RFC 4122 variant.
+            assert_eq!(&class[15..16], "4");
+            assert!(matches!(&class[20..21], "8" | "9" | "A" | "B"));
+            assert_eq!(class, class_key("com.example.hopper"));
+            assert_ne!(class, class_key("com.example.other"));
+            assert_eq!(
+                app_key("com.example.hopper"),
+                r"Software\Classes\AppUserModelId\com.example.hopper"
+            );
+            assert_eq!(
+                class_registry_key("com.example.hopper"),
+                format!(r"Software\Classes\CLSID\{class}")
+            );
+        }
+    }
+}

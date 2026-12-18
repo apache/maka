@@ -18,15 +18,23 @@
  */
 
 import { cleanup, effect, signal } from 'nsh';
-import type { AgentSessionPage } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host } from './host';
+import type { Host, Output } from './host';
 import { isObservationCancelled } from './text';
 
 type SenderSession = { title: string };
 export type MessageSenders = {
   session(id: string): SenderSession | null;
   openBeside?(id: string): void;
+  rootName?(rootId: string): string;
 };
+
+type MetadataPage = Output<'agent', 'watchSessionMetadata'>;
+type MetadataSubscription = {
+  next(): Promise<MetadataPage | null>;
+  close(): Promise<void>;
+};
+
+const MAX_METADATA_BATCH = 128;
 
 /** One mounted history window owns only its currently referenced, unknown sources. */
 export function createMessageSenders(
@@ -34,91 +42,114 @@ export function createMessageSenders(
   ids: () => Iterable<string>,
   known: (id: string) => SenderSession | undefined,
   openBeside: () => MessageSenders['openBeside'],
+  rootName?: MessageSenders['rootName'],
 ): MessageSenders {
-  type Source = {
-    session: SenderSession | null;
-    stream: { next(): Promise<AgentSessionPage | null>; close(): Promise<void> } | null;
-  };
-  const sources = new Map<string, Source>();
+  const titles = new Map<string, SenderSession>();
   const revision = signal(0);
-  const close = (entry: Source) => {
-    const stream = entry.stream;
-    entry.stream = null;
-    if (stream) void stream.close().catch(() => {});
+  let activeKey = '';
+  let activeToken = 0;
+  let activeStreams: MetadataSubscription[] = [];
+
+  const stopStreams = () => {
+    activeToken += 1;
+    const streams = activeStreams;
+    activeStreams = [];
+    for (const stream of streams) void stream.close().catch(() => {});
   };
+
   effect(() => {
-    const wanted = new Set(ids());
-    for (const [id, entry] of sources) {
-      if (!wanted.has(id) || known(id)) {
-        sources.delete(id);
-        close(entry);
+    const wanted = [...new Set(ids())].filter((id) => !known(id)).sort();
+    const wantedSet = new Set(wanted);
+
+    let pruned = false;
+    for (const id of [...titles.keys()]) {
+      if (!wantedSet.has(id)) {
+        titles.delete(id);
+        pruned = true;
       }
     }
-    for (const id of wanted) {
-      if (known(id) || sources.has(id)) continue;
-      const entry: Source = { session: null, stream: null };
-      sources.set(id, entry);
+    if (pruned) revision.set(revision() + 1);
+
+    const key = wanted.join('\0');
+    if (key === activeKey) return;
+    activeKey = key;
+    stopStreams();
+    if (wanted.length === 0) return;
+
+    const token = activeToken;
+    for (let offset = 0; offset < wanted.length; offset += MAX_METADATA_BATCH) {
+      const batch = wanted.slice(offset, offset + MAX_METADATA_BATCH);
       void (async () => {
-        for (let reconnects = 0; sources.get(id) === entry; ) {
-          let stream: Awaited<ReturnType<typeof host.subscribe<'agent', 'catalog'>>> | null = null;
+        for (let reconnects = 0; activeToken === token; ) {
+          let stream: MetadataSubscription | null = null;
           try {
-            // Catalog metadata follows renames without observing the source's stream.
-            stream = await host.subscribe('agent', 'catalog', {
-              filter: 'all',
-              includeArchived: true,
-              position: { kind: 'at', cursor: id },
+            stream = await host.subscribe('agent', 'watchSessionMetadata', {
+              sessionIds: batch,
             });
-            if (sources.get(id) !== entry) {
+            if (activeToken !== token) {
               await stream.close();
               return;
             }
-            entry.stream = stream;
+            activeStreams.push(stream);
             for (;;) {
-              const page: AgentSessionPage | null = await stream.next();
-              if (sources.get(id) !== entry) return;
-              if (page === null) throw new Error('Sender metadata updates ended.');
+              const page = await stream.next();
+              if (activeToken !== token) return;
+              if (page === null) {
+                if (reconnects < 5) {
+                  reconnects += 1;
+                  if (reconnects > 1)
+                    await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                  break;
+                }
+                return;
+              }
               reconnects = 0;
-              const session = page.sessions.find((session) => session.id === id);
-              const next = session ? { title: session.title } : null;
-              if (entry.session?.title === next?.title) continue;
-              entry.session = next;
-              revision.set(revision() + 1);
+              const incoming = new Map(page.sessions.map((item) => [item.id, item.title]));
+              let changed = false;
+              for (const id of batch) {
+                const nextTitle = incoming.get(id);
+                const prevTitle = titles.get(id)?.title;
+                if (nextTitle === undefined) {
+                  if (titles.delete(id)) changed = true;
+                } else if (prevTitle !== nextTitle) {
+                  titles.set(id, { title: nextTitle });
+                  changed = true;
+                }
+              }
+              if (changed) revision.set(revision() + 1);
             }
           } catch (reason) {
-            if (sources.get(id) !== entry) return;
-            if (isObservationCancelled(reason) && reconnects < 3) {
+            if (activeToken !== token) return;
+            if (isObservationCancelled(reason) && reconnects < 5) {
               reconnects += 1;
               if (reconnects > 1)
                 await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
               continue;
             }
-            throw reason;
+            return;
           } finally {
-            if (stream && entry.stream === stream) {
-              entry.stream = null;
+            if (stream) {
+              const index = activeStreams.indexOf(stream);
+              if (index !== -1) activeStreams.splice(index, 1);
               await stream.close().catch(() => {});
             }
           }
         }
-      })()
-        .catch(() => {
-          // Missing or unavailable sources retain the generic badge.
-          if (sources.get(id) === entry && entry.session !== null) {
-            entry.session = null;
-            revision.set(revision() + 1);
-          }
-        })
-        .finally(() => close(entry));
+      })();
     }
   });
+
   cleanup(() => {
-    for (const entry of sources.values()) close(entry);
-    sources.clear();
+    activeKey = '';
+    stopStreams();
+    titles.clear();
   });
+
   return {
+    rootName,
     session(id) {
       revision();
-      return known(id) ?? sources.get(id)?.session ?? null;
+      return known(id) ?? titles.get(id) ?? null;
     },
     get openBeside() {
       return openBeside();

@@ -38,13 +38,13 @@ interface UpdatePromptOptions {
 }
 ```
 
-像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。
+像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。这个窗口属于 NSH，不属于应用：不需要 `nsh.json` 声明 `capabilities.windows`，也不计入它的 `max`。
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
 
 ```tsx
 promptForUpdate({ quiet: true }); // 启动时
-<Button onPress={() => promptForUpdate()}>Check for Updates…</Button>;
+<Button onPress={() => promptForUpdate()}><Text>Check for Updates…</Text></Button>;
 ```
 
 提示文字为英文。应用名称来自 `nsh.json` 的 `"name"`。
@@ -55,6 +55,7 @@ promptForUpdate({ quiet: true }); // 启动时
 function checkForUpdate(options?: UpdateCheckOptions | null): Promise<AppUpdate | null>;
 
 interface UpdateCheckOptions {
+  url?: string | null;
   channel?: string | null;
   locale?: string | null;
 }
@@ -82,6 +83,9 @@ interface AppUpdate {
 
 `channel` 改查 `nsh.json` 声明的某个[频道](#频道)，而不是默认来源。它只能是名字，不能是地址：包里没有声明的名字在发出任何请求之前就会 reject。`downloadUpdate`、`installAndRestart` 和 `installOnQuit` 使用上一次检查找到的结果，不管它读的是哪个来源。
 
+打包时设置了 `"updater": { "source": "runtime" }` 的应用可用 `url` 检查[运行时更新源](../docs/app-updates.md#运行时指定的更新源)。
+传入 `url` 时省略 `channel`。没有打包时配置的默认来源或频道时，每次检查都要传入运行时 URL。
+
 `locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）或其基础语言（`zh`）的说明时，`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。`checkForPackage` 也接受 `locale`。
 
 ### 频道
@@ -97,19 +101,35 @@ const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefine
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
 }
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
+}
 ```
 
 把上一次 `checkForUpdate` 找到的更新压缩包下载到应用的数据目录，收到数据时调用 `onProgress`（服务器未给出大小时没有 `total`），然后按清单校验大小和 SHA-256。下载中途中断后会按资源保留分片文件，下次调用时在服务器支持的情况下通过 HTTP `Range` 请求断点续传；服务器忽略 `Range` 或资源已变更时则从头下载。没有找到更新或 `canInstall` 为 false 时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；下载失败或校验不符时也会 reject。
 
+`signal` 取消下载，和它取消 `fetch` 一样：信号一触发，Promise 就以 `AbortError`（`error.name`，code 为 `ABORT_ERR`）reject，服务器不发数据或正在等待重试时也一样；分片文件会被删除，下一次 `downloadUpdate` 从头下载。已经触发的信号在发出任何请求之前就 reject。取消后马上开始的下载会等被取消的传输放开文件（服务器没有响应时最多等到 60 秒的停滞超时）。
+
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// 进度条旁的「取消」按钮。
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart
@@ -144,7 +164,10 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为签名包
 ### checkForPackage
 
 ```ts
-function checkForPackage(options?: { locale?: string | null }): Promise<PackageUpdate | null>;
+function checkForPackage(options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<PackageUpdate | null>;
 
 interface PackageUpdate {
   version: string;
@@ -155,6 +178,8 @@ interface PackageUpdate {
 ```
 
 像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且当前运行时能运行它时，返回这个包。没有新包、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
+
+传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
 ### downloadPackage
 
@@ -219,6 +244,64 @@ if (found) {
 }
 ```
 
+## 扩展
+
+`nsh.json` 声明了 `"extensions"`（应用提供给扩展的 API 和为扩展签名的根密钥）的应用，会在自己的代码之上运行扩展包，
+由 `nsh/extensions` 列出和激活。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本，
+新版本从应用下次启动时开始运行（扩展不能卸载）。
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+获取扩展的清单（`url`，用于 `nsh.json` 设置了 `"extensions": { "source": "runtime" }` 的应用），当其中的包比已安装的版本新
+（未安装时任何版本都算）且本运行时能运行时，返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
+没有新版本、应用不运行扩展，或在应用不更新的地方（Web、`nsh run`）时返回 `null`；`id` 不是单个路径段、没有传 `url`，
+以及 `checkForPackage` 会拒绝的情况下拒绝。
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+下载 `checkForExtension` 找到的版本，断点续传和重试与 `downloadPackage` 相同，并像应用下次启动时那样校验它：由
+`extensions.roots` 之一认证的发布密钥签名、是本应用的扩展且针对应用提供的 API、比已安装版本新、本运行时能运行。
+没有检查找到这个版本时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；下载失败或包被拒绝时以 `extension refused: …` 拒绝。
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+本次运行看到的、为应用安装的扩展，按 id 排序：已加载（`"running"`；首次运行时为 `"trial"`；激活抛出异常后为 `"failed"`）
+或未加载（`"incompatible"`：为应用的其他 API 构建）。在应用不更新的地方为空。
+
 ## 进行中的调用
 
 同一时间只运行一个检查、下载或安装：其中一个进行时再调用任何一个都会 reject。进行期间请禁用按钮。
@@ -267,11 +350,15 @@ export const install = () =>
 | --- | --- | --- |
 | `github` | string | `owner/repo`：清单是其最新 Release 的附件 `latest.json`，跳过 draft 和 prerelease |
 | `url` | string | 自己服务器上清单的 HTTPS 地址；压缩包的相对地址相对它解析 |
+| `source` | `"runtime"` | 应用在 `checkForUpdate({ url })` 或 `checkForPackage({ url })` 中指定清单。需要 `publicKey` |
+| `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
 | `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |
 | `packages.roots` | string[] | 根公钥（`nsh keygen` 的 `root.pub`），由它们认证的发布密钥为应用的 [OTA 包](#ota-更新)签名。没有它时应用不运行任何包 |
+| `packages.source` | `"runtime"` | 应用代码在每次检查时指定包清单：`checkForPackage({ url })`。需要 `publicKey`；`github` 和 `url` 可以不写 |
+| `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。通过明文 HTTP 提供的签名、说明和包必须与清单同源 |
 
-`nsh package` 会校验这些键，并把它们连同应用的 `build` 放进包里，所以来源在构建应用时就已确定。`version` 必须是 semver。`nsh update-manifest` 为一个版本的压缩包和包生成 `latest.json` 和签名（[CLI](../docs/cli.md#nsh-update-manifest)）。
+`nsh package` 会校验更新配置，并把它和应用的 `build` 一起写入包。`version` 必须是 semver。`nsh update-manifest` 为一个版本的压缩包和包生成 `latest.json` 和签名（[CLI](../docs/cli.md#nsh-update-manifest)）。
 
 ## Rust
 
@@ -282,5 +369,17 @@ use nsh_core::runtime::{UpdatePromptOptions, prompt_for_update};
 
 spawn(prompt_for_update(UpdatePromptOptions::default().quiet(true)));
 ```
+
+如果更新需要应用持有的凭据才能下载（私有 GitHub 仓库、SSO 后面的 CDN），应用可以自己下载，其余流程不变。在启动时、第一次检查之前调用一次 `set_updater_transport`：
+
+```rust
+nsh_core::runtime::set_updater_transport(|url, from, sink| {
+    // 用应用自己的凭据，从第 `from` 字节开始获取 `url`（`Range: bytes=<from>-`），
+    // 每段数据交给 `sink(offset, bytes, total)`。
+    my_fetch(url, from, sink)
+});
+```
+
+地址仍来自打包的 `nsh-updater.json`，应用不能把更新指向别处。NSH 照常校验签名、版本、大小和 SHA-256，自己仍不发送凭据。
 
 自己实现流程时，直接使用 `nsh-updater` crate，并自带 HTTP 客户端：`Config::check` 校验清单，`Download` 校验压缩包，`Installation::install` 替换应用，`nsh_core::element::desktop::restart()` 启动新版本（[应用更新](../docs/app-updates.md#rust-应用)）。

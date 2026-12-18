@@ -1941,7 +1941,7 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/standard.js
 	const { Buffer: Buffer$1 } = buffer_exports;
-	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(value);
+	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
@@ -1974,7 +1974,7 @@
 			size(offset);
 			size(count);
 			if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-			const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+			const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
 			for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
 			return target;
 		};
@@ -1992,10 +1992,17 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			const value = nativeCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+			value[6] = value[6] & 15 | 64;
+			value[8] = value[8] & 63 | 128;
+			const hex = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2175,10 +2182,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2204,10 +2213,10 @@
 					return next;
 				}
 			});
+			const sourceKey = sourced && typeof source === "function" && typeof source.set !== "function" && typeof reactive.computed === "function" ? reactive.computed(source) : source;
 			reactive.renderEffect(() => {
 				trigger();
-				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
+				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -2271,9 +2280,51 @@
 		"loadMoreAtStartThreshold",
 		"separator"
 	]);
+	const MAX_SOURCE_LENGTH = 4194304;
+	const isObject = (value) => value !== null && (typeof value === "object" || typeof value === "function");
+	const sourceLength = (source, isArray = Array.isArray(source)) => {
+		if (isArray) {
+			const count = source.length;
+			if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 4294967295) throw new RangeError("List array length must be an integer between 0 and 4294967295");
+			return count;
+		}
+		if (!isObject(source)) return 0;
+		if (typeof source.at !== "function") throw new TypeError("List source requires an at(index) method");
+		const count = source.length;
+		if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > MAX_SOURCE_LENGTH) throw new RangeError("List source length must be an integer between 0 and 4194304");
+		return count;
+	};
+	const sourceSpliceFn = (source, isArray = Array.isArray(source)) => {
+		if (isArray || !isObject(source)) return void 0;
+		const diff = source.spliceFrom;
+		if (diff !== void 0 && typeof diff !== "function") throw new TypeError("List source spliceFrom must be a function");
+		return diff;
+	};
+	const sourceItem = (source, index) => Array.isArray(source) ? source[index] : source.at(index);
+	const indexedSplice = (old, next, spliceFn, oldLen, nextLen) => {
+		if (spliceFn) {
+			const result = Reflect.apply(spliceFn, next, [old]);
+			if (result !== void 0) {
+				if (Array.isArray(result) && result.length === 3) {
+					const at = result[0], removed = result[1], inserted = result[2];
+					const valid = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 4294967295;
+					if (valid(at) && valid(removed) && valid(inserted) && at + removed <= oldLen && oldLen - removed + inserted === nextLen) return [
+						at,
+						removed,
+						inserted
+					];
+				}
+				throw new RangeError("Invalid indexed list splice");
+			}
+		}
+		return [
+			0,
+			oldLen,
+			nextLen
+		];
+	};
 	function createLists(invoke, values, reactive, dom, live, wake) {
 		const lists = /* @__PURE__ */ new Map(), rt = dom.rt;
-		const itemAt = (source, index) => Array.isArray(source) ? source[index] : source.at(index);
 		const slot = (value) => typeof value === "function" && !values.signals.has(value) && !values.memos.has(value) ? reactive.untracked(() => value({})) : value;
 		const remove = (parent, entry) => {
 			invoke(306, [parent, entry.node]);
@@ -2289,7 +2340,9 @@
 				extras: [],
 				latest: [-1, -1],
 				reported: [-1, -1],
-				timer: null
+				timer: null,
+				lastLen: 0,
+				lastIsArray: false
 			};
 			lists.set(id, state);
 			reactive.cleanup(() => {
@@ -2308,49 +2361,68 @@
 			});
 			const splices = [];
 			state.items = reactive.computed((previous) => {
-				const next = props.each ?? [], old = previous ?? [];
-				if (old.length && old !== next) {
-					let start, removed, inserted;
-					if (Array.isArray(old) && Array.isArray(next)) {
-						let end = old.length, nextEnd = next.length;
-						start = 0;
-						while (start < end && start < nextEnd && old[start] === next[start]) start++;
-						while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) {
+				const next = props.each, old = previous;
+				if (old === next) return next;
+				const nextIsArray = Array.isArray(next);
+				const nextLen = sourceLength(next, nextIsArray);
+				const spliceFn = sourceSpliceFn(next, nextIsArray);
+				const oldLen = state.lastLen, oldIsArray = state.lastIsArray;
+				let splice = null;
+				if (oldLen > 0) {
+					let at, removed, inserted;
+					if (oldIsArray && nextIsArray) {
+						let start = 0, end = oldLen, nextEnd = nextLen;
+						const keyed = typeof props.keyExtractor === "function";
+						const same = (i, j) => {
+							if (old[i] === next[j]) return true;
+							if (!keyed) return false;
+							try {
+								return props.keyExtractor(old[i], i) === props.keyExtractor(next[j], j);
+							} catch {
+								return false;
+							}
+						};
+						while (start < end && start < nextEnd && same(start, start)) start++;
+						while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) {
 							end--;
 							nextEnd--;
 						}
+						at = start;
 						removed = end - start;
 						inserted = nextEnd - start;
-					} else {
-						const span = next.spliceFrom?.(old) ?? [
-							0,
-							old.length,
-							next.length
-						];
-						if (!Array.isArray(span) || span.length !== 3 || !span.every((n) => Number.isInteger(n) && n >= 0 && n <= 4294967295) || span[0] + span[1] > old.length || old.length - span[1] + span[2] !== next.length) throw new RangeError("Invalid indexed list splice");
-						[start, removed, inserted] = span;
-					}
-					if (removed || inserted) {
-						splices.push([
-							start,
-							removed,
-							inserted
-						]);
+					} else [at, removed, inserted] = reactive.untracked(() => indexedSplice(old, next, spliceFn, oldLen, nextLen));
+					if (removed !== 0 || inserted !== 0) splice = [
+						at,
+						removed,
+						inserted
+					];
+				}
+				if (lists.get(id) === state) {
+					state.lastLen = nextLen;
+					state.lastIsArray = nextIsArray;
+					if (splice) {
+						splices.push(splice);
+						const [at, removed, inserted] = splice;
+						const tail = at + removed, shift = inserted - removed;
 						reactive.untracked(() => {
 							for (const cell of state.cells.values()) {
 								const i = cell.index();
-								if (i >= start + removed) cell.index.set(i + inserted - removed);
+								if (i >= tail) cell.index.set(i + shift);
 							}
 						});
 					}
 				}
 				return next;
 			});
+			if (!live() || lists.get(id) !== state) return node;
 			reactive.renderEffect(() => {
 				const next = state.items();
+				const len = sourceLength(next);
+				if (!live() || lists.get(id) !== state) return;
 				for (const splice of splices.splice(0)) rt.prop(node, "splice", splice);
-				rt.prop(node, "count", next.length);
+				rt.prop(node, "count", len);
 			});
+			if (!live() || lists.get(id) !== state) return node;
 			const previous = /* @__PURE__ */ new Map();
 			reactive.renderEffect(() => {
 				const keys = ["viewport", ...Object.keys(props).filter((k) => k !== "viewport" && !own.has(k))];
@@ -2388,13 +2460,27 @@
 					dispose
 				};
 			}));
-			for (const role of ["header", "footer"]) if (role in props) state.extras.push(extra(role));
+			for (const role of ["header", "footer"]) if (role in props) {
+				const made = extra(role);
+				if (!live() || lists.get(id) !== state) {
+					remove(node, made);
+					return node;
+				}
+				state.extras.push(made);
+			}
 			if ("empty" in props) {
 				let empty;
 				reactive.renderEffect(() => {
-					if (!props.each?.length) {
+					const len = sourceLength(state.items());
+					if (!live() || lists.get(id) !== state) return;
+					if (len === 0) {
 						if (!empty) {
-							empty = extra("empty");
+							const made = extra("empty");
+							if (!live() || lists.get(id) !== state) {
+								remove(node, made);
+								return;
+							}
+							empty = made;
 							state.extras.push(empty);
 						}
 					} else if (empty) {
@@ -2403,6 +2489,7 @@
 						empty = null;
 					}
 				});
+				if (!live() || lists.get(id) !== state) return node;
 			}
 			const report = () => {
 				state.timer = null;
@@ -2410,28 +2497,38 @@
 				reactive.untracked(() => {
 					const [first, last] = state.latest, [before, after] = state.reported;
 					if (first === before && last === after) return;
-					state.reported = state.latest;
-					const each = props.each ?? [], viewableItems = [], changed = [];
-					const token = (index, isViewable) => {
-						const item = itemAt(each, index);
+					const each = state.items(), len = sourceLength(each);
+					const keyExtractor = typeof props.keyExtractor === "function" ? props.keyExtractor : null;
+					const viewableItems = [], changed = [];
+					const readToken = (index, isViewable) => {
+						const item = sourceItem(each, index);
 						return {
 							item,
-							key: typeof props.keyExtractor === "function" ? props.keyExtractor(item, index) : String(item?.key ?? item?.id ?? index),
+							key: keyExtractor ? Reflect.apply(keyExtractor, props, [item, index]) : String(item?.key ?? item?.id ?? index),
 							index,
 							isViewable
 						};
 					};
-					if (first >= 0) for (let i = first; i <= Math.min(last, each.length - 1); i++) {
-						viewableItems.push(token(i, true));
-						if (i < before || i > after) changed.push(token(i, true));
+					if (first >= 0) for (let i = first; i <= Math.min(last, len - 1); i++) {
+						const tok = readToken(i, true);
+						viewableItems.push(tok);
+						if (i < before || i > after) changed.push({
+							item: tok.item,
+							key: tok.key,
+							index: tok.index,
+							isViewable: true
+						});
 					}
 					if (before >= 0) {
-						for (let i = before; i <= Math.min(after, each.length - 1); i++) if (i < first || i > last) changed.push(token(i, false));
+						for (let i = before; i <= Math.min(after, len - 1); i++) if (i < first || i > last) changed.push(readToken(i, false));
 					}
-					if (typeof props.onViewableItemsChange === "function") props.onViewableItemsChange({
+					const handler = props.onViewableItemsChange;
+					if (!live() || lists.get(id) !== state) return;
+					state.reported = [first, last];
+					if (typeof handler === "function") Reflect.apply(handler, props, [{
 						viewableItems,
 						changed
-					});
+					}]);
 				});
 			};
 			if ("onViewableItemsChange" in props) dom.listen(node, "onViewableItemsChange", ({ first, last }) => {
@@ -2471,28 +2568,50 @@
 								existing.index.set(first);
 								continue;
 							}
+							const len = reactive.untracked(() => sourceLength(state.items()));
+							if (lists.get(id) !== state) break;
+							if (first >= len) continue;
 							const entry = reactive.runWithOwner(state.owner, () => reactive.root((dispose) => {
+								let alive = true;
+								reactive.cleanup(() => {
+									alive = false;
+								});
 								const index = reactive.signal(first);
 								let previous;
 								const item = reactive.computed(() => {
-									const i = index(), items = state.items();
-									if (i < items.length) previous = itemAt(items, i);
+									const i = index(), items = state.items(), count = sourceLength(items);
+									if (i >= 0 && i < count) previous = sourceItem(items, i);
 									return previous;
 								});
+								if (!live() || !alive || lists.get(id) !== state) {
+									dispose();
+									return null;
+								}
 								const cell = rt.element("cell");
 								try {
 									rt.prop(cell, "slot", slotId);
 									rt.append(state.node, cell);
 									const content = reactive.untracked(() => state.props.children(item, index));
+									if (!live() || !alive || lists.get(id) !== state) {
+										dispose();
+										invoke(306, [state.node, cell]);
+										return null;
+									}
 									if ("separator" in state.props) {
 										let separator, made = false;
 										const owner = reactive.getOwner();
 										rt.insert(cell, () => {
-											if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+											const i = index(), len = sourceLength(state.items());
+											if (!live() || !alive || lists.get(id) !== state) return;
+											if (i >= len - 1) return content;
 											if (!made) {
-												separator = reactive.runWithOwner(owner, () => slot(state.props.separator));
+												separator = reactive.runWithOwner(owner, () => {
+													const sep = state.props.separator;
+													return !live() || !alive || lists.get(id) !== state ? void 0 : slot(sep);
+												});
 												made = true;
 											}
+											if (!live() || !alive || lists.get(id) !== state) return;
 											return state.props.inverted ? [separator, content] : [content, separator];
 										});
 									} else rt.insert(cell, content);
@@ -2511,6 +2630,7 @@
 									dispose
 								};
 							}));
+							if (!entry) break;
 							if (lists.get(id) === state) state.cells.set(slotId, entry);
 							else remove(state.node, entry);
 						} catch (error) {
@@ -2558,6 +2678,7 @@
 				generation: 0
 			}));
 			this.freeSlots = [];
+			this.resting = [];
 			this.closed = false;
 			this.error = null;
 			this.hasError = false;
@@ -2612,12 +2733,13 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
 		}
 		get(id) {
-			const slot = this.slot(id >>> 0);
+			const slot = this.slot(id);
 			const value = slot.weak ? slot.weak.deref() : slot.value;
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
@@ -2694,6 +2816,10 @@
 				this.mirrors = mirrors;
 				this.edges = null;
 			} finally {
+				if (this.resting.length) {
+					this.freeSlots.push(...this.resting);
+					this.resting.length = 0;
+				}
 				this.depth--;
 				this.lastCollectCost = pageNow() - this.lastCollect;
 			}
@@ -2706,10 +2832,12 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2720,6 +2848,9 @@
 			if (slot.generation < MAX_GENERATION) {
 				slot.generation++;
 				this.freeSlots.push(id & INDEX_MASK);
+			} else {
+				slot.generation = 0;
+				this.resting.push(id & INDEX_MASK);
 			}
 		}
 		with(values, body) {
@@ -2751,6 +2882,7 @@
 			this.collectTimer = 0;
 			this.slots.length = 0;
 			this.freeSlots.length = 0;
+			this.resting.length = 0;
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
@@ -2772,7 +2904,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2824,6 +2956,9 @@
 				return at;
 			};
 			return { value: (op, a, b, c, number) => {
+				a >>>= 0;
+				b >>>= 0;
+				c >>>= 0;
 				try {
 					switch (op) {
 						case 0: {
@@ -2962,6 +3097,7 @@
 							lastModified: Number.isNaN(number) ? Date.now() : number
 						}));
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
@@ -3069,6 +3205,14 @@
 			values?.reconcile();
 			return read;
 		};
+		if (values) values.rustSignal = (handle) => {
+			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+			return [read, (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				call(102, handle, value);
+				return true;
+			}];
+		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
 			const read = accessor(handle);
@@ -3109,6 +3253,7 @@
 		}));
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3118,14 +3263,13 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return props.children;
+					return untracked(() => memoize(props.children));
 				});
 			};
 			return read;
 		};
 		const ErrorBoundary = (props) => {
 			const failed = signal(void 0);
-			const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 			return computed(() => {
 				const state = failed();
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
@@ -3384,13 +3528,14 @@
 		"web"
 	]);
 	function createDom(invoke, values, reactive, live, wake) {
-		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
 		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
 			"focus",
 			"blur",
 			"clearSelection",
+			"selectAll",
 			"scrollTo",
 			"zoomTo",
 			"scrollToIndex",
@@ -3403,9 +3548,11 @@
 			"injectJavaScript",
 			"postMessage",
 			"insertText",
+			"commitComposition",
 			"sendInput",
 			"load",
-			"seek"
+			"seek",
+			"captureFrame"
 		]) prototype[name] = function(argument) {
 			const id = values.nodeIds.get(this);
 			if (id === void 0) throw new TypeError("nsh: not a node");
@@ -3505,8 +3652,10 @@
 		};
 		const prop = (node, name, value) => {
 			if (name === "children") return;
+			const shadowed = platformKeys.get(node);
+			if (shadowed?.has(name)) shadowed.set(name, true);
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -3552,19 +3701,39 @@
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
 			if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
-			const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+			let keys = platformKeys.get(node);
+			if (!keys) platformKeys.set(node, keys = /* @__PURE__ */ new Map());
+			const old = previous !== null && typeof previous === "object" ? previous : {};
+			const set = (key, value) => {
+				const full = name === "windows" ? `windows.${key}` : key;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+				prop(node, full, value);
+				if (value === void 0) keys.delete(full);
+				else keys.set(full, false);
+			};
 			const next = value !== null && typeof value === "object" ? value : {};
-			if (previous !== null && typeof previous === "object") {
-				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, void 0);
-			}
+			for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, void 0);
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
-		const itemMemo = (fn) => reactive.computed(() => {
-			const value = fn();
-			return typeof value === "function" ? itemMemo(value) : value;
-		});
-		const memoize = (items) => items.length > 1 && items.some((item) => typeof item === "function") ? items.map((item) => typeof item === "function" ? itemMemo(item) : item) : items;
+		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const owned = /* @__PURE__ */ new WeakSet();
+		const memoize = (value, depth = 0) => {
+			if (typeof value === "function") return owned.has(value) ? value : itemMemo(value);
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
+			return value;
+		};
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
+		const own = (value, depth = 0) => {
+			if (typeof value === "function") {
+				if (owned.has(value)) return value;
+				const memo = itemMemo(value);
+				owned.add(memo);
+				return memo;
+			}
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => own(item, depth + 1));
+			return value;
+		};
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -3599,6 +3768,17 @@
 			else insert(parent, child);
 		};
 		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const component = (Component, props) => reactive.untracked(() => Component(props));
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
@@ -3618,7 +3798,7 @@
 							item,
 							index,
 							dispose,
-							output: render(item, index)
+							output: own(render(item, index))
 						};
 					} catch (error) {
 						dispose();
@@ -3659,9 +3839,10 @@
 				};
 			}
 		});
-		const spread = (node, props) => {
+		const spread = (node, source) => {
 			let keys = [];
 			reactive.renderEffect(() => {
+				const props = typeof source === "function" ? source() ?? {} : source;
 				const next = Object.keys(props);
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
 				for (const key of next) prop(node, key, props[key]);
@@ -3718,7 +3899,9 @@
 					url.pathname = `${url.pathname.replace(/\/$/, "")}/${uri.slice(7).split("/").map(encodeURIComponent).join("/")}`;
 					return url.href;
 				},
-				ref
+				ref,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -3873,21 +4056,22 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, func) {
+			render(id, prop, key, value, spread, inline, func) {
 				const current = state(id);
 				if (!current) return;
+				const isInline = Boolean(inline);
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
-				if (held?.value) return held.value.set(value);
+				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
 					const render = typeof func === "function" ? func : current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element("view");
+						const holder = dom.rt.element(isInline ? "text" : "view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
-							dom.rt.insert(holder, reactive.untracked(() => render(signal ? propsOf(signal) : value)));
+							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
 							dom.rt.append(current.node, holder);
 						} catch (error) {
 							dispose();
@@ -3898,7 +4082,8 @@
 						entries.set(key, {
 							holder,
 							dispose,
-							value: signal
+							value: signal,
+							inline: isInline
 						});
 					});
 				}));
@@ -3940,7 +4125,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -3966,7 +4151,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -4010,7 +4196,7 @@
 			}
 		};
 		const point = (p) => {
-			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY } = p;
+			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced } = p;
 			return {
 				identifier,
 				target,
@@ -4022,7 +4208,10 @@
 				pointerType,
 				pressure,
 				tiltX,
-				tiltY
+				tiltY,
+				eraser,
+				barrel,
+				coalesced
 			};
 		};
 		const dispatch = (touch) => reactive.batch(() => reactive.untracked(() => {
@@ -4149,11 +4338,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
@@ -4412,7 +4603,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4440,11 +4632,22 @@
 				]);
 			},
 			measureText(text) {
-				return { width: call(603, [
-					this.font,
+				const font = this.font, width = call(603, [
+					font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
-				]) };
+					String(text)
+				]);
+				let extent = null;
+				const box = () => extent ??= call(606, [font]);
+				return {
+					width,
+					get fontBoundingBoxAscent() {
+						return box()[0];
+					},
+					get fontBoundingBoxDescent() {
+						return box()[1];
+					}
+				};
 			},
 			isPointInPath(...args) {
 				const path = isPath(args[0]) ? snapshot(args.shift()) : null;
@@ -4742,6 +4945,9 @@
 			set(value) {
 				send(3, idOf(this), value);
 			},
+			adjust(factor, offset) {
+				send(16, idOf(this), factor, offset);
+			},
 			stop() {
 				return rejecting(() => {
 					send(5, idOf(this));
@@ -4846,7 +5052,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
@@ -4969,7 +5175,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5184,14 +5390,17 @@
 				const entry = untracked(read);
 				const rendered = untracked(() => props.children(entry.route, index));
 				const screenFor = (rendered) => {
+					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
 					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
 					return page;
 				};
-				return typeof rendered === "function" ? computed(() => {
-					const value = rendered();
+				if (typeof rendered !== "function") return screenFor(rendered);
+				return computed(() => {
+					let value = rendered();
+					while (typeof value === "function") value = value();
 					return untracked(() => screenFor(value));
-				}) : screenFor(rendered);
+				});
 			});
 			rt.insert(node, rows);
 			return node;
@@ -5228,6 +5437,7 @@
 						"children",
 						"style",
 						"class",
+						"role",
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
@@ -5238,6 +5448,7 @@
 						"onCancel",
 						"onOpenChange"
 					]));
+					rt.bindProp(node, "role", () => props.role ?? "dialog");
 					const hasBackdrop = () => props.backdropClass != null || props.backdropStyle != null;
 					const slide = hasBackdrop() && (props.animation == null || props.animation === "slide") && props.style?.translate == null && !environment.api.reduceMotion();
 					if (slide) rt.prop(node, "animation", "fade");
@@ -5253,6 +5464,8 @@
 						rt.bindProp(view, "style", () => props.backdropStyle);
 						rt.bindProp(view, "testID", () => props.backdropTestID);
 						rt.prop(view, "onPress", () => close("backdropPress"));
+						rt.prop(view, "focusable", false);
+						rt.prop(view, "accessibilityElementsHidden", true);
 						return view;
 					});
 					const popup = rt.element("view");
@@ -5304,7 +5517,8 @@
 			e.when,
 			e.repeat,
 			e.passThrough,
-			e.forFocus
+			e.forFocus,
+			e.overFocused
 		]), !!platform.appleKeyboard]);
 		dom.rootProp("onKeyCommand", (id) => {
 			const entry = entries.find((entry) => entry.id === id);
@@ -5324,8 +5538,9 @@
 					pairs = [[String(first), handler]];
 				}
 				if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus;
+				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
 				if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
+				if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
 				const added = pairs.map(([text, handler]) => {
 					if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
 					if (next >= 4294967295) throw new RangeError("shortcut IDs exhausted");
@@ -5336,7 +5551,8 @@
 						when,
 						repeat,
 						passThrough,
-						forFocus
+						forFocus,
+						overFocused
 					};
 				});
 				const updated = [...entries, ...added];
@@ -5396,6 +5612,7 @@
 				bottom: 0,
 				left: 0
 			},
+			reservedRegions: [],
 			titleBar: {
 				height: 0,
 				left: 0,
@@ -5406,6 +5623,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5434,6 +5652,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
 			name: "web",
@@ -5444,9 +5663,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5465,13 +5684,27 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		let requestedFontScale = null;
+		const setFontScale = (scale) => {
+			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
+			requestedFontScale = scale === "system" ? null : scale;
+			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+			invoke(410, [requestedFontScale]);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
+			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
+			setFontScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),
@@ -5481,7 +5714,8 @@
 			wakeCount: () => fields.wakeCount(),
 			network: () => fields.network(),
 			fpsEnabled: () => false,
-			perfStats: () => null
+			perfStats: () => null,
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
@@ -5522,14 +5756,22 @@
 				});
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
-						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 2)) signal.set(value);
+						let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+						if (name === "fontScale" && requestedFontScale !== null) {
+							if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+							else requestedFontScale = null;
+						}
+						const previous = reactive.untracked(signal);
+						if (!same(value, previous, 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);
 			},
 			changedTokens() {
 				tokens.update((value) => value + 1);
+			},
+			setInputModality(modality) {
+				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
 			showLocale(tag) {
 				reactive.batch(() => {
@@ -5596,7 +5838,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {
@@ -5999,8 +6241,9 @@
 			}
 		};
 		async function fetch(input, init) {
-			if (base && (typeof input === "string" || input instanceof URL)) try {
-				input = new URL(String(input), base).href;
+			const relativeTo = base ?? (network ? target.document?.baseURI : null);
+			if (relativeTo && (typeof input === "string" || input instanceof URL)) try {
+				input = new URL(String(input), relativeTo).href;
 			} catch {}
 			const protocol = schemeOf(input);
 			if (protocol !== "asset:" && !(network && (protocol === "http:" || protocol === "https:"))) return nativeFetch.call(target, input, init);
@@ -6395,6 +6638,99 @@
 				if (active()) callback(...args);
 			});
 		};
+		const JSON_DEPTH = 64;
+		const JSON_ENTRIES = 1048576;
+		const JSON_BYTES = 8388608;
+		const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+		const utf8ByteLength = (str) => utf8Encoder ? utf8Encoder.encode(str).byteLength : str.length;
+		const chargeBudget = (budget, addEntries, addBytes) => {
+			if (addEntries > JSON_ENTRIES - budget.entries) throw new RangeError("inputAction: captured JSON exceeds 1048576 entries");
+			budget.entries += addEntries;
+			if (addBytes > JSON_BYTES - budget.bytes) throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+			budget.bytes += addBytes;
+		};
+		const chargeString = (budget, str) => {
+			const rawBytes = utf8ByteLength(str);
+			let escapes = 0;
+			for (let i = 0; i < str.length; i++) {
+				const code = str.charCodeAt(i);
+				if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) escapes += 1;
+				else if (code < 32) escapes += 5;
+			}
+			chargeBudget(budget, 0, rawBytes + 2 + escapes);
+			return str;
+		};
+		const freezeCapture = (value, depth, budget) => {
+			if (depth > JSON_DEPTH) throw new RangeError("inputAction: captured JSON exceeds 64 levels");
+			if (value === null) {
+				chargeBudget(budget, 0, 4);
+				return null;
+			}
+			if (typeof value === "boolean") {
+				chargeBudget(budget, 0, value ? 4 : 5);
+				return value;
+			}
+			if (typeof value === "number") {
+				if (!Number.isFinite(value)) {
+					chargeBudget(budget, 0, 4);
+					return null;
+				}
+				const normalized = Object.is(value, -0) ? 0 : value;
+				chargeBudget(budget, 0, String(normalized).length);
+				return normalized;
+			}
+			if (typeof value === "string") return chargeString(budget, value);
+			if (Array.isArray(value)) {
+				const len = value.length;
+				chargeBudget(budget, len, 2 + Math.max(0, len - 1));
+				const out = new Array(len);
+				for (let i = 0; i < len; i++) {
+					const item = value[i];
+					if (item === void 0 || typeof item === "function" || typeof item === "symbol") {
+						chargeBudget(budget, 0, 4);
+						out[i] = null;
+					} else if (typeof item === "bigint") throw new TypeError("inputAction: bigint is not supported");
+					else out[i] = freezeCapture(item, depth + 1, budget);
+				}
+				return Object.freeze(out);
+			}
+			if (typeof value === "object") {
+				const keys = Object.keys(value);
+				chargeBudget(budget, keys.length, 2);
+				keys.sort();
+				const out = {};
+				let fieldCount = 0;
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					const desc = Object.getOwnPropertyDescriptor(value, key);
+					if (!desc || !desc.enumerable) continue;
+					const item = "value" in desc ? desc.value : value[key];
+					if (item === void 0 || typeof item === "function" || typeof item === "symbol") continue;
+					if (typeof item === "bigint") throw new TypeError("inputAction: bigint is not supported");
+					chargeBudget(budget, 0, 1 + (fieldCount > 0 ? 1 : 0));
+					chargeString(budget, key);
+					out[key] = freezeCapture(item, depth + 1, budget);
+					fieldCount += 1;
+				}
+				return Object.freeze(out);
+			}
+			chargeBudget(budget, 0, 4);
+			return null;
+		};
+		const INPUT_ACTION_TAG = Symbol("nsh.inputAction");
+		nsh.inputAction = function inputAction(handler, args) {
+			if (typeof handler !== "function" || handler[INPUT_ACTION_TAG]) throw new TypeError("inputAction: handler must be a function other than an inputAction");
+			if (arguments.length < 2 || args === void 0 || typeof args === "function" || typeof args === "symbol" || typeof args === "bigint") throw new TypeError("inputAction: unsupported captured argument");
+			const snapshot = freezeCapture(args, 0, {
+				entries: 0,
+				bytes: 0
+			});
+			const serialized = JSON.stringify(snapshot);
+			if (typeof serialized !== "string" || utf8ByteLength(serialized) > JSON_BYTES) throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+			const wrapped = () => handler(snapshot);
+			wrapped[INPUT_ACTION_TAG] = true;
+			return wrapped;
+		};
 		const process = modules.exports.get("process");
 		if (process) {
 			process.nextTick = nsh.nextTick;
@@ -6472,6 +6808,20 @@
 				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
 				if (typeof handler === "function") handler(event.data);
 			});
+			return node;
+		};
+		nsh.gpuView = (_name, spec = {}) => (props = {}) => {
+			const node = dom.rt.element("view");
+			const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map((name) => "on" + name[0].toUpperCase() + name.slice(1)));
+			const forwarded = new Proxy(props, {
+				ownKeys: (target) => Reflect.ownKeys(target).filter((key) => key !== "children" && !own.has(key) && !eventNames.has(key)),
+				getOwnPropertyDescriptor: () => ({
+					configurable: true,
+					enumerable: true
+				})
+			});
+			dom.rt.spread(node, forwarded);
+			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};
 		nsh.nativeModule = (specifier) => {

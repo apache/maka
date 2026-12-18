@@ -5,7 +5,7 @@ expect Theme: light
 expect Theme: dark
 expect Locale read
 frame id:root 0 0 390 844
-frame id:box 16 140 120 40
+frame id:box 16 139 120 40
 expect Taps: 0
 tap id:tap
 expect Taps: 1
@@ -55,10 +55,10 @@ expect Composite: function/function/function
 expect Preset duration: 300
 expect Created: 250 linear opacity
 expect Keyboard: keyboard
-frame id:faded 0 302 40 40
-frame id:box 0 359 50 20
+frame id:faded 0 299 40 40
+frame id:box 0 356 50 20
 tap id:grow
-frame id:box 0 359 150 20
+frame id:box 0 356 150 20
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -90,13 +90,23 @@ covers [nsh] CanvasGradient
 covers [nsh] CanvasRenderingContext2D
 covers [nsh] Path2D
 covers [props] Canvas.draw
+# core-gpu-view
+tap id:case-core-gpu-view
+expect Over the scene
+frame id:scene 0 64 200 100
+frame id:label 10 10 180 17
+covers [nsh] gpuView
 # core-shader
 tap id:case-core-shader
 expect Over the shader
 frame id:shader 0 64 200 100
 frame id:label 10 10 180 17
 frame id:still 0 164 50 50
+listens id:shader onError
+event id:shader onError message="Shader pipeline refused"
+expect Shader pipeline refused
 covers [nsh] Shader
+covers [events] onError
 # core-shader-effects
 tap id:case-core-shader-effects
 expect Pressed 0
@@ -182,11 +192,12 @@ frame id:inner2 8 8 374 20
 expect Plum
 absent No plums
 expect Nothing here
-# A viewport of overscan below the visible rows (100 pt): bound after the
-# first frame, never further.
+# A viewport of overscan below the visible rows (100 pt), and the one the
+# list's start leaves empty above them: bound after the first frame, never
+# further.
 expect Long 0
-expect Long 4
-absent Long 6
+expect Long 7
+absent Long 8
 drawing id:sep-0 fillStyle #ff0000ff
 drawing id:sep-1 fillStyle #ff0000ff
 tap id:reload
@@ -197,6 +208,11 @@ drawing id:sep-1 fillStyle #0000ffff
 tap id:add
 expect 4. Item 4
 expect 3. Cherry
+expect Idx B
+expect Idx C
+tap id:prepend-indexed
+expect Idx A
+expect Idx B
 covers [nsh] List
 covers [nsh:rt] list
 covers [props] contentStyle
@@ -284,6 +300,12 @@ expect Cleared: no
 # Clearing a selectable view with nothing selected is no error.
 tap id:clear
 expect Cleared: yes
+# core-select-all
+tap id:case-core-select-all
+expect Selected all: no
+# Selecting all of a selectable view is no error.
+tap id:select-all
+expect Selected all: yes
 # core-ref
 tap id:case-core-ref
 # The signal and the function got their node when the views were made.
@@ -530,3 +552,15 @@ covers [nsh] WebView
 tap id:case-shaders-available
 expect Shaders available: true
 covers [nsh] shadersAvailable
+# core-templates
+tap id:case-core-templates
+expect Packed once
+frame id:packed 0 64 390 36
+frame id:dot 8 8 20 20
+frame id:show 0 100 40 40
+absent Made on demand
+tap id:show
+expect Made on demand
+frame id:later 0 140 50 30
+covers [nsh:rt] template
+covers [nsh:rt] clone

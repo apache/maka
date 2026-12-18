@@ -19,6 +19,7 @@
 
 import { contracts } from '../../../packages/plugin-sdk/src/index.js';
 import { one, localizePackage, localizedTitle } from '../../shared/package.js';
+import { navigationTriggers } from './navigationTriggers.js';
 
 const target = {
   type: 'object',
@@ -34,6 +35,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.conversations',
   displayName: 'Conversations',
+  icon: 'maka',
   description: 'Browse conversations, read history and coordinate session work.',
   application: {
     ui: {
@@ -72,9 +74,12 @@ export default localizePackage({
           contract: contracts.skillLibrary,
           cardinality: { kind: 'optional' },
         },
+        notes: {
+          contract: contracts.notes,
+          cardinality: { kind: 'optional' },
+        },
       },
       contributions: {
-        quickConversations: { kind: 'view', contract: 'maka.quick-launcher.tool' },
         rooms: { kind: 'view', contract: 'maka.conversations.rooms' },
         navigation: {
           kind: 'view',
@@ -153,7 +158,7 @@ export default localizePackage({
           title: localizedTitle('Files'),
           description: localizedTitle('Browse workspace files and current changes'),
           order: 60,
-          trigger: 'files',
+          trigger: navigationTriggers.files,
         },
         goal: {
           kind: 'command',
@@ -179,7 +184,7 @@ export default localizePackage({
           description: localizedTitle('Return to the newest messages'),
           order: 80,
           shortcut: 'mod+l',
-          trigger: 'latest',
+          trigger: navigationTriggers.latest,
         },
         'history-focus': {
           kind: 'command',

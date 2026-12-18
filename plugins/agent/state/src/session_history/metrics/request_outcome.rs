@@ -98,20 +98,18 @@ pub(super) fn read(
         }
     }
     if finished.is_none() {
-        let failure = if let Some((at, id, reference)) = source_failure {
+        let failure = if let Some((at, _id, reference)) = source_failure {
             let protocol: ModelFailureProtocol = metadata(c, source, run, &reference)?;
             let text = protocol.failure.to_string();
-            let sources = related_diagnostics(c, id, &text)?;
-            Some((at, Outcome::Error, Some(text), sources))
-        } else if let Some((sequence, at, id, diagnostic)) = interruption {
+            Some((at, Outcome::Error, Some(text)))
+        } else if let Some((sequence, at, _id, diagnostic)) = interruption {
             let outcome = if end.stop.is_some_and(|stop| stop < sequence) {
                 Outcome::Aborted
             } else {
                 Outcome::Error
             };
-            Some((at, outcome, Some(diagnostic), vec![id]))
+            Some((at, outcome, Some(diagnostic)))
         } else if let Some(RecordedFact {
-            id,
             at,
             fact:
                 Fact::RunTerminated {
@@ -126,17 +124,17 @@ pub(super) fn read(
             } else {
                 Outcome::Unknown
             };
-            Some((*at, outcome, diagnostic.clone(), vec![*id]))
+            Some((*at, outcome, diagnostic.clone()))
         } else {
             None
         };
-        finished = failure.map(|(at, outcome, diagnostic, facts)| {
-            let (diagnostic, evidence) = diagnostic_preview(diagnostic.as_deref(), facts);
+        finished = failure.map(|(at, outcome, diagnostic)| {
+            let diagnostic = diagnostic_preview(diagnostic.as_deref());
             ModelRequestTraceFinished {
-                evidence,
                 at,
                 outcome,
                 usage: ModelUsage::default(),
+                model_time_ms: None,
                 diagnostic,
             }
         });
@@ -178,14 +176,21 @@ fn records(
     };
     match source {
         HistoryDataSource::Live { history, .. } => {
+            let Some(namespace_id) = crate::namespace::find_owner_id(
+                c,
+                &history.namespace.owner,
+                &history.namespace.session,
+            )?
+            else {
+                return Ok(Vec::new());
+            };
             let mut statement = c.prepare_cached(
                 "SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run
-                 WHERE owner=? AND session=? AND run=? AND step IS ? AND attempt IS ?
-                   AND kind IN (?,?,?) AND sequence<=? ORDER BY sequence",
+                 WHERE namespace_id=? AND run=? AND step IS ? AND attempt IS ?
+                   AND kind IN (?,?,?) AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence",
             )?;
             let mut rows = statement.query(params![
-                serde_json::to_string(&history.namespace.owner)?,
-                history.namespace.session,
+                namespace_id,
                 run_key,
                 step,
                 attempt,
@@ -241,13 +246,16 @@ fn successor_started(
     let step = step.to_string();
     let after = sql::bind_u64(after)?;
     Ok(match source {
-        HistoryDataSource::Live { history, .. } => c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE owner=? AND session=? AND run=? AND step=? AND kind='model_attempt_admitted'
-               AND sequence>? AND sequence<=?)",
-            params![serde_json::to_string(&history.namespace.owner)?, history.namespace.session, run, step, after, sql::bind_u64(through)?],
-            |row| row.get(0),
-        )?,
+        HistoryDataSource::Live { history, .. } => match crate::namespace::find_owner_id(c, &history.namespace.owner, &history.namespace.session)? {
+            Some(namespace_id) => c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
+                 WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_admitted'
+                   AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>? AND sequence<=?)",
+                params![namespace_id, run, step, after, sql::bind_u64(through)?],
+                |row| row.get(0),
+            )?,
+            None => false,
+        },
         HistoryDataSource::Snapshot(snapshot) => c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_step
              WHERE snapshot=? AND kind='fact' AND run=? AND json_extract(entry_json,'$.step')=?

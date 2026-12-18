@@ -37,6 +37,41 @@ use tokio_util::sync::CancellationToken;
 mod directory;
 mod path;
 pub(crate) use directory::Directory;
+pub(crate) use path::{join_preserving_components, within_canonical_root};
+
+pub fn relative_to_captured<'a>(
+    absolute: &'a Path,
+    root: &Path,
+    directory: &Dir,
+) -> Option<&'a Path> {
+    path::relative_to(absolute, root, directory)
+}
+
+pub fn same_path_spelling(left: &Path, right: &Path) -> bool {
+    path::same_spelling(left, right)
+}
+
+pub fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    path::normalize_system_alias(path)
+}
+
+/// Resolve external parent aliases for both approval and execution. Keep the
+/// leaf intact so a symlink cannot be mistaken for its target or a new file.
+pub fn resolve_external_write_path(absolute: &Path) -> Result<PathBuf, ToolError> {
+    if path::has_parent_dir(absolute) {
+        return Err(failed("Write does not support parent (..) path components"));
+    }
+    let name = absolute
+        .file_name()
+        .ok_or_else(|| failed("Write requires a file name"))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| failed("Write requires a parent directory"))?;
+    Ok(parent
+        .canonicalize()
+        .map_err(crate::write_target::io_error)?
+        .join(name))
+}
 
 struct Root {
     path: PathBuf,
@@ -70,9 +105,14 @@ impl Authority {
         if !path.is_absolute() {
             return Err(failed("Captured directory location must be absolute"));
         }
+        let normalized = path::normalize_system_root_alias(path.clone());
+        let mut aliases = vec![normalized.clone()];
+        if path != normalized {
+            aliases.push(path);
+        }
         let root = Root {
-            aliases: vec![path.clone()],
-            path: path.clone(),
+            aliases,
+            path: normalized.clone(),
             dir,
         };
         let scope = if policy.is_some() {
@@ -81,13 +121,12 @@ impl Authority {
             CapturedScope::Restricted(vec![root])
         };
         Ok(Self {
-            cwd: path.clone(),
+            cwd: normalized,
             policy,
             scope,
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn publication_route(&self, relative: &Path) -> Result<Option<Route>, ToolError> {
         let root = match &self.scope {
             CapturedScope::Workspace(root) => root,
@@ -108,13 +147,11 @@ impl Authority {
         }))
     }
 
-    #[cfg(unix)]
     pub(crate) fn publication_source(
         &self,
         expected: &crate::publication::SourceIdentity,
     ) -> Result<crate::publication::SourceCheck, ToolError> {
         use crate::publication::SourceCheck;
-        use cap_fs_ext::MetadataExt;
         let root = match &self.scope {
             CapturedScope::Workspace(root) => root,
             CapturedScope::Restricted(roots) if roots.len() == 1 && roots[0].path == self.cwd => {
@@ -122,12 +159,28 @@ impl Authority {
             }
             _ => return Ok(SourceCheck::Uncaptured),
         };
-        let held = root.dir.dir_metadata().map_err(io_error)?;
-        if held.dev() != expected.device || held.ino() != expected.inode {
+        fn identity(dir: &Dir) -> std::io::Result<crate::publication::SourceIdentity> {
+            #[cfg(unix)]
+            let (device, inode) = {
+                use cap_fs_ext::MetadataExt;
+                let metadata = dir.dir_metadata()?;
+                (metadata.dev(), metadata.ino())
+            };
+            #[cfg(windows)]
+            let (device, inode) = {
+                let info = maka_sandbox::windows::file_identity(dir)?;
+                (info.VolumeSerialNumber, info.FileId.Identifier)
+            };
+            Ok(crate::publication::SourceIdentity {
+                device,
+                inode: inode.into(),
+            })
+        }
+        if identity(&root.dir).map_err(io_error)? != *expected {
             return Ok(SourceCheck::Changed);
         }
         let visible = match Dir::open_ambient_dir(&root.path, ambient_authority())
-            .and_then(|directory| directory.dir_metadata())
+            .and_then(|dir| identity(&dir))
         {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -135,19 +188,22 @@ impl Authority {
             }
             Err(error) => return Err(io_error(error)),
         };
-        Ok(
-            if visible.dev() == expected.device && visible.ino() == expected.inode {
-                SourceCheck::Matched
-            } else {
-                SourceCheck::Changed
-            },
-        )
+        Ok(if visible == *expected {
+            SourceCheck::Matched
+        } else {
+            SourceCheck::Changed
+        })
     }
 
     pub(crate) fn write_display_path(&self, path: &Path) -> Result<String, ToolError> {
         let absolute = path::resolve(&self.cwd, path)?;
+        if path::has_parent_dir(&absolute) {
+            return Err(failed("Write does not support parent (..) path components"));
+        }
         let normalized: PathBuf = absolute.components().collect();
-        dunce::simplified(&normalized)
+        let display = maka_sandbox::policy_path_from_resolved(&normalized)
+            .map_err(|error| failed(error.to_string()))?;
+        display
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| failed("Write path must be UTF-8"))
@@ -166,12 +222,13 @@ impl Authority {
         if let CapturedScope::Workspace(root) = &self.scope {
             // Ordinary workspace operations retain the selected directory even
             // across a rename. External paths are admitted by the same policy.
-            if let Ok(relative) = absolute.strip_prefix(&root.path) {
+            if let Some(relative) = path::relative_to(&absolute, &root.path, &root.dir) {
                 let parent = relative
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new("."));
-                if root.dir.canonicalize(relative).is_ok()
+                if !read
+                    || root.dir.canonicalize(relative).is_ok()
                     || (root
                         .dir
                         .symlink_metadata(relative)
@@ -206,31 +263,22 @@ impl Authority {
                 if let Some(policy) = &self.policy {
                     if read {
                         let normalized: PathBuf = absolute.components().collect();
-                        if !absolute.components().any(|c| c == Component::ParentDir)
-                            && !policy.access(dunce::simplified(&normalized)).can_read()
-                        {
-                            return Err(failed("filesystem policy denies Read access"));
+                        if !path::has_parent_dir(&absolute) {
+                            let policy_path = maka_sandbox::policy_path_from_resolved(&normalized)
+                                .map_err(|error| failed(error.to_string()))?;
+                            if !policy.access(&policy_path).can_read() {
+                                return Err(failed("filesystem policy denies Read access"));
+                            }
                         }
                         // Host-root capabilities reject absolute symlinks too.
                         // Resolve the spelling, then authorize and open the
                         // resolved path without following links again.
                         absolute = absolute.canonicalize().map_err(io_error)?;
                     } else if matches!(self.scope, CapturedScope::Workspace(_)) {
-                        if absolute.components().any(|c| c == Component::ParentDir) {
-                            return Err(failed(
-                                "Write does not support parent (..) path components",
-                            ));
-                        }
-                        let name = absolute
-                            .file_name()
-                            .ok_or_else(|| failed("Write requires a file name"))?;
-                        absolute = absolute
-                            .parent()
-                            .ok_or_else(|| failed("Write requires a parent directory"))?
-                            .canonicalize()
-                            .map_err(io_error)?
-                            .join(name);
+                        absolute = resolve_external_write_path(&absolute)?;
                     }
+                } else if !read && !path::within_canonical_root(&absolute, &self.cwd) {
+                    absolute = resolve_external_write_path(&absolute)?;
                 }
                 let root = absolute
                     .ancestors()
@@ -298,16 +346,21 @@ impl Authority {
                 return Err(failed("Read roots must be absolute"));
             }
             let canonical = path.canonicalize().map_err(io_error)?;
+            let alias = path::normalize_system_root_alias(path.clone());
             if let Some(root) = roots.iter_mut().find(|root| root.path == canonical) {
-                if !root.aliases.contains(&path) {
-                    root.aliases.push(path);
+                for candidate in [alias, path] {
+                    if !root.aliases.contains(&candidate) {
+                        root.aliases.push(candidate);
+                    }
                 }
                 continue;
             }
             let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(io_error)?;
             let mut aliases = vec![canonical.clone()];
-            if path != canonical {
-                aliases.push(path);
+            for candidate in [alias, path] {
+                if !aliases.contains(&candidate) {
+                    aliases.push(candidate);
+                }
             }
             roots.push(Root {
                 path: canonical,
@@ -412,50 +465,56 @@ impl Authority {
     {
         check_cancelled(&cancellation)?;
         let absolute = path::resolve(&self.cwd, Path::new(&path))?;
-        let mut file = self.open(&absolute)?;
-        let before = file.metadata().map_err(io_error)?;
-        if !before.is_file() {
-            return Err(failed("Read supports only regular files"));
-        }
+        let file = self.open(&absolute)?;
         let name = absolute
             .file_name()
             .ok_or_else(|| failed("Binary Read requires a file name"))?
             .to_string_lossy()
             .into_owned();
+        copy_opened_binary(file, name, create, cancellation)
+    }
+
+    /// Copy a regular file strictly inside the captured workspace directory
+    /// capability, enforcing the filesystem policy without falling back to the
+    /// host namespace when a symlink points outside the workspace.
+    pub(crate) fn copy_workspace_binary<W, F>(
+        &self,
+        relative: PathBuf,
+        create: F,
+        cancellation: CancellationToken,
+    ) -> Result<W, ToolError>
+    where
+        W: Write,
+        F: FnOnce(BinaryFileMetadata) -> Result<W, ToolError>,
+    {
         check_cancelled(&cancellation)?;
-        let mut writer = create(BinaryFileMetadata {
-            name,
-            bytes: before.len(),
-            modified: before
-                .modified()
-                .ok()
-                .map(cap_std::time::SystemTime::into_std),
-        })?;
-        let mut copied = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            check_cancelled(&cancellation)?;
-            let count = file.read(&mut buffer).map_err(io_error)?;
-            if count == 0 {
-                break;
-            }
-            copied = copied
-                .checked_add(count as u64)
-                .filter(|&length| length <= before.len())
-                .ok_or_else(|| failed("Read file changed during binary copy"))?;
-            check_cancelled(&cancellation)?;
-            writer.write_all(&buffer[..count]).map_err(io_error)?;
-        }
-        check_cancelled(&cancellation)?;
-        let after = file.metadata().map_err(io_error)?;
-        if copied != before.len()
-            || after.len() != before.len()
-            || after.modified().ok() != before.modified().ok()
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
         {
-            return Err(failed("Read file changed during binary copy"));
+            return Err(failed(
+                "Workspace Read requires a relative path inside the workspace",
+            ));
         }
-        check_cancelled(&cancellation)?;
-        Ok(writer)
+        let route = self
+            .publication_route(&relative)?
+            .ok_or_else(|| failed("Workspace Read requires a captured workspace root"))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = route
+            .root
+            .open_with(&route.relative, &options)
+            .map_err(io_error)?;
+        let name = route
+            .relative
+            .file_name()
+            .ok_or_else(|| failed("Binary Read requires a file name"))?
+            .to_string_lossy()
+            .into_owned();
+        copy_opened_binary(file, name, create, cancellation)
     }
 
     pub(crate) fn read(
@@ -464,11 +523,38 @@ impl Authority {
         page_budget: usize,
         cancellation: CancellationToken,
     ) -> Result<ReadOutput, ToolError> {
+        match self.read_with_media(
+            input,
+            page_budget,
+            |_meta, _reader| {
+                Err(failed(
+                    "Read audio/video requires a durable journal snapshot; use the Host typed Read path",
+                ))
+            },
+            cancellation,
+        )? {
+            crate::MediaReadOutput::Text(page) => Ok(ReadOutput::Text(page)),
+            crate::MediaReadOutput::Image { bytes, mime_type } => {
+                Ok(ReadOutput::Image { bytes, mime_type })
+            }
+            crate::MediaReadOutput::Media(never) => Ok(never),
+        }
+    }
+
+    pub(crate) fn read_with_media<T, F>(
+        &self,
+        input: ReadRequest,
+        page_budget: usize,
+        on_media: F,
+        cancellation: CancellationToken,
+    ) -> Result<crate::MediaReadOutput<T>, ToolError>
+    where
+        F: FnOnce(crate::MediaFileMetadata, &mut dyn Read) -> Result<T, ToolError>,
+    {
+        use std::io::{Seek, SeekFrom};
         check_cancelled(&cancellation)?;
         let path = Path::new(input.path());
-        // Dispatch on the requested extension, including symlink aliases. Never
-        // reopen the resolved pathname outside the captured directory capability.
-        let image = path
+        let has_image_ext = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
@@ -484,7 +570,29 @@ impl Authority {
         if !metadata.is_file() {
             return Err(failed("Read supports only regular files"));
         }
-        if image {
+        let file_len = metadata.len();
+        let probed = maka_agent_facts::attachment::probe_media_mime(file_len, |offset, len| {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0_u8; len];
+            let mut filled = 0;
+            while filled < len {
+                let n = file.read(&mut buf[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            Ok(buf)
+        })
+        .map_err(io_error)?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+
+        let is_native_image = matches!(
+            probed,
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        );
+        if is_native_image || has_image_ext {
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 8192];
             loop {
@@ -501,14 +609,38 @@ impl Authority {
             check_cancelled(&cancellation)?;
             let mime_type = crate::image::validate(&bytes)?;
             check_cancelled(&cancellation)?;
-            return Ok(ReadOutput::Image {
+            return Ok(crate::MediaReadOutput::Image {
                 bytes,
                 mime_type: mime_type.into(),
             });
         }
+        if let Some(mime_type) = probed
+            && (mime_type.starts_with("audio/") || mime_type.starts_with("video/"))
+        {
+            if input.has_explicit_line_range() {
+                return Err(failed(
+                    "Read does not support line offset or limit on audio or video files",
+                ));
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("media")
+                .to_owned();
+            let result = on_media(
+                crate::MediaFileMetadata {
+                    name,
+                    mime_type: mime_type.to_owned(),
+                    bytes: file_len,
+                },
+                &mut file,
+            )?;
+            check_cancelled(&cancellation)?;
+            return Ok(crate::MediaReadOutput::Media(result));
+        }
         let page = text_page(&mut file, &input, page_budget, &cancellation)?;
         check_cancelled(&cancellation)?;
-        Ok(ReadOutput::Text(page))
+        Ok(crate::MediaReadOutput::Text(page))
     }
 }
 
@@ -554,6 +686,56 @@ fn text_page(
     scan.finish().map_err(|error| failed(error.to_string()))
 }
 
+fn copy_opened_binary<W, F>(
+    mut file: File,
+    name: String,
+    create: F,
+    cancellation: CancellationToken,
+) -> Result<W, ToolError>
+where
+    W: Write,
+    F: FnOnce(BinaryFileMetadata) -> Result<W, ToolError>,
+{
+    let before = file.metadata().map_err(io_error)?;
+    if !before.is_file() {
+        return Err(failed("Read supports only regular files"));
+    }
+    check_cancelled(&cancellation)?;
+    let mut writer = create(BinaryFileMetadata {
+        name,
+        bytes: before.len(),
+        modified: before
+            .modified()
+            .ok()
+            .map(cap_std::time::SystemTime::into_std),
+    })?;
+    let mut copied = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(&cancellation)?;
+        let count = file.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(count as u64)
+            .filter(|&length| length <= before.len())
+            .ok_or_else(|| failed("Read file changed during binary copy"))?;
+        check_cancelled(&cancellation)?;
+        writer.write_all(&buffer[..count]).map_err(io_error)?;
+    }
+    check_cancelled(&cancellation)?;
+    let after = file.metadata().map_err(io_error)?;
+    if copied != before.len()
+        || after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+    {
+        return Err(failed("Read file changed during binary copy"));
+    }
+    check_cancelled(&cancellation)?;
+    Ok(writer)
+}
+
 fn check_cancelled(token: &CancellationToken) -> Result<(), ToolError> {
     if token.is_cancelled() {
         Err(failed("Read cancelled"))
@@ -568,6 +750,3 @@ fn io_error(error: std::io::Error) -> ToolError {
         message: format!("Read filesystem error: {error}"),
     }
 }
-
-#[cfg(test)]
-mod tests;

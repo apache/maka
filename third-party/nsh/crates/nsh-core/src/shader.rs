@@ -416,6 +416,19 @@ impl From<TransitionShader> for NavShaderSpec {
 /// uniforms, the built-in `nsh.progress`.
 pub const PROGRESS_WORD: u32 = u32::MAX;
 
+/// The name of [`note_use`], which `nsh-cli` looks for in a web runtime's
+/// symbol table to know the app shows a shader (it then keeps the
+/// `nsh_feature_shader` gate). A test below fails when the two stop matching.
+pub const USE_MARKER: &str = "note_use";
+
+/// Called by everything an app makes a shader view or a shader transition
+/// with. It is never inlined and its own address escapes, so every such
+/// call keeps a reference to this one function.
+#[inline(never)]
+pub(crate) fn note_use() {
+    std::hint::black_box(note_use as fn());
+}
+
 /// The transitions' default program: a cross-fade from `sample_from` to
 /// `sample_to` over `nsh.progress`. `None` only in a web runtime linked
 /// without shaders ([`set_compile`]), which has no transition to run it
@@ -1163,11 +1176,17 @@ pub struct UniformSlot {
 
 /// A shader as a view shows it: the program, the words of its uniforms
 /// as the app set them, and the slots of its animated values.
-#[derive(Debug, Clone, PartialEq)]
+/// Equality compares what it draws, not the assignment's revision.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ShaderLayer {
     /// The program.
     pub shader: Shader,
+    /// Identifies this assignment of the source to a mounted fill or
+    /// effect. Uniform updates keep it; the renderer returns it with a
+    /// pipeline refusal (fills) and with the first frame drawn (`onReady`).
+    /// Zero for layers not assigned by the core (transitions).
+    pub source_revision: u64,
     /// The uniform buffer, `shader.uniform_size() / 4` words (bit patterns
     /// of `f32`, `i32` and `u32`).
     pub uniforms: Arc<[u32]>,
@@ -1186,6 +1205,25 @@ pub struct ShaderLayer {
     /// `nsh.progress`, unless an animated value moves it (a slot whose
     /// word is [`PROGRESS_WORD`]) or a transition runs it.
     pub progress: Percentage,
+    /// The fraction of the device's pixels per point its frames are
+    /// rendered at (`renderScale`, a `Shader`'s): above 0, at most 1. The
+    /// platform stretches a smaller frame over the box; `nsh.scale`
+    /// reports the pixels per point it renders at.
+    pub render_scale: f32,
+}
+
+impl PartialEq for ShaderLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.shader == other.shader
+            && self.uniforms == other.uniforms
+            && self.slots == other.slots
+            && self.nodes == other.nodes
+            && self.paused == other.paused
+            && self.role == other.role
+            && self.overflow == other.overflow
+            && self.progress == other.progress
+            && self.render_scale == other.render_scale
+    }
 }
 
 impl ShaderLayer {
@@ -1223,6 +1261,7 @@ impl ShaderLayer {
         }
         ShaderLayer {
             shader,
+            source_revision: 0,
             uniforms: words.into(),
             slots,
             nodes,
@@ -1230,6 +1269,7 @@ impl ShaderLayer {
             role: ShaderRole::Fill,
             overflow: Points::ZERO,
             progress: Percentage(0.0),
+            render_scale: 1.0,
         }
     }
 
@@ -1242,6 +1282,17 @@ impl ShaderLayer {
     /// The same layer drawing `overflow` points beyond the box.
     pub fn with_overflow(mut self, overflow: Points) -> Self {
         self.overflow = overflow.max(Points::ZERO);
+        self
+    }
+
+    /// The same layer rendered at `scale` of the device's pixels per point
+    /// (clamped to above 0 and at most 1; not a number: 1).
+    pub fn with_render_scale(mut self, scale: f32) -> Self {
+        self.render_scale = if scale.is_nan() {
+            1.0
+        } else {
+            scale.clamp(f32::MIN_POSITIVE, 1.0)
+        };
         self
     }
 
@@ -1407,6 +1458,15 @@ impl Packer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_marker_names_the_function_shader_views_call() {
+        let name = std::any::type_name_of_val(&note_use);
+        assert!(
+            name.ends_with(&format!("::{USE_MARKER}")),
+            "{name} is not {USE_MARKER}: update nsh-cli's shader detection"
+        );
+    }
 
     const GRADIENT: &str = r#"
 struct Uniforms {

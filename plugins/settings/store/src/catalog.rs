@@ -24,6 +24,16 @@ use uuid::Uuid;
 use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 
 impl ConfigurationStore {
+    pub async fn catalog_revision(&self) -> Result<u64> {
+        self.transaction(TransactionMode::Deferred, |tx| {
+            let revision: i64 = tx
+                .prepare_cached("SELECT revision FROM connection_catalog WHERE singleton = 1")?
+                .query_row(rusqlite::params![], |row| row.get(0))?;
+            crate::database::unsigned(revision)
+        })
+        .await
+    }
+
     pub async fn catalog(&self) -> Result<ConnectionCatalogSnapshot> {
         self.transaction(TransactionMode::Deferred, read).await
     }
@@ -91,23 +101,7 @@ impl ConfigurationStore {
                     slug: input.connection.slug,
                 });
             }
-            let draft = input.connection;
-            let row = ConnectionCatalogEntry {
-                connection_id: Uuid::new_v4().to_string(),
-                revision: 1,
-                slug: draft.slug,
-                name: draft.name,
-                provider: draft.provider,
-                configuration: draft.configuration,
-                enabled: draft.enabled,
-                enabled_model_ids: draft.enabled_model_ids,
-                model_overrides: draft.model_overrides,
-                request_body_overlay: draft.request_body_overlay,
-                models: Vec::new(),
-                model_source: None,
-                models_fetched_at: None,
-                last_test: None,
-            };
+            let row = input.connection.into_entry(Uuid::new_v4().to_string());
             write_entry(tx, &row)?;
             let revision = advance(tx, current.revision, current.default_target.as_ref())?;
             Ok(CatalogMutationResult::Committed {

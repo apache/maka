@@ -18,7 +18,7 @@ What to notice:
   calling one in a binding tracks it. Listeners read with `get_untracked`: they react to an event, not to a signal.
 - `task_detail` gets an `id`, not a `Task`, and reads the task through a closure: it follows the store, and shows
   nothing wrong once the task is gone.
-- `task_row` keeps no state, because `virtual_list` makes a cell once and gives it other rows as it recycles: all it
+- `task_row` keeps no state, because `list` makes a cell once and gives it other rows as it recycles: all it
   shows is bound to `at.index()`, and `task_at` answers `None` for a row past the end. `.keys` gives the rows their
   identities, since rows are removed from the middle.
 - The draft is a signal of the page that renders it: transient view state stays out of the store. The input is
@@ -29,6 +29,9 @@ What to notice:
 - `alert_dialog().show()` returns a future: the listener starts it and awaits it in `spawn`, so nothing blocks while
   the system's alert is up, and the `id` of the chosen action decides (never the label). The page pops before the
   task is removed, so it leaves showing what it showed.
+- The task's notes (`TaskNotes`, a rich text editor) are a component of the app's UI set, registered in a statement
+  of its own, and the page makes them by name (`ComponentElement::by_name`): on the web their code, the editor's with
+  it, downloads the first time a task opens, not before the list shows. Off the web `by_name` makes them by type.
 - Colors are `theme()` tokens read in bindings, so they follow the appearance with no render. The switch's parts take
   classes, since `checked:` has to follow the switch's state.
 - The tests take a user's steps on the real engine, headless: `on_dialog` answers the alert, first with Cancel to show
@@ -125,13 +128,17 @@ mod pages;
 mod shell;
 mod store;
 
+use components::TaskNotes;
 use nsh_base::theme;
 use nsh_core::{element::desktop::window as app_window, prelude::*};
 
-/// The app's UI set (`nsh.json` `"rust"`).
+/// The app's UI set (`nsh.json` `"rust"`). Each component in a statement of
+/// its own is a part of the set: on the web, one the app makes only by name
+/// (`TaskNotes`) loads the first time it is made.
 #[native_module("tasks/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+    registry.register::<TaskNotes>();
 }
 
 /// The app's root: the whole surface, on the theme's background. On the
@@ -326,8 +333,28 @@ pub(crate) fn shell() -> impl IntoElement {
 //! What the pages share.
 
 mod header;
+mod notes;
 
 pub(crate) use header::header;
+pub(crate) use notes::TaskNotes;
+```
+
+## `src/components/notes.rs`
+
+```rust
+//! A task's notes: a rich text editor, the heaviest part of the app. It is
+//! a component of the app's UI set, which the task page makes by name, so
+//! the web build loads its code, the editor's with it, when a task first
+//! opens rather than before the list shows.
+
+use nsh_base::rich_editor::view::rich_editor;
+use nsh_core::prelude::*;
+
+/// A task's notes.
+#[component]
+pub fn TaskNotes() -> impl IntoElement {
+    rich_editor().flex_1()
+}
 ```
 
 ## `src/components/header.rs`
@@ -382,13 +409,13 @@ pub(crate) use task_list::task_list;
 
 use nsh_base::{button, input, nav_page, theme};
 use nsh_core::{
-    element::{Position, Screen},
+    element::{NavPage, Position},
     prelude::*,
 };
 
 use crate::{components::header, nav, store};
 
-pub(crate) fn task_list() -> Screen {
+pub(crate) fn task_list() -> NavPage {
     // Transient view state belongs to the page that renders it.
     let draft = signal(String::new());
     let submit = move || {
@@ -434,7 +461,7 @@ pub(crate) fn task_list() -> Screen {
                     ),
             )
             .child(
-                virtual_list(store::task_count, task_row)
+                list(store::task_count, task_row)
                     .keys(store::task_ids)
                     .estimated_item_size(px(48.0))
                     .flex_1(),
@@ -478,11 +505,14 @@ fn task_row(at: Position) -> impl IntoElement {
 //! cannot be undone.
 
 use nsh_base::{alert_dialog, button, nav_page, switch, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::{element::NavPage, prelude::*};
 
-use crate::{components::header, nav, store};
+use crate::{
+    components::{TaskNotes, header},
+    nav, store,
+};
 
-pub(crate) fn task_detail(id: u32) -> Screen {
+pub(crate) fn task_detail(id: u32) -> NavPage {
     // A closure, so the task is read where it is used and follows the store.
     let task = move || store::task_by_id(id);
     nav_page().title("Task").header(header("Task")).child(
@@ -496,13 +526,9 @@ pub(crate) fn task_detail(id: u32) -> Screen {
                     .text_lg()
                     .text_color(move || theme().foreground),
             )
-            // Made by name: the web build loads its code when the page opens.
-            .child(
-                ComponentElement::<nsh_base::rich_editor::view::RichEditor>::by_name(
-                    Default::default(),
-                )
-                .flex_1(),
-            )
+            // Made by name: the web build loads its code, and the editor's,
+            // the first time a task opens.
+            .child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
             .child(
                 switch()
                     .checked(move || task().is_some_and(|task| task.done))

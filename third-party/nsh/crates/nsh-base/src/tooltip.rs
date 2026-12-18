@@ -4,20 +4,22 @@
 //! showed one, the next trigger it comes to within 300 ms shows its
 //! tooltip at once (the core's grace period, `gpui-base`'s
 //! `TooltipDefaults` grace period), so moving along a toolbar reads each
-//! tool; one whose `delay` never ends still waits. The core shows it for
-//! the focus the keyboard moves to its trigger too (Tab, an arrow, a
-//! shortcut, the app's `focus()` after a key), in every idiom, and hides it
-//! on Escape (WAI-ARIA's tooltip pattern). A press, a tap or a click that
+//! tool; one whose `delay` never ends still waits. Except on macOS and
+//! iOS outside a terminal, whose tooltips follow only the pointer
+//! (AppKit's `toolTip`), the
+//! core shows it for the focus the keyboard moves to its trigger too (Tab,
+//! an arrow, a shortcut, the app's `focus()` after a key) until the focus
+//! leaves (WinUI's `ToolTipService`, WAI-ARIA's tooltip pattern); a focus
+//! before any input (`autoFocus` at launch) shows none. A press, a tap or a click that
 //! focuses the trigger leaves it to the pointer, as `focus-visible:` and
 //! Radix's tooltips do, so it never stays up after the pointer left. In a
-//! terminal it is a line, not a bubble: what it says shows at once on the
-//! status line ([`crate::status_line`]) while the keyboard's focus or the
-//! pointer is on its trigger.
+//! terminal it shows at once, in a framed box next to its trigger, while
+//! the keyboard's focus or the pointer is on its trigger.
 
 use std::time::Duration;
 
 use nsh_core::{
-    element::{Overlay, Style, StyleRefinement},
+    element::{Overlay, Style},
     prelude::*,
 };
 
@@ -58,7 +60,8 @@ pub struct TooltipProps {
     /// Classes it has in its first frame, which its `transition` classes
     /// animate from (Tailwind's `starting:`, CSS's `@starting-style`): its
     /// entrance. A state's classes apply over its `class` and `style`, as a
-    /// state's styles do.
+    /// state's styles do. Shown at once within the grace period of another
+    /// tooltip, it skips them, as it skips its delay.
     pub starting_class: Prop<Option<SharedString>>,
     /// Its inline style in its first frame, over its classes (its `style`
     /// wins where both set a property).
@@ -81,7 +84,7 @@ pub struct TooltipProps {
 pub enum TooltipEvent {
     /// The pointer rested on the trigger, or left or pressed it (`reason`
     /// `"hover"`), the keyboard moved the focus to it or the focus left it
-    /// (`"focus"`), or Escape was pressed while it was shown (`"cancel"`):
+    /// (`"focus"`):
     /// set `open` to follow it.
     #[args(open, reason)]
     OpenChange(bool, OpenChangeReason),
@@ -114,35 +117,43 @@ fn delay(ms: f64) -> Option<Duration> {
 /// of everything next to the element on the desktops while the pointer
 /// rests on it (after `delay`; at once within 300 ms after the pointer
 /// left an element whose tooltip it showed, unless `delay` never ends), until the pointer
-/// leaves or presses it, and in every idiom at once when the keyboard
-/// moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()`
-/// after a key), until the focus leaves; Escape hides it. A press that focuses the element (a click, a
+/// leaves or presses it, and, except on macOS and iOS outside a terminal
+/// (whose tooltips follow only the pointer), at once when the keyboard moves the focus to
+/// it (Tab, an arrow, a shortcut, the app's `focus()` after a key), until
+/// the focus leaves. It takes no key: Escape does with it shown what it
+/// does without it. A press that focuses the element (a click, a
 /// tap) leaves it to the pointer. Touch screens show it otherwise only when
 /// the app opens it (`open`). It never
 /// takes the pointer or presses, so the element works as it does without
 /// it. It looks like nothing: it is the bubble, styled with its `class` /
 /// `style`, and its children are what it says; its entrance and exit are
 /// the app's `transition` classes between its look and its starting and
-/// ending looks (`startingClass`, `endingClass`). In a terminal it shows
-/// at once (no delay but an endless one) and in one frame on the bottom
-/// row of the viewport, the line a toast's message takes while one shows,
-/// with the terminal's colors rather than its look: the keyboard's focus
-/// and the pointer on the trigger show it alike.
+/// ending looks (`startingClass`, `endingClass`); shown at once within the
+/// grace period, it has no entrance. In a terminal it shows
+/// at once (no delay but an endless one) and in one frame, framed next to
+/// its trigger with the terminal's colors rather than its look: the
+/// keyboard's focus and the pointer on the trigger show it alike.
 #[component]
 pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement {
     let terminal = crate::terminal::is_terminal();
     let open = OpenState::new(props.open, props.default_open);
     // A delay that never ends: the pointer never asks.
     let endless = move || delay(props.delay.get_untracked()).is_none();
-    let change = move |next: bool, reason: HintReason| {
-        let reason = match reason {
+    // The pointer came to it within the grace period of another tooltip:
+    // it shows in its look at once, without its entrance, as it skips its
+    // delay (#4824).
+    let at_once = stored(false);
+    let change = move |next: bool, why: HintReason| {
+        let reason = match why {
             HintReason::Focus => OpenChangeReason::Focus,
             HintReason::Escape => OpenChangeReason::Cancel,
             _ => OpenChangeReason::Hover,
         };
         if next && (props.disabled.get_untracked() || endless()) {
+            at_once.replace(false);
             return;
         }
+        at_once.replace(next && why == HintReason::Instant);
         open.request(next, || {
             cx.emit(TooltipEvent::OpenChange(next, reason));
         });
@@ -152,7 +163,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         return terminal_tooltip(props, cx, change, shown);
     }
     // Its own `class` and `style` are the core's to give its root.
-    let presence = PopupPresence::new(
+    let presence = PopupPresence::with_at_once(
         shown,
         StateLooks {
             class: None,
@@ -162,6 +173,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
             ending_class: props.ending_class,
             ending_style: props.ending_style,
         },
+        at_once,
     );
     lifecycle(
         move || presence.mounted(),
@@ -171,7 +183,8 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
     // The core follows the pointer on the trigger and asks; the tooltip's
     // state decides. An endless delay waits the longest a timer can, and
     // its end asks nothing.
-    overlay()
+    presence
+        .part(overlay())
         .hint(move || delay(props.delay.get()).unwrap_or(LONGEST))
         .hint_open(move || Some(presence.mounted()))
         .placement(props.placement)
@@ -179,19 +192,17 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         .offset(props.offset)
         .margin(props.margin)
         .pointer_events(PointerEvents::None)
-        .element_ref(&presence.popup())
-        .app_class(move || presence.class())
-        .state_inline_style(move || presence.style())
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
         .child(props.children)
 }
 
 /// A terminal's tooltip: the core's hint follows the keyboard's focus and
-/// the pointer on the trigger and asks, at once. The hint overlay shows
-/// only while the tooltip has the status line, and takes no Cell by the
-/// trigger (no size, whatever the app's look gives the bubble): it only
-/// holds the line, an overlay of the root view, with what the tooltip says.
+/// the pointer on the trigger and asks, at once. It stands next to its
+/// trigger in a framed box, as the desktops' bubble does, with the
+/// terminal's colors rather than the app's look; the status line stays the
+/// toasts' and the key hints', so a tooltip and a toast never take each
+/// other's place.
 fn terminal_tooltip(
     props: TooltipProps,
     cx: Scope<TooltipEvent>,
@@ -203,27 +214,21 @@ fn terminal_tooltip(
         move || cx.emit(TooltipEvent::Open),
         move || cx.emit(TooltipEvent::Close),
     );
-    let on_line = crate::status_line::claim(crate::status_line::Claim::Hint, shown);
     overlay()
         .hint(move || match delay(props.delay.get()) {
             Some(_) => Duration::ZERO,
             None => LONGEST,
         })
-        .hint_open(move || Some(on_line.get()))
+        .hint_open(move || Some(shown()))
+        .placement(props.placement)
+        .align(props.align)
+        .offset(props.offset)
+        .margin(props.margin)
         .pointer_events(PointerEvents::None)
         .focusable(false)
-        .state_inline_style(|| {
-            Style::from(
-                StyleRefinement::default()
-                    .size_0()
-                    .p_0()
-                    .m_0()
-                    .border(Points(0.0)),
-            )
-        })
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
-        .child(crate::status_line::line(on_line, props.children))
+        .child(props.children)
 }
 
 /// As an element's `tooltip`, it is the hint overlay itself.

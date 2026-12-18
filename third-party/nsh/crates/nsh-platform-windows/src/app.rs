@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -105,6 +105,10 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 
 /// What [`run_app`] runs.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one source per view; keep the public constructor API without allocation"
+)]
 pub enum AppSource {
     /// A Rust app: its root component.
     Rust(Root),
@@ -114,6 +118,38 @@ pub enum AppSource {
     /// rebuild.
     #[cfg(feature = "dev")]
     DevServer(String),
+}
+
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
+/// Observes the modifiers of one named app window. Losing the keyboard clears them.
+#[derive(Clone)]
+pub struct WindowModifiers {
+    /// The declarative window id.
+    pub id: String,
+    /// Runs on the UI thread, without consuming the key.
+    pub changed: Arc<dyn Fn(nsh_core::keymap::Modifiers) + Send + Sync>,
+}
+
+impl std::fmt::Debug for WindowModifiers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowModifiers")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Options of an [`AppView`] and [`run_app`].
@@ -157,6 +193,8 @@ pub struct AppOptions {
     /// The native components apps can use (`nsh/native`); shared by the
     /// views made with these options. See [`AppView::register_component`].
     pub components: crate::native::Components,
+    /// The embedding app's optional window-local modifier observer.
+    pub window_modifiers: Option<WindowModifiers>,
     /// The app's appearance until it sets one (`nsh.json` `"appearance"`,
     /// which the bundle sets again when it starts): known before the
     /// first frame, the window opens in it rather than flashing the
@@ -205,6 +243,12 @@ pub struct AppOptions {
     /// instance, a later launch with a URL handing it to the running one.
     /// Empty: none of that.
     pub schemes: Vec<String>,
+    /// An optional deployment-specific identity for single-instance apps.
+    /// When set, the Windows mutex is scoped to this identity as well as the
+    /// app id. Callers should provide a normalized state root, not a cwd.
+    pub instance_key: Option<Vec<u8>>,
+    /// Window identity from a guard the caller keeps alive throughout the run.
+    pub preclaimed_instance: Option<crate::PreclaimedInstance>,
     /// The app runs once (nsh.json `singleInstance`, from the package's
     /// `nsh\app.json`): [`run_app`] hands a later launch's arguments and
     /// working directory to the running instance, which brings its window
@@ -240,12 +284,15 @@ impl Default for AppOptions {
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
+            window_modifiers: None,
             appearance: Appearance::System,
             limits: Limits::default(),
             data_dir: None,
             cache: Default::default(),
             storage: None,
             schemes: Vec::new(),
+            instance_key: None,
+            preclaimed_instance: None,
             single_instance: false,
             file_types: Vec::new(),
             notifications: false,
@@ -287,9 +334,6 @@ pub struct AppView {
     surface: Rc<Surface>,
     hwnd: HWND,
     options: RefCell<AppOptions>,
-    /// The view is [`run_app`]'s: the standalone app's, not one embedded in
-    /// another app.
-    standalone: Cell<bool>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -321,12 +365,18 @@ impl AppView {
         }
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
+        if let Some(observer) = options.window_modifiers.clone() {
+            let _ = surface.window_modifiers.set(observer);
+        }
         surface.native.set_app_id(&options.app_id);
         let transparent = options.transparent && parent.is_none();
         let composed = (composed || transparent) && parent.is_none();
         let hwnd = crate::window::create(&surface, &options.title, options.size, parent, composed)?;
         if parent.is_none() {
             crate::window::set_icon(hwnd, options.icon.as_deref());
+            // The app's own windows ([`crate::app_window`]) show it too: the
+            // visible window of a `mount(App)` or `<Window>` app is one.
+            surface.icon.replace(options.icon.clone());
             // The main window's attributes: a normal window's, with the
             // options'.
             if let Some(shell) = crate::window::shell(hwnd) {
@@ -344,7 +394,6 @@ impl AppView {
             surface,
             hwnd,
             options: RefCell::new(options),
-            standalone: Cell::new(false),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
@@ -385,6 +434,14 @@ impl AppView {
         if !crate::window_state::top_level(hwnd) {
             return;
         }
+        // The content size the window has before the attributes apply (the
+        // size it was made at, else what the user left it at): a frame the
+        // attributes change (a hidden title bar, no frame, the system's
+        // again) keeps the outer size and moves the caption's strip into or
+        // out of the client area, which this size undoes. A minimized
+        // window has no client area to keep.
+        let usable = |s: &Size<nsh_core::Points>| s.width.0 >= 1.0 && s.height.0 >= 1.0;
+        let made = content_size(hwnd).filter(usable);
         crate::shell::apply(&self.surface, hwnd, &launch.attributes);
         let mode = match kept {
             Some(placement) => {
@@ -392,25 +449,25 @@ impl AppView {
                 placement.mode
             }
             None => {
-                let content = launch
-                    .default_size
-                    .filter(|s| s.width.0 >= 1.0 && s.height.0 >= 1.0);
+                let content = launch.default_size.filter(usable).or(made);
                 match (launch.default_position, launch.display) {
                     (Some(WindowPosition::At(at)), display) => {
-                        let content = content.or_else(|| content_size(hwnd));
                         if let Some(content) = content {
                             crate::window_state::open_at(hwnd, content, Some(at), None, display);
                         }
                     }
                     // The main window has no parent: centered on its display.
                     (Some(_), display) | (None, display @ Some(_)) => {
-                        if let Some(content) = content.or_else(|| content_size(hwnd)) {
+                        if let Some(content) = content {
                             crate::window_state::open_at(hwnd, content, None, None, display);
                         }
                     }
                     (None, None) => {
                         if let Some(content) = content {
-                            crate::window_state::size_content(hwnd, content);
+                            if content_size(hwnd) != Some(content) {
+                                crate::window_state::size_content(hwnd, content);
+                            }
+                            crate::window_state::open_in_work_area(hwnd, content);
                         }
                     }
                 }
@@ -480,7 +537,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -490,7 +547,7 @@ impl AppView {
             login_item: self.login_item(&options),
         };
         crate::image::set_asset_base(&self.surface, options.asset_base.clone());
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         self.surface
@@ -501,7 +558,7 @@ impl AppView {
 
     /// Loads an embedding application's engine configuration.
     pub fn load_with_config(&self, mut config: EngineConfig) {
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         let access = match &config.app {
@@ -510,7 +567,49 @@ impl AppView {
         };
         self.surface.native.set_access(Arc::new(access));
         self.surface.start(config);
+        self.resume_input();
     }
+
+    /// Refuses physical input and drains already admitted native edits before
+    /// acknowledging the host's reload transaction.
+    pub fn pause_input(&self, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        if self.surface.input_paused.replace(true) {
+            done(Err("input is already paused".into()));
+            return;
+        }
+        crate::input::cancel_active(&self.surface);
+        self.surface.input_barrier(done);
+    }
+
+    /// Restores input after a cancelled or completed reload.
+    pub fn resume_input(&self) {
+        self.surface.input_paused.set(false);
+        self.surface.blurring_for_pause.set(false);
+        if let Some(id) = self.surface.paused_focus.borrow_mut().take()
+            && let Some(view) = self.surface.view(id)
+        {
+            crate::text_input::focus(&view);
+        }
+    }
+
+    /// Whether the named app window owned by this view is currently visible.
+    pub fn is_window_visible(&self, id: &str) -> bool {
+        crate::app_window::is_visible(&self.surface, id)
+    }
+
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app and as on macOS, rather than in an implicit
+    /// `main` window of its own (#4143). The app's `<Window>`s still open
+    /// windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
+    }
+
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -518,7 +617,7 @@ impl AppView {
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.standalone.get()).then(|| {
+        (options.login_item && self.surface.standalone.get()).then(|| {
             Arc::new(crate::login_item::LoginItem::new(&options.app_id))
                 as Arc<dyn nsh_core::desktop::LoginItemBackend>
         })
@@ -557,6 +656,17 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -601,8 +711,6 @@ fn initial_environment() -> Environment {
         color_scheme: ColorScheme::Light,
         os: Os::Windows,
         idiom: Idiom::Desktop,
-        native_focus_scopes: true,
-        fallback_key_bindings: true,
         // `SetClipboardData` says whether it took the write.
         clipboard_write_result: true,
         canvas_render: true,
@@ -612,6 +720,8 @@ fn initial_environment() -> Environment {
         // WebView2, in builds with it.
         web_views: cfg!(feature = "webview"),
         webview_requests: cfg!(feature = "webview"),
+        web_input: cfg!(feature = "webview"),
+        web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
         ..Environment::default()
@@ -631,6 +741,10 @@ fn initial_environment() -> Environment {
 /// would run inside `ExitProcess`, after the graphics DLLs and their driver
 /// threads are gone, and the process would end with a stray exit code.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
+    if unregistering(std::env::args_os().skip(1)) {
+        crate::notifications::unregister(&options.app_id);
+        return std::process::ExitCode::SUCCESS;
+    }
     wait_for_replaced_process();
     options.notifications = true;
     run(Start::Source(source), options, None)
@@ -683,30 +797,20 @@ pub fn quit_app() {
     with_running_view(|view| crate::chrome::quit(&view.surface));
 }
 
-fn run(
-    start: Start,
-    options: AppOptions,
-    on_active: Option<ActivationHandler>,
-) -> std::process::ExitCode {
-    /// The app, moved to the UI thread.
-    struct Job(Start, AppOptions, Option<ActivationHandler>);
-    // SAFETY: the options hold `Rc`s (the native components), so they are
-    // not `Send`. They move to the UI thread whole while this thread waits
-    // for its run to end and never touches them; the process ends then,
-    // so clones the caller kept are never used again and the reference
-    // counts are never changed from two threads at once.
-    unsafe impl Send for Job {}
-    let job = Job(start, options, on_active);
+fn run_on_ui_thread<F>(work: F) -> std::process::ExitCode
+where
+    F: FnOnce() -> std::process::ExitCode + Send + 'static,
+{
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
         .name("nsh-ui".into())
         // Deep view trees recurse in drawing and hit testing.
         .stack_size(8 << 20)
         .spawn(move || {
-            let job = job;
-            let code = run_on_this_thread(job.0, job.1, job.2);
+            let code = work();
             let _ = done.send(code);
-            // The process ends while this thread waits (below).
+            // Keep the UI thread alive until process exit so post-OleUninitialize
+            // COM/Direct2D thread-local destructors do not run during thread teardown.
             loop {
                 std::thread::park();
             }
@@ -715,12 +819,50 @@ fn run(
         fatal_error(&format!("Cannot start the UI thread: {err}"));
         return std::process::ExitCode::FAILURE;
     }
-    // The run has ended (or the UI thread panicked, dropping `done`): the
-    // process ends with the UI thread still waiting, as the doc above says.
-    let succeeded = ended
-        .recv()
-        .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
-    std::process::exit(if succeeded { 0 } else { 1 })
+    match ended.recv() {
+        Ok(code) => code,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
+fn run(
+    start: Start,
+    mut options: AppOptions,
+    on_active: Option<ActivationHandler>,
+) -> std::process::ExitCode {
+    /// The app, moved to the UI thread.
+    struct Job(Start, AppOptions, Option<ActivationHandler>);
+    // SAFETY: the options hold `Rc`s (the native components), so they are
+    // not `Send`. They move to the UI thread whole while this thread blocks
+    // in `ended.recv()` without touching any clones; `work` drops `job`
+    // completely on the UI thread before signaling `done`, establishing a
+    // happens-before edge before `run` returns to the caller.
+    unsafe impl Send for Job {}
+    let _instance = if options.single_instance && options.preclaimed_instance.is_none() {
+        match crate::claim_single_instance(&options.app_id, options.instance_key.as_deref()) {
+            crate::Claim::Owned(guard) => {
+                options.preclaimed_instance = Some(guard.property());
+                Some(guard)
+            }
+            crate::Claim::Forwarded => return std::process::ExitCode::SUCCESS,
+            crate::Claim::Failed => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        None
+    };
+    let job = Job(start, options, on_active);
+    run_on_ui_thread(move || {
+        let job = job;
+        run_on_this_thread(job.0, job.1, job.2)
+    })
+}
+
+/// Whether the app was started with
+/// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
+/// which an installer passes from its uninstall step: the app then removes
+/// its notification registration and exits without opening a window.
+fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
 
 thread_local! {
@@ -738,6 +880,37 @@ pub(crate) fn request_restart() -> bool {
     STANDALONE.get() && {
         RESTART.set(true);
         true
+    }
+}
+
+/// Gives the standalone app's memory back to Windows once none of its windows
+/// can be seen ([`crate::gfx::trim`]): the process heaps release their free
+/// blocks, and the working set is emptied, so a minimized or hidden app holds
+/// little physical memory. What the app touches again comes back from the
+/// standby list without disk reads. A view embedded in another app leaves the
+/// process to that app.
+pub(crate) fn release_process_memory() {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        },
+    };
+    if !STANDALONE.get() {
+        return;
+    }
+    // SAFETY: the process's own heap handles, read into a buffer of the
+    // count asked for; `usize::MAX` for both sizes empties the working set.
+    unsafe {
+        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
+        let count = GetProcessHeaps(&mut heaps) as usize;
+        for heap in &heaps[..count.min(heaps.len())] {
+            HeapCompact(*heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
+            log::debug!("could not empty the working set: {error}");
+        }
     }
 }
 
@@ -784,16 +957,20 @@ fn run_on_this_thread(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
     }
-    if let crate::linking::Start::Forwarded = crate::linking::start(
+    let _instance = match crate::linking::start(
         &options.app_id,
         &options.title,
         &options.schemes,
         &options.file_types,
-        options.single_instance,
+        options.instance_key.as_deref(),
+        options.preclaimed_instance.as_ref(),
     ) {
-        return std::process::ExitCode::SUCCESS;
-    }
+        crate::linking::Start::Run(owner) => owner,
+        crate::linking::Start::Forwarded => return std::process::ExitCode::SUCCESS,
+        crate::linking::Start::Failed => return std::process::ExitCode::FAILURE,
+    };
     // The app to run, when it is known now (a dev server's comes later).
+    let dev_host = matches!(&start, Start::Source(source) if source.is_dev_server());
     let app = match &start {
         Start::Source(AppSource::Rust(root)) => Some(App::Rust(root.clone())),
         Start::Source(AppSource::Bundle(bundle)) => Some(App::Js(bundle.clone())),
@@ -816,16 +993,14 @@ fn run_on_this_thread(
         options.transparent = true;
     }
     // A backdrop shows through a window without a redirection bitmap,
-    // which only a window being made can drop. A development host's
-    // options come with its app, after the window is made: it is composed
-    // in case they bring a backdrop, and draws its opaque background until
-    // they do ([`crate::surface::Surface::transparent`]).
+    // which only a window being made can drop. The app's `<Window
+    // id="main" backdrop>` comes after the window is made (a development
+    // host's whole options do too): where the system draws backdrops the
+    // main window is composed in case one comes, and draws its opaque
+    // background until it does ([`crate::surface::Surface::transparent`]).
     let composed = options.transparent
         || held
-        || launch
-            .attributes
-            .backdrop
-            .is_some_and(|b| b != Backdrop::None);
+        || crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {
@@ -845,14 +1020,26 @@ fn run_on_this_thread(
             return std::process::ExitCode::FAILURE;
         }
     };
-    view.standalone.set(true);
+    view.surface.standalone.set(true);
     crate::linking::launch(view.surface());
     *view.surface.on_activation.borrow_mut() = on_active;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Rc::downgrade(&view));
     *RUNNING_UI.lock().unwrap() = Some(crate::window::UiThread::current());
     match start {
         Start::Source(AppSource::Rust(root)) => view.load(App::Rust(root)),
-        Start::Source(AppSource::Bundle(bundle)) => view.load(App::Js(bundle)),
+        Start::Source(AppSource::Bundle(bundle)) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!("{title} could not start.\n\n{message}"));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         Start::Source(AppSource::DevServer(url)) => crate::dev::start(&view, url),
         Start::Config(config) => view.load_with_config(*config),
@@ -866,6 +1053,10 @@ fn run_on_this_thread(
         view.show();
     }
     let code = crate::window::run_loop();
+    // The UI thread stays parked after returning the exit code so COM TLS
+    // destructors do not run post-OleUninitialize, so this explicit UI-thread
+    // cleanup must happen before the result crosses back to the caller.
+    crate::tray::remove();
     view.surface.activation_changed(false);
     *RUNNING_UI.lock().unwrap() = None;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Weak::new());
@@ -880,7 +1071,7 @@ fn run_on_this_thread(
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -925,10 +1116,15 @@ fn content_size(hwnd: HWND) -> Option<Size<nsh_core::Points>> {
 }
 
 /// The standalone app's window shortcuts: F11 toggles full screen, as in
-/// Windows' own apps (Alt+F4, which closes the window, is the system's).
-fn install_shortcuts(view: &AppView) {
+/// Windows' own apps (Alt+F4, which closes the window, is the system's),
+/// on the window that got the key
+/// ([`full_screen_target`](crate::app_window::full_screen_target)). In a
+/// window that cannot go full screen (a dialog, a panel) F11 goes on to
+/// the app.
+pub(crate) fn install_shortcuts(view: &AppView) {
     const VK_F11: u16 = 0x7A;
-    let hwnd = view.hwnd();
+    let host = view.hwnd();
+    let surface = Rc::downgrade(view.surface());
     view.surface()
         .shortcuts
         .borrow_mut()
@@ -937,6 +1133,12 @@ fn install_shortcuts(view: &AppView) {
             if event.vk != VK_F11 || m.ctrl || m.alt || m.shift || m.meta {
                 return false;
             }
+            let Some(hwnd) = surface
+                .upgrade()
+                .and_then(|surface| crate::app_window::full_screen_target(&surface, host))
+            else {
+                return false;
+            };
             // A key held down toggles once.
             if !event.repeat {
                 crate::window::toggle_full_screen(hwnd);
@@ -1032,7 +1234,7 @@ mod tests {
         assert!(embedded.login_item(&options).is_none());
         // `run_app`'s own view, when its runner turns it on.
         let standalone = AppView::new(None, options.clone()).unwrap();
-        standalone.standalone.set(true);
+        standalone.surface.standalone.set(true);
         assert!(standalone.login_item(&options).is_some());
         assert!(standalone.login_item(&AppOptions::default()).is_none());
         STANDALONE.set(false);
@@ -1044,7 +1246,7 @@ mod tests {
 
     /// A development host's window is made before its app's options come
     /// (#2177): composed, with its frame, opaque until a backdrop comes,
-    /// see-through while it has one.
+    /// see-through while the system draws one.
     #[test]
     fn a_composed_window_takes_a_backdrop_that_comes_later() {
         let view = AppView::make(
@@ -1063,23 +1265,55 @@ mod tests {
         assert_ne!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0, "no redirection bitmap");
         let surface = view.surface();
         assert!(!surface.transparent());
-        assert_ne!(
-            crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
-        );
+        let background = crate::system::window_background(surface);
+        assert_ne!(background, nsh_core::Color::TRANSPARENT);
         let backdrop = |b| {
             let mut attrs = nsh_core::desktop::WindowAttributes::default();
             attrs.backdrop = Some(b);
             attrs
         };
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::Popover));
-        assert!(surface.transparent());
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Popover) != Backdrop::None;
+        assert_eq!(surface.transparent(), shows_backdrop);
         assert_eq!(
             crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
+            if shows_backdrop {
+                nsh_core::Color::TRANSPARENT
+            } else {
+                background
+            }
         );
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::None));
         assert!(!surface.transparent());
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A window made at a content size keeps it when the app's options
+    /// hide its title bar (a development host's `--window-size`, the
+    /// gallery's `titleBar.style: "hidden"`): the caption's strip is not
+    /// added to the content.
+    #[test]
+    fn hiding_the_title_bar_keeps_the_content_size() {
+        // Larger than the system's smallest window, which would grow it.
+        let view = AppView::make(
+            None,
+            AppOptions {
+                size: (480, 320),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let hwnd = view.hwnd();
+        let made = content_size(hwnd).expect("a client area");
+        let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
+        title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+        let mut launch = MainWindowOptions::default();
+        launch.attributes.title_bar = Some(title_bar);
+        view.place_main_window(&launch, None);
+        assert_eq!(content_size(hwnd), Some(made));
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
@@ -1144,7 +1378,8 @@ mod tests {
         };
         assert_eq!(rendering(), Some(true), "framed");
         zoom(true);
-        assert_eq!(rendering(), Some(false), "zoomed");
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
+        assert_eq!(rendering(), Some(!shows_backdrop), "zoomed");
         zoom(false);
         assert_eq!(rendering(), Some(true), "restored");
         // SAFETY: the test's own window.
@@ -1161,5 +1396,59 @@ mod tests {
         assert!(crate::window::shell(view.hwnd()).unwrap().attrs().taskbar);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(view.hwnd()) };
+    }
+
+    #[test]
+    fn the_unregister_argument_is_recognised_anywhere() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(unregistering(args(&["--nsh-unregister"]).into_iter()));
+        assert!(unregistering(
+            args(&["--x", "--nsh-unregister"]).into_iter()
+        ));
+        assert!(!unregistering(args(&[]).into_iter()));
+        assert!(!unregistering(
+            args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
+        ));
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    #[test]
+    fn run_on_ui_thread_returns_exit_code_after_dropping_work_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let code = run_on_ui_thread(move || {
+            let _held = flag;
+            std::process::ExitCode::SUCCESS
+        });
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "work state must be dropped on the UI thread before returning"
+        );
+
+        let failed = run_on_ui_thread(|| std::process::ExitCode::FAILURE);
+        assert_eq!(failed, std::process::ExitCode::FAILURE);
+
+        let panicked = run_on_ui_thread(|| panic!("simulated UI thread panic"));
+        assert_eq!(panicked, std::process::ExitCode::FAILURE);
     }
 }

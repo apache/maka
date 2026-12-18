@@ -60,6 +60,12 @@ scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.jso
 mise use -g github:longbridge/nsh
 ```
 
+**GitHub Actions** (Linux, macOS and Windows, with caching; [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh), [below](#github-actions)):
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+```
+
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
@@ -81,12 +87,35 @@ nsh component remove gpui
 |---|---|---|
 | `android` | The Android runtime (`--target android`) | Every platform |
 | `android-symbols` | The Android runtime's symbols, for crash reports and `ndk-stack` | Every platform |
-| `ios` | The iOS and Mac Catalyst runtimes (`--target ios`, `catalyst`) | macOS on Apple silicon |
+| `ios` | The iOS and Mac Catalyst runtimes (`--target ios`, `catalyst`, `nsh package --target ios`). On Intel Macs only the simulator and Mac Catalyst ones (`--target ios`, `catalyst`, `nsh package --target ios-simulator`), built with the iOS 18 SDK of Xcode 16.4, the last Xcode that runs on Intel; there is no device runner, so no `nsh package --target ios` | macOS (Apple silicon and Intel) |
 | `web` | The web runtimes (`--target web`) | Every platform |
 | `gpui` | The [GPUI](./gpui.md) development host (`--target gpui`) | Every platform, built for it |
 | `tui` | The terminal development host (`--target tui`) | Every platform, built for it |
+| `windows-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target windows`) | Windows x86_64 |
+| `macos-linker` | The same for macOS (`nsh package --target macos`) | macOS arm64 |
+| `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
-A component always comes from the same build as the CLI. `nsh update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh update` first.
+A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
+
+## GitHub Actions
+
+The [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action installs `nsh` on Linux, macOS and Windows runners and adds it to `PATH`. With no inputs, `native-shell/setup-nsh@v1` installs the latest `stable` release:
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| Input | Default | Description |
+|---|---|---|
+| `version` | `stable` | `stable` (latest release), `nightly` ([nightly build](#installing-the-nightly-build)), a partial version (`0.8`), or an exact release (`v0.9.0` or `0.9.0`). Using `@nightly` selects `nightly` without setting `version`. |
+| `components` | empty | Comma- or space-separated [components](#components) to install via `nsh component add` (e.g. `android, web`, `ios`), cached together with the distribution. |
+| `cache` | `true` | Cache the distribution and requested components via `RUNNER_TOOL_CACHE` and `actions/cache`. |
+| `token` | `github.token` | GitHub token used to resolve partial versions through the GitHub API. |
+
+Outputs: `version` (installed version, e.g. `0.9.0`), `nsh-version` (full `nsh --version` string), `tag` (resolved release tag, e.g. `v0.9.0` or `nightly`), `channel` (`stable` or `nightly`), `cachekey` (short build identifier for custom cache keys) and `cache-hit` (`true` or `false`).
 
 ## For apps written in Rust
 
@@ -151,7 +180,7 @@ export PATH="$PWD/dist/nsh/bin:$PATH"
 nsh --version
 ```
 
-The distribution is made with `cargo xtask dist` in a checkout (below). The `nsh` binary it contains is built for that machine. On a Mac with Xcode it includes the iOS and macOS runtimes (Apple Silicon); on Linux it includes the Linux runtime instead, built for that machine; on Windows the Windows runtime, with `bin\nsh.exe`. Each also includes the [GPUI](./gpui.md) and terminal development hosts, built for that machine. All include the Android runtime (on Windows only when the Android SDK is found).
+The distribution is made with `cargo xtask dist` in a checkout (below). The `nsh` binary it contains is built for that machine. On a Mac with Xcode it includes the iOS and macOS runtimes (the simulator and Mac Catalyst of its processor; the device runner on Apple silicon only); on Linux it includes the Linux runtime instead, built for that machine; on Windows the Windows runtime, with `bin\nsh.exe`. Each also includes the [GPUI](./gpui.md) and terminal development hosts, built for that machine. All include the Android runtime (on Windows only when the Android SDK is found).
 
 ## Installing the nightly build
 
@@ -175,13 +204,26 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 
 ## Updating
 
-`nsh update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh update nightly` moves to the nightly build of `main`, `nsh update stable` goes back to the latest release.
+`nsh upgrade` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh upgrade nightly` moves to the nightly build of `main`, `nsh upgrade stable` goes back to the latest release.
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
-It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+
+An app written for an older version may need changes. The [upgrade guide](https://nsh.dev/releases/upgrade) lists the Breaking Changes of every stable release, with their replacements: read each version after the one the app was on.
+
+### Updating from 0.7.x on macOS
+
+On macOS, `nsh update` in 0.7.1 and 0.7.2 puts the new release in `~/nsh` instead of `~/.nsh` ([#4002](https://github.com/longbridge/nsh/issues/4002)): `nsh` is then not found, because `~/.local/bin/nsh` still points into `~/.nsh`. The update runs the old `nsh`'s updater, so the new release cannot prevent it. Move the distribution back; the command does nothing when `~/.nsh` exists or `~/nsh` holds no `nsh`:
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+Then run `nsh update` once more (in 0.8 it updates `nsh` itself, as `nsh upgrade` does now): it adds back the components the update could not. nshm installed in `~/.nsh/nshms` are installed again, at the versions `nsh.lock` pins, the next time each app builds (`nsh run`, `nsh package`).
 
 ## Building from source
 
@@ -199,6 +241,8 @@ The CLI is then `./target/debug/nsh`:
 git clone https://github.com/longbridge/nsh.git && cd nsh
 cargo build -p nsh-cli
 ```
+
+A CLI built into a target directory outside the checkout (`CARGO_TARGET_DIR`) uses NSH's released crates and runtimes, and says so.
 
 The commands for the iOS and Android runtimes and the release runners are in the repository's [AGENTS.md](https://github.com/longbridge/nsh/blob/main/AGENTS.md#commands).
 
@@ -233,7 +277,7 @@ See [macOS](./macos.md).
 
 - **GTK 4.14** or later, with their development packages and clang to build the runtime: `libgtk-4-dev clang` (Debian, Ubuntu 24.04 or later), `gtk4 clang` (Arch), `gtk4-devel clang` (Fedora).
 - **WebKitGTK 6.0** (2.42 or later) for web views and download decisions: `libwebkitgtk-6.0-dev` (Debian, Ubuntu), `webkitgtk-6.0` (Arch), `webkitgtk6.0-devel` (Fedora) to build the runtime; apps then need it where they run. Without it, `cargo xtask dist` builds the runtime with placeholders for web views.
-- **GStreamer** 1.14 or later, for video and sound: `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` (Debian, Ubuntu), `gstreamer gst-plugins-base` (Arch), `gstreamer1-devel gstreamer1-plugins-base-devel` (Fedora) to build the runtime, and the plug-ins for the video and audio formats apps play. Its development packages are for `Sound` (the feature `sound`): a Rust app without it builds with GTK alone.
+- **GStreamer** 1.14 or later, for video and sound, where apps run: its base plug-ins and the plug-ins for the video and audio formats apps play. Building needs nothing of it; without it an app still starts, and loading a sound fails naming the missing library.
 
 See [Linux](./linux.md).
 

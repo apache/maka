@@ -17,6 +17,7 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 | `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
 | `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
+| `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
 | `geometry.rs` | `Geometry`: each row's top and height (its wrapped lines, the annotations under it), finding the rows at a height; `wrap_starts`: where a line wraps at a column count |
 | `review.rs` | What a reviewer does: line selection on the numbers (press, Shift-press, mouse drag), hover and the app's add control, annotations' heights, navigation between changes, the scroll position and the changes' bounds (an overview ruler's), the split sides' horizontal sync |
 | `view.rs` | The view: the vertical scroll view, the sides (gutter and text), the separators, the app's hunk actions, annotations and add control |
@@ -30,6 +31,10 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
   then `postprocess_lines`, git's indent heuristic: a hunk that could start at several places slides to the one that
   keeps whole blocks together (a function added after another starts at its own first line, not inside the one
   before). The hunks are in order and never touch: equal lines separate them.
+- **Whitespace.** With `ignoreWhitespace`, the line diff compares each line with its whitespace (ASCII spaces, tabs,
+  form feeds and `\r`) removed, keeping its line break: lines that differ only in whitespace are unchanged, while a
+  missing final line break still is a change. The lines show as they are, so a whitespace-only change reads as
+  context.
 - **Pairing.** Within a hunk, each deleted line is paired with the added line most like it, in order (`align`); lines
   not alike enough are paired in order as split views show them side by side, and the rest stand alone.
 - **Inline changes.** A pair's changed ranges (`DiffModel::inline`) come from a diff of its tokens: words for `word`
@@ -63,7 +68,8 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 `oldValue` / `newValue`.
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
-cells and ref work as for one file. Indexes stay coherent this way:
+cells and ref work as for one file. `ignoreWhitespace` applies to each file's diff the same way: a hunk that changes
+only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
   break there, so no two files share a line. Numbers restart with each file (one `numbers` entry per hunk of every
@@ -85,7 +91,7 @@ one file's syntax state never runs into the next; a frame's budget is shared amo
 
 ## The view
 
-The view is a vertical `Scroll` over a box of every row's height. In it sit the sides (two side by side for `split`,
+The view is a vertical `Scroll` over a box of every row's height. The `Scroll` fills the view; a spacer in the flow of that height (plus `contentInset`) gives the view its rows' height when the app gives none, up to its `max-h-*`, and any height the app gives sizes it as before. In it sit the sides (two side by side for `split`,
 one for `unified`), each a gutter of line numbers (two columns in `unified`: old and new) beside a horizontal
 `Scroll` of the text, and over them the separators and the app's hunk actions. Only the rows in view are made, plus half
 a viewport (at least 16 rows) on each side, with at least 40 rows' height before the viewport is known, in a window
@@ -105,8 +111,10 @@ taller side's) times `lineHeight`, plus the annotations under it. In a terminal 
 `renderHunkActions` take a row of their own after each change's last row (and its annotations: `State::action_rows`),
 since over the change's first row, as elsewhere, they would cover its code. Soft wrap counts columns, as widths do: the text box's
 width (the new side's horizontal scroll view, reported by its layout) less the room around the text, in columns of
-`0`, each line broken after its last whitespace that fits, else at the edge, whitespace hanging past it
-(`geometry::wrap_starts`); the view draws each wrapped line as a `Text` of its spans, so rows' heights and what they
+`0`, each line broken where the editor breaks its rows (`editor/line_break.rs`: after whitespace in code and
+Latin text, between CJK characters as Unicode's line breaking allows, never inside a grapheme) at the last
+opportunity that fits, else at the edge, whitespace hanging past it (`geometry::wrap_starts`); the view draws each
+wrapped line as a `Text` of its spans, so rows' heights and what they
 show agree. Annotations (`annotations`, drawn by `renderAnnotation`) all render, not only those in view (they are few
 and their heights move the rows below them); each reports its height from its layout, and a split row's annotations
 stack on their side, the row taking the taller stack.
@@ -161,6 +169,9 @@ texts are diffed to counts other than those reported last (new props, a hunk kep
 5 changes" line follows the props with no ref call. The ref's methods that return a value (`hunks()`, `stats()`) give
 Promises in JS, as every component method with a result does (`docs/dev/components.md`).
 
+`DiffView.stats(oldText, newText, options?)` (`#[module] impl DiffView`, as `TextView.parse`) gives the same counts without a view: it runs
+`DiffModel::compute_with` and `DiffStats::of`, the code `Dv::stats` uses, so the two cannot differ.
+
 ## Highlighting
 
 Each side has its own `editor::highlight::Highlighter` over a rope of its text, the `Editor`'s highlighting pipeline
@@ -171,6 +182,13 @@ controller hands both sides' jobs (and guesses, for lines far past the parse) to
 WebAssembly after a frame, from the page). A patch's files each have a highlighter per side, in their own language
 (`files::Segment`), whose jobs go out with the others'. Colors are `crate::syntax`'s tokens, as the `Editor`'s and
 `TextView`'s code blocks.
+
+Text updates keep the parser and tokens on each side. The controller edits the rope over the changed ranges, using
+byte-exact lines regardless of `ignoreWhitespace` for the displayed diff. Tokens travel with unchanged lines, including
+those between edits. The parser revisits the changed lines and converges on the old state where it can. A changed
+line can show the colors of its retained text until the parser reaches it. Guesses are tied to the text they read,
+and the component owns the syntax loading and parsing tasks across prop updates. In a patch, an unchanged segment
+at the same index keeps its colors and any parser job.
 
 ## Parts and their defaults
 

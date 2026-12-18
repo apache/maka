@@ -60,6 +60,12 @@ scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.jso
 mise use -g github:longbridge/nsh
 ```
 
+**GitHub Actions**（Linux、macOS 和 Windows，带缓存；[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh)，[见下文](#github-actions)）：
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+```
+
 压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，各带一个 `.sha256`）的文件名不含版本号，所以 `https://github.com/longbridge/nsh/releases/latest/download/<压缩包>` 总是下载最新版本。每个压缩包包含 CLI 和所在平台自己的运行时；其他平台的运行时是[组件](#组件)，第一次用到时再安装。嵌入用的 SDK 单独发布，供嵌入 NSH 的原生应用使用：`nsh-embed-ios.zip` 和 `nsh-embed-android.zip`。
 
 > [!NOTE]
@@ -81,12 +87,35 @@ nsh component remove gpui
 |---|---|---|
 | `android` | Android 运行时（`--target android`） | 所有平台 |
 | `android-symbols` | Android 运行时的符号，用于崩溃报告和 `ndk-stack` | 所有平台 |
-| `ios` | iOS 和 Mac Catalyst 运行时（`--target ios`、`catalyst`） | Apple silicon 的 macOS |
+| `ios` | iOS 和 Mac Catalyst 运行时（`--target ios`、`catalyst`、`nsh package --target ios`）。Intel Mac 上只有模拟器和 Mac Catalyst 的运行时（`--target ios`、`catalyst`、`nsh package --target ios-simulator`），用 Intel 上最后能运行的 Xcode 16.4 的 iOS 18 SDK 构建；没有真机运行器，因此不能 `nsh package --target ios` | macOS（Apple silicon 和 Intel） |
 | `web` | Web 运行时（`--target web`） | 所有平台 |
 | `gpui` | [GPUI](./gpui.md) 开发宿主（`--target gpui`） | 所有平台，各自构建 |
 | `tui` | 终端开发宿主（`--target tui`） | 所有平台，各自构建 |
+| `windows-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target windows`） | Windows x86_64 |
+| `macos-linker` | macOS 上的同一链接器（`nsh package --target macos`） | macOS arm64 |
+| `linux-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target linux`） | Linux x86_64 |
 
-组件总是来自与 CLI 相同的构建。`nsh update` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh update`。
+组件总是来自与 CLI 相同的构建。`nsh upgrade` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh upgrade`。
+
+## GitHub Actions
+
+[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action 会在 Linux、macOS 和 Windows runner 上安装 `nsh` 并加入 `PATH`。不传输入参数时，`native-shell/setup-nsh@v1` 安装最新的 `stable` 正式版：
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| 输入 | 默认值 | 说明 |
+|---|---|---|
+| `version` | `stable` | `stable`（最新正式版）、`nightly`（[nightly 版本](#安装-nightly-版本)）、部分版本号（`0.8`）或精确版本（`v0.9.0` 或 `0.9.0`）。使用 `@nightly` 引用时无需设置 `version` 即会选择 `nightly`。 |
+| `components` | 空 | 用逗号或空格分隔的[组件](#组件)列表，通过 `nsh component add` 安装（例如 `android, web`、`ios`），与发行包一起缓存。 |
+| `cache` | `true` | 通过 `RUNNER_TOOL_CACHE` 和 `actions/cache` 缓存发行包及请求的组件。 |
+| `token` | `github.token` | 通过 GitHub API 解析部分版本号时使用的 GitHub token。 |
+
+输出：`version`（已安装版本，如 `0.9.0`）、`nsh-version`（完整的 `nsh --version` 字符串）、`tag`（解析出的 release tag，如 `v0.9.0` 或 `nightly`）、`channel`（`stable` 或 `nightly`）、`cachekey`（用于自定义缓存键的短构建标识）和 `cache-hit`（`true` 或 `false`）。
 
 ## 用 Rust 编写的应用
 
@@ -176,13 +205,26 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 
 ## 更新
 
-`nsh update` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh update nightly` 切换到 `main` 的 nightly 构建，`nsh update stable` 回到最新正式版。
+`nsh upgrade` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh upgrade nightly` 切换到 `main` 的 nightly 构建，`nsh upgrade stable` 回到最新正式版。
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
-它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。NSH home（默认 `~/.nsh`，即同一目录）里的内容会保留：已安装的 nshm（`nshms`）、它们共享的构建（`builds`）和 `--source` 的源码（`source`）。重新运行安装脚本同样会保留它们。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+
+为旧版本编写的应用可能需要修改。[升级指南](https://nsh.dev/zh-CN/releases/upgrade)列出每个正式版本的 Breaking Changes 及替代写法：逐个阅读应用所用版本之后的每个版本。
+
+### 在 macOS 上从 0.7.x 更新
+
+在 macOS 上，0.7.1 和 0.7.2 的 `nsh update` 会把新版本放到 `~/nsh`，而不是 `~/.nsh`（[#4002](https://github.com/longbridge/nsh/issues/4002)）。之后会提示找不到 `nsh`，因为 `~/.local/bin/nsh` 仍然指向 `~/.nsh`。更新用的是旧版 `nsh` 的更新程序，新版本无法避免这个问题。把发行包移回原处即可；`~/.nsh` 已存在或 `~/nsh` 里没有 `nsh` 时，这条命令不做任何事：
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+然后再运行一次 `nsh update`（0.8 里这条命令更新 `nsh` 本身，相当于现在的 `nsh upgrade`），它会补装更新时没能重新安装的组件。原来在 `~/.nsh/nshms` 里的 nshm，会在各应用下一次构建（`nsh run`、`nsh package`）时按 `nsh.lock` 锁定的版本重新安装。
 
 ## 从源码构建
 
@@ -200,6 +242,8 @@ curl -fsSL https://nsh.dev/install.sh | sh -s -- --source
 git clone https://github.com/longbridge/nsh.git && cd nsh
 cargo build -p nsh-cli
 ```
+
+构建到源码目录之外的 target 目录（`CARGO_TARGET_DIR`）的 CLI 会使用 NSH 已发布的 crate 和运行时，并会给出提示。
 
 iOS、Android 运行时和发布版运行器的构建命令见仓库的 [AGENTS.md](https://github.com/longbridge/nsh/blob/main/AGENTS.md#commands)。
 
@@ -234,7 +278,7 @@ sdkmanager "platforms;android-35" "build-tools;35.0.1" "platform-tools"
 
 - **GTK 4.14** 及以上；构建运行时还需要它们的开发包和 clang：`libgtk-4-dev clang`（Debian、Ubuntu 24.04 及以上）、`gtk4 clang`（Arch）、`gtk4-devel clang`（Fedora）。
 - Web 视图及下载决策需要 **WebKitGTK 6.0**（2.42 及以上）：构建运行时需要 `libwebkitgtk-6.0-dev`（Debian、Ubuntu）、`webkitgtk-6.0`（Arch）、`webkitgtk6.0-devel`（Fedora），应用运行的机器上也需要它。没有它时，`cargo xtask dist` 构建的运行时中 Web 视图为占位视图。
-- **GStreamer** 1.14 及以上，用于视频和声音：构建运行时需要 `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`（Debian、Ubuntu）、`gstreamer gst-plugins-base`（Arch）、`gstreamer1-devel gstreamer1-plugins-base-devel`（Fedora），以及应用要播放的视频和音频格式对应的插件。开发包供 `Sound` 使用（feature `sound`）：不启用它的 Rust 应用只需 GTK 即可构建。
+- **GStreamer** 1.14 及以上，用于视频和声音：应用运行的机器上需要它的 base 插件，以及应用要播放的视频和音频格式对应的插件。构建时不需要它；没有它时应用照常启动，加载声音会失败并写明缺少哪个库。
 
 见 [Linux](./linux.md)。
 

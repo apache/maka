@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { cleanup, effect, host, signal, Storage } from 'nsh';
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
+import { cleanup, effect, host, platform, signal, Storage } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
 import {
   SettingsBody,
@@ -30,22 +31,15 @@ import {
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 
-const PERSONAL = [
-  '~/Downloads',
-  '~/Desktop',
-  '~/Documents',
-  '~/Pictures',
-  '~/Music',
-  '~/Movies',
-  '~',
-];
 const KEY = 'maka.file-search.roots';
-export function createScopes() {
+export function createScopes(app: ApplicationHost) {
   const roots = signal<string[] | null>(null);
   const failure = signal<unknown>(null);
-  Storage.getItem(KEY)
-    .then((raw) => {
-      const saved: unknown = raw === null ? PERSONAL : JSON.parse(raw);
+  const personal = signal<string[]>([]);
+  Promise.all([Storage.getItem(KEY), app.fileSearchFolders()])
+    .then(([raw, folders]) => {
+      personal.set(folders);
+      const saved: unknown = raw === null ? folders : JSON.parse(raw);
       if (!Array.isArray(saved) || !saved.every((p) => typeof p === 'string'))
         throw Error('Invalid file search folders');
       roots.set([...new Set<string>(saved)]);
@@ -54,6 +48,7 @@ export function createScopes() {
   let saving = Promise.resolve();
   return {
     roots,
+    personal,
     failure,
     toggle(path: string) {
       const current = roots();
@@ -127,36 +122,44 @@ export function ScopeSettings(props: {
     return settings.roots()?.includes(path) && row ? statusLabel(row.state) : undefined;
   };
   const choices = () => [
-    ...new Set([...PERSONAL, ...(result()?.volumes ?? []), ...(settings.roots() ?? [])]),
+    ...new Set([...settings.personal(), ...(result()?.volumes ?? []), ...(settings.roots() ?? [])]),
   ];
   return (
     <SettingsBody>
-      <SettingsSection
-        title={tr('Search folders')}
-        note={tr('Search includes subfolders. Select a mounted volume or add a folder.')}
-      >
-        <Each of={choices()} key={(path: string) => path}>
-          {(entry) => (
-            <SettingsSwitch
-              label={entry() === '~' ? tr('Other personal files') : entry()}
-              status={status(entry())}
-              checked={settings.roots()?.includes(entry()) ?? false}
-              disabled={settings.roots() === null}
-              onPress={() => settings.toggle(entry())}
-            />
-          )}
-        </Each>
-        <SettingsRow
-          label={tr('Add a search folder')}
-          trailing={
-            <SettingsButton
-              label={tr('Choose…')}
-              disabled={choosing() || settings.roots() === null}
-              onPress={() => void choose()}
-            />
+      <SettingsAnchor id="search-folders">
+        <SettingsSection
+          title={tr('Search folders')}
+          note={
+            platform.os === 'windows'
+              ? undefined
+              : tr('Search includes subfolders. Select a mounted volume or add a folder.')
           }
-        />
-      </SettingsSection>
+        >
+          <Each of={choices()} key={(path: string) => path}>
+            {(entry) => (
+              <SettingsSwitch
+                label={entry() === '~' ? tr('Other personal files') : entry()}
+                status={status(entry())}
+                checked={settings.roots()?.includes(entry()) ?? false}
+                disabled={settings.roots() === null}
+                onPress={() => settings.toggle(entry())}
+              />
+            )}
+          </Each>
+          <SettingsAnchor id="add-a-search-folder">
+            <SettingsRow
+              label={tr('Add a search folder')}
+              trailing={
+                <SettingsButton
+                  label={tr('Choose…')}
+                  disabled={choosing() || settings.roots() === null}
+                  onPress={() => void choose()}
+                />
+              }
+            />
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
       <If when={settings.failure() !== null}>
         <SettingsProblem
           message={renderText(

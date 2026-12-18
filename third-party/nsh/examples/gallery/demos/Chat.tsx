@@ -1,4 +1,4 @@
-import { batch, cleanup, computed, effect, List, type ListRef, Scroll, signal, Text, View, type ViewStyle } from "nsh";
+import { batch, cleanup, computed, effect, type InputRef, List, type ListRef, Scroll, signal, Text, View, type ViewStyle } from "nsh";
 import { createAnimatedValue, LayoutAnimation } from "nsh";
 import { Clipboard } from "nsh";
 import { platform } from "nsh";
@@ -78,6 +78,7 @@ export function Chat() {
    * natively, `maintainVisibleContentPosition`); scrolling up clears it. */
   const following = signal(true);
   let list: ListRef | undefined;
+  let composer: InputRef | undefined;
   let dragging = false;
 
   type Run = { id: string; model: Model; script: string; cancelled: boolean; md: string; reason: string; thinkStart: number; thinkSeconds: number | null };
@@ -272,6 +273,9 @@ export function Chat() {
       attachment.set(null);
       model.set(s.model);
     });
+    // What an input method still composes went out with the message: the
+    // composer ends it, so the empty draft shows now.
+    composer?.commitComposition();
     toEnd();
     if (offline) {
       bannerKind.set("offline");
@@ -792,6 +796,7 @@ export function Chat() {
             }}
           >
             <Input
+              ref={composer}
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               multiline

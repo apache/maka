@@ -20,6 +20,266 @@
 // Generated from Rust runtime schemas. Run npm run schema:generate -w @maka-agent/plugin-sdk.
 import type * as Runtime from './runtime.js';
 
+export type AgentAgentRoleInput_AgentRoleToolAction = 'list' | 'read' | 'save' | 'delete';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentAgentRoleInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentAgentRoleInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentAgentRoleInput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleInput_AgentExecutorSelection;
+    };
+export type AgentAgentRoleInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentAgentRoleInput_ExecutorEffort = string;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentAgentRoleInput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentAgentRoleInput_RoleWorkspace = 'same' | 'worktree';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentAgentRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentAgentRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentAgentRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentAgentRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleOutput_AgentExecutorSelection;
+    };
+export type AgentAgentRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentAgentRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentAgentRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentAgentRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentAgentRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentAgentRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+export type AgentAgentRoleOutput_RoleResult =
+  | {
+      kind: 'saved';
+      role: AgentAgentRoleOutput_RoleDetail;
+    }
+  | {
+      kind: 'deleted';
+      slug: AgentAgentRoleOutput_RoleSlug;
+      location: AgentAgentRoleOutput_RoleLocation;
+    }
+  | {
+      kind: 'notFound';
+    }
+  | {
+      kind: 'conflict';
+      actualDigest: string;
+    }
+  | {
+      kind: 'slugConflict';
+    }
+  | {
+      kind: 'invalidInput';
+      field: string;
+    }
+  | {
+      kind: 'locationUnavailable';
+    }
+  | {
+      kind: 'permissionDenied';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    };
+export type AgentAutomaticMemoryOutput_AutomaticMemoryOutcome =
+  | {
+      kind: 'saved';
+    }
+  | {
+      kind: 'empty';
+    }
+  | {
+      kind: 'skipped';
+      reason: string;
+    }
+  | {
+      kind: 'failed';
+      reason: string;
+    };
+export type AgentAutomaticMemoryOutput_MemoryBatchResult =
+  | {
+      kind: 'committed';
+      results: AgentAutomaticMemoryOutput_MemoryResult[];
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    };
+export type AgentAutomaticMemoryOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'skipped_conflict';
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
+export type AgentBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -27,6 +287,11 @@ export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type AgentChangeMemoryInput_MemoryEdit =
   | {
@@ -38,6 +303,11 @@ export type AgentChangeMemoryInput_MemoryEdit =
     }
   | {
       kind: 'create';
+      body: string;
+      metadata?: AgentChangeMemoryInput_MemoryMetadata;
+    }
+  | {
+      kind: 'create_always';
       body: string;
       metadata?: AgentChangeMemoryInput_MemoryMetadata;
     }
@@ -174,6 +444,30 @@ export type AgentCheckpointReceiptOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentCheckpointReceiptOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -360,24 +654,45 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
-export type AgentCreatePresetOutput_PresetRevision = number;
-export type AgentCreatePresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
 export type AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
   | 'hosts_file'
   | 'netrc'
   | 'gh_cli';
-export type AgentDeletePresetOutput_PresetRevision = number;
-export type AgentDeletePresetOutput_ThinkingLevel =
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentDeleteRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentDeleteRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentDeleteRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentDeleteRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeleteRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeleteRoleOutput_AgentExecutorSelection;
+    };
+export type AgentDeleteRoleOutput_ThinkingLevel =
   | 'off'
   | 'minimal'
   | 'low'
@@ -386,6 +701,176 @@ export type AgentDeletePresetOutput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentDeleteRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentDeleteRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeleteRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeleteRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentDeleteRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentDeleteRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentDeleteRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+export type AgentDeliverRootOperationInput_Action =
+  | {
+      kind: 'create';
+      input: AgentDeliverRootOperationInput_AgentSessionCreateInput;
+    }
+  | {
+      kind: 'send';
+      input: AgentDeliverRootOperationInput_AgentSessionSendInput;
+      caller?: AgentDeliverRootOperationInput_ExecutionIdentity | null;
+      attachments?: AgentDeliverRootOperationInput_CrossRootAttachment[];
+    }
+  | {
+      kind: 'wake';
+      sourceRoomId: string;
+      sourceMessageId: string;
+      targetSessionId: string;
+      author: AgentDeliverRootOperationInput_AgentRoomAuthor;
+      message: string;
+      evidence: AgentDeliverRootOperationInput_AgentPublishedRoomEvidence[];
+      contextEnvelope?: string | null;
+      delivery?: AgentDeliverRootOperationInput_AgentSendDelivery | null;
+      attachments?: AgentDeliverRootOperationInput_CrossRootAttachment[];
+    }
+  | {
+      kind: 'complete';
+      originalOpId: string;
+      destination: AgentDeliverRootOperationInput_CompletionDestination;
+      workerSessionId: string;
+      messageId: string;
+      status: AgentDeliverRootOperationInput_CompletionStatus;
+      error?: string | null;
+    };
+export type AgentDeliverRootOperationInput_AgentSessionKind = 'agent' | 'room';
+export type AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget =
+  | {
+      kind: 'same';
+    }
+  | {
+      kind: 'worktree';
+      path?: string | null;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentDeliverRootOperationInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentDeliverRootOperationInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentDeliverRootOperationInput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeliverRootOperationInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeliverRootOperationInput_AgentExecutorSelection;
+    };
+export type AgentDeliverRootOperationInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentDeliverRootOperationInput_ExecutorEffort = string;
+export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
+export type AgentDeliverRootOperationInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
+export type AgentDeliverRootOperationInput_RunId = string;
+export type AgentDeliverRootOperationInput_AgentRoomAuthor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      execution: AgentDeliverRootOperationInput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
+    };
+export type AgentDeliverRootOperationInput_CompletionDestination =
+  | {
+      kind: 'room';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -424,6 +909,73 @@ export type AgentExternalUsageLimitsOutput_UsagePeriod =
     }
   | {
       kind: 'monthly';
+    };
+export type AgentExtractMemoriesInput_MemoryScope =
+  | {
+      kind: 'personal';
+    }
+  | {
+      kind: 'project';
+      sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
+    };
+export type AgentExtractMemoriesInput_MemoryExtractionIntent =
+  | {
+      kind: 'remember';
+      instruction: string;
+    }
+  | {
+      kind: 'organize';
+    };
+export type AgentExtractMemoriesOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'skipped_conflict';
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
     };
 export type AgentGitCompareInput_AgentGitCompareSpec =
   | {
@@ -564,6 +1116,7 @@ export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceCons
   | 'unverified';
 export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+export type AgentHistoryImagesInput_HistoryRowAddress = Runtime.HistoryRowAddress;
 export type AgentHistoryRequestsInput_HistoryRowAddress = Runtime.HistoryRowAddress;
 export type AgentHistoryRequestsOutput_StepId = string;
 export type AgentHistoryRequestsOutput_ModelAttemptId = string;
@@ -583,6 +1136,58 @@ export type AgentHistoryRequestsOutput_AgentHistoryRequestRetry =
       kind: 'cancelled';
       [k: string]: unknown | undefined;
     };
+/**
+ * A macOS privacy grant (TCC) that the Host process itself needs before native
+ * Computer Use can run. This is operating-system state the user changes in
+ * System Settings, not a Maka grant; the Host observes it and commits the outcome.
+ */
+export type AgentHostPermissionsOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+/**
+ * Effective in the resident Host, missing, or granted to a fresh process only.
+ */
+export type AgentHostPermissionsOutput_HostPermissionState =
+  | 'missing'
+  | 'effective'
+  | 'pendingHost';
+export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
+export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
+export type AgentListRootSessionsInput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
+export type AgentListRootSessionsOutput_AgentSessionKind = 'agent' | 'room';
+export type AgentListRootSessionsOutput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentListRootSessionsOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentListRootSessionsOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentListRootSessionsOutput_AgentExecutorSelection;
+    };
+export type AgentListRootSessionsOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentListRootSessionsOutput_ExecutorEffort = string;
+export type AgentListRootSessionsOutput_AgentWorkspaceAccess =
+  | 'read_only'
+  | 'workspace_write'
+  | 'danger_full_access';
 export type AgentLoadHistoryCheckpointOutput_AgentCheckpointLoadState =
   | {
       kind: 'preparing';
@@ -678,6 +1283,10 @@ export type AgentLoadedHistoryCheckpointHistoryInput_HistoryPosition =
     }
   | {
       kind: 'event';
+      sequence: number;
+    }
+  | {
+      kind: 'after_event';
       sequence: number;
     };
 /**
@@ -805,8 +1414,20 @@ export type AgentLoadedHistoryCheckpointToolImageInput_HistoryRowAddress =
     };
 export type AgentLoadedHistoryCheckpointToolImageInput_FactId = string;
 export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
+export type AgentMarkBotReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentMarkBotReadOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoriesOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
+export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
 export type AgentMemoriesOutput_MemoryStatement =
   | 'unspecified'
@@ -826,7 +1447,7 @@ export type AgentMemoriesOutput_MemoryTemporal =
       end?: number | null;
     };
 export type AgentMemoryOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoryOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
+export type AgentMemoryOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoryOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
 export type AgentMemoryOutput_MemoryStatement =
   | 'unspecified'
@@ -892,23 +1513,33 @@ export type AgentMemoryHistoryOutput_MemorySource =
       observedAt: number;
     };
 export type AgentMemoryHistoryOutput_MemoryGeneration = 'user_input' | 'extraction';
-export type AgentOpenBotOutput_AgentBotRejection =
-  | 'disabled'
-  | 'creation_rejected'
-  | 'no_workspace';
-export type AgentPendingMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentPendingMemoriesOutput_MemoryState = 'active' | 'unresolved' | 'suppressed';
-export type AgentPendingMemoriesOutput_MemoryKind =
+export type AgentMemorySectionInput_MemoryScope =
+  | {
+      kind: 'personal';
+    }
+  | {
+      kind: 'project';
+      sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
+    };
+export type AgentMemorySectionInput_MemorySection = 'always' | 'automatic';
+export type AgentMemorySectionOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
+export type AgentMemorySectionOutput_MemoryState = 'active' | 'suppressed';
+export type AgentMemorySectionOutput_MemoryKind =
   | 'unspecified'
   | 'fact'
   | 'preference'
   | 'instruction';
-export type AgentPendingMemoriesOutput_MemoryStatement =
+export type AgentMemorySectionOutput_MemoryStatement =
   | 'unspecified'
   | 'assertion'
   | 'preference'
   | 'intention';
-export type AgentPendingMemoriesOutput_MemoryTemporal =
+export type AgentMemorySectionOutput_MemoryTemporal =
   | {
       kind: 'unspecified';
     }
@@ -920,53 +1551,85 @@ export type AgentPendingMemoriesOutput_MemoryTemporal =
       start: number;
       end?: number | null;
     };
+export type AgentOpenBotOutput_AgentBotRejection =
+  | 'disabled'
+  | 'creation_rejected'
+  | 'no_workspace';
 export type AgentPredictNextMessageInput_AgentPredictionTrigger = 'live' | 'catch_up';
-export type AgentPresetOutput_PresetRevision = number;
-export type AgentPresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
-export type AgentPresetOutput_PresetAvailability =
+export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
+  | 'caller_confirmed_quiescent'
+  | 'unverified';
+export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
+  'external_writers_not_fenced';
+/**
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
+ */
+export type AgentPreviewSpreadsheetInput_AgentFileReadTarget =
+  | AgentPreviewSpreadsheetInput_WorkspacePath
   | {
-      kind: 'available';
+      absolute: string;
     }
   | {
-      kind: 'disabled';
-    }
-  | {
-      kind: 'modelUnavailable';
-    }
-  | {
-      kind: 'thinkingLevelUnavailable';
+      attachment: AgentPreviewSpreadsheetInput_AgentAttachmentImageSource;
     };
-export type AgentPresetsOutput_PresetRevision = number;
-export type AgentPresetsOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
-export type AgentPresetsOutput_PresetAvailability =
+export type AgentPreviewSpreadsheetInput_AgentAttachmentImageSource =
   | {
-      kind: 'available';
+      kind: 'artifact';
+      id: string;
     }
   | {
-      kind: 'disabled';
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
     }
   | {
-      kind: 'modelUnavailable';
+      kind: 'uploaded';
+      id: string;
     }
   | {
-      kind: 'thinkingLevelUnavailable';
+      kind: 'history';
+      through: number;
+      position: AgentPreviewSpreadsheetInput_HistoryRowAddress;
+      attachmentIndex: number;
     };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentPreviewSpreadsheetInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentPreviewSpreadsheetInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentPreviewSpreadsheetInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentPreviewSpreadsheetInput_FactId = string;
+export type AgentPreviewSpreadsheetInput_RunId = string;
+export type AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason =
+  | 'corrupted'
+  | 'password_protected'
+  | 'unsafe_archive'
+  | 'unsupported_format';
+export type AgentPreviewSpreadsheetOutput_AgentFileKind =
+  | 'file'
+  | 'directory'
+  | 'symlink'
+  | 'other';
 export type AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -991,19 +1654,227 @@ export type AgentPublishCheckpointOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+export type AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer =
+  | {
+      status: 'applied';
+      revision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      changes: AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange[];
+    }
+  | {
+      status: 'conflict';
+      expectedRevision: number;
+      actualRevision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      conflictingFields?: string[];
+    }
+  | {
+      status: 'shortcut_failed';
+      revision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      failures: AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'failed';
+      message: string;
+    };
+export type AgentQuickToolsApplyResultInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsApplyResultInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsApplyResultInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsApplyResultInput_QuickToolsShortcutFailureReason =
+  | 'taken_by_another_app'
+  | 'registration_failed';
+export type AgentQuickToolsConnectInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsConnectInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsConnectOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsSyncInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsSyncInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsSyncInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 /**
- * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
-export type AgentReadFileInput_FileReadPath =
+export type AgentReadDocxPreviewInput_AgentFileReadTarget =
+  | AgentReadDocxPreviewInput_WorkspacePath
+  | {
+      absolute: string;
+    }
+  | {
+      attachment: AgentReadDocxPreviewInput_AgentAttachmentImageSource;
+    };
+export type AgentReadDocxPreviewInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadDocxPreviewInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadDocxPreviewInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadDocxPreviewInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadDocxPreviewInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadDocxPreviewInput_FactId = string;
+export type AgentReadDocxPreviewInput_RunId = string;
+export type AgentReadDocxPreviewOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * Reason a `.docx` archive could not be extracted for preview.
+ */
+export type AgentReadDocxPreviewOutput_AgentDocxInvalidReason =
+  | 'corrupt_archive'
+  | 'missing_document'
+  | 'malformed_xml'
+  | 'xml_too_large';
+/**
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
+ */
+export type AgentReadFileInput_AgentFileReadTarget =
   | AgentReadFileInput_WorkspacePath
   | {
       absolute: string;
+    }
+  | {
+      attachment: AgentReadFileInput_AgentAttachmentImageSource;
     };
+export type AgentReadFileInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileInput_FactId = string;
+export type AgentReadFileInput_RunId = string;
 /**
  * All parts are subscription items; only End admits a complete preview.
  * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
@@ -1050,6 +1921,65 @@ export type AgentReadFileOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadFileOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * A workspace file, Host-local external file, or session attachment selected for read-only preview.
+ */
+export type AgentReadFileRangeInput_AgentFileReadTarget =
+  | AgentReadFileRangeInput_WorkspacePath
+  | {
+      absolute: string;
+    }
+  | {
+      attachment: AgentReadFileRangeInput_AgentAttachmentImageSource;
+    };
+export type AgentReadFileRangeInput_AgentAttachmentImageSource =
+  | {
+      kind: 'artifact';
+      id: string;
+    }
+  | {
+      kind: 'room';
+      messageId: string;
+      attachmentIndex: number;
+    }
+  | {
+      kind: 'uploaded';
+      id: string;
+    }
+  | {
+      kind: 'history';
+      through: number;
+      position: AgentReadFileRangeInput_HistoryRowAddress;
+      attachmentIndex: number;
+    };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentReadFileRangeInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentReadFileRangeInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentReadFileRangeInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentReadFileRangeInput_FactId = string;
+export type AgentReadFileRangeInput_RunId = string;
 export type AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointFrame =
   | {
       kind: 'checkpoint';
@@ -1072,6 +2002,52 @@ export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceConsistency
   | 'unverified';
 export type AgentReadHistoryCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * All parts are subscription items; only End admits a complete preview.
+ * Offsets and byte counts refer to original bytes, not Base64 or UTF-16 lengths.
+ */
+export type AgentReadRemoteImageOutput_AgentFileReadPart =
+  | {
+      kind: 'begin';
+      version: string;
+      digest: string;
+      bytes: number;
+      content: AgentReadRemoteImageOutput_AgentFileContent;
+    }
+  | {
+      kind: 'chunk';
+      offset: number;
+      data: string;
+    }
+  | {
+      kind: 'end';
+      version: string;
+      digest: string;
+      bytes: number;
+    }
+  | {
+      kind: 'absent';
+    }
+  | {
+      kind: 'changed';
+    }
+  | {
+      kind: 'binary';
+      bytes: number;
+    }
+  | {
+      kind: 'unsupported';
+      fileKind: AgentReadRemoteImageOutput_AgentFileKind;
+    };
+export type AgentReadRemoteImageOutput_AgentFileContent =
+  | {
+      kind: 'text';
+    }
+  | {
+      kind: 'image';
+      mimeType: string;
+    };
+export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
 export type AgentReconcileMemoriesInput_MemoryScope =
   | {
       kind: 'personal';
@@ -1079,6 +2055,11 @@ export type AgentReconcileMemoriesInput_MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type AgentReconcileMemoriesInput_MemoryEdit =
   | {
@@ -1090,6 +2071,11 @@ export type AgentReconcileMemoriesInput_MemoryEdit =
     }
   | {
       kind: 'create';
+      body: string;
+      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
+    }
+  | {
+      kind: 'create_always';
       body: string;
       metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
     }
@@ -1152,9 +2138,55 @@ export type AgentReconcileMemoriesOutput_MemoryResult =
       revision: number;
     }
   | {
-      kind: 'unresolved';
+      kind: 'skipped_conflict';
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
       id: string;
       revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
+export type AgentRememberConversationInput_ConversationMemoryScope = 'project' | 'personal';
+export type AgentRememberConversationInput_ConversationMemoryMode = 'remember' | 'organize';
+export type AgentRememberConversationOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'skipped_conflict';
     }
   | {
       kind: 'retryable';
@@ -1215,9 +2247,19 @@ export type AgentRequestSystemPermissionOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
 /**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
  */
+export type AgentResolveRevealTargetInput_FileReadPath =
+  | AgentResolveRevealTargetInput_WorkspacePath
+  | {
+      absolute: string;
+    };
+export type AgentRespondBotChoiceOutput_AgentSendRejection =
+  | 'model_unavailable'
+  | 'workspace_unavailable'
+  | 'skills_unavailable'
+  | 'turn_stopped'
+  | 'original_operation_unsettled';
 export type AgentRestoreSessionCheckpointInput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -1229,6 +2271,7 @@ export type AgentRestoreSessionCheckpointInput_AgentWorkspaceAccess =
 export type AgentRestoreSessionCheckpointInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1256,6 +2299,182 @@ export type AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceConsiste
   | 'unverified';
 export type AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRoleOutput_AgentExecutorSelection;
+    };
+export type AgentRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentRolesOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentRolesOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentRolesOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentRolesOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRolesOutput_AgentExecutorSelection;
+    };
+export type AgentRolesOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentRolesOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentRolesOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRolesOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentRolesOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentRolesOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentRolesOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'set_topic';
@@ -1268,6 +2487,18 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'remove_members';
       memberSessionIds: string[];
+    }
+  | {
+      kind: 'add_remote_member';
+      rootId: string;
+      sessionId: string;
+      memberTitle?: string | null;
+      rootName?: string | null;
+    }
+  | {
+      kind: 'remove_remote_member';
+      rootId: string;
+      sessionId: string;
     }
   | {
       kind: 'react';
@@ -1302,9 +2533,21 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentRoomSearchOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentRoomSearchOutput_RunId = string;
-export type AgentRoomSearchOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentRoomSearchOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentRoomSearchOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -1315,6 +2558,12 @@ export type AgentRoomSearchOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentRoomSearchOutput_AgentRoomActor =
   | {
@@ -1377,6 +2626,11 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       sessionId: string;
       reason: string;
     };
+export type AgentSampleInput_AgentSampleRole = 'user' | 'assistant';
+export type AgentSampleInput_AgentSampleThinking =
+  | ('off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')
+  | 'least';
+export type AgentSampleOutput_ModelFinishReason = 'stop' | 'tool-calls' | 'length';
 export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
@@ -1384,15 +2638,170 @@ export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'netrc'
   | 'gh_cli';
 /**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSaveRoleInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSaveRoleInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentSaveRoleInput_AgentWorkspaceSelection =
+  | {
+      kind: 'isolated_git';
+      path: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentSaveRoleInput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleInput_AgentExecutorSelection;
+    };
+export type AgentSaveRoleInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentSaveRoleInput_ExecutorEffort = string;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentSaveRoleInput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentSaveRoleInput_RoleWorkspace = 'same' | 'worktree';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSaveRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSaveRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentSaveRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentSaveRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleOutput_AgentExecutorSelection;
+    };
+export type AgentSaveRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentSaveRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentSaveRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentSaveRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentSaveRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentSaveRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+/**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
 export type AgentSessionCheckpointRestoreReceiptInput_InstanceId = string[];
 export type AgentSessionCheckpointRestoreReceiptInput_Transport = 'local' | 'remote';
 export type AgentSessionCheckpointRestoreReceiptInput_RecoveryProtocol = 'journal_v1';
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionCheckpointRestoreReceiptInput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -1404,6 +2813,7 @@ export type AgentSessionCheckpointRestoreReceiptInput_AgentWorkspaceAccess =
 export type AgentSessionCheckpointRestoreReceiptInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1510,12 +2920,25 @@ export type AgentSessionCreateInput_AgentSessionWorkspaceTarget =
       path: string;
     };
 /**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSessionCreateInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSessionCreateInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
  * The next turn's choice, independent of an already admitted execution.
  * Model revisions are resolved afresh; preferences never grant execution authority.
  */
 export type AgentSessionCreateInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1550,6 +2973,7 @@ export type AgentSessionListOutput_AgentSessionActivity = 'idle' | 'working' | '
 export type AgentSessionListOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1572,10 +2996,6 @@ export type AgentSessionListOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionListOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionListOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -1586,6 +3006,15 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       title?: string | null;
       labels?: string[] | null;
       pinned?: boolean | null;
+      expectedRevision?: number | null;
+    }
+  | {
+      kind: 'set_system_prompt';
+      /**
+       * Conversation-specific instructions appended after workspace and role rules.
+       * Pass null or an empty/whitespace string to clear.
+       */
+      prompt?: string | null;
       expectedRevision?: number | null;
     }
   | {
@@ -1684,6 +3113,7 @@ export type AgentSessionManageOutput_AgentSessionActivity = 'idle' | 'working' |
 export type AgentSessionManageOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1706,10 +3136,6 @@ export type AgentSessionManageOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionManageOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionManageOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -1932,8 +3358,20 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentSessionManageOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
-export type AgentSessionManageOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AgentSessionManageOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionManageOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -1944,6 +3382,12 @@ export type AgentSessionManageOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentSessionManageOutput_AgentRoomActor =
   | {
@@ -2007,12 +3451,11 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentSessionManageOutput_AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -2022,6 +3465,7 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'session_unavailable'
   | 'history_unavailable'
   | 'closed';
+export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
@@ -2066,6 +3510,7 @@ export type AgentSessionReadOutput_AgentSessionActivity = 'idle' | 'working' | '
 export type AgentSessionReadOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2088,15 +3533,19 @@ export type AgentSessionReadOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionReadOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionReadOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
   | 'danger_full_access';
 export type AgentSessionReadOutput_RunId = string;
+export type AgentSessionReadOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 export type AgentSessionReadOutput_InteractionRequest =
   | {
       kind: 'session_approval';
@@ -2145,14 +3594,9 @@ export type AgentSessionReadOutput_InteractionRequest =
       basis?: AgentSessionReadOutput_PermissionBasis | null;
     }
   | {
-      kind: 'computer_app';
+      kind: 'historical';
       toolUseId: string;
-      nativeOperationId: string;
-      target: AgentSessionReadOutput_GrantTarget;
-      basis: AgentSessionReadOutput_PermissionBasis;
-      display: AgentSessionReadOutput_ComputerAppDisplay;
-      allowAlways: boolean;
-      authorityRevision: number;
+      summary: string;
     }
   | {
       kind: 'system_permission';
@@ -2187,10 +3631,6 @@ export type AgentSessionReadOutput_SessionApprovalAnswer =
   | {
       kind: 'client_capability';
       decision: AgentSessionReadOutput_ApprovalAllow;
-    }
-  | {
-      kind: 'computer_app';
-      decision: AgentSessionReadOutput_ComputerAppApproval;
     };
 export type AgentSessionReadOutput_ApprovalAllow = 'allow';
 export type AgentSessionReadOutput_PermissionApproval = {
@@ -2215,7 +3655,6 @@ export type AgentSessionReadOutput_Network =
  * not authority inferred from a command string or a plugin-supplied Session ID.
  */
 export type AgentSessionReadOutput_PermissionScope = 'once' | 'run' | 'session';
-export type AgentSessionReadOutput_ComputerAppApproval = 'once' | 'session' | 'always';
 export type AgentSessionReadOutput_AuthorizationObligation =
   | {
       kind: 'external';
@@ -2289,7 +3728,7 @@ export type AgentSessionReadOutput_FormField1 =
     };
 export type AgentSessionReadOutput_FormFormat = 'email' | 'uri' | 'date' | 'date-time';
 export type AgentSessionReadOutput_GrantCapability =
-  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | ('browser' | 'computer_audio' | 'desktop_mcp' | 'mcp')
   | 'browser_download'
   | 'browser_history'
   | 'browser_upload';
@@ -2310,14 +3749,7 @@ export type AgentSessionReadOutput_GrantScope =
       kind: 'mcp_tool';
       serverId: string;
       toolName: string;
-    }
-  | {
-      kind: 'computer_app';
-      platform: AgentSessionReadOutput_ComputerAppPlatform;
-      applicationId: string;
     };
-export type AgentSessionReadOutput_ComputerAppPlatform = 'macos' | 'windows';
-export type AgentSessionReadOutput_ComputerAppRisk = 'low' | 'high';
 /**
  * A macOS privacy grant (TCC) that the Host process itself needs before native
  * Computer Use can run. This is operating-system state the user changes in
@@ -2372,8 +3804,8 @@ export type AgentSessionReadOutput_InteractionOutcome =
       committedAt: number;
     }
   | {
-      kind: 'computer_app_decision';
-      decision: AgentSessionReadOutput_ComputerAppDecision;
+      kind: 'historical_decision';
+      decision: string;
       committedAt: number;
     }
   | {
@@ -2396,7 +3828,6 @@ export type AgentSessionReadOutput_PermissionDecision =
       scope: AgentSessionReadOutput_PermissionScope;
     };
 export type AgentSessionReadOutput_FormValue = string | number | boolean | string[];
-export type AgentSessionReadOutput_ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
 export type AgentSessionReadOutput_ClosureReason =
   | 'steered'
   | 'run_stopped'
@@ -2426,8 +3857,12 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentSessionReadOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
-export type AgentSessionReadOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
   | {
       kind: 'accepted';
@@ -2438,6 +3873,12 @@ export type AgentSessionReadOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -2509,6 +3950,7 @@ export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'no
 export type AgentSessionSendInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2532,6 +3974,77 @@ export type AgentSessionSendInput_ThinkingLevel =
  */
 export type AgentSessionSendInput_ExecutorEffort = string;
 export type AgentSessionSendInput_RunId = string;
+export type AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome =
+  | {
+      kind: 'saved';
+    }
+  | {
+      kind: 'empty';
+    }
+  | {
+      kind: 'skipped';
+      reason: string;
+    }
+  | {
+      kind: 'failed';
+      reason: string;
+    };
+export type AgentSetAutomaticMemoryOutput_MemoryBatchResult =
+  | {
+      kind: 'committed';
+      results: AgentSetAutomaticMemoryOutput_MemoryResult[];
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    };
+export type AgentSetAutomaticMemoryOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'skipped_conflict';
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
+export type AgentSetProjectMcpDecisionInput_AgentProjectMcpDecisionInput = 'trusted' | 'declined';
 export type AgentSystemPermissionStatusOutput_AgentSystemPermissionOutcome =
   | {
       kind: 'system_permission_granted';
@@ -2558,19 +4071,51 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
-export type AgentUpdatePresetInput_PresetRevision = number;
+export type AgentWatchBotOutboxOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
 /**
- * Omission preserves the setting; Default explicitly clears it.
+ * Selection cardinality for an inline Bot decision prompt.
  */
-export type AgentUpdatePresetInput_PresetThinkingChange =
+export type AgentWatchBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentWatchRolesOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentWatchRolesOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentWatchRolesOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentWatchRolesOutput_RoleBackend =
   | {
-      kind: 'default';
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentWatchRolesOutput_ThinkingLevel | null;
     }
   | {
-      kind: 'set';
-      value: AgentUpdatePresetInput_ThinkingLevel;
+      kind: 'executor';
+      selection: AgentWatchRolesOutput_AgentExecutorSelection;
     };
-export type AgentUpdatePresetInput_ThinkingLevel =
+export type AgentWatchRolesOutput_ThinkingLevel =
   | 'off'
   | 'minimal'
   | 'low'
@@ -2579,16 +4124,55 @@ export type AgentUpdatePresetInput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
-export type AgentUpdatePresetOutput_PresetRevision = number;
-export type AgentUpdatePresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentWatchRolesOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentWatchRolesOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentWatchRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentWatchRolesOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentWatchRolesOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentWatchRolesOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentWatchRolesOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+export type AgentWatchSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
+export type ToolProviderCallToolOutput_ImageDetail = 'auto' | 'low' | 'high' | 'original';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -2606,7 +4190,41 @@ export type SettingsAssistantPreferencesOutput_Mode =
   | 'workspace-write'
   | 'danger-full-access';
 export type SettingsAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
+export type SettingsAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
+export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+    };
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
+export type SettingsChannelPairInput_SettingsChannelPairingDecision =
+  | 'pending'
+  | 'approved'
+  | 'denied';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type SettingsChannelQueryOutput_InstanceId = string[];
+export type SettingsChannelQueryOutput_SettingsChannelPairingDecision =
+  | 'pending'
+  | 'approved'
+  | 'denied';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type SettingsChannelSaveInput_InstanceId = string[];
+export type SettingsChannelSaveInput_SettingsChannelCredentialAction =
+  | 'keep'
+  | 'replace'
+  | 'delete';
 export type SettingsConnectionUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -2647,6 +4265,61 @@ export type SettingsConnectionUsageLimitsOutput_UsagePeriod =
       kind: 'monthly';
     };
 export type SettingsResolveModelInput_ModelOverride = Runtime.ModelOverride;
+export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
+  | {
+      kind: 'compact_database';
+    }
+  | {
+      kind: 'reclaim_safe';
+      targets: SettingsStorageCleanupInput_SettingsStorageSafeTarget[];
+    }
+  | {
+      kind: 'remove_worktrees';
+      ids: string[];
+      allowDirtyIds?: string[];
+    }
+  | {
+      kind: 'purge_checkpoints';
+      sessionIds: string[];
+    }
+  | {
+      kind: 'remove_orphan_plugin_dir';
+      dirName: string;
+    }
+  | {
+      kind: 'apply_storage_lifecycle';
+      policy?: SettingsStorageCleanupInput_StorageLifecyclePolicy | null;
+      dryRun?: boolean;
+      maxSessions?: number | null;
+    };
+export type SettingsStorageCleanupInput_SettingsStorageSafeTarget =
+  | 'database'
+  | 'updates_cache'
+  | 'host_logs'
+  | 'orphan_checkpoints'
+  | 'clean_worktrees'
+  | 'orphan_plugin_data';
+export type SettingsStorageOverviewOutput_SettingsStorageCategoryId =
+  | 'conversations'
+  | 'worktrees'
+  | 'checkpoints'
+  | 'search_memory'
+  | 'plugins'
+  | 'system';
+export type SettingsStorageSessionsInput_SettingsStorageSessionFilter =
+  | 'all'
+  | 'archived'
+  | 'media'
+  | 'imported';
+export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus =
+  | 'working'
+  | 'idle'
+  | 'orphan'
+  | 'retired';
+export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState =
+  | 'clean'
+  | 'dirty'
+  | 'unknown';
 export type SettingsUpdateInput_Nullable_MapOf_ModelOverride = {
   [k: string]: SettingsUpdateInput_ModelOverride | undefined;
 } | null;
@@ -2669,14 +4342,6 @@ export type SettingsUpdateInput_ApiProtocol =
   | 'anthropic-messages';
 export type SettingsUpdateInput_ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type SettingsUpdateInput_RelayServiceTier = 'fast';
-export type SettingsUpdateWorkspaceLocationsOutput_ManagementRejection =
-  | 'invalid_bundle'
-  | 'download_failed'
-  | 'invalid_document'
-  | 'invalid_source'
-  | 'package_unavailable'
-  | 'instance_unavailable'
-  | 'parent_disabled';
 export type SettingsUsageOutput_UsageActivity =
   | {
       kind: 'model';
@@ -2719,6 +4384,14 @@ export type SettingsUsageOutput_UsageAuxiliarySource =
   | {
       kind: 'session_title';
       execution: SettingsUsageOutput_ExecutionIdentity;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'memory_extraction';
+      execution: SettingsUsageOutput_ExecutionIdentity;
+      operation: string;
+      claim_attempt: number;
+      attempt: number;
       [k: string]: unknown | undefined;
     }
   | {
@@ -2851,6 +4524,79 @@ export type SettingsUsageOutput_OperationCleanup =
  * Breakdown selected for a bounded summary page.
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+/**
+ * Language preference: "auto" or a canonical BCP 47 locale tag.
+ */
+export type SettingsWatchAssistantPreferencesOutput_LanguagePreference = string;
+/**
+ * Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).
+ */
+export type SettingsWatchAssistantPreferencesOutput_Language = string;
+export type SettingsWatchAssistantPreferencesOutput_ProfileAvatar =
+  | 'blue'
+  | 'green'
+  | 'rose'
+  | 'amber';
+/**
+ * User-facing isolation preset, independent of whether approval may be requested.
+ */
+export type SettingsWatchAssistantPreferencesOutput_Mode =
+  | 'read-only'
+  | 'workspace-write'
+  | 'danger-full-access';
+export type SettingsWatchAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
+export type SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
+export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+    };
+export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
+  | 'accepted'
+  | 'typing'
+  | 'completed'
+  | 'failed';
+export type ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome =
+  | 'delivered'
+  | 'retryable_failure'
+  | 'terminal_failure';
+export type ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file';
+export type ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage =
+  | 'accepted'
+  | 'typing'
+  | 'completed'
+  | 'failed';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type ChannelRuntimeChannelWorkerAccountsOutput_InstanceId = string[];
 export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
@@ -2901,27 +4647,115 @@ export type TerminalReadDisplayOutput_Color =
        */
       rgb: [number, number, number];
     };
+export type NotesApplyPatchOutput_NotesApplyPatchChange =
+  | {
+      kind: 'added';
+      note: NotesApplyPatchOutput_NoteDocument;
+    }
+  | {
+      kind: 'updated';
+      note: NotesApplyPatchOutput_NoteDocument;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+    }
+  | {
+      kind: 'moved';
+      fromId: string;
+      note: NotesApplyPatchOutput_NoteDocument;
+    };
+export type NotesReadInput_NotesReadMode = 'full' | 'outline';
+export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
   agent: {
-    askQuickQuestion: {
+    activateCheckpoint: {
       mode: 'mutation';
       input: {
         sessionId: string;
-        question: string;
-        requestId: string;
-        continueFrom?: string | null;
+        preparation: Runtime.RecoveryRef;
+        title: string;
+        permissions: Runtime.AgentWorkspacePermissions;
+        backend: Runtime.AgentBackendPreference;
         /**
-         * @maxItems 32
+         * Explicit target capabilities; source tool bindings and credentials are never adopted.
          */
-        history?: Runtime.QuickTurn[];
+        tools: string[];
+        appliedRole?: Runtime.AppliedRole | null;
+        acceptExternalWritersRisk: boolean;
       };
-      output: Runtime.QuickReplyInfo;
+      output: {
+        session: Runtime.AgentSession;
+        logicalSessionId: string;
+        activation: string;
+      };
+    };
+    agentRole: {
+      mode: 'mutation';
+      /**
+       * Lean agent-facing tool input for reading or managing file-driven Agent Roles.
+       */
+      input: {
+        hostCapabilityCeiling?: AgentAgentRoleInput_HostCapabilities | null;
+        action: AgentAgentRoleInput_AgentRoleToolAction;
+        slug?: AgentAgentRoleInput_RoleSlug | null;
+        location?: AgentAgentRoleInput_RoleLocation | null;
+        expectedDigest?: string | null;
+        renameFrom?: AgentAgentRoleInput_RoleSlug | null;
+        name?: string | null;
+        description?: string;
+        instruction?: string;
+        backend?: AgentAgentRoleInput_RoleBackend | null;
+        permissions?: AgentAgentRoleInput_RolePermissions;
+        workspaceMode?: AgentAgentRoleInput_RoleWorkspace;
+        skills?: string[];
+        enabled?: boolean;
+      };
+      output:
+        | {
+            kind: 'listed';
+            roles: AgentAgentRoleOutput_RoleSummary[];
+            writableLocations: AgentAgentRoleOutput_RoleLocation[];
+          }
+        | {
+            kind: 'read';
+            role?: AgentAgentRoleOutput_RoleDetail | null;
+          }
+        | {
+            kind: 'result';
+            result: AgentAgentRoleOutput_RoleResult;
+          };
+    };
+    attachmentDescriptor: {
+      mode: 'query';
+      input: Runtime.AgentAttachmentIsImageRead;
+      output: AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor | null;
     };
     attachmentImage: {
       mode: 'query';
       input: Runtime.AgentAttachmentImageRead;
       output: Runtime.AgentAttachmentImagePage;
+    };
+    attachmentIsImage: {
+      mode: 'query';
+      input: Runtime.AgentAttachmentIsImageRead;
+      output: boolean;
+    };
+    automaticMemory: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        beforeSequence?: number | null;
+      };
+      output: {
+        enabled: boolean;
+        epoch: number;
+        settledThrough: number;
+        pendingThrough?: number | null;
+        receipts: AgentAutomaticMemoryOutput_AutomaticMemoryReceipt[];
+        nextBeforeSequence?: number | null;
+      };
     };
     botOutbox: {
       mode: 'query';
@@ -2960,6 +4794,15 @@ export interface ServiceMethods {
          * Updates existing messages without advancing the unread cursor.
          */
         discoveryLink?: AgentBotOutboxOutput_AgentBotDiscoveryLink | null;
+        /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
         /**
          * @maxItems 100
          */
@@ -3007,9 +4850,7 @@ export interface ServiceMethods {
             revision: number;
           }
         | {
-            kind: 'unresolved';
-            id: string;
-            revision: number;
+            kind: 'skipped_conflict';
           }
         | {
             kind: 'retryable';
@@ -3048,6 +4889,48 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: Runtime.AgentChangeSession;
       output: Runtime.AgentSessionChanged;
+    };
+    changeSessionGroup: {
+      mode: 'mutation';
+      input:
+        | {
+            kind: 'create';
+            name: string;
+          }
+        | {
+            kind: 'rename';
+            groupId: string;
+            name: string;
+          }
+        | {
+            kind: 'delete';
+            groupId: string;
+          }
+        | {
+            kind: 'assign_session';
+            sessionId: string;
+            groupId: string | null;
+          };
+      output:
+        | {
+            kind: 'group';
+            group: AgentChangeSessionGroupOutput_AgentSessionGroup;
+          }
+        | {
+            kind: 'deleted';
+            groupId: string;
+          }
+        | {
+            kind: 'session_updated';
+            sessionId: string;
+            groupId: string | null;
+          }
+        | {
+            kind: 'not_found';
+          }
+        | {
+            kind: 'invalid';
+          };
     };
     changeSessionWorkspace: {
       mode: 'mutation';
@@ -3168,11 +5051,6 @@ export interface ServiceMethods {
         defaultCompactionPrompt: string;
       };
     };
-    computerApps: {
-      mode: 'query';
-      input: Runtime.AgentSessionRead;
-      output: Runtime.AgentComputerApps;
-    };
     context: {
       mode: 'query';
       input: Runtime.AgentContextRead;
@@ -3201,44 +5079,18 @@ export interface ServiceMethods {
       input: Runtime.AgentCreate;
       output: Runtime.AgentCreated;
     };
-    createPreset: {
+    declineProjectMcp: {
       mode: 'mutation';
       input: {
-        name: string;
-        description: string;
-        instruction?: string;
-        model: Runtime.ModelSelection;
-        thinkingLevel?: Runtime.ThinkingLevel | null;
-        enabled?: boolean;
+        sessionId: string;
+        revision: string;
       };
       output:
         | {
-            kind: 'saved';
-            preset: AgentCreatePresetOutput_Preset;
+            kind: 'declined';
           }
         | {
-            kind: 'deleted';
-            id: string;
-          }
-        | {
-            kind: 'notFound';
-          }
-        | {
-            kind: 'conflict';
-            actual: AgentCreatePresetOutput_PresetRevision;
-          }
-        | {
-            kind: 'nameConflict';
-          }
-        | {
-            kind: 'invalidInput';
-            field: string;
-          }
-        | {
-            kind: 'modelUnavailable';
-          }
-        | {
-            kind: 'thinkingLevelUnavailable';
+            kind: 'changed';
           };
     };
     deleteGitHubToken: {
@@ -3255,41 +5107,59 @@ export interface ServiceMethods {
             kind: 'invalid_token';
           };
     };
-    deletePreset: {
+    deleteRole: {
       mode: 'mutation';
       input: {
-        id: string;
-        expectedRevision: Runtime.PresetRevision;
+        slug: Runtime.RoleSlug;
+        location: Runtime.RoleLocation;
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+        expectedDigest?: string | null;
       };
       output:
         | {
             kind: 'saved';
-            preset: AgentDeletePresetOutput_Preset;
+            role: AgentDeleteRoleOutput_RoleDetail;
           }
         | {
             kind: 'deleted';
-            id: string;
+            slug: AgentDeleteRoleOutput_RoleSlug;
+            location: AgentDeleteRoleOutput_RoleLocation;
           }
         | {
             kind: 'notFound';
           }
         | {
             kind: 'conflict';
-            actual: AgentDeletePresetOutput_PresetRevision;
+            actualDigest: string;
           }
         | {
-            kind: 'nameConflict';
+            kind: 'slugConflict';
           }
         | {
             kind: 'invalidInput';
             field: string;
           }
         | {
-            kind: 'modelUnavailable';
+            kind: 'locationUnavailable';
+          }
+        | {
+            kind: 'permissionDenied';
+          }
+        | {
+            kind: 'backendUnavailable';
           }
         | {
             kind: 'thinkingLevelUnavailable';
           };
+    };
+    deliverRootOperation: {
+      mode: 'mutation';
+      input: {
+        requestDigest: string;
+        operation: AgentDeliverRootOperationInput_Operation;
+      };
+      output: unknown;
     };
     diagnostics: {
       mode: 'query';
@@ -3329,18 +5199,39 @@ export interface ServiceMethods {
     externalUsageLimits: {
       mode: 'query';
       input: {
-        runtime: Runtime.AgentNativeRuntime;
+        runtime: string;
+        refresh?: boolean;
       };
       output:
         | {
             kind: 'ready';
             limits: AgentExternalUsageLimitsOutput_UsageLimit[];
+            refreshing?: boolean;
           }
         | {
             kind: 'unsupported';
           }
         | {
             kind: 'unavailable';
+          };
+    };
+    extractMemories: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        model: AgentExtractMemoriesInput_ModelSelection;
+        scope: AgentExtractMemoriesInput_MemoryScope;
+        range: AgentExtractMemoriesInput_MemoryExtractionRange;
+        intent: AgentExtractMemoriesInput_MemoryExtractionIntent;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentExtractMemoriesOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
           };
     };
     fileCandidates: {
@@ -3357,11 +5248,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentForkReceipt;
       output: Runtime.AgentForkReceiptResult;
-    };
-    generateRecap: {
-      mode: 'mutation';
-      input: Runtime.AgentRecapGenerate;
-      output: Runtime.AgentRecapReceipt;
     };
     gitCompare: {
       mode: 'query';
@@ -3505,7 +5391,7 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         repo?: AgentGithubPullRequestsInput_AgentGitHubRepoRef | null;
-        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter & string;
+        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter;
         headBranch?: string | null;
       };
       output:
@@ -3621,6 +5507,26 @@ export interface ServiceMethods {
         load?: AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointLoad | null;
       };
     };
+    historyImages: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        /**
+         * Any original row in the Run whose images are listed.
+         */
+        position: AgentHistoryImagesInput_HistoryRowAddress;
+        after?: number | null;
+      };
+      /**
+       * The Run's tool results that produced images, oldest first, each with its call.
+       */
+      output: {
+        tools: Runtime.HistoryTool[];
+        next?: number | null;
+        [k: string]: unknown | undefined;
+      };
+    };
     historyLandmarks: {
       mode: 'query';
       input: Runtime.AgentHistoryLandmarksRead;
@@ -3647,6 +5553,22 @@ export interface ServiceMethods {
         next?: number | null;
         runTerminated: boolean;
         [k: string]: unknown | undefined;
+      };
+    };
+    hostPermissions: {
+      mode: 'query';
+      input: {
+        /**
+         * Omit for all grants. An empty selection returns only the Host identity.
+         */
+        grants?: Runtime.SystemPermissionGrant[] | null;
+      };
+      output: {
+        stateDomain: string;
+        supported: boolean;
+        application: string;
+        bundlePath: string | null;
+        grants: AgentHostPermissionsOutput_HostGrantState[];
       };
     };
     import: {
@@ -3678,6 +5600,37 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentFileListRead;
       output: Runtime.AgentFilePage;
+    };
+    listRootSessions: {
+      mode: 'query';
+      input: {
+        /**
+         * Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+         */
+        rootId?: string | null;
+        kind?: AgentListRootSessionsInput_AgentSessionKind | null;
+        scope?: AgentListRootSessionsInput_AgentSessionToolScope;
+        /**
+         * Optional parent Session ID when scope is "children"; defaults to your own Session.
+         */
+        parentSessionId?: string | null;
+        /**
+         * Case-insensitive substring matched against title or workspace path.
+         */
+        query?: string | null;
+        workspacePath?: string | null;
+        activity?: AgentListRootSessionsInput_AgentSessionActivity | null;
+        limit?: number | null;
+        cursor?: string | null;
+      };
+      output: {
+        sessions: AgentListRootSessionsOutput_AgentSessionSummary[];
+        nextCursor?: string | null;
+        /**
+         * Other computers enrolled on the same Maka Server (returned on local listings).
+         */
+        peers?: AgentListRootSessionsOutput_AgentRemotePeerSummary[];
+      };
     };
     loadHistoryCheckpoint: {
       mode: 'mutation';
@@ -3749,7 +5702,7 @@ export interface ServiceMethods {
         sessionId: string;
         position: AgentLoadedHistoryCheckpointHistoryInput_HistoryPosition;
         includeThinking?: boolean;
-        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView & string;
+        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView;
       };
       output: Runtime.AgentHistoryPage;
     };
@@ -3785,6 +5738,22 @@ export interface ServiceMethods {
         data: string;
       };
     };
+    loadedMemories: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        runId: Runtime.RunId;
+      };
+      output: AgentLoadedMemoriesOutput_LoadedMemory[];
+    };
+    lookupSubmission: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        idempotencyKey: string;
+      };
+      output: string | null;
+    };
     manageMcpServer: {
       mode: 'mutation';
       input: Runtime.AgentMcpConfigurationChange;
@@ -3817,6 +5786,15 @@ export interface ServiceMethods {
          * Updates existing messages without advancing the unread cursor.
          */
         discoveryLink?: AgentMarkBotReadOutput_AgentBotDiscoveryLink | null;
+        /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate[];
         /**
          * @maxItems 100
          */
@@ -3892,6 +5870,19 @@ export interface ServiceMethods {
         next?: number | null;
       };
     };
+    memorySection: {
+      mode: 'query';
+      input: {
+        scope: AgentMemorySectionInput_MemoryScope;
+        section: AgentMemorySectionInput_MemorySection;
+        after?: string | null;
+        limit: number;
+      };
+      output: {
+        records: AgentMemorySectionOutput_MemoryRecord[];
+        next?: string | null;
+      };
+    };
     memorySource: {
       mode: 'query';
       input: {
@@ -3943,8 +5934,8 @@ export interface ServiceMethods {
        */
       input: {
         /**
-         * Where the Bot Session is created on first use. Absent: the Host's first
-         * configured workspace root, so opening the Bot never needs another conversation.
+         * Where the Bot Session is created on first use. Absent: the Host's default
+         * filesystem root (home directory when available), so opening the Bot never needs another conversation.
          */
         workspace?: Runtime.AgentWorkspaceSelection | null;
         title?: string | null;
@@ -3965,18 +5956,6 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentPendingInteractions;
     };
-    pendingMemories: {
-      mode: 'query';
-      input: {
-        scope: Runtime.MemoryScope;
-        after?: string | null;
-        limit: number;
-      };
-      output: {
-        records: AgentPendingMemoriesOutput_MemoryRecord[];
-        next?: string | null;
-      };
-    };
     predictNextMessage: {
       mode: 'mutation';
       input: {
@@ -3990,17 +5969,24 @@ export interface ServiceMethods {
         suggestion?: string | null;
       };
     };
-    preset: {
-      mode: 'query';
+    prepareCheckpoint: {
+      mode: 'mutation';
+      /**
+       * Prepare exactly the checkpoint selected by the target Host's execution grant.
+       * No live Session or execution is created by this operation.
+       */
       input: {
-        id: string;
+        sessionId: string;
+        parent: string;
       };
-      output: AgentPresetOutput_PresetDetail | null;
-    };
-    presets: {
-      mode: 'query';
-      input: {};
-      output: AgentPresetsOutput_PresetSummary[];
+      output: {
+        operation: string;
+        sessionId: string;
+        logicalSessionId: string;
+        head: AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead;
+        path: string;
+        workspace: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot | null;
+      };
     };
     previewHistoryCheckpoint: {
       mode: 'query';
@@ -4010,6 +5996,67 @@ export interface ServiceMethods {
         subtreeDigest: string;
         sessions: AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession[];
       };
+    };
+    previewSpreadsheet: {
+      mode: 'query';
+      /**
+       * One bounded spreadsheet preview page (.xlsx / .xlsm / .xls / .xlsb / .ods).
+       * A version is a consistency precondition, never read authority.
+       */
+      input: {
+        sessionId: string;
+        path: AgentPreviewSpreadsheetInput_AgentFileReadTarget;
+        sheet?: string | null;
+        rowOffset?: number;
+        rowLimit?: number;
+        expectedVersion?: string | null;
+      };
+      /**
+       * Result of a bounded spreadsheet preview query.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            fileBytes: number;
+            sheets: string[];
+            totalSheets: number;
+            sheetsTruncated: boolean;
+            activeSheet: string;
+            activeSheetIndex: number;
+            headers: string[];
+            rows: string[][];
+            rowOffset: number;
+            totalRows: number;
+            totalCols: number;
+            rowsTruncated: boolean;
+            colsTruncated: boolean;
+            omittedRows: number;
+            omittedCols: number;
+            cellsTruncated: boolean;
+          }
+        | {
+            kind: 'version_mismatch';
+            currentVersion: string;
+            totalBytes: number;
+          }
+        | {
+            kind: 'too_large';
+            bytes: number;
+            maxBytes: number;
+          }
+        | {
+            kind: 'invalid';
+            reason: AgentPreviewSpreadsheetOutput_AgentSpreadsheetInvalidReason;
+            bytes: number;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentPreviewSpreadsheetOutput_AgentFileKind;
+          };
     };
     project: {
       mode: 'mutation';
@@ -4030,6 +6077,7 @@ export interface ServiceMethods {
             path: string;
             revision: string;
             trusted: boolean;
+            declined?: boolean;
             servers: AgentProjectMcpOutput_AgentMcpServerView[];
             disabled: string[];
           };
@@ -4057,6 +6105,10 @@ export interface ServiceMethods {
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
         /**
+         * Source-certified eligibility of this exact snapshot, not execution authority.
+         */
+        continuation: AgentPublishCheckpointOutput_AgentCheckpointContinuation;
+        /**
          * Cleanup failure does not undo a successful publication.
          */
         cleanupPending: boolean;
@@ -4073,6 +6125,109 @@ export interface ServiceMethods {
       input: Runtime.AgentQueueMessage;
       output: Runtime.AgentQueueMessageResult;
     };
+    quickToolsApplyResult: {
+      mode: 'query';
+      /**
+       * Reports the local CAS + shortcut registration result for a direct apply event.
+       */
+      input: {
+        clientId: string;
+        requestId: string;
+        result: AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer;
+      };
+      output: {
+        accepted: boolean;
+      };
+    };
+    quickToolsConnect: {
+      mode: 'subscription';
+      /**
+       * Opens a desktop-client lifetime subscription that registers the client's in-memory
+       * QuickTools snapshot and receives direct apply commands when permitted.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsConnectInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsConnectInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsConnectInput_QuickToolCommandInfo[];
+      };
+      output:
+        | {
+            kind: 'connected';
+            clientId: string;
+            revision: number;
+          }
+        | {
+            kind: 'apply';
+            requestId: string;
+            expectedRevision: number;
+            expectedBefore: AgentQuickToolsConnectOutput_QuickToolsPreferences;
+            changes: AgentQuickToolsConnectOutput_QuickToolsPreferenceChange[];
+          };
+    };
+    quickToolsSync: {
+      mode: 'query';
+      /**
+       * Refreshes the in-memory QuickTools snapshot for an already connected desktop client.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsSyncInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsSyncInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsSyncInput_QuickToolCommandInfo[];
+      };
+      output: {
+        accepted: boolean;
+        revision: number;
+      };
+    };
+    readDocxPreview: {
+      mode: 'query';
+      /**
+       * One bounded read-only OOXML (`.docx`) preview extraction request.
+       */
+      input: {
+        sessionId: string;
+        path: AgentReadDocxPreviewInput_AgentFileReadTarget;
+      };
+      /**
+       * Extracted Markdown and metadata from an authorized `.docx` file.
+       */
+      output:
+        | {
+            kind: 'ready';
+            version: string;
+            rangeVersion: string;
+            bytes: number;
+            markdown: string;
+            title?: string | null;
+            author?: string | null;
+            paragraphCount: number;
+            wordCount: number;
+            truncated: boolean;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'changed';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: AgentReadDocxPreviewOutput_AgentFileKind;
+          }
+        | {
+            kind: 'encrypted';
+            bytes: number;
+          }
+        | {
+            kind: 'invalid';
+            bytes: number;
+            reason: AgentReadDocxPreviewOutput_AgentDocxInvalidReason;
+          };
+    };
     readFile: {
       mode: 'subscription';
       /**
@@ -4080,10 +6235,56 @@ export interface ServiceMethods {
        */
       input: {
         sessionId: string;
-        path: AgentReadFileInput_FileReadPath;
+        path: AgentReadFileInput_AgentFileReadTarget;
         expectedVersion?: string | null;
+        /**
+         * When true (e.g. inline Markdown image rendering), stop after sniffing the
+         * header if the file is not a supported image instead of buffering and streaming text.
+         */
+        imageOnly?: boolean;
       };
       output: AgentReadFileOutput_AgentFileReadPart | null;
+    };
+    readFileRange: {
+      mode: 'query';
+      /**
+       * One bounded byte-range read for binary preview (e.g. PDF pagination).
+       * A version is a consistency precondition, never read authority.
+       */
+      input: {
+        sessionId: string;
+        path: AgentReadFileRangeInput_AgentFileReadTarget;
+        offset: number;
+        limit: number;
+        expectedVersion?: string | null;
+      };
+      /**
+       * Result of a bounded byte-range read.
+       * Offsets and byte counts refer to raw file bytes, not Base64 string lengths.
+       */
+      output:
+        | {
+            kind: 'ready';
+            dataBase64: string;
+            offset: number;
+            bytesRead: number;
+            totalBytes: number;
+            eof: boolean;
+            version: string;
+            mimeType: string;
+          }
+        | {
+            kind: 'version_mismatch';
+            currentVersion: string;
+            totalBytes: number;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: Runtime.AgentFileKind;
+          };
     };
     readHistoryCheckpoint: {
       mode: 'subscription';
@@ -4114,15 +6315,40 @@ export interface ServiceMethods {
             text: string;
           };
     };
+    readRemoteImage: {
+      mode: 'subscription';
+      /**
+       * One bounded, SSRF-checked public HTTPS raster image fetch for Stage preview.
+       */
+      input: {
+        sessionId: string;
+        url: string;
+      };
+      output: AgentReadRemoteImageOutput_AgentFileReadPart | null;
+    };
+    readRootResource: {
+      mode: 'query';
+      input: Runtime.ReadInput;
+      output:
+        | {
+            kind: 'page';
+            value: unknown;
+          }
+        | {
+            kind: 'image';
+            mimeType: string;
+            data: string;
+          }
+        | {
+            kind: 'audio';
+            mimeType: string;
+            data: string;
+          };
+    };
     recall: {
       mode: 'subscription';
       input: Runtime.RecallQuery;
       output: Runtime.AgentRecallPage;
-    };
-    recap: {
-      mode: 'query';
-      input: Runtime.AgentRecapRead;
-      output: Runtime.AgentRecapReceipt | null;
     };
     reconcileMemories: {
       mode: 'mutation';
@@ -4140,6 +6366,30 @@ export interface ServiceMethods {
             kind: 'retryable';
             reason: string;
           };
+    };
+    rememberConversation: {
+      mode: 'mutation';
+      /**
+       * The Host derives the instruction, model and source range from the calling Run.
+       */
+      input: {
+        scope?: AgentRememberConversationInput_ConversationMemoryScope;
+        mode?: AgentRememberConversationInput_ConversationMemoryMode;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentRememberConversationOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
+          };
+    };
+    requestMemoryExtraction: {
+      mode: 'mutation';
+      input: {};
+      output: boolean;
     };
     requestSystemPermission: {
       mode: 'mutation';
@@ -4172,10 +6422,54 @@ export interface ServiceMethods {
             absolute: string;
           };
     };
+    resolveRevealTarget: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        path: AgentResolveRevealTargetInput_FileReadPath;
+      };
+      output: string;
+    };
     respond: {
       mode: 'mutation';
       input: Runtime.AgentInteractionRespond;
       output: Runtime.AgentInteractionResult;
+    };
+    respondBotChoice: {
+      mode: 'mutation';
+      /**
+       * Submit the user's decision for a Bot inline choice card.
+       */
+      input: {
+        sessionId: string;
+        sequence: number;
+        choiceId: string;
+        selectedOptionIds?: string[];
+        note?: string | null;
+      };
+      /**
+       * Atomic settlement outcome for `agent.respondBotChoice`.
+       */
+      output:
+        | {
+            kind: 'resolved';
+            sequence: number;
+            choiceId: string;
+            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            messageId: string;
+            choiceResolutionRevision: number;
+          }
+        | {
+            kind: 'already_resolved';
+            sequence: number;
+            choiceId: string;
+            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            choiceResolutionRevision?: number | null;
+          }
+        | {
+            kind: 'rejected';
+            reason: AgentRespondBotChoiceOutput_AgentSendRejection;
+          };
     };
     restoreSessionCheckpoint: {
       mode: 'mutation';
@@ -4200,6 +6494,28 @@ export interface ServiceMethods {
         head: AgentRestoreSessionCheckpointOutput_AgentHistoryCheckpointHead;
         workspace: AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceSnapshot;
         path: string;
+      };
+    };
+    role: {
+      mode: 'query';
+      input: {
+        slug: Runtime.RoleSlug;
+        location?: Runtime.RoleLocation | null;
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: AgentRoleOutput_RoleDetail | null;
+    };
+    roles: {
+      mode: 'query';
+      input: {
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: {
+        revision: number;
+        roles: AgentRolesOutput_RoleSummary[];
+        writableLocations: AgentRolesOutput_RoleLocation[];
       };
     };
     roomManage: {
@@ -4260,6 +6576,30 @@ export interface ServiceMethods {
         pinned: Runtime.AgentRoomMessage[];
       };
     };
+    sample: {
+      mode: 'mutation';
+      input: {
+        system?: string | null;
+        /**
+         * @minItems 1
+         */
+        messages: [AgentSampleInput_AgentSampleMessage, ...AgentSampleInput_AgentSampleMessage[]];
+        sessionId?: string | null;
+        model?: AgentSampleInput_ModelSelection | null;
+        thinkingLevel?: AgentSampleInput_AgentSampleThinking | null;
+        maxTokens?: number | null;
+      };
+      /**
+       * Durable completion payload of an accounted model sampling mutation.
+       */
+      output: {
+        modelId: string;
+        text: string;
+        finishReason: AgentSampleOutput_ModelFinishReason;
+        usage: AgentSampleOutput_ModelUsage;
+        durationMs: number;
+      };
+    };
     saveFile: {
       mode: 'mutation';
       input: {
@@ -4290,6 +6630,62 @@ export interface ServiceMethods {
             kind: 'invalid_token';
           };
     };
+    saveRole: {
+      mode: 'mutation';
+      input: {
+        hostCapabilityCeiling?: AgentSaveRoleInput_HostCapabilities | null;
+        slug: AgentSaveRoleInput_RoleSlug;
+        location: AgentSaveRoleInput_RoleLocation;
+        sessionId?: string | null;
+        workspace?: AgentSaveRoleInput_AgentWorkspaceSelection | null;
+        expectedDigest?: string | null;
+        renameFrom?: AgentSaveRoleInput_RoleSlug | null;
+        name: string;
+        description?: string;
+        instruction?: string;
+        backend?: AgentSaveRoleInput_RoleBackend | null;
+        permissions?: AgentSaveRoleInput_RolePermissions;
+        workspaceMode?: AgentSaveRoleInput_RoleWorkspace;
+        skills?: string[];
+        enabled?: boolean;
+      };
+      output:
+        | {
+            kind: 'saved';
+            role: AgentSaveRoleOutput_RoleDetail;
+          }
+        | {
+            kind: 'deleted';
+            slug: AgentSaveRoleOutput_RoleSlug;
+            location: AgentSaveRoleOutput_RoleLocation;
+          }
+        | {
+            kind: 'notFound';
+          }
+        | {
+            kind: 'conflict';
+            actualDigest: string;
+          }
+        | {
+            kind: 'slugConflict';
+          }
+        | {
+            kind: 'invalidInput';
+            field: string;
+          }
+        | {
+            kind: 'locationUnavailable';
+          }
+        | {
+            kind: 'permissionDenied';
+          }
+        | {
+            kind: 'backendUnavailable';
+          }
+        | {
+            kind: 'thinkingLevelUnavailable';
+          };
+    };
     schedule: {
       mode: 'mutation';
       input: Runtime.AgentScheduleChange;
@@ -4314,7 +6710,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       /**
        * A directory on the Host: an absolute path, `~` standing for the home
-       * directory, within the configured workspace locations.
+       * directory, outside Maka's private state.
        */
       input: {
         path: string;
@@ -4340,14 +6736,35 @@ export interface ServiceMethods {
     sessionCreate: {
       mode: 'mutation';
       input: {
+        /**
+         * Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+         */
+        hostCapabilities?: AgentSessionCreateInput_HostCapabilities;
+        /**
+         * Root that will own the new Session. Workspace paths are resolved there.
+         */
+        targetRoot?: string | null;
+        /**
+         * Revision of the material the caller used to prepare this Session.
+         */
+        sourceRevision?: string | null;
+        /**
+         * Digest of an optional patch prepared by the caller.
+         */
+        patchDigest?: string | null;
         title: string;
         kind?: AgentSessionCreateInput_AgentSessionKind | null;
         labels?: string[];
         workspace?: AgentSessionCreateInput_AgentSessionWorkspaceTarget | null;
-        presetId?: string | null;
+        role?: AgentSessionCreateInput_RoleSlug | null;
+        roleLocation?: AgentSessionCreateInput_RoleLocation | null;
         backend?: AgentSessionCreateInput_AgentBackendPreference | null;
         automaticTitle?: boolean | null;
         tools?: string[] | null;
+        /**
+         * Optional conversation-specific instructions appended after workspace and role rules.
+         */
+        systemPrompt?: string | null;
         /**
          * Seed the new conversation from an existing Session prefix instead of starting empty.
          */
@@ -4372,11 +6789,23 @@ export interface ServiceMethods {
             reason: Runtime.AgentRejection;
           };
     };
+    sessionGroups: {
+      mode: 'query';
+      input: {};
+      output: {
+        revision: string;
+        groups: AgentSessionGroupsOutput_AgentSessionGroup[];
+      };
+    };
     sessionList: {
       mode: 'query';
       input: {
+        /**
+         * Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+         */
+        rootId?: string | null;
         kind?: AgentSessionListInput_AgentSessionKind | null;
-        scope?: AgentSessionListInput_AgentSessionToolScope & string;
+        scope?: AgentSessionListInput_AgentSessionToolScope;
         /**
          * Optional parent Session ID when scope is "children"; defaults to your own Session.
          */
@@ -4393,6 +6822,10 @@ export interface ServiceMethods {
       output: {
         sessions: AgentSessionListOutput_AgentSessionSummary[];
         nextCursor?: string | null;
+        /**
+         * Other computers enrolled on the same Maka Server (returned on local listings).
+         */
+        peers?: AgentSessionListOutput_AgentRemotePeerSummary[];
       };
     };
     sessionManage: {
@@ -4450,6 +6883,16 @@ export interface ServiceMethods {
         tools: string[];
       };
     };
+    sessionMetadata: {
+      mode: 'query';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
+      };
+    };
     sessionRead: {
       mode: 'query';
       input: {
@@ -4457,7 +6900,7 @@ export interface ServiceMethods {
          * Target Session or Room ID. Omit to inspect your own Session.
          */
         sessionId?: string | null;
-        view?: AgentSessionReadInput_AgentSessionTranscriptView & string;
+        view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
          * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
@@ -4479,6 +6922,7 @@ export interface ServiceMethods {
       };
       output: {
         session: AgentSessionReadOutput_AgentSessionSummary;
+        systemPrompt?: string | null;
         run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
         pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
         queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
@@ -4491,6 +6935,10 @@ export interface ServiceMethods {
     sessionSend: {
       mode: 'mutation';
       input: {
+        /**
+         * Owning Root, or use a Root-qualified Session URI in sessionId.
+         */
+        rootId?: string | null;
         sessionId: string;
         message: string;
         /**
@@ -4535,7 +6983,46 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: boolean;
     };
+    setAutomaticMemory: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        enabled: boolean;
+      };
+      output: {
+        enabled: boolean;
+        epoch: number;
+        settledThrough: number;
+        pendingThrough?: number | null;
+        receipts: AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt[];
+        nextBeforeSequence?: number | null;
+      };
+    };
     setCompactionPrompt: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        expectedRevision: number;
+        prompt: string | null;
+      };
+      output: Runtime.AgentMetadataResult;
+    };
+    setProjectMcpDecision: {
+      mode: 'mutation';
+      input: {
+        workspace: AgentSetProjectMcpDecisionInput_AgentWorkspace;
+        revision: string;
+        decision: AgentSetProjectMcpDecisionInput_AgentProjectMcpDecisionInput;
+      };
+      output:
+        | {
+            kind: 'saved';
+          }
+        | {
+            kind: 'changed';
+          };
+    };
+    setSystemPrompt: {
       mode: 'mutation';
       input: {
         sessionId: string;
@@ -4588,13 +7075,24 @@ export interface ServiceMethods {
       input: Runtime.AgentStop;
       output: Runtime.AgentStopped;
     };
-    stopComputerApp: {
+    submitMessage: {
       mode: 'mutation';
       input: {
         sessionId: string;
-        operationId: string;
+        idempotencyKey?: string | null;
+        message: string;
+        attachments?: string[];
+        backend?: Runtime.AgentBackendPreference | null;
       };
-      output: Runtime.AgentStopped;
+      output:
+        | {
+            kind: 'queued';
+            messageId: string;
+          }
+        | {
+            kind: 'duplicate';
+            messageId: string;
+          };
     };
     systemPermissionStatus: {
       mode: 'query';
@@ -4603,6 +7101,30 @@ export interface ServiceMethods {
         outcome: AgentSystemPermissionStatusOutput_AgentSystemPermissionOutcome | null;
         grants: AgentSystemPermissionStatusOutput_AgentSystemPermissionState[];
         requestable: boolean;
+      };
+    };
+    systemPrompt: {
+      mode: 'query';
+      input: Runtime.AgentSessionRead;
+      output: {
+        revision: number;
+        prompt: string | null;
+      };
+    };
+    testScheduleScript: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        source: string;
+        taskId?: string | null;
+      };
+      output: {
+        ok: boolean;
+        triggered?: boolean | null;
+        stdout: string;
+        stderr: string;
+        error?: string | null;
+        durationMs: number;
       };
     };
     toolImage: {
@@ -4633,48 +7155,6 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: Runtime.AgentGlobalInstructionsUpdate;
       output: Runtime.AgentGlobalInstructionsUpdated;
-    };
-    updatePreset: {
-      mode: 'mutation';
-      input: {
-        id: string;
-        expectedRevision: AgentUpdatePresetInput_PresetRevision;
-        name?: string | null;
-        description?: string | null;
-        instruction?: string | null;
-        model?: AgentUpdatePresetInput_ModelSelection | null;
-        thinkingLevel?: AgentUpdatePresetInput_PresetThinkingChange | null;
-        enabled?: boolean | null;
-      };
-      output:
-        | {
-            kind: 'saved';
-            preset: AgentUpdatePresetOutput_Preset;
-          }
-        | {
-            kind: 'deleted';
-            id: string;
-          }
-        | {
-            kind: 'notFound';
-          }
-        | {
-            kind: 'conflict';
-            actual: AgentUpdatePresetOutput_PresetRevision;
-          }
-        | {
-            kind: 'nameConflict';
-          }
-        | {
-            kind: 'invalidInput';
-            field: string;
-          }
-        | {
-            kind: 'modelUnavailable';
-          }
-        | {
-            kind: 'thinkingLevelUnavailable';
-          };
     };
     uploadAttachment: {
       mode: 'mutation';
@@ -4724,6 +7204,15 @@ export interface ServiceMethods {
          */
         discoveryLink?: AgentWatchBotOutboxOutput_AgentBotDiscoveryLink | null;
         /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        /**
          * @maxItems 100
          */
         messages: AgentWatchBotOutboxOutput_AgentBotMessage[];
@@ -4768,10 +7257,59 @@ export interface ServiceMethods {
       };
       output: Runtime.AgentModelsPage;
     };
+    watchRoles: {
+      mode: 'subscription';
+      input: {
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: {
+        revision: number;
+        roles: AgentWatchRolesOutput_RoleSummary[];
+        writableLocations: AgentWatchRolesOutput_RoleLocation[];
+      };
+    };
     watchSchedules: {
       mode: 'subscription';
       input: Runtime.AgentScheduleRead;
       output: Runtime.AgentSchedules;
+    };
+    watchSessionGroups: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        revision: string;
+        groups: AgentWatchSessionGroupsOutput_AgentSessionGroup[];
+      };
+    };
+    watchSessionMetadata: {
+      mode: 'subscription';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
+      };
+    };
+    watchWorkerProgress: {
+      mode: 'subscription';
+      input: Runtime.AgentWorkerProgressRead;
+      output: Runtime.AgentWorkerProgressFrame;
+    };
+    withdrawSubmission: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        messageId: string;
+      };
+      output:
+        | {
+            kind: 'delivered';
+          }
+        | {
+            kind: 'cancelled';
+          };
     };
     work: {
       mode: 'query';
@@ -4797,6 +7335,29 @@ export interface ServiceMethods {
           };
     };
   };
+  toolProvider: {
+    callTool: {
+      mode: 'mutation';
+      input: {
+        name: string;
+        arguments: unknown;
+        sessionId: string;
+        workspacePath?: string | null;
+      };
+      output: {
+        content: unknown;
+        isError?: boolean;
+        images?: ToolProviderCallToolOutput_AgentToolProviderImage[];
+      };
+    };
+    listTools: {
+      mode: 'query';
+      input: {};
+      output: {
+        tools: ToolProviderListToolsOutput_AgentToolProviderTool[];
+      };
+    };
+  };
   settings: {
     assistantPreferences: {
       mode: 'query';
@@ -4815,6 +7376,13 @@ export interface ServiceMethods {
         memory: SettingsAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
+        decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
+        imageGeneration: SettingsAssistantPreferencesOutput_ImageGenerationPolicy;
+        imageGenerationChoices: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice[];
+        imageGenerationResolved: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
+        storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
+        remoteModelSharing: SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy;
       };
     };
     catalogModels: {
@@ -4998,6 +7566,116 @@ export interface ServiceMethods {
         after: SettingsCatalogModelsOutput_CatalogModelReference | null;
       };
     };
+    channelBumpGeneration: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelPair: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+        conversationId: string;
+        senderId: string;
+        decision: SettingsChannelPairInput_SettingsChannelPairingDecision;
+        proactiveEnabled?: boolean | null;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelQuery: {
+      mode: 'query';
+      input: {
+        channelKind?: string | null;
+      };
+      output: {
+        channels: SettingsChannelQueryOutput_SettingsChannel[];
+        installations: SettingsChannelQueryOutput_SettingsChannelInstallation[];
+      };
+    };
+    channelRemove: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelSave: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+        installationId: SettingsChannelSaveInput_InstanceId;
+        providerPackage: string;
+        channelKind: string;
+        enabled: boolean;
+        config: unknown;
+        credential: SettingsChannelSaveInput_SettingsChannelCredentialAction;
+        resetGeneration?: boolean;
+        resetPairings?: boolean;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
     connection: {
       mode: 'query';
       input: {
@@ -5120,6 +7798,76 @@ export interface ServiceMethods {
       input: Runtime.SetDefaultConnectionTargetInput;
       output: Runtime.CatalogMutationResult;
     };
+    storageArchivedSessions: {
+      mode: 'query';
+      input: {};
+      output: {
+        items: SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef[];
+      };
+    };
+    storageCheckpoints: {
+      mode: 'query';
+      input: {};
+      output: {
+        sharedStorage: boolean;
+        totalBytes: number;
+        orphanBytes: number;
+        orphanObjectCount: number;
+        orphanSessionCount: number;
+        activeOperationCount: number;
+        sessions: SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessionItem[];
+      };
+    };
+    storageCleanup: {
+      mode: 'mutation';
+      input: {
+        action: SettingsStorageCleanupInput_SettingsStorageCleanupAction;
+      };
+      output: {
+        reclaimedBytes: number;
+        removedItems: number;
+        skippedItems: number;
+      };
+    };
+    storageOverview: {
+      mode: 'query';
+      input: {
+        waitForDbstat?: boolean;
+      };
+      output: {
+        stateRootPath: string;
+        totalBytes: number;
+        reclaimableSafeBytes: number;
+        categories: SettingsStorageOverviewOutput_SettingsStorageCategory[];
+        details: SettingsStorageOverviewOutput_SettingsStorageOverviewDetails;
+      };
+    };
+    storageSessions: {
+      mode: 'query';
+      input: {
+        filter?: SettingsStorageSessionsInput_SettingsStorageSessionFilter;
+        query?: string;
+        offset?: number;
+        limit?: number;
+      };
+      output: {
+        totalCount: number;
+        filteredCount: number;
+        archivedCount: number;
+        archivedReclaimableBytes: number;
+        items: SettingsStorageSessionsOutput_SettingsStorageSessionItem[];
+        hasMore: boolean;
+      };
+    };
+    storageWorktrees: {
+      mode: 'query';
+      input: {};
+      output: {
+        totalBytes: number;
+        cleanReclaimableBytes: number;
+        items: SettingsStorageWorktreesOutput_SettingsStorageWorktreeItem[];
+      };
+    };
     transcribeDictation: {
       mode: 'query';
       input: {
@@ -5156,31 +7904,6 @@ export interface ServiceMethods {
       input: Runtime.PricingUpdate;
       output: Runtime.SettingsPricingResult;
     };
-    updateWorkspaceLocations: {
-      mode: 'mutation';
-      input: {
-        source: Runtime.DeploymentRef;
-        roots: Runtime.DirectoryRootSpec[];
-      };
-      /**
-       * A deterministic refusal is a recorded business result. Uncertain SQL/worker
-       * failures remain in the original operation journal's Unknown outcome.
-       */
-      output:
-        | {
-            status: 'committed';
-            value: SettingsUpdateWorkspaceLocationsOutput_SettingsWorkspaceLocations;
-          }
-        | {
-            status: 'conflict';
-            currentRevision: number;
-          }
-        | {
-            status: 'rejected';
-            reason: SettingsUpdateWorkspaceLocationsOutput_ManagementRejection;
-            diagnostic?: string | null;
-          };
-    };
     usage: {
       mode: 'query';
       input: Runtime.SettingsUsageRead;
@@ -5203,10 +7926,279 @@ export interface ServiceMethods {
         nextCursor: SettingsUsageSummaryOutput_UsageGroupCursor | null;
       };
     };
-    workspaceLocations: {
-      mode: 'query';
+    watchAssistantPreferences: {
+      mode: 'subscription';
       input: {};
-      output: SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations | null;
+      output: {
+        predictions: SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings;
+        defaultPredictionPrompt: string;
+        language: SettingsWatchAssistantPreferencesOutput_LanguagePreference | null;
+        resolvedLanguage: SettingsWatchAssistantPreferencesOutput_Language;
+        compactionPrompt: string;
+        defaultCompactionPrompt: string;
+        revision: number;
+        displayName: string;
+        avatar: SettingsWatchAssistantPreferencesOutput_ProfileAvatar | null;
+        workspaceInstructions: boolean;
+        memory: SettingsWatchAssistantPreferencesOutput_MemoryPolicy;
+        defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
+        shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
+        decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
+        imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;
+        imageGenerationChoices: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice[];
+        imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
+        storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
+        remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
+      };
+    };
+  };
+  channelRuntime: {
+    channelCredentialRead: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+      };
+      output:
+        | {
+            kind: 'found';
+            secret?: string | null;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelCredentialWrite: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        clear?: boolean;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelFeedbackAck: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        throughSequence: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelInboundSubmit: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        conversationId: string;
+        senderId: string;
+        externalMessageId: string;
+        text?: string;
+        attachments?: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef[];
+        replyTarget: unknown;
+      };
+      output:
+        | {
+            outcome: 'accepted';
+            sequence: number;
+            feedbackStage: ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'duplicate';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'pairing_required';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'denied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'backpressure';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'revoked';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'stale_generation';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaGet: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        mediaId: string;
+      };
+      output:
+        | {
+            kind: 'ready';
+            attachment: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef;
+            dataBase64: string;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'not_found';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelMediaPut: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        name: string;
+        mimeType: string;
+        dataBase64: string;
+      };
+      output:
+        | {
+            kind: 'stored';
+            attachment: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelOutboxAck: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        outboxId: number;
+        outcome: ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome;
+        error?: string | null;
+        nextReplyTarget?: {
+          [k: string]: unknown | undefined;
+        };
+      };
+      output:
+        | {
+            kind: 'updated';
+            status: string;
+            attempts: number;
+            nextAttemptAt?: number | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'not_found';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelOutboxPull: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        limit?: number | null;
+      };
+      output:
+        | {
+            kind: 'ready';
+            items: ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem[];
+            feedback: ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot[];
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelStatusReport: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        status: string;
+        detail?: string | null;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelWorkerAccounts: {
+      mode: 'query';
+      input: {
+        channelKind?: string | null;
+      };
+      output: {
+        accounts: ChannelRuntimeChannelWorkerAccountsOutput_ChannelWorkerAccount[];
+      };
     };
   };
   settingsAuthentication: {
@@ -5538,11 +8530,387 @@ export interface ServiceMethods {
       output: Runtime.SkillLibraryChangeResult;
     };
   };
-  workspaceComputer: {
-    evaluate: {
+  notes: {
+    abortAssetUpload: {
       mode: 'mutation';
-      input: Runtime.ComputerEvaluate;
-      output: Runtime.ComputerResult;
+      input: {
+        uploadId: string;
+      };
+      output: {
+        aborted: boolean;
+      };
+    };
+    appendAssetChunk: {
+      mode: 'mutation';
+      input: {
+        uploadId: string;
+        offset: number;
+        /**
+         * Optional base64 payload for JS/Web callers; native clients attach raw bytes in the `chunk` resource.
+         */
+        dataBase64?: string | null;
+      };
+      output: {
+        uploadId: string;
+        receivedBytes: number;
+      };
+    };
+    applyPatch: {
+      mode: 'mutation';
+      input: {
+        patch?: string | null;
+        moves?: NotesApplyPatchInput_NoteMoveOp[];
+        expectedRevisions?: {
+          [k: string]: string | undefined;
+        };
+      };
+      output:
+        | {
+            kind: 'applied';
+            changes: NotesApplyPatchOutput_NotesApplyPatchChange[];
+          }
+        | {
+            kind: 'conflict';
+            id: string;
+            expectedRevision: string;
+            current: NotesApplyPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+            id: string;
+          };
+    };
+    beginAssetUpload: {
+      mode: 'mutation';
+      input: {
+        mimeType: string;
+        filename?: string | null;
+      };
+      output: {
+        uploadId: string;
+        maxChunkBytes: number;
+      };
+    };
+    create: {
+      mode: 'mutation';
+      input: {
+        id?: string | null;
+        title?: string | null;
+        content?: string | null;
+      };
+      output: {
+        note: NotesCreateOutput_NoteDocument;
+      };
+    };
+    createFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+      };
+      output: {
+        path: string;
+      };
+    };
+    delete: {
+      mode: 'mutation';
+      input: {
+        id: string;
+      };
+      output: {
+        deleted: boolean;
+      };
+    };
+    deleteAssets: {
+      mode: 'mutation';
+      input: {
+        ids?: string[];
+        unreferencedOnly?: boolean;
+      };
+      output: {
+        deletedIds: string[];
+        reclaimedBytes: number;
+      };
+    };
+    deleteFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+      };
+      output: {
+        deleted: boolean;
+      };
+    };
+    edit: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        content: string;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'updated';
+            note: NotesEditOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesEditOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
+    };
+    finishAssetUpload: {
+      mode: 'mutation';
+      input: {
+        uploadId: string;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
+    };
+    importAsset: {
+      mode: 'mutation';
+      input: {
+        /**
+         * Local file path or file:// URI dropped by the user into a note.
+         */
+        path: string;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
+    };
+    list: {
+      mode: 'query';
+      input: {
+        query?: string | null;
+      };
+      output: {
+        notes: NotesListOutput_NoteSummary[];
+        folders?: string[];
+        rootId?: string | null;
+      };
+    };
+    listAssets: {
+      mode: 'query';
+      input: {};
+      output: {
+        assets: NotesListAssetsOutput_NotesAssetInfo[];
+        totalBytes: number;
+        unreferencedBytes: number;
+        unreferencedCount: number;
+      };
+    };
+    moveFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+        targetPath: string;
+      };
+      output: {
+        path: string;
+        movedNotes: NotesMoveFolderOutput_NotesMovedNoteRef[];
+      };
+    };
+    moveNote: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        targetId: string;
+      };
+      output: {
+        note: NotesMoveNoteOutput_NoteDocument;
+      };
+    };
+    patch: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        oldString: string;
+        newString: string;
+        replaceAll?: boolean;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'updated';
+            note: NotesPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
+    };
+    read: {
+      mode: 'query';
+      input: {
+        id: string;
+        mode?: NotesReadInput_NotesReadMode;
+        heading?: string | null;
+        startLine?: number | null;
+        endLine?: number | null;
+      };
+      output: {
+        note?: NotesReadOutput_NoteDocument | null;
+        outline?: NotesReadOutput_NoteOutlineHeading[] | null;
+        totalLines?: number | null;
+        startLine?: number | null;
+        endLine?: number | null;
+      };
+    };
+    readAsset: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        asset?: NotesReadAssetOutput_NoteAsset | null;
+      };
+    };
+    readAssetChunk: {
+      mode: 'query';
+      input: {
+        id: string;
+        offset: number;
+        length?: number | null;
+      };
+      output: {
+        id: string;
+        mimeType: string;
+        totalBytes: number;
+        offset: number;
+        dataBase64: string;
+        eof: boolean;
+      };
+    };
+    resolveAsset: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
+      };
+    };
+    search: {
+      mode: 'query';
+      input: {
+        query?: string | null;
+        folder?: string | null;
+        tag?: string | null;
+        status?: string | null;
+        limit?: number | null;
+        offset?: number | null;
+      };
+      output: {
+        notes: NotesSearchOutput_NoteSearchHit[];
+        folders?: string[];
+        totalMatches: number;
+        truncated: boolean;
+      };
+    };
+    storeAsset: {
+      mode: 'mutation';
+      input: {
+        mimeType: string;
+        dataBase64: string;
+        filename?: string | null;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
+    };
+    watch: {
+      mode: 'subscription';
+      input: {};
+      output:
+        | {
+            kind: 'changed';
+            id: string;
+            revision: string;
+          }
+        | {
+            kind: 'deleted';
+            id: string;
+          }
+        | {
+            kind: 'moved';
+            fromId: string;
+            toId: string;
+            revision: string;
+          }
+        | {
+            kind: 'folder_moved';
+            fromPath: string;
+            toPath: string;
+            movedNotes: NotesWatchOutput_NotesMovedNoteRef[];
+          };
+    };
+    write: {
+      mode: 'mutation';
+      input: {
+        action?: NotesWriteInput_NotesWriteAction;
+        id?: string | null;
+        title?: string | null;
+        content?: string | null;
+        oldString?: string | null;
+        newString?: string | null;
+        replaceAll?: boolean;
+        targetId?: string | null;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'created';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'updated';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'patched';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'moved';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
+    };
+  };
+  workspaceComputer: {
+    browser: {
+      mode: 'mutation';
+      input: Runtime.BrowserRequest;
+      output: Runtime.ComputerReply;
+    };
+    desktop: {
+      mode: 'mutation';
+      input: Runtime.DesktopRequest;
+      output: Runtime.ComputerReply;
     };
     presentTarget: {
       mode: 'mutation';
@@ -5553,16 +8921,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.ComputerReadFrame;
       output: Runtime.ComputerFrameResult;
-    };
-    reset: {
-      mode: 'mutation';
-      input: {};
-      output: Runtime.ComputerResult;
-    };
-    state: {
-      mode: 'query';
-      input: {};
-      output: Runtime.ComputerReplState;
     };
     watchFrames: {
       mode: 'subscription';
@@ -5622,6 +8980,113 @@ export interface ServiceMethods {
       output: Runtime.WebSnapshot;
     };
   };
+  workspaceDecisionsApi: {
+    credential: {
+      mode: 'mutation';
+      input: Runtime.DecisionsApiCredential;
+      output: Runtime.DecisionsApiUpdate;
+    };
+    evaluate: {
+      mode: 'mutation';
+      input: Runtime.DecisionsEvaluation;
+      output: Runtime.DecisionsApiResult;
+    };
+    save: {
+      mode: 'mutation';
+      input: Runtime.DecisionsApiSet;
+      output: Runtime.DecisionsApiUpdate;
+    };
+    snapshot: {
+      mode: 'query';
+      input: {};
+      output: Runtime.DecisionsSnapshot;
+    };
+    status: {
+      mode: 'query';
+      input: {};
+      output: Runtime.DecisionsApiStatus;
+    };
+  };
+}
+export interface AgentAgentRoleInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentAgentRoleInput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentAgentRoleInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentAgentRoleInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentAgentRoleInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentAgentRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentAgentRoleOutput_HostCapabilities | null;
+  slug: AgentAgentRoleOutput_RoleSlug;
+  location: AgentAgentRoleOutput_RoleLocation;
+  scope: AgentAgentRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentAgentRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentAgentRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentAgentRoleOutput_RolePermissions;
+  workspace: AgentAgentRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentAgentRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentAgentRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentAgentRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentAgentRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentAgentRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentAgentRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentAgentRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentAgentRoleOutput_AgentBackendPreference | null;
+}
+export interface AgentAgentRoleOutput_RoleDetail {
+  summary: AgentAgentRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor {
+  name: string;
+  mimeType?: string | null;
+  bytes: number;
+  isImage: boolean;
+}
+export interface AgentAutomaticMemoryOutput_AutomaticMemoryReceipt {
+  afterSequence: number;
+  throughSequence: number;
+  outcome: AgentAutomaticMemoryOutput_AutomaticMemoryOutcome;
+  result?: AgentAutomaticMemoryOutput_MemoryBatchResult | null;
+  operationId?: string | null;
+  attempts: number;
 }
 /**
  * Most recent discovery association added after a Bot message was published.
@@ -5636,6 +9101,34 @@ export interface AgentBotOutboxOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
+}
+/**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentBotOutboxOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
 }
 /**
  * One message the Bot deliberately sent to its user.
@@ -5659,6 +9152,14 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentBotOutboxOutput_AgentBotAttachment[];
+  /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentBotOutboxOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -5667,6 +9168,36 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentBotOutboxOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentBotOutboxOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentChangeMemoryInput_MemoryEvidenceReference {
   sessionId: string;
@@ -5687,17 +9218,24 @@ export interface AgentChangeMemoryInput_MemoryMetadata {
   temporal: AgentChangeMemoryInput_MemoryTemporal;
 }
 export interface AgentChangeMemoryInput_MemoryResolution {
-  sessionId: string;
+  sessionId?: string | null;
   model: AgentChangeMemoryInput_ModelSelection;
 }
 /**
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentChangeMemoryInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
   [k: string]: unknown | undefined;
+}
+export interface AgentChangeSessionGroupOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface AgentCheckpointReceiptInput_RecoveryRef {
   source: AgentCheckpointReceiptInput_DeploymentRef;
@@ -5769,6 +9307,10 @@ export interface AgentCheckpointReceiptOutput_RecoveryContract {
 }
 export interface AgentCheckpointReceiptOutput_AgentCheckpointPublication {
   state: AgentCheckpointReceiptOutput_AgentHistoryCheckpointState;
+  /**
+   * Source-certified eligibility of this exact snapshot, not execution authority.
+   */
+  continuation: AgentCheckpointReceiptOutput_AgentCheckpointContinuation;
   /**
    * Cleanup failure does not undo a successful publication.
    */
@@ -5922,53 +9464,209 @@ export interface AgentCompactOutput_ContentRef {
   digest: string;
   bytes: number;
 }
-export interface AgentCreatePresetOutput_Preset {
-  id: string;
-  revision: AgentCreatePresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentCreatePresetOutput_ModelSelection;
-  thinkingLevel?: AgentCreatePresetOutput_ThinkingLevel | null;
-  enabled: boolean;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentCreatePresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
 export interface AgentDeleteGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
   tokenSource: AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource | null;
 }
-export interface AgentDeletePresetOutput_Preset {
-  id: string;
-  revision: AgentDeletePresetOutput_PresetRevision;
+export interface AgentDeleteRoleOutput_RoleDetail {
+  summary: AgentDeleteRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentDeleteRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentDeleteRoleOutput_HostCapabilities | null;
+  slug: AgentDeleteRoleOutput_RoleSlug;
+  location: AgentDeleteRoleOutput_RoleLocation;
+  scope: AgentDeleteRoleOutput_RoleScope;
+  path: string;
   name: string;
   description: string;
-  instruction: string;
-  model: AgentDeletePresetOutput_ModelSelection;
-  thinkingLevel?: AgentDeletePresetOutput_ThinkingLevel | null;
   enabled: boolean;
+  backend?: AgentDeleteRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentDeleteRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentDeleteRoleOutput_RolePermissions;
+  workspace: AgentDeleteRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentDeleteRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentDeleteRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentDeleteRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentDeleteRoleOutput_ExecutorSettings;
 }
 /**
- * Selected model and optional service tier, resolved from the connection at admission.
+ * Executor-owned model selection, independent of Host model connections.
  */
-export interface AgentDeletePresetOutput_ModelSelection {
+export interface AgentDeleteRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentDeleteRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentDeleteRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
   serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
+  backend?: AgentDeleteRoleOutput_AgentBackendPreference | null;
+}
+export interface AgentDeliverRootOperationInput_Operation {
+  opId: string;
+  sourceRoot: string;
+  targetRoot: string;
+  hopCount: number;
+  action: AgentDeliverRootOperationInput_Action;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
+  /**
+   * Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+   */
+  hostCapabilities?: AgentDeliverRootOperationInput_HostCapabilities;
+  /**
+   * Root that will own the new Session. Workspace paths are resolved there.
+   */
+  targetRoot?: string | null;
+  /**
+   * Revision of the material the caller used to prepare this Session.
+   */
+  sourceRevision?: string | null;
+  /**
+   * Digest of an optional patch prepared by the caller.
+   */
+  patchDigest?: string | null;
+  title: string;
+  kind?: AgentDeliverRootOperationInput_AgentSessionKind | null;
+  labels?: string[];
+  workspace?: AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget | null;
+  role?: AgentDeliverRootOperationInput_RoleSlug | null;
+  roleLocation?: AgentDeliverRootOperationInput_RoleLocation | null;
+  backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
+  automaticTitle?: boolean | null;
+  tools?: string[] | null;
+  /**
+   * Optional conversation-specific instructions appended after workspace and role rules.
+   */
+  systemPrompt?: string | null;
+  /**
+   * Seed the new conversation from an existing Session prefix instead of starting empty.
+   */
+  forkFrom?: AgentDeliverRootOperationInput_AgentSessionForkFrom | null;
+}
+export interface AgentDeliverRootOperationInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentDeliverRootOperationInput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentDeliverRootOperationInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentDeliverRootOperationInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentDeliverRootOperationInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionForkFrom {
+  sessionId: string;
+  /**
+   * Optional turn boundary to fork through; defaults to the end of the source Session.
+   */
+  turnId?: string | null;
+  expectedRevision?: number | null;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
+  /**
+   * Owning Root, or use a Root-qualified Session URI in sessionId.
+   */
+  rootId?: string | null;
+  sessionId: string;
+  message: string;
+  /**
+   * Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
+   * Pass queue to wait until the current turn finishes before delivering.
+   */
+  delivery?: AgentDeliverRootOperationInput_AgentSendDelivery | null;
+  /**
+   * For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+   */
+  onComplete?: AgentDeliverRootOperationInput_AgentSessionNotifyMode | null;
+  backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
+  expectedRunId?: AgentDeliverRootOperationInput_RunId | null;
+  attachments?: string[];
+  /**
+   * Agent Session IDs to notify when posting in a Room.
+   */
+  mentions?: string[];
+  /**
+   * Existing Room messageId being replied to.
+   */
+  replyTo?: string | null;
+}
+export interface AgentDeliverRootOperationInput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentDeliverRootOperationInput_RunId;
+}
+/**
+ * Metadata manifest for a binary attachment streamed alongside a cross-Root
+ * Send or Wake call. Only this manifest (never raw bytes) is persisted in the
+ * outbox and hashed into `request_digest`.
+ */
+export interface AgentDeliverRootOperationInput_CrossRootAttachment {
+  /**
+   * Attachment stream key in the Host transport `Attachments` map.
+   */
+  key: string;
+  /**
+   * Source Session artifact ID on the originating Root (used when streaming on dispatch).
+   */
+  sourceArtifactId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  digest: string;
+}
+export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
 }
 export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
   unit?: string | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentExtractMemoriesInput_ModelSelection {
+  hostRootId?: string | null;
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentExtractMemoriesInput_MemoryExtractionRange {
+  /**
+   * Exclusive lower bound of the authorized history range.
+   */
+  afterSequence: number;
+  /**
+   * Inclusive upper bound identifying an exact committed history boundary.
+   */
+  throughSequence: number;
 }
 export interface AgentGitCompareOutput_AgentGitCompare {
   baseOid: string | null;
@@ -6298,6 +9996,7 @@ export interface AgentHistoryRequestsOutput_AgentHistoryRequestFinished {
   at: number;
   outcome: AgentHistoryRequestsOutput_UsageOutcome;
   usage: AgentHistoryRequestsOutput_ModelUsage;
+  modelTimeMs?: number | null;
   diagnostic?: string | null;
   [k: string]: unknown | undefined;
 }
@@ -6308,6 +10007,56 @@ export interface AgentHistoryRequestsOutput_ModelUsage {
   cache_write_tokens?: number | null;
   reasoning_tokens?: number | null;
   [k: string]: unknown | undefined;
+}
+export interface AgentHostPermissionsOutput_HostGrantState {
+  grant: AgentHostPermissionsOutput_SystemPermissionGrant;
+  state: AgentHostPermissionsOutput_HostPermissionState;
+}
+export interface AgentListRootSessionsOutput_AgentSessionSummary {
+  hostCapabilities?: AgentListRootSessionsOutput_HostCapabilities;
+  id: string;
+  kind: AgentListRootSessionsOutput_AgentSessionKind;
+  title: string;
+  activity: AgentListRootSessionsOutput_AgentSessionActivity;
+  workspacePath: string;
+  worktreeDirectory?: string | null;
+  parentSessionId?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
+  backend?: AgentListRootSessionsOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
+  permissions: AgentListRootSessionsOutput_AgentWorkspacePermissions;
+  labels?: string[];
+  pinned: boolean;
+  archived: boolean;
+  revision: number;
+  updatedAt: number;
+}
+export interface AgentListRootSessionsOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentListRootSessionsOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentListRootSessionsOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentListRootSessionsOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentListRootSessionsOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentListRootSessionsOutput_AgentWorkspacePermissions {
+  access: AgentListRootSessionsOutput_AgentWorkspaceAccess;
+  requestPermissions: boolean;
+}
+export interface AgentListRootSessionsOutput_AgentRemotePeerSummary {
+  rootId: string;
+  name: string;
+  online: boolean;
 }
 export interface AgentLoadHistoryCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;
@@ -6366,7 +10115,7 @@ export interface AgentLoadedHistoryCheckpointHistoryInput_AgentCheckpointInspect
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface AgentLoadedHistoryCheckpointHistoryInput_Cursor {
-  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField & string;
+  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField;
   position: AgentLoadedHistoryCheckpointHistoryInput_HistoryRowAddress;
   offset: number;
 }
@@ -6377,6 +10126,15 @@ export interface AgentLoadedHistoryCheckpointSourceInput_AgentCheckpointInspecti
 export interface AgentLoadedHistoryCheckpointToolImageInput_AgentCheckpointInspection {
   sourceSessionId: string;
   operationId: string;
+}
+/**
+ * The exact assertion and management revision admitted to a Run, in projection order.
+ */
+export interface AgentLoadedMemoriesOutput_LoadedMemory {
+  scope: string;
+  id: string;
+  revision: number;
+  assertion: number;
 }
 /**
  * Most recent discovery association added after a Bot message was published.
@@ -6391,6 +10149,34 @@ export interface AgentMarkBotReadOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
+}
+/**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentMarkBotReadOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
 }
 /**
  * One message the Bot deliberately sent to its user.
@@ -6414,6 +10200,14 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentMarkBotReadOutput_AgentBotAttachment[];
+  /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentMarkBotReadOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -6422,6 +10216,36 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentMarkBotReadOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentMarkBotReadOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentMarkBotReadOutput_AgentBotChoiceMode;
+  options: AgentMarkBotReadOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentMarkBotReadOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   assertion: number;
@@ -6498,67 +10322,41 @@ export interface AgentMemoryHistoryOutput_MemoryEvidenceReference {
   end: number;
   quote: string;
 }
-export interface AgentPendingMemoriesOutput_MemoryRecord {
+export interface AgentMemorySectionOutput_MemoryRecord {
   assertion: number;
   id: string;
   revision: number;
-  mode: AgentPendingMemoriesOutput_MemoryMode;
-  state: AgentPendingMemoriesOutput_MemoryState;
+  mode: AgentMemorySectionOutput_MemoryMode;
+  state: AgentMemorySectionOutput_MemoryState;
   body: string;
-  metadata: AgentPendingMemoriesOutput_MemoryMetadata;
+  metadata: AgentMemorySectionOutput_MemoryMetadata;
   createdAt: number;
   modifiedAt: number;
 }
-export interface AgentPendingMemoriesOutput_MemoryMetadata {
-  kind: AgentPendingMemoriesOutput_MemoryKind;
-  statement: AgentPendingMemoriesOutput_MemoryStatement;
-  temporal: AgentPendingMemoriesOutput_MemoryTemporal;
+export interface AgentMemorySectionOutput_MemoryMetadata {
+  kind: AgentMemorySectionOutput_MemoryKind;
+  statement: AgentMemorySectionOutput_MemoryStatement;
+  temporal: AgentMemorySectionOutput_MemoryTemporal;
 }
-export interface AgentPresetOutput_PresetDetail {
-  preset: AgentPresetOutput_Preset;
-  availability: AgentPresetOutput_PresetAvailability;
+export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead {
+  revision: string;
+  manifest: AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject;
 }
-export interface AgentPresetOutput_Preset {
-  id: string;
-  revision: AgentPresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentPresetOutput_ModelSelection;
-  thinkingLevel?: AgentPresetOutput_ThinkingLevel | null;
-  enabled: boolean;
+export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject {
+  digest: string;
+  bytes: number;
 }
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentPresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-export interface AgentPresetsOutput_PresetSummary {
-  id: string;
-  revision: AgentPresetsOutput_PresetRevision;
-  name: string;
-  description: string;
-  model: AgentPresetsOutput_ModelSelection;
-  thinkingLevel?: AgentPresetsOutput_ThinkingLevel | null;
-  enabled: boolean;
-  availability: AgentPresetsOutput_PresetAvailability;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentPresetsOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
+export interface AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot {
+  consistency: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency;
+  warning: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning;
+  inventory: AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject;
 }
 export interface AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession {
   id: string;
   revision: number;
+}
+export interface AgentPreviewSpreadsheetInput_WorkspacePath {
+  bytesBase64: string;
 }
 /**
  * Displayed only to the user. Credentials are omitted, but their values remain
@@ -6584,7 +10382,115 @@ export interface AgentPublishCheckpointOutput_AgentCheckpointWorkspaceNotice {
   consistency: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency;
   warning: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning;
 }
+export interface AgentQuickToolsApplyResultInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsApplyResultInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsApplyResultInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsApplyResultInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsApplyResultInput_ScreenshotInkColor;
+  size: AgentQuickToolsApplyResultInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure {
+  field: string;
+  shortcut: string;
+  reason: AgentQuickToolsApplyResultInput_QuickToolsShortcutFailureReason;
+  detail?: string | null;
+}
+export interface AgentQuickToolsConnectInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectInput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectOutput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsSyncInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsSyncInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsSyncInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsSyncInput_ScreenshotInkColor;
+  size: AgentQuickToolsSyncInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
+}
+export interface AgentReadDocxPreviewInput_WorkspacePath {
+  bytesBase64: string;
+}
 export interface AgentReadFileInput_WorkspacePath {
+  bytesBase64: string;
+}
+export interface AgentReadFileRangeInput_WorkspacePath {
   bytesBase64: string;
 }
 export interface AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointHead {
@@ -6644,13 +10550,14 @@ export interface AgentReconcileMemoriesInput_MemoryMetadata {
   temporal: AgentReconcileMemoriesInput_MemoryTemporal;
 }
 export interface AgentReconcileMemoriesInput_MemoryResolution {
-  sessionId: string;
+  sessionId?: string | null;
   model: AgentReconcileMemoriesInput_ModelSelection;
 }
 /**
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentReconcileMemoriesInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -6659,6 +10566,27 @@ export interface AgentReconcileMemoriesInput_ModelSelection {
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
   grant: AgentRequestSystemPermissionOutput_SystemPermissionGrant;
   effective: boolean;
+}
+export interface AgentResolveRevealTargetInput_WorkspacePath {
+  bytesBase64: string;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;
@@ -6672,6 +10600,7 @@ export interface AgentRestoreSessionCheckpointInput_AgentWorkspacePermissions {
   requestPermissions: boolean;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentRestoreSessionCheckpointInput_ExecutorSettings;
 }
@@ -6696,6 +10625,99 @@ export interface AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceSna
   warning: AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentRestoreSessionCheckpointOutput_AgentHistoryCheckpointObject;
 }
+export interface AgentRoleOutput_RoleDetail {
+  summary: AgentRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentRoleOutput_HostCapabilities | null;
+  slug: AgentRoleOutput_RoleSlug;
+  location: AgentRoleOutput_RoleLocation;
+  scope: AgentRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentRoleOutput_RolePermissions;
+  workspace: AgentRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentRoleOutput_AgentBackendPreference | null;
+}
+export interface AgentRolesOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentRolesOutput_HostCapabilities | null;
+  slug: AgentRolesOutput_RoleSlug;
+  location: AgentRolesOutput_RoleLocation;
+  scope: AgentRolesOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentRolesOutput_RoleBackend | null;
+  backendDisplay?: AgentRolesOutput_RoleBackendDisplay | null;
+  permissions: AgentRolesOutput_RolePermissions;
+  workspace: AgentRolesOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentRolesOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentRolesOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentRolesOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentRolesOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentRolesOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentRolesOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentRolesOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentRolesOutput_AgentBackendPreference | null;
+}
 export interface AgentRoomSearchOutput_AgentRoomSearchMatch {
   message: AgentRoomSearchOutput_AgentRoomMessage;
   snippet: string;
@@ -6709,6 +10731,7 @@ export interface AgentRoomSearchOutput_AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: AgentRoomSearchOutput_RoomDelivery[];
+  publishedEvidence?: AgentRoomSearchOutput_AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentRoomSearchOutput_AgentRoomReaction[];
@@ -6730,14 +10753,108 @@ export interface AgentRoomSearchOutput_AgentHistoryAttachment {
   bytes: number;
   kind: AgentRoomSearchOutput_AttachmentKind;
 }
+export interface AgentRoomSearchOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentRoomSearchOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentRoomSearchOutput_AgentRoomActor[];
+}
+export interface AgentSampleInput_AgentSampleMessage {
+  role: AgentSampleInput_AgentSampleRole;
+  content: string;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentSampleInput_ModelSelection {
+  hostRootId?: string | null;
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSampleOutput_ModelUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  [k: string]: unknown | undefined;
 }
 export interface AgentSaveGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
   tokenSource: AgentSaveGitHubTokenOutput_AgentGitHubTokenSource | null;
+}
+export interface AgentSaveRoleInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentSaveRoleInput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentSaveRoleInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentSaveRoleInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentSaveRoleInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentSaveRoleOutput_RoleDetail {
+  summary: AgentSaveRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentSaveRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentSaveRoleOutput_HostCapabilities | null;
+  slug: AgentSaveRoleOutput_RoleSlug;
+  location: AgentSaveRoleOutput_RoleLocation;
+  scope: AgentSaveRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentSaveRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentSaveRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentSaveRoleOutput_RolePermissions;
+  workspace: AgentSaveRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentSaveRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentSaveRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentSaveRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentSaveRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentSaveRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentSaveRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentSaveRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentSaveRoleOutput_AgentBackendPreference | null;
 }
 export interface AgentSessionCheckpointRestoreReceiptInput_RecoveryRef {
   source: AgentSessionCheckpointRestoreReceiptInput_DeploymentRef;
@@ -6790,6 +10907,7 @@ export interface AgentSessionCheckpointRestoreReceiptInput_AgentWorkspacePermiss
   requestPermissions: boolean;
 }
 export interface AgentSessionCheckpointRestoreReceiptInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionCheckpointRestoreReceiptInput_ExecutorSettings;
 }
@@ -6852,7 +10970,12 @@ export interface AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorks
   warning: AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentSessionCheckpointRestoreReceiptOutput_AgentHistoryCheckpointObject;
 }
+export interface AgentSessionCreateInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSessionCreateInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionCreateInput_ExecutorSettings;
 }
@@ -6872,7 +10995,14 @@ export interface AgentSessionCreateInput_AgentSessionForkFrom {
   turnId?: string | null;
   expectedRevision?: number | null;
 }
+export interface AgentSessionGroupsOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
 export interface AgentSessionListOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionListOutput_HostCapabilities;
   id: string;
   kind: AgentSessionListOutput_AgentSessionKind;
   title: string;
@@ -6880,8 +11010,10 @@ export interface AgentSessionListOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionListOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionListOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -6889,7 +11021,12 @@ export interface AgentSessionListOutput_AgentSessionSummary {
   revision: number;
   updatedAt: number;
 }
+export interface AgentSessionListOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSessionListOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionListOutput_ExecutorSettings;
 }
@@ -6905,16 +11042,23 @@ export interface AgentSessionListOutput_AgentWorkspacePermissions {
   access: AgentSessionListOutput_AgentWorkspaceAccess;
   requestPermissions: boolean;
 }
+export interface AgentSessionListOutput_AgentRemotePeerSummary {
+  rootId: string;
+  name: string;
+  online: boolean;
+}
 /**
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentSessionManageInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
   [k: string]: unknown | undefined;
 }
 export interface AgentSessionManageOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionManageOutput_HostCapabilities;
   id: string;
   kind: AgentSessionManageOutput_AgentSessionKind;
   title: string;
@@ -6922,8 +11066,10 @@ export interface AgentSessionManageOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionManageOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionManageOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -6931,7 +11077,12 @@ export interface AgentSessionManageOutput_AgentSessionSummary {
   revision: number;
   updatedAt: number;
 }
+export interface AgentSessionManageOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSessionManageOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionManageOutput_ExecutorSettings;
 }
@@ -7006,6 +11157,7 @@ export interface AgentSessionManageOutput_AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: AgentSessionManageOutput_RoomDelivery[];
+  publishedEvidence?: AgentSessionManageOutput_AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentSessionManageOutput_AgentRoomReaction[];
@@ -7027,16 +11179,33 @@ export interface AgentSessionManageOutput_AgentHistoryAttachment {
   bytes: number;
   kind: AgentSessionManageOutput_AttachmentKind;
 }
+export interface AgentSessionManageOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentSessionManageOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionManageOutput_AgentRoomActor[];
 }
+export interface AgentSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
+}
 export interface AgentSessionReadInput_AgentSessionRowLookup {
   through?: number | null;
   position: AgentSessionReadInput_HistoryRowAddress;
-  field?: AgentSessionReadInput_HistoryField & string;
+  field?: AgentSessionReadInput_HistoryField;
 }
 export interface AgentSessionReadOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionReadOutput_HostCapabilities;
   id: string;
   kind: AgentSessionReadOutput_AgentSessionKind;
   title: string;
@@ -7044,8 +11213,10 @@ export interface AgentSessionReadOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionReadOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionReadOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -7053,7 +11224,12 @@ export interface AgentSessionReadOutput_AgentSessionSummary {
   revision: number;
   updatedAt: number;
 }
+export interface AgentSessionReadOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSessionReadOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionReadOutput_ExecutorSettings;
 }
@@ -7074,7 +11250,25 @@ export interface AgentSessionReadOutput_AgentSessionRunOverview {
   state: string;
   stopped: boolean;
   error?: string | null;
+  /**
+   * Single-line preview of the latest completed Run's final assistant reply.
+   */
+  replyPreview?: string | null;
   blockers?: string[];
+  /**
+   * Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+   */
+  artifacts?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
+}
+export interface AgentSessionReadOutput_AgentSessionAttachmentEntry {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentSessionReadOutput_AttachmentKind;
+  /**
+   * Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+   */
+  resourcePath?: string | null;
 }
 export interface AgentSessionReadOutput_InteractionRecord {
   execution: AgentSessionReadOutput_ExecutionIdentity;
@@ -7134,7 +11328,7 @@ export interface AgentSessionReadOutput_PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: AgentSessionReadOutput_PermissionSource & string;
+  source?: AgentSessionReadOutput_PermissionSource;
 }
 export interface AgentSessionReadOutput_PermissionCommand {
   command: string;
@@ -7175,12 +11369,6 @@ export interface AgentSessionReadOutput_GrantTarget {
   scope: AgentSessionReadOutput_GrantScope;
   [k: string]: unknown | undefined;
 }
-export interface AgentSessionReadOutput_ComputerAppDisplay {
-  name: string;
-  appPath: string;
-  risk?: AgentSessionReadOutput_ComputerAppRisk | null;
-  warning?: string | null;
-}
 export interface AgentSessionReadOutput_SystemPermissionApplicationLocation {
   fileUrl: string;
   stateDomain: string;
@@ -7196,9 +11384,12 @@ export interface AgentSessionReadOutput_AgentRoomOverview {
   pinnedMessageIds?: string[];
 }
 export interface AgentSessionReadOutput_AgentRoomMember {
+  rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentSessionReadOutput_AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -7218,6 +11409,8 @@ export interface AgentSessionReadOutput_AgentTranscriptEntry {
   resultPath?: string | null;
   offset?: number | null;
   totalBytes?: number | null;
+  sourceCitation?: boolean;
+  attachments?: AgentSessionReadOutput_AgentSessionAttachmentEntry[];
   text: string;
 }
 export interface AgentSessionReadOutput_AgentRoomPostEntry {
@@ -7231,6 +11424,7 @@ export interface AgentSessionReadOutput_AgentRoomPostEntry {
   replyTo?: string | null;
   mentions?: string[];
   deliveries?: AgentSessionReadOutput_RoomDelivery[];
+  publishedEvidence?: AgentSessionReadOutput_AgentPublishedRoomEvidence[];
   deliveryStates?: AgentSessionReadOutput_AgentRoomDeliveryState[];
   reactions?: AgentSessionReadOutput_AgentRoomReaction[];
   pinned?: boolean;
@@ -7247,11 +11441,18 @@ export interface AgentSessionReadOutput_AgentRoomAttachmentEntry {
    */
   resourcePath?: string | null;
 }
+export interface AgentSessionReadOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentSessionReadOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionReadOutput_AgentRoomActor[];
 }
 export interface AgentSessionSendInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionSendInput_ExecutorSettings;
 }
@@ -7262,6 +11463,35 @@ export interface AgentSessionSendInput_ExecutorSettings {
   model?: string | null;
   thinkingLevel?: AgentSessionSendInput_ExecutorEffort | null;
   runtime?: string | null;
+}
+export interface AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt {
+  afterSequence: number;
+  throughSequence: number;
+  outcome: AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome;
+  result?: AgentSetAutomaticMemoryOutput_MemoryBatchResult | null;
+  operationId?: string | null;
+  attempts: number;
+}
+export interface AgentSetProjectMcpDecisionInput_AgentWorkspace {
+  /**
+   * Native owner allocation; never accepted from a caller as workspace authority.
+   */
+  worktree?: AgentSetProjectMcpDecisionInput_Binding | null;
+  /**
+   * Optional membership in this Agent's canonical Project catalog.
+   */
+  projectId?: string | null;
+  path: string;
+}
+/**
+ * Immutable allocation intent, not the current child branch or HEAD.
+ */
+export interface AgentSetProjectMcpDecisionInput_Binding {
+  id: string;
+  common_dir: string;
+  source: string;
+  base_commit: string;
+  directory: string;
 }
 export interface AgentSkillCandidatesOutput_AgentSkillCandidate {
   reference: string;
@@ -7282,34 +11512,6 @@ export interface AgentSystemPermissionStatusOutput_AgentSystemPermissionState {
   effective: boolean;
 }
 /**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentUpdatePresetInput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-export interface AgentUpdatePresetOutput_Preset {
-  id: string;
-  revision: AgentUpdatePresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentUpdatePresetOutput_ModelSelection;
-  thinkingLevel?: AgentUpdatePresetOutput_ThinkingLevel | null;
-  enabled: boolean;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentUpdatePresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-/**
  * Most recent discovery association added after a Bot message was published.
  */
 export interface AgentWatchBotOutboxOutput_AgentBotDiscoveryLink {
@@ -7322,6 +11524,34 @@ export interface AgentWatchBotOutboxOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
+}
+/**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentWatchBotOutboxOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
 }
 /**
  * One message the Bot deliberately sent to its user.
@@ -7345,6 +11575,14 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
   index: number;
   text: string;
   /**
+   * Optional attachments delivered alongside or instead of text.
+   */
+  attachments?: AgentWatchBotOutboxOutput_AgentBotAttachment[];
+  /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentWatchBotOutboxOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -7353,6 +11591,109 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+/**
+ * One attachment delivered by the Bot inside a `SendUser` message.
+ * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentWatchBotOutboxOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentWatchBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentWatchBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+export interface AgentWatchRolesOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentWatchRolesOutput_HostCapabilities | null;
+  slug: AgentWatchRolesOutput_RoleSlug;
+  location: AgentWatchRolesOutput_RoleLocation;
+  scope: AgentWatchRolesOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentWatchRolesOutput_RoleBackend | null;
+  backendDisplay?: AgentWatchRolesOutput_RoleBackendDisplay | null;
+  permissions: AgentWatchRolesOutput_RolePermissions;
+  workspace: AgentWatchRolesOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentWatchRolesOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentWatchRolesOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentWatchRolesOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentWatchRolesOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentWatchRolesOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentWatchRolesOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentWatchRolesOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
+}
+export interface AgentWatchSessionGroupsOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface AgentWatchSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentWatchSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
+}
+export interface ToolProviderCallToolOutput_AgentToolProviderImage {
+  data: string;
+  mimeType: string;
+  detail?: ToolProviderCallToolOutput_ImageDetail | null;
+}
+export interface ToolProviderListToolsOutput_AgentToolProviderTool {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  nestable?: boolean;
+  parallel?: boolean;
+  presentation?: string | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;
@@ -7363,6 +11704,20 @@ export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
    * None or blank selects the localized built-in instructions.
    */
   prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsAssistantPreferencesOutput_ModelSelection | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsAssistantPreferencesOutput_ModelSelection {
+  hostRootId?: string | null;
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -7373,6 +11728,35 @@ export interface SettingsAssistantPreferencesOutput_ShellPolicy {
   executable: string;
   titles: boolean;
 }
+export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+  computerRisk: boolean;
+}
+export interface SettingsAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  pinAction?: SettingsAssistantPreferencesOutput_PromptTemplatePinAction | null;
+}
+export interface SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
+}
+export interface SettingsAssistantPreferencesOutput_StorageLifecyclePolicy {
+  coldArchiveAfterDays: number | null;
+  archiveExplicitlyArchived: boolean;
+  pruneStaleTracesAfterDays: number | null;
+}
+export interface SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy {
+  enabled: boolean;
+  allowCoLocated: boolean;
+  shareExternalAgents: boolean;
+}
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
   label: string;
@@ -7381,6 +11765,34 @@ export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
 export interface SettingsCatalogModelsOutput_CatalogModelReference {
   provider: string;
   modelId: string;
+}
+export interface SettingsChannelQueryOutput_SettingsChannel {
+  id: string;
+  revision: number;
+  generation: number;
+  installationId: SettingsChannelQueryOutput_InstanceId;
+  providerPackage: string;
+  channelKind: string;
+  enabled: boolean;
+  config: unknown;
+  credentialConfigured: boolean;
+  status: string;
+  statusDetail?: string | null;
+  updatedAt: number;
+  pairings: SettingsChannelQueryOutput_SettingsChannelPairing[];
+}
+export interface SettingsChannelQueryOutput_SettingsChannelPairing {
+  conversationId: string;
+  senderId: string;
+  decision: SettingsChannelQueryOutput_SettingsChannelPairingDecision;
+  generation: number;
+  replyDelivered: boolean;
+  proactiveEnabled: boolean;
+  updatedAt: number;
+}
+export interface SettingsChannelQueryOutput_SettingsChannelInstallation {
+  id: SettingsChannelQueryOutput_InstanceId;
+  name: string;
 }
 export interface SettingsConnectionUsageLimitsOutput_UsageQuantity {
   used: number;
@@ -7395,6 +11807,100 @@ export interface SettingsDictationConnectionsOutput_DictationConnection {
 export interface SettingsDictationConnectionsOutput_ConnectionVersionBasis {
   connectionId: string;
   revision: number;
+}
+export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
+  sessionId: string;
+  revision: number;
+}
+export interface SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessionItem {
+  sessionId: string;
+  sessionTitle: string;
+  archived: boolean;
+  checkpointCount: number;
+  referencedBytes: number;
+  reclaimableBytes: number;
+  latestModifiedAtMs: number | null;
+  active: boolean;
+}
+export interface SettingsStorageCleanupInput_StorageLifecyclePolicy {
+  coldArchiveAfterDays?: number | null;
+  archiveExplicitlyArchived?: boolean;
+  pruneStaleTracesAfterDays?: number | null;
+}
+export interface SettingsStorageOverviewOutput_SettingsStorageCategory {
+  id: SettingsStorageOverviewOutput_SettingsStorageCategoryId;
+  bytes: number;
+  reclaimableBytes: number;
+  itemCount: number;
+  secondaryCount: number;
+  warning: boolean;
+}
+export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
+  artifactBytes: number;
+  importedSnapshotBytes: number;
+  sharedContentBytes: number;
+  searchIndexBytes: number;
+  memoryBytes: number;
+  memoryEntryCount: number;
+  databaseBytes: number;
+  databaseWalBytes: number;
+  databaseFreelistBytes: number;
+  pendingContentReleases: number;
+  dbstatAvailable: boolean;
+  dbstatPending: boolean;
+  configBytes: number;
+  clientStateBytes: number;
+  updatesCacheBytes: number;
+  updatesCacheFiles: number;
+  hostLogsBytes: number;
+  hostLogsFiles: number;
+  checkpointOrphanBytes: number;
+  checkpointOrphanObjects: number;
+  checkpointOrphanSessions: number;
+  checkpointActiveOperations: number;
+  worktreeOrphanCount: number;
+  plugins: SettingsStorageOverviewOutput_SettingsStoragePluginItem[];
+}
+export interface SettingsStorageOverviewOutput_SettingsStoragePluginItem {
+  packageId: string;
+  installed: boolean;
+  active: boolean;
+  versions: number;
+  packageBytes: number;
+  kvBytes: number;
+  dirBytes: number;
+  totalBytes: number;
+  orphaned: boolean;
+  dirName: string | null;
+}
+export interface SettingsStorageSessionsOutput_SettingsStorageSessionItem {
+  sessionId: string;
+  revision: number;
+  title: string;
+  kind: string;
+  workspacePath: string | null;
+  archived: boolean;
+  pinned: boolean;
+  working: boolean;
+  imported: boolean;
+  updatedAtMs: number;
+  artifactCount: number;
+  artifactBytes: number;
+  referencedBytes: number;
+  reclaimableBytes: number;
+}
+export interface SettingsStorageWorktreesOutput_SettingsStorageWorktreeItem {
+  id: string;
+  sessionId: string | null;
+  sessionTitle: string | null;
+  sourcePath: string | null;
+  branch: string | null;
+  bytes: number;
+  status: SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus;
+  gitState: SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState;
+  dirty: boolean;
+  locked: boolean;
+  removable: boolean;
 }
 export interface SettingsUpdateInput_ConnectionVersionBasis {
   connectionId: string;
@@ -7501,19 +12007,6 @@ export interface SettingsUpdateInput_ModelModalities {
   input: SettingsUpdateInput_ModelModality[];
   output: SettingsUpdateInput_ModelModality[];
 }
-export interface SettingsUpdateWorkspaceLocationsOutput_SettingsWorkspaceLocations {
-  source: SettingsUpdateWorkspaceLocationsOutput_DeploymentRef;
-  roots: SettingsUpdateWorkspaceLocationsOutput_DirectoryRootSpec[];
-}
-export interface SettingsUpdateWorkspaceLocationsOutput_DeploymentRef {
-  stateDomain: string;
-  deployment: string;
-  revision: number;
-}
-export interface SettingsUpdateWorkspaceLocationsOutput_DirectoryRootSpec {
-  label: string;
-  path: string;
-}
 export interface SettingsUsageOutput_UsageFence {
   schemaVersion: number;
   stateDomain: string;
@@ -7554,6 +12047,7 @@ export interface SettingsUsageOutput_DeploymentRef {
  * Public model identity. Credentials and provider handles never belong here.
  */
 export interface SettingsUsageOutput_ModelBinding {
+  host_root_id?: string | null;
   connection_id: string;
   connection_slug: string;
   model: string;
@@ -7707,18 +12201,132 @@ export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   group: SettingsUsageSummaryOutput_UsageGroup;
   key: string | null;
 }
-export interface SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations {
-  source: SettingsWorkspaceLocationsOutput_DeploymentRef;
-  roots: SettingsWorkspaceLocationsOutput_DirectoryRootSpec[];
+export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings {
+  enabled: boolean;
+  ordinarySessionsOnly: boolean;
+  liveSamplePercent: number;
+  catchUpSamplePercent: number;
+  /**
+   * None or blank selects the localized built-in instructions.
+   */
+  prompt: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: SettingsWatchAssistantPreferencesOutput_ModelSelection | null;
 }
-export interface SettingsWorkspaceLocationsOutput_DeploymentRef {
-  stateDomain: string;
-  deployment: string;
-  revision: number;
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
+  hostRootId?: string | null;
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
 }
-export interface SettingsWorkspaceLocationsOutput_DirectoryRootSpec {
+export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
+  enabled: boolean;
+  agentReadEnabled: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_ShellPolicy {
+  preference: SettingsWatchAssistantPreferencesOutput_ShellPreference;
+  executable: string;
+  titles: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+  computerRisk: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  pinAction?: SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
   label: string;
-  path: string;
+}
+export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy {
+  coldArchiveAfterDays: number | null;
+  archiveExplicitlyArchived: boolean;
+  pruneStaleTracesAfterDays: number | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy {
+  enabled: boolean;
+  allowCoLocated: boolean;
+  shareExternalAgents: boolean;
+}
+export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaGetOutput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelMediaPutOutput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
+  id: number;
+  accountId: string;
+  generation: number;
+  inboxSequence?: number | null;
+  botOutboxSequence: number;
+  chunkIndex: number;
+  conversationId: string;
+  senderId: string;
+  replyTarget: unknown;
+  text: string;
+  attachments?: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef[];
+  attempts: number;
+  lastError?: string | null;
+  updatedAt: number;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: ChannelRuntimeChannelOutboxPullOutput_ChannelAttachmentKind;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot {
+  sequence: number;
+  conversationId: string;
+  senderId: string;
+  replyTarget: unknown;
+  stage: ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage;
+  updatedAt: number;
+}
+export interface ChannelRuntimeChannelWorkerAccountsOutput_ChannelWorkerAccount {
+  id: string;
+  revision: number;
+  generation: number;
+  installationId: ChannelRuntimeChannelWorkerAccountsOutput_InstanceId;
+  providerPackage: string;
+  channelKind: string;
+  config: unknown;
+  credentialConfigured: boolean;
+  status: string;
+  statusDetail?: string | null;
+  updatedAt: number;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can
@@ -7821,4 +12429,133 @@ export interface TerminalReadDisplayOutput_Style {
  */
 export interface SkillLibraryCandidatesInput_SkillLibraryCandidateDirectory {
   path: string;
+}
+export interface NotesApplyPatchInput_NoteMoveOp {
+  from: string;
+  to: string;
+}
+export interface NotesApplyPatchOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesCreateOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesEditOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesListOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesListAssetsOutput_NotesAssetInfo {
+  id: string;
+  uri: string;
+  mimeType: string;
+  byteLength: number;
+  updatedAt: number;
+  referencedBy: NotesListAssetsOutput_NotesAssetRef[];
+}
+export interface NotesListAssetsOutput_NotesAssetRef {
+  id: string;
+  title: string;
+}
+export interface NotesMoveFolderOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
+}
+export interface NotesMoveNoteOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesPatchOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesReadOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesReadOutput_NoteOutlineHeading {
+  level: number;
+  text: string;
+  startLine: number;
+  endLine: number;
+}
+export interface NotesReadAssetOutput_NoteAsset {
+  id: string;
+  uri: string;
+  mimeType: string;
+  dataBase64: string;
+  byteLength: number;
+}
+export interface NotesResolveAssetOutput_NotesResolvedAsset {
+  id: string;
+  uri: string;
+  mimeType: string;
+  byteLength: number;
+  playbackUrl: string;
+}
+export interface NotesSearchOutput_NoteSearchHit {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  revision: string;
+  updatedAt: number;
+  matches?: NotesSearchOutput_NoteSearchMatch[];
+}
+export interface NotesSearchOutput_NoteSearchMatch {
+  line: number;
+  snippet: string;
+}
+export interface NotesWatchOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
+}
+export interface NotesWriteOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
 }

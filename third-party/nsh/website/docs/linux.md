@@ -23,14 +23,14 @@ from `nsh_core::element::desktop` in Rust ([Desktop title bars](./rust.md#deskto
   Arch, `webkitgtk6.0-devel` on Fedora to build the runtime. The development host and the release runner use it by
   default, so packaged apps need WebKitGTK 6.0 where they run (`libwebkitgtk-6.0-4` on Debian and Ubuntu; GNOME
   desktops have it). `cargo xtask dist` on a machine without its development files builds a runtime whose web views
-  are placeholders, and whose apps need only GTK.
-- **GStreamer** 1.14 or later, which GTK plays video through and NSH plays sound with: to build the runtime its
-  development packages, `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` on Debian and Ubuntu, `gstreamer
-  gst-plugins-base` on Arch, `gstreamer1-devel gstreamer1-plugins-base-devel` on Fedora. Where apps run, GStreamer and
-  its base plug-ins (desktops have them), and the plug-ins for the video and audio formats your app plays. The
-  development packages are for `Sound`, the runtime's Cargo feature `sound`: a Rust app that plays no sounds builds
-  without them by leaving that feature out (`default-features = false` on `nsh-platform-linux`), and video and
-  `AudioPlayer` still play through GTK.
+  are placeholders, and whose apps need only GTK. An app with its own Rust crates builds its development host and
+  runner with WebKitGTK only when it makes a `WebView`, so `nsh run` of an app without one compiles none of it.
+- **GStreamer** 1.14 or later, which GTK plays video through and NSH plays sound with. Nothing of it is needed to
+  build: NSH loads GStreamer when an app first plays a sound. Where apps run, GStreamer and its base plug-ins
+  (desktops have them), and the plug-ins for the video and audio formats your app plays. Without GStreamer an app
+  still starts; loading a sound then fails with an error naming the missing library. `nsh package` leaves sounds (the
+  runtime's Cargo feature `sound`) out of a TSX app's runner when the app imports no `Sound`; video and `AudioPlayer`
+  play through GTK either way.
 
 ## Running an app
 
@@ -88,6 +88,12 @@ The executable finds `nsh/` next to itself (a symbolic link to it, in `~/.local/
 WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop's launcher, put the executable (or a link) on the
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
+
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime/linux/nsh-linux-app.link/`) and leaves out the other parts. This
+needs no Rust, C compiler or `-dev` packages: the linker is the `linux-linker` [component](./installation.md#components),
+which the first package downloads (a system `ld.lld` is used without it). If the link fails, the app gets the prebuilt
+runner, with every part.
 
 AppImage and Flatpak packages are in [Packaging](./packaging.md#appimage-and-flatpak); releases on Flathub in [Publishing](./publish.md#publish-to-flathub).
 
@@ -147,6 +153,10 @@ by `run_app` alone, so an embedded app never launches at login; the runner of th
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a popup surface of its own that the compositor places against the overlay's anchor, as it
+places the system's menus. Without a compositing manager (an X11 desktop without one) they stay within the view.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
@@ -199,6 +209,17 @@ Native components are registered with `AppView::register_component`; see [Native
 (`my_app::registry()`, which `#[native_module]` makes), so the TSX a view loads imports your Rust components and
 modules too.
 
+## Presenting from Rust
+
+Rust code that shows system UI (a popover, a dialog, a file chooser) shows it from the surface whose code asked. In a
+main-thread task (`run_on_main_thread`), `nsh_platform_linux::presenting_window()` is the window to make a dialog
+transient for: the surface's visible window the user is in; `None` when the surface shows in no visible window.
+`native_view(node)` is the GTK widget of an element of that surface (the node of its `ref`, a `NodeRef` argument of a
+module function; `ROOT_ID` for the surface's root widget), in whatever window of the surface it is: the parent of a
+popover that belongs to the element (unparent the popover once it closes, as NSH's own menus do). Take both while the
+task runs. They are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or
+removes a widget NSH owns.
+
 ## What differs on Linux
 
 The environment is a desktop's: the safe area and the keyboard height are 0, `idiom()` is the desktop
@@ -212,7 +233,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
 | Shift+Return, Alt+Return | A new line in a multiline input whose return submits (Ctrl+Return submits) |
 | Tab, Shift+Tab | The next / previous field in screen order, within the newest dialog |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, closes the dialog it is in, or goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Alt+Left, Back key, mouse back button | Go back (also from a field) |
 | Ctrl+arrows, Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every GTK app |
 | Ctrl+Z, Ctrl+Shift+Z, Ctrl+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
@@ -225,7 +246,9 @@ F11 cannot be bound.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
-what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; pasted text is not reported.
+what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; it is observational and does not
+prevent `closeOnEscape` dismissal (bind `Escape` via [`keymap`](../modules/nsh.md#keymap) to intercept it first), and
+pasted text is not reported.
 
 Web views are WebKitGTK pages, drawn inside NSH's views: sheets, dialogs, toasts and views after them draw over a page,
 and parents clip it and fade it. Their website data (cookies, storage, the cache) is kept per app, under
@@ -239,6 +262,7 @@ Not supported:
 - **Zooming scroll views** (`zoomTo`, the zoom props).
 - **`mixBlendMode` and `backdropFilter`** (the background color still draws). Backdrop blur is not implemented;
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
+- **Window `backdrop`**: no system material is drawn; the window keeps its own background.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 - **Accessibility**: `accessible` grouping, custom `accessibilityActions`; live regions are announced instead.
 

@@ -12,8 +12,9 @@
 //! view has a frame to render or collect ([`ShaderView::wants_frame`]: its
 //! uniforms or size changed, or it reads `nsh.time`); each tick renders at
 //! the screen's scale and a frame that comes back becomes the sublayer's
-//! contents. A view outside any window renders nothing until it is back in
-//! one.
+//! contents. A view out of sight ([`crate::sight::shown`]: outside any
+//! window, hidden, or clipped away by an ancestor, as a row scrolled out of
+//! its list) renders nothing until it shows again.
 //!
 //! Effects and transitions ([`ShaderRole`]) draw their children through
 //! the shader: the children are in a view of their own
@@ -28,9 +29,10 @@
 //! rendered with `renderInContext:` (without its mask) and, for
 //! `sample_backdrop`, the window with the view left out, taken again on
 //! the tick after the core says they changed ([`Shaders::input_changed`])
-//! or the mounter changed a view in them ([`Shaders::ui_changed`]). A
-//! transition pictures the children as they were when it starts
-//! ([`Shaders::start_transition`]).
+//! or the mounter changed a view in them ([`Shaders::ui_changed`]);
+//! backdrops due in the same tick near each other share one render of the
+//! window ([`Shaders::share_backdrops`]). A transition pictures the
+//! children as they were when it starts ([`Shaders::start_transition`]).
 //!
 //! A page's or a dialog's `transitionShader` changes the screens at once
 //! under a [`NavOverlay`] over the window's part where the surface is:
@@ -44,10 +46,11 @@ use std::{cell::OnceCell, sync::Arc, time::Instant};
 use nsh_core::{
     NodeId, ViewStyle,
     animation::AnimationValue,
-    geometry::{Points, px, size},
+    geometry::{Points, size},
     shader::{ShaderInput, ShaderLayer, ShaderRole},
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
+use nsh_platform_apple::layer_reach::{cluster, cut, finite, fits_slack, grow, keep_shareable};
 use objc2::{Message, rc::Retained, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -56,10 +59,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAShapeLayer, kCAGravityResize};
 use objc2_ui_kit::UIView;
 use rustc_hash::FxHashMap;
 
-use crate::{
-    decor::{corner_mask, quiet, rounded, set_corners},
-    target::EventTarget,
-};
+use crate::{decor::quiet, target::EventTarget};
 
 /// Whether the children `view`'s shader draws are hidden at `now`: an
 /// effect's always, a transition's while it runs; never where the
@@ -71,9 +71,9 @@ fn hides(view: &mut ShaderView, renderer: &OnceCell<Option<Renderer>>, now: Inst
 
 /// Over the fills, gradients and inset shadows `decor` and `visual` put
 /// behind the children (from -1024), under the borders drawn there
-/// (-1023) and the children themselves: the shader paints the box as a
-/// background image would.
-const SHADER_Z: CGFloat = -1024.0 + 0.75;
+/// (-1023) and the children themselves: the shader (or a GPU view's
+/// renderer, [`crate::gpu`]) paints the box as a background image would.
+pub(crate) const SHADER_Z: CGFloat = -1024.0 + 0.75;
 
 /// Above every child: the frames of an effect show instead of them.
 const OVER: CGFloat = 1.0e6;
@@ -96,6 +96,9 @@ pub(crate) struct Shaders {
     link: Retained<CADisplayLink>,
     /// The link is unpaused.
     running: bool,
+    /// Where backdrops shared by several readers are drawn
+    /// ([`Shaders::share_backdrops`]), kept for the next.
+    shared_canvas: Option<Canvas>,
 }
 
 /// What one shader view shows.
@@ -147,6 +150,151 @@ impl Shaders {
             held: Vec::new(),
             link,
             running: false,
+            shared_canvas: None,
+        }
+    }
+
+    /// Takes, once for several readers, the backdrops due this tick that one
+    /// `renderInContext:` of their window can give, as the macOS backend
+    /// does: readers in one window at one scale, near each other
+    /// ([`cluster`]), none of whose trees draws where another reads
+    /// ([`keep_shareable`]). Their layers go to opacity 0 together, the
+    /// window draws once over their union, and each reader's picture is cut
+    /// out of it, the pixels its own picture would have; its backdrop is no
+    /// longer due. A backdrop renders the whole window, so a tab bar of glass
+    /// buttons or a row of glass cards renders it once instead of once each.
+    fn share_backdrops(
+        views: &mut FxHashMap<NodeId, ShaderState>,
+        canvas: &mut Option<Canvas>,
+        renderer: &Renderer,
+    ) {
+        let mut candidates = 0usize;
+        for state in views.values() {
+            if state.backdrop_stale && state.reads(ShaderInput::Backdrop) && !is_screen(state.role)
+            {
+                candidates += 1;
+                if candidates >= 2 {
+                    break;
+                }
+            }
+        }
+        if candidates < 2 {
+            return;
+        }
+        // Each reader: its id, its window, its scale, its area in the
+        // window's points and its picture's pixels.
+        let mut due = Vec::new();
+        for (&id, state) in views.iter() {
+            if !state.backdrop_stale
+                || !state.reads(ShaderInput::Backdrop)
+                || is_screen(state.role)
+                || !crate::sight::shown(&state.host)
+            {
+                continue;
+            }
+            let Some(window) = state.host.window() else {
+                continue;
+            };
+            let o = state.view.overflow().0 as CGFloat;
+            let at = state
+                .host
+                .convertRect_toView(state.host.bounds(), Some(&window));
+            let (w, h) = (at.size.width + 2.0 * o, at.size.height + 2.0 * o);
+            // A picture the renderer's limit scales down is taken on its own.
+            if w.max(h) * state.scale > nsh_engine::shader::MAX_SIDE as CGFloat {
+                continue;
+            }
+            let Some(pixels) = picture_size(w, h, state.scale) else {
+                continue;
+            };
+            let area = grow(at, o);
+            if !finite(area) {
+                continue;
+            }
+            let key = (Retained::as_ptr(&window) as usize, state.scale.to_bits());
+            due.push((key, id, window, area, pixels, state.host.layer()));
+        }
+        if due.len() < 2 {
+            return;
+        }
+        due.sort_by_key(|d| (d.0, d.1));
+        for group in due.chunk_by(|a, b| a.0 == b.0) {
+            if group.len() < 2 {
+                continue;
+            }
+            let scale = CGFloat::from_bits(group[0].0.1);
+            let window = group[0].2.layer();
+            let areas: Vec<_> = group.iter().map(|d| (d.3, d.4)).collect();
+            for set in cluster(&areas, scale) {
+                // Each leaves out its own layer only: UIKit's backdrop is
+                // the window with the reader at opacity 0.
+                let mut members: Vec<_> = set
+                    .iter()
+                    .map(|&i| (&group[i], [group[i].5.clone()]))
+                    .collect();
+                keep_shareable(&mut members, &window, |(d, own)| (d.3, &own[..]));
+                if members.len() < 2 {
+                    continue;
+                }
+                let kept_areas: Vec<_> = members.iter().map(|(d, _)| (d.3, d.4)).collect();
+                let subsets: Vec<Vec<usize>> = if members.len() == set.len()
+                    || cut(&kept_areas, scale)
+                        .is_some_and(|(_, _, size)| fits_slack(&kept_areas, size))
+                {
+                    vec![(0..members.len()).collect()]
+                } else {
+                    cluster(&kept_areas, scale)
+                };
+                for sub in subsets {
+                    let sub_areas: Vec<_> = sub.iter().map(|&i| kept_areas[i]).collect();
+                    let Some((union, at, (w, h))) = cut(&sub_areas, scale) else {
+                        continue;
+                    };
+                    let Some(canvas) = Canvas::shared(canvas, (w, h, scale)) else {
+                        continue;
+                    };
+                    let (pixels, _, _, stride) = quiet(|| {
+                        let kept: Vec<_> = sub
+                            .iter()
+                            .map(|&i| {
+                                let layer = &members[i].0.5;
+                                let opacity = layer.opacity();
+                                layer.setOpacity(0.0);
+                                opacity
+                            })
+                            .collect();
+                        let picture = canvas.render(&window, (union.origin.x, union.origin.y));
+                        for (&i, opacity) in sub.iter().zip(kept) {
+                            members[i].0.5.setOpacity(opacity);
+                        }
+                        picture
+                    });
+                    if pixels.is_empty() {
+                        continue;
+                    }
+                    log::debug!(
+                        "shaders: {} backdrops from one {w} × {h} picture",
+                        sub.len()
+                    );
+                    for (&i, &(x, y)) in sub.iter().zip(&at) {
+                        let d = members[i].0;
+                        let Some(state) = views.get_mut(&d.1) else {
+                            continue;
+                        };
+                        let (pw, ph) = d.4;
+                        let picture = (
+                            &pixels[y * stride as usize + x * 4..],
+                            pw as u32,
+                            ph as u32,
+                            stride,
+                        );
+                        state.backdrop_stale = false;
+                        state
+                            .view
+                            .set_input(renderer, ShaderInput::Backdrop, Some(picture));
+                    }
+                }
+            }
         }
     }
 
@@ -243,15 +391,12 @@ impl Shaders {
         }
         let role = layer.role;
         let state = self.views.entry(id).or_insert_with(|| {
-            let shown = CALayer::new();
-            shown.setZPosition(if role == ShaderRole::Fill {
+            let z = if role == ShaderRole::Fill {
                 SHADER_Z
             } else {
                 OVER
-            });
-            // SAFETY: an immutable Core Animation constant.
-            shown.setContentsGravity(unsafe { kCAGravityResize });
-            host.layer().addSublayer(&shown);
+            };
+            let shown = frames_layer(host, z);
             ShaderState {
                 host: host.retain(),
                 layer: shown,
@@ -269,13 +414,15 @@ impl Shaders {
         });
         let inputs = layer.shader.inputs();
         let before = std::mem::replace(&mut state.children, children);
-        state.stale = role != ShaderRole::Fill;
-        state.backdrop_stale = inputs.contains(ShaderInput::Backdrop);
         state.view.set_layer(Some(layer));
-        state.layout(style, scale);
+        let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
+            || state.view.has_transition();
+        state.stale = active && role != ShaderRole::Fill;
+        state.backdrop_stale = active && inputs.contains(ShaderInput::Backdrop);
+        let unmasked = state.layout(style, scale);
         // An effect always shows its frames, a transition while it runs (a
         // new layer mid-run too); without a device, the children.
-        let changed = state.update_masked(&self.renderer, Instant::now());
+        let changed = state.update_masked(&self.renderer, Instant::now()) || unmasked;
         let children = state.children.clone();
         // What it drew before shows again, unless another shader hides it.
         if let Some(before) = before.filter(|b| children.as_deref() != Some(&**b)) {
@@ -305,11 +452,15 @@ impl Shaders {
         for s in self.views.values_mut() {
             // Only a shader that reads them pictures its children (the
             // whole root, for a screen's) or its backdrop again.
-            let reads = s.reads_children() || s.reads(ShaderInput::Backdrop);
-            if !reads || *s.host == *view {
+            let reads_children = s.reads_children();
+            if !(reads_children || s.reads(ShaderInput::Backdrop)) || *s.host == *view {
                 continue;
             }
-            let inside = is_screen(s.role) || view.isDescendantOfView(&s.host);
+            // A children's picture already due needs no look at where the
+            // view is: this runs for every animated view each frame, and
+            // after the first marks it, the walk up would change nothing.
+            let inside = reads_children
+                && (s.stale || is_screen(s.role) || view.isDescendantOfView(&s.host));
             s.mark(inside);
             marked = true;
         }
@@ -336,6 +487,16 @@ impl Shaders {
         let Some(s) = self.views.get_mut(&id) else {
             return;
         };
+        let bounds = s.host.bounds().size;
+        let unmasked = s.sync_size(bounds, s.scale);
+        if bounds.width <= 0.0 || bounds.height <= 0.0 || s.view.is_collapsed() {
+            s.view.finish_transition();
+            let children = unmasked.then(|| s.children.clone()).flatten();
+            if let Some(children) = children {
+                self.sync_mask(&children);
+            }
+            return;
+        }
         // The running transition's frame (copied on the GPU), or the
         // children.
         let from_frame = s.masked && s.view.set_input_from_frame(renderer, ShaderInput::From);
@@ -349,7 +510,9 @@ impl Shaders {
         }
         let now = Instant::now();
         s.view.start_transition(duration, now);
-        s.stale = true;
+        if s.view.has_transition() {
+            s.mark(true);
+        }
         let changed = s
             .update_masked(&self.renderer, now)
             .then(|| s.children.clone())
@@ -452,12 +615,43 @@ impl Shaders {
     }
 
     /// Shader view `id` was resized or restyled: the layer follows its
-    /// box and a frame of the new size is rendered.
+    /// box and a frame of the new size is rendered, or retired synchronously
+    /// when collapsed to zero area.
     pub(crate) fn layout(&mut self, id: NodeId, style: &ViewStyle, scale: CGFloat) {
-        if let Some(state) = self.views.get_mut(&id) {
-            state.layout(style, scale);
-            self.wake();
+        let unmasked = {
+            let Some(state) = self.views.get_mut(&id) else {
+                return;
+            };
+            state
+                .layout(style, scale)
+                .then(|| state.children.clone())
+                .flatten()
+        };
+        if let Some(children) = unmasked {
+            self.sync_mask(&children);
         }
+        self.wake();
+    }
+
+    /// Root view `root` changed bounds: screen shaders hosted on it follow
+    /// synchronously so zero-area collapse retires frames and transitions
+    /// without waiting for a display-link tick.
+    pub(crate) fn root_layout(&mut self, root: &UIView, scale: CGFloat) {
+        let mut unmasked = Vec::new();
+        for state in self.views.values_mut() {
+            if !is_screen(state.role) || *state.host != *root {
+                continue;
+            }
+            if state.layout_box(scale)
+                && let Some(children) = &state.children
+            {
+                unmasked.push(children.clone());
+            }
+        }
+        for children in unmasked {
+            self.sync_mask(&children);
+        }
+        self.wake();
     }
 
     /// The screen's scale changed: every shader renders again at `scale`.
@@ -512,7 +706,7 @@ impl Shaders {
 
     /// A tick of the display link: renders what is due, shows the frames
     /// that came back, and pauses the link once nothing is left to do.
-    pub(crate) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self, control: &nsh_engine::EngineControl) {
         let Some(Some(renderer)) = self.renderer.get() else {
             self.set_running(false);
             return;
@@ -520,18 +714,28 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
-        for state in self.views.values_mut() {
+        Self::share_backdrops(&mut self.views, &mut self.shared_canvas, renderer);
+        for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;
             }
-            // Out of every window: rendered once it is back in one, which
-            // wakes the link ([`Shaders::revisit`]); its pictures stay due.
-            if state.host.window().is_none() {
+            // Out of sight (out of every window, hidden, or clipped away by
+            // an ancestor): defer rendering and taking pictures until visible.
+            // Collapsed views already retired their frames synchronously in layout.
+            if !crate::sight::shown(&state.host) {
                 wants |= state.view.wants_frame();
                 continue;
             }
             state.take_pictures(renderer, now);
-            if state.view.render(renderer, now) {
+            let shown = state
+                .view
+                .render_with_refusal(renderer, now, &mut |revision| {
+                    control.shader_pipeline_refused(id, revision);
+                });
+            if let Some(revision) = state.view.take_first_frame() {
+                control.shader_first_frame(id, revision);
+            }
+            if shown {
                 state.show();
             }
             // A transition that ended: its children show as they are
@@ -613,6 +817,13 @@ impl ShaderState {
     /// Marks its pictures due: the children's if `inside`, the backdrop's
     /// if it reads it.
     fn mark(&mut self, inside: bool) {
+        if matches!(
+            self.role,
+            ShaderRole::Transition | ShaderRole::ScreenTransition
+        ) && !self.view.has_transition()
+        {
+            return;
+        }
         self.stale |= inside && self.reads_children();
         self.backdrop_stale |= self.reads(ShaderInput::Backdrop);
     }
@@ -683,62 +894,72 @@ impl ShaderState {
     }
 
     /// Frames the layer over the host's bounds, clips it to the rounded
-    /// box of `style`, and tells the shader its size at `scale`.
-    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) {
-        let bounds = self.host.bounds().size;
-        let (w, h) = (bounds.width as f32, bounds.height as f32);
-        self.scale = scale;
+    /// box of `style`, and tells the shader its size at `scale`. Returns
+    /// `true` when a collapsed transition unmasked its children.
+    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) -> bool {
         if self.role != ShaderRole::Fill {
-            // Over the box, `overflow` points beyond it.
-            let o = self.view.overflow().0 as CGFloat;
-            quiet(|| {
-                self.layer.setFrame(CGRect::new(
-                    CGPoint::new(-o, -o),
-                    CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
-                ));
-                self.layer.setContentsScale(scale);
-            });
-            self.view.set_size(size(Points(w), Points(h)), scale as f32);
-            return;
+            return self.layout_box(scale);
         }
-        let local = CGRect::new(CGPoint::ZERO, bounds);
-        let raw = style.radii();
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
+        crate::decor::clip_to_box(&self.layer, &mut self.mask, bounds, style, scale);
+        self.sync_size(bounds, scale)
+    }
+
+    /// Frames a non-fill shader layer over the host's bounds and updates its
+    /// size. Returns `true` when a collapsed transition unmasked its children.
+    fn layout_box(&mut self, scale: CGFloat) -> bool {
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
+        // Over the box, `overflow` points beyond it.
+        let o = self.view.overflow().0 as CGFloat;
         quiet(|| {
-            self.layer.setFrame(local);
+            self.layer.setFrame(CGRect::new(
+                CGPoint::new(-o, -o),
+                CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
+            ));
             self.layer.setContentsScale(scale);
-            match raw.shared() {
-                // One radius: the layer's own corners clip it.
-                Some(r) => {
-                    let half = w.min(h).max(0.0) / 2.0;
-                    let r = if w > 0.0 && h > 0.0 {
-                        r.0.min(half)
-                    } else {
-                        r.0
-                    };
-                    set_corners(&self.layer, r as CGFloat, corner_mask(&raw), raw.continuous);
-                    self.layer.setMasksToBounds(true);
-                    // SAFETY: clearing the mask.
-                    unsafe { self.layer.setMask(None) };
-                    self.mask = None;
-                }
-                // Different radii: a shape of them.
-                None => {
-                    set_corners(&self.layer, 0.0, corner_mask(&raw), raw.continuous);
-                    self.layer.setMasksToBounds(false);
-                    let mask = self.mask.get_or_insert_with(CAShapeLayer::new).clone();
-                    mask.setFrame(local);
-                    mask.setPath(Some(&rounded(local, raw.fit(size(px(w), px(h))))));
-                    // SAFETY: a mask layer owned by this state.
-                    unsafe { self.layer.setMask(Some(&mask)) };
+        });
+        self.sync_size(bounds, scale)
+    }
+
+    fn sync_size(&mut self, bounds: CGSize, scale: CGFloat) -> bool {
+        let (w, h) = (bounds.width as f32, bounds.height as f32);
+        match self
+            .view
+            .update_size(size(Points(w), Points(h)), scale as f32)
+        {
+            nsh_engine::shader::SizeChange::Unchanged => false,
+            nsh_engine::shader::SizeChange::Collapsed => {
+                self.stale = false;
+                self.backdrop_stale = false;
+                // SAFETY: clearing the contents.
+                quiet(|| unsafe { self.layer.setContents(None) });
+                if self.masked && !self.view.replaces_children(Instant::now()) {
+                    self.masked = false;
+                    true
+                } else {
+                    false
                 }
             }
-        });
-        self.view.set_size(size(Points(w), Points(h)), scale as f32);
+            nsh_engine::shader::SizeChange::Resized => {
+                self.mark(true);
+                false
+            }
+        }
     }
 
     /// Shows the last frame collected.
     fn show(&self) {
-        display_frame(&self.layer, &self.view);
+        // A frame can complete after the transition has revealed its children.
+        if self.view.has_transition()
+            || !matches!(
+                self.role,
+                ShaderRole::Transition | ShaderRole::ScreenTransition
+            )
+        {
+            display_frame(&self.layer, &self.view);
+        }
     }
 }
 
@@ -749,24 +970,45 @@ fn surface_view() -> ShaderView {
     view
 }
 
-/// Shows `view`'s last frame in `layer`: its IOSurface, which the render
-/// server shows as it is and matches from sRGB to the display on the GPU;
+/// A layer showing frames on `host`, at `z` among its sublayers, its
+/// contents stretched over its frame ([`show_surface`], [`show_pixels`]).
+pub(crate) fn frames_layer(host: &UIView, z: CGFloat) -> Retained<CALayer> {
+    let layer = CALayer::new();
+    layer.setZPosition(z);
+    // SAFETY: an immutable Core Animation constant.
+    layer.setContentsGravity(unsafe { kCAGravityResize });
+    host.layer().addSublayer(&layer);
+    layer
+}
+
+/// Shows `view`'s last frame in `layer`: its IOSurface ([`show_surface`]);
 /// else (no Metal device, or one that makes no IOSurface textures) the
-/// pixels read back, as a CGImage, whose colours Core Animation matches on
-/// the main thread.
+/// pixels read back ([`show_pixels`]).
 fn display_frame(layer: &CALayer, view: &ShaderView) {
     match view.surface() {
-        Some(surface) => quiet(|| {
-            // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
-            // toll-free bridged), a valid `contents` object.
-            unsafe {
-                layer.setContents(Some(
-                    &*(surface as *const objc2_io_surface::IOSurfaceRef as *const AnyObject),
-                ))
-            }
-        }),
-        None => set_image(layer, rgba_image(view.frame()).as_deref()),
+        Some(surface) => show_surface(layer, surface),
+        None => show_pixels(layer, view.frame()),
     }
+}
+
+/// Shows a frame's IOSurface in `layer`, which the render server shows as
+/// it is and matches from sRGB to the display on the GPU.
+pub(crate) fn show_surface(layer: &CALayer, surface: &objc2_io_surface::IOSurfaceRef) {
+    quiet(|| {
+        // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
+        // toll-free bridged), a valid `contents` object.
+        unsafe {
+            layer.setContents(Some(
+                &*(surface as *const objc2_io_surface::IOSurfaceRef as *const AnyObject),
+            ))
+        }
+    });
+}
+
+/// Shows a frame read back in `layer`, as a CGImage, whose colours Core
+/// Animation matches on the main thread (an empty frame clears it).
+pub(crate) fn show_pixels(layer: &CALayer, frame: &Frame) {
+    set_image(layer, rgba_image(frame).as_deref());
 }
 
 /// A CGImage of the frame's premultiplied sRGB RGBA pixels (`None` for an
@@ -903,20 +1145,50 @@ type Pixels<'a> = (&'a [u8], u32, u32, u32);
 /// frame.
 struct Canvas {
     context: CFRetained<objc2_core_graphics::CGContext>,
-    /// Width and height in pixels, and pixels per point.
+    /// Allocated bitmap dimensions in pixels.
+    cap: (usize, usize),
+    /// Active region in pixels, and pixels per point.
     size: (usize, usize, CGFloat),
 }
 
 impl Canvas {
     /// `slot`'s canvas, made again when it is not of `size`.
     fn of(slot: &mut Option<Canvas>, size: (usize, usize, CGFloat)) -> Option<&mut Canvas> {
-        if slot.as_ref().is_none_or(|c| c.size != size) {
-            *slot = Canvas::new(size);
+        if slot
+            .as_ref()
+            .is_none_or(|c| c.cap != (size.0, size.1) || c.size != size)
+        {
+            *slot = Canvas::new((size.0, size.1), size);
         }
         slot.as_mut()
     }
 
-    fn new((pw, ph, scale): (usize, usize, CGFloat)) -> Option<Canvas> {
+    /// `slot`'s canvas for a shared picture of `(pw, ph)` pixels at `scale`,
+    /// reusing a larger backing store when it stays within 4x the pixels so
+    /// multiple clusters in one frame do not reallocate on every tick.
+    fn shared(
+        slot: &mut Option<Canvas>,
+        size @ (pw, ph, _): (usize, usize, CGFloat),
+    ) -> Option<&mut Canvas> {
+        let limit = 4usize.saturating_mul(pw.saturating_mul(ph));
+        let fits = slot.as_ref().is_some_and(|c| {
+            c.cap.0 >= pw && c.cap.1 >= ph && c.cap.0.saturating_mul(c.cap.1) <= limit
+        });
+        if fits {
+            let c = slot.as_mut()?;
+            c.size = size;
+            return Some(c);
+        }
+        let cap = slot
+            .as_ref()
+            .map(|c| (c.cap.0.max(pw), c.cap.1.max(ph)))
+            .filter(|&(w, h)| w.saturating_mul(h) <= limit)
+            .unwrap_or((pw, ph));
+        *slot = Canvas::new(cap, size);
+        slot.as_mut()
+    }
+
+    fn new((cap_w, cap_h): (usize, usize), size: (usize, usize, CGFloat)) -> Option<Canvas> {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
             kCGColorSpaceSRGB,
@@ -928,17 +1200,18 @@ impl Canvas {
         let context = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
-                pw,
-                ph,
+                cap_w,
+                cap_h,
                 8,
-                pw * 4,
+                cap_w * 4,
                 Some(&space),
                 CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
             )
         }?;
         Some(Canvas {
             context,
-            size: (pw, ph, scale),
+            cap: (cap_w, cap_h),
+            size,
         })
     }
 
@@ -950,14 +1223,19 @@ impl Canvas {
         };
         display_tree(layer);
         let (pw, ph, scale) = self.size;
+        let (cap_w, cap_h) = self.cap;
         let context = &self.context;
-        CGContext::clear_rect(
-            Some(context),
-            CGRect::new(CGPoint::ZERO, CGSize::new(pw as CGFloat, ph as CGFloat)),
+        let rect = CGRect::new(
+            CGPoint::new(0.0, (cap_h - ph) as CGFloat),
+            CGSize::new(pw as CGFloat, ph as CGFloat),
         );
+        CGContext::clear_rect(Some(context), rect);
         CGContext::save_g_state(Some(context));
+        if pw < cap_w || ph < cap_h {
+            CGContext::clip_to_rect(Some(context), rect);
+        }
         // UIKit's layers draw y down.
-        CGContext::translate_ctm(Some(context), 0.0, ph as CGFloat);
+        CGContext::translate_ctm(Some(context), 0.0, cap_h as CGFloat);
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
@@ -968,8 +1246,8 @@ impl Canvas {
         if data.is_null() {
             return (&[], 0, 0, 0);
         }
-        // SAFETY: the context's `stride * ph` bytes, which it keeps while
-        // `self` is borrowed and nothing draws into.
+        // SAFETY: the context's `stride * cap_h` bytes (with `ph <= cap_h`),
+        // which it keeps while `self` is borrowed and nothing draws into.
         let pixels = unsafe { std::slice::from_raw_parts(data, stride * ph) };
         (pixels, pw as u32, ph as u32, stride as u32)
     }
@@ -1066,15 +1344,9 @@ impl NavOverlay {
                 render(&host.layer(), (rect.origin.x, rect.origin.y), pw, ph, scale)
             })
         });
-        let layer = CALayer::new();
-        // SAFETY: an immutable Core Animation constant.
-        layer.setContentsGravity(unsafe { kCAGravityResize });
-        layer.setZPosition(OVER);
+        let layer = frames_layer(host, OVER);
         let image = rows_image(pw, ph, before.chunks(pw * 4));
-        quiet(|| {
-            layer.setFrame(rect);
-            host.layer().addSublayer(&layer);
-        });
+        quiet(|| layer.setFrame(rect));
         // Until the first frame comes back: what showed.
         set_image(&layer, image.as_deref());
         let mut view = surface_view();

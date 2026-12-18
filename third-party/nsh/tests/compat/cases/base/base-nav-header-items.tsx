@@ -1,7 +1,10 @@
-// A case of the API's test suite (docs/dev/compatibility.md): trailing
-// iOS bar buttons (`ios.headerRightItems`) with `nsh/desktop`'s `MenuItem`
-// menus (`destructive`, `inline`, `symbol`) and per-item `onPress` /
-// `onSelect`. Other platforms ignore the iOS items and keep `headerRight`.
+// A case of the API's test suite (docs/dev/compatibility.md): iOS bar
+// buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`),
+// one showing a symbol with a title in a capsule of its own
+// (`sharesBackground: false`), red badges (`badge`: a text, `""` a dot),
+// with `nsh/desktop`'s `MenuItem` menus (`destructive`, `inline`, `symbol`)
+// and per-item `onPress` / `onSelect`.
+// Other platforms ignore the iOS items and keep `headerLeft` / `headerRight`.
 import { Text, View, signal } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -14,8 +17,25 @@ function Home() {
     <NavPage
       {...{ testID: "home" }}
       title="Header items"
+      headerLeft={<Text>Fallback left</Text>}
       headerRight={<Text>Fallback right</Text>}
       ios={{
+        headerLeftItems: [
+          {
+            key: "menu",
+            symbol: "line.3.horizontal",
+            label: "Menu",
+            badge: "",
+            onPress: () => log.set("press menu"),
+          },
+          {
+            key: "upgrade",
+            symbol: "sparkles",
+            title: "Upgrade",
+            sharesBackground: false,
+            onPress: () => log.set("press upgrade"),
+          },
+        ],
         headerRightItems: [
           {
             key: "edit",
@@ -58,6 +78,13 @@ function Home() {
             ],
           },
           { key: "add", systemItem: "add", onPress: () => log.set("press add") },
+          {
+            key: "inbox",
+            symbol: "bell",
+            label: "Inbox",
+            badge: "3",
+            onPress: () => log.set("press inbox"),
+          },
         ],
       }}
     >

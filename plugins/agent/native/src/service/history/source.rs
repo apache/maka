@@ -38,7 +38,6 @@ pub(super) struct RenderedExcerpt {
     pub offset: u64,
     pub total: u64,
     pub text: String,
-    pub indexed_field: Option<ProjectedField>,
 }
 
 pub(super) struct Selected {
@@ -46,91 +45,7 @@ pub(super) struct Selected {
     pub item: SourceItem,
     pub row: projection::Row,
 }
-impl Selected {
-    pub(super) fn indexed_field(
-        &self,
-        field: SourceField,
-        format: SourceFormat,
-    ) -> Option<ProjectedField> {
-        use maka_agent_state::recall::Field;
-        let SourceItem::Canonical(item) = &self.item else {
-            return None;
-        };
-        use maka_agent_facts::{cells::CellEvent, external_effects::ExternalEffectEvent};
-        let last_text = match &item.recorded.fact {
-            Fact::LocalToolReturned { .. }
-            | Fact::Cell {
-                event: CellEvent::LocalChildReturned { .. } | CellEvent::ChildResultRecorded { .. },
-            }
-            | Fact::HostToolResultRecorded { .. }
-            | Fact::ToolResultAccepted { .. }
-            | Fact::ExternalEffect {
-                event: ExternalEffectEvent::Returned { .. },
-            } => Some(SourceField::Result),
-            Fact::Cell {
-                event: CellEvent::Started { .. },
-            } => Some(SourceField::Body),
-            _ => None,
-        };
-        let index = match field {
-            SourceField::Body => Field::Body,
-            SourceField::Result => Field::Result,
-            SourceField::Arguments => Field::Arguments,
-            SourceField::Receipt => Field::Receipt,
-            _ => return None,
-        };
-        if format == SourceFormat::Text
-            && matches!(field, SourceField::Arguments | SourceField::Result)
-            && self.row.fields.iter().any(|(kind, value)| {
-                *kind == field && matches!(value, projection::Field::Json(Value::String(_)))
-            })
-        {
-            Some(ProjectedField::json_value(index, true))
-        } else if format == SourceFormat::Text && last_text == Some(field) {
-            Some(ProjectedField::Last(index))
-        } else {
-            Some(ProjectedField::Complete(index))
-        }
-    }
-
-    pub(super) fn goal_objective_offset(&self) -> Option<u64> {
-        let maka_agent_facts::message::MessageOrigin::Goal { objective, .. } =
-            self.row.chunk.origin.as_ref()?
-        else {
-            return None;
-        };
-        let projection::Body::Text(body) = &self.row.body else {
-            return None;
-        };
-        // Goal::reserve places the objective between the first newline and a blank line
-        // in every locale. Verify its bytes against the whole row before paging.
-        let mut bytes = body.chunks().flat_map(str::bytes);
-        let offset = bytes.position(|b| b == b'\n')? + 1;
-        objective
-            .bytes()
-            .chain(*b"\n\n")
-            .all(|b| bytes.next() == Some(b))
-            .then_some(offset as u64)
-    }
-
-    pub(super) fn conversation_prose(&self) -> bool {
-        if self.row.chunk.role == wire::Role::User {
-            return true;
-        }
-        matches!(&self.item, SourceItem::Canonical(item) if matches!(item.recorded.fact,
-            Fact::ModelObserved {part: ModelPart::Text { text_kind: TextKind::Text, .. }, ..}
-            | Fact::ExternalTaskObserved { output: maka_agent_facts::executor::Output::OutputDelta { .. }, .. }
-        ))
-    }
-}
 type ToolScope = (Vec<RunId>, Option<SnapshotId>, String);
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Reader {
-    #[default]
-    Original,
-    ModelTool,
-    Conversation,
-}
 #[derive(Default)]
 pub(super) struct Cache {
     key: Option<(
@@ -140,13 +55,33 @@ pub(super) struct Cache {
     source: Option<maka_agent_state::session_history::RunSource>,
     timing: Option<wire::TurnTiming>,
     final_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
-    executor: Option<maka_agent_state::session_history::ExecutorTranscript>,
-    views: std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
-    tools: std::collections::BTreeMap<ToolScope, Option<wire::Tool>>,
+    executor: Option<std::sync::Arc<maka_agent_state::session_history::ExecutorTranscript>>,
+    views: std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
+    tools: std::collections::BTreeMap<ToolScope, Option<(wire::Tool, Option<wire::HistoryOrder>)>>,
+    step_groups: Vec<(Option<TurnKey>, StepGroupExtent)>,
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
-    pub reader: Reader,
+}
+impl Cache {
+    pub(super) fn is_executor_run(&self, run: RunId) -> bool {
+        self.key == Some((None, run))
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|source| matches!(source.spec.backend, BackendSpec::Executor { .. }))
+    }
+    pub(super) fn executor_thinking(&self, address: &wire::HistoryRowAddress) -> Option<&TextBody> {
+        let wire::HistoryRowAddress::Live {
+            sequence,
+            fact,
+            item_index: 0,
+        } = address
+        else {
+            return None;
+        };
+        self.executor.as_ref()?.thinking_at(*sequence, *fact)
+    }
 }
 pub(super) fn snapshot_id(
     address: &wire::HistoryRowAddress,
@@ -200,20 +135,17 @@ pub(super) async fn unpaired(
         return Err("agent_history_cancelled".into());
     }
     address.validate().map_err(str::to_owned)?;
-    let item = tree
-        .item(address)
-        .await
-        .map_err(|error| error.to_string())?;
-    let order = if let Some(order) = order {
-        order
-    } else {
-        tree.positions(Some(address.clone()), false, true, 1)
+    let (item, order) = match order {
+        Some(order) => (
+            tree.item(address)
+                .await
+                .map_err(|error| error.to_string())?,
+            order,
+        ),
+        None => tree
+            .item_with_order(address)
             .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|row| row.address == *address)
-            .ok_or("agent_history_source_missing")?
-            .order
+            .map_err(|error| error.to_string())?,
     };
     project_item(tree, address, order, item, cache, stop).await
 }
@@ -238,12 +170,12 @@ async fn project_item(
                     .run_source(item.recorded.run)
                     .await
                     .map_err(|error| error.to_string())?;
-                let mut timing = timing(&data, &source).await?;
+                let mut timing = timing(&data, &source, stop).await?;
                 cache.views.clear();
                 cache.executor = None;
                 if let BackendSpec::Executor { selection, .. } = &source.spec.backend {
                     let (view, transcript) = data
-                        .executor_view(source.run, cache.reader == Reader::ModelTool)
+                        .executor_view(source.run)
                         .await
                         .map_err(|error| error.to_string())?;
                     timing.executor_usage = view
@@ -285,20 +217,23 @@ async fn project_item(
                 &mut cache.views,
                 projection::RunProjection {
                     source: cache.source.as_ref().expect("current original Run"),
-                    executor: cache.executor.as_ref(),
+                    executor: cache.executor.as_deref(),
                     final_attempt: cache.final_attempt,
                     terminated: cache
                         .timing
                         .as_ref()
                         .is_some_and(|timing| timing.finished.is_some()),
                 },
-                cache.reader != Reader::Original,
                 stop,
             )
             .await?
             .into_iter()
             .find(|row| row.chunk.position == *address)
             .ok_or("agent_history_source_missing")?;
+            // Decode snapshot tool results after the large projection frame has returned.
+            if row.chunk.role == wire::Role::ToolResult {
+                media::describe_source(&data, item, &mut row, stop).await?;
+            }
             row.chunk.timing = cache.timing.clone();
             if let Some(work) = completed {
                 let run = item.recorded.run;
@@ -374,13 +309,6 @@ async fn project_item(
     {
         media::describe_imported(snapshot, *message_ordinal, &mut row, stop).await?;
     }
-    // Material titles can reveal the original attachment filename.
-    if cache.reader != Reader::Original
-        && let Some(call) = row.chunk.tool.as_mut().and_then(|tool| tool.call.as_mut())
-        && call.presentation.as_deref() == Some(crate::tools::title::RECALL_MATERIAL_PRESENTATION)
-    {
-        call.title = None;
-    }
     row.chunk.order = order;
     Ok(Selected { data, item, row })
 }
@@ -388,11 +316,12 @@ async fn project_item(
 async fn timing(
     data: &data::DataSource,
     source: &maka_agent_state::session_history::RunSource,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<wire::TurnTiming, String> {
     let millis =
         |at: UnixMillis| u64::try_from(at.0).map_err(|_| "agent_history_timestamp_invalid");
     let finished = data
-        .terminated(source.run)
+        .terminated(source.run, Some(stop))
         .await
         .map_err(|error| error.to_string())?
         .map(|(at, terminal)| {
@@ -408,7 +337,7 @@ async fn timing(
         .transpose()?;
     let (model_tokens, prompt_cache) =
         if finished.is_some() && matches!(&source.spec.backend, BackendSpec::Model { .. }) {
-            data.main_model_usage(source.run)
+            data.main_model_usage(source.run, Some(stop))
                 .await
                 .map_err(|error| error.to_string())?
         } else {
@@ -496,7 +425,21 @@ pub(super) enum Shape {
     Groups {
         cursor: bool,
     },
+    /// Raw consecutive steps of one turn, used to collect a group before summarizing.
+    GroupMembers,
+    /// Visible steps belonging to the work group at the anchor.
     Steps,
+}
+struct StepGroupExtent {
+    start: wire::HistoryRowAddress,
+    start_order: wire::HistoryOrder,
+    end_order: wire::HistoryOrder,
+    bounded: bool,
+}
+fn order_cmp(left: &wire::HistoryOrder, right: &wire::HistoryOrder) -> std::cmp::Ordering {
+    left.path
+        .cmp(&right.path)
+        .then(left.item_index.cmp(&right.item_index))
 }
 #[expect(
     clippy::too_many_arguments,
@@ -551,6 +494,7 @@ async fn scan_window(
     let mut first = true;
     let mut may_backfill = origin.is_some();
     let mut steps_turn = None;
+    let mut step_group: Option<usize> = None;
     let mut skip_turn: Option<Option<TurnKey>> = None;
     let mut pending: Option<(Option<TurnKey>, Vec<Selected>, bool)> = None;
     loop {
@@ -617,6 +561,8 @@ async fn scan_window(
                 .map_err(|e| e.to_string())?
         };
         let mut positions = positions.into_iter().peekable();
+        let mut batch_steps = Vec::new();
+        let mut hit_boundary = false;
         while let Some(qualified) = positions.next() {
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
@@ -640,7 +586,7 @@ async fn scan_window(
             {
                 continue;
             }
-            let row =
+            let mut row =
                 project_item(tree, &qualified.address, qualified.order, item, cache, stop).await?;
             if !row.row.visible
                 || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
@@ -654,10 +600,33 @@ async fn scan_window(
             let step = step(&row.row.chunk);
             match shape {
                 Shape::Rows => rows.push(row),
-                Shape::Steps => {
+                Shape::GroupMembers => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
                         return Ok(rows);
+                    }
+                    rows.push(row);
+                }
+                Shape::Steps => {
+                    let key = turn_key(&row.row.chunk);
+                    if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
+                        hit_boundary = true;
+                        break;
+                    }
+                    let extent = record_step_group(
+                        cache,
+                        &mut step_group,
+                        &key,
+                        &row.row.chunk.position,
+                        &row.row.chunk.order,
+                    );
+                    if reverse {
+                        // Resolve calls only once the entire reverse batch has extended the group.
+                        batch_steps.push((row, extent, key));
+                        continue;
+                    }
+                    if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                        continue;
                     }
                     rows.push(row);
                 }
@@ -726,6 +695,23 @@ async fn scan_window(
             if rows.len() >= limit {
                 return Ok(rows);
             }
+        }
+        if reverse
+            && (hit_boundary || !full)
+            && let Some(extent) = step_group
+        {
+            cache.step_groups[extent].1.bounded = true;
+        }
+        for (mut row, extent, key) in batch_steps {
+            if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                rows.push(row);
+                if rows.len() >= limit {
+                    return Ok(rows);
+                }
+            }
+        }
+        if hit_boundary {
+            return Ok(rows);
         }
         if let Some((_, address, work)) = seek {
             bound = Some(address);
@@ -811,7 +797,7 @@ async fn group(
             usize::MAX,
             cache,
             None,
-            Shape::Steps,
+            Shape::GroupMembers,
             stop,
         )
         .await?;
@@ -846,28 +832,23 @@ async fn group(
         {
             pair(tree, member, cache, stop).await?;
         }
-        if member.row.chunk.field == wire::HistoryField::Thinking
-            && matches!(member.row.body, projection::Body::Field(_))
-        {
-            let RenderedExcerpt {
-                offset,
-                total,
-                text,
-                ..
-            } = display(
-                member,
-                wire::HistoryView::Chat,
-                SourcePosition::Start,
-                4096,
-                stop,
-            )
-            .await?;
-            if offset + text.len() as u64 >= total && text.trim().is_empty() {
-                member.row.body = projection::Body::Empty;
-            }
-        }
+        let _ = is_empty_thinking(member, stop).await?;
     }
     Ok(summarize(members))
+}
+pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
+    const LAST_THOUGHT_TAIL_BYTES: usize = 3072;
+    let total = body.len_bytes();
+    let mut start = total.saturating_sub(LAST_THOUGHT_TAIL_BYTES);
+    let slice = loop {
+        if let Some(slice) = body.slice(start..total) {
+            break slice;
+        }
+        start += 1;
+    };
+    let mut text = slice.to_string();
+    text.truncate(text.trim_end().len());
+    (!text.is_empty()).then_some(text)
 }
 fn summarize(members: Vec<Selected>) -> Option<Selected> {
     enum Seat {
@@ -957,9 +938,15 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     }
     let mut images = Vec::new();
     let mut tool_count = 0;
+    let mut last_tool_presentation: Option<Box<str>> = None;
     for (_, seat) in &shown {
         let Seat::Tool(index) = seat else { continue };
         tool_count += 1;
+        last_tool_presentation = tools[*index]
+            .0
+            .call
+            .as_ref()
+            .and_then(|call| call.presentation.clone());
         let Some(result) = &tools[*index].0.result else {
             continue;
         };
@@ -976,12 +963,45 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     }
     let image_count = images.len() as u64;
     images.drain(..images.len().saturating_sub(4));
-    let end = &members.last()?.row.chunk;
+    let end_member = members.last()?;
+    let end = &end_member.row.chunk;
+    let unfinished = matches!(end.position, wire::HistoryRowAddress::Live { .. })
+        && end
+            .timing
+            .as_ref()
+            .is_some_and(|timing| timing.finished.is_none());
+    let last_thought = unfinished
+        .then(|| {
+            seats.iter().rev().find_map(|(index, seat)| {
+                matches!(seat, Seat::Thought)
+                    .then(|| &members[*index].row)
+                    .and_then(|row| {
+                        let projection::Body::Text(body) = &row.body else {
+                            return None;
+                        };
+                        Some(Box::new(wire::WorkThought {
+                            position: row.chunk.position.clone(),
+                            offset: body.len_bytes() as u64,
+                            text: thought_tail(body)?,
+                        }))
+                    })
+            })
+        })
+        .flatten();
+    let end_offset =
+        if unfinished && end.tool.is_none() && end.field == wire::HistoryField::Thinking {
+            match &end_member.row.body {
+                projection::Body::Text(body) => body.len_bytes() as u64,
+                _ => 0,
+            }
+        } else {
+            0
+        };
     let work = wire::WorkGroup {
         end: wire::Cursor {
             field: end.field,
             position: end.position.clone(),
-            offset: 0,
+            offset: end_offset,
         },
         last: kind(last).unwrap_or(wire::WorkKind::Message),
         first_tool_use_id: members[first]
@@ -990,10 +1010,16 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             .tool
             .as_ref()
             .map(|tool| tool.tool_use_id.clone()),
+        last_tool_use_id: match last {
+            Seat::Tool(index) => Some(tools[*index].0.tool_use_id.clone()),
+            _ => None,
+        },
+        last_tool_presentation,
         last_call: match last {
             Seat::Tool(index) => tools[*index].0.call.clone().map(Box::new),
             _ => None,
         },
+        last_thought,
         kinds,
         thoughts: shown
             .iter()
@@ -1015,6 +1041,7 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     chunk.tool = None;
     chunk.attachments.clear();
     chunk.has_references = false;
+    chunk.recommendations = None;
     chunk.message_id = None;
     chunk.work = Some(Box::new(work));
     Some(Selected {
@@ -1024,15 +1051,215 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             chunk,
             visible: true,
             continuation: None,
-            evidence_text: projection::EvidenceText::Unmapped,
             body: projection::Body::Empty,
             fields: Vec::new(),
         },
     })
 }
+async fn keep_step_in_group(
+    tree: &SourceTree,
+    row: &mut Selected,
+    extent: usize,
+    turn: &Option<TurnKey>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if is_empty_thinking(row, stop).await? {
+        return Ok(false);
+    }
+    // A tool return whose call lies outside this group belongs to the call's group.
+    if matches!(row.item, SourceItem::Canonical(_))
+        && row
+            .row
+            .chunk
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.call.is_none())
+    {
+        let Some(call_order) = pair_with_call_order(tree, row, cache, stop).await? else {
+            return Ok(false);
+        };
+        if !call_in_group(tree, extent, &call_order, turn, cache, stop).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn is_empty_thinking(
+    selected: &mut Selected,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if selected.row.chunk.tool.is_some() || selected.row.chunk.field != wire::HistoryField::Thinking
+    {
+        return Ok(false);
+    }
+    if matches!(selected.row.body, projection::Body::Field(_)) {
+        let RenderedExcerpt {
+            offset,
+            total,
+            text,
+            ..
+        } = display(
+            selected,
+            wire::HistoryView::Chat,
+            SourcePosition::Start,
+            4096,
+            stop,
+        )
+        .await?;
+        if offset + text.len() as u64 >= total && text.trim().is_empty() {
+            selected.row.body = projection::Body::Empty;
+        }
+    }
+    Ok(match &selected.row.body {
+        projection::Body::Empty => true,
+        projection::Body::Text(body) => body.chunks().all(|text| text.trim().is_empty()),
+        projection::Body::Field(_) => false,
+    })
+}
+fn record_step_group(
+    cache: &mut Cache,
+    slot: &mut Option<usize>,
+    turn: &Option<TurnKey>,
+    position: &wire::HistoryRowAddress,
+    order: &wire::HistoryOrder,
+) -> usize {
+    let index = *slot.get_or_insert_with(|| {
+        if let Some(existing) = cache.step_groups.iter().position(|(key, extent)| {
+            key == turn
+                && order_cmp(order, &extent.start_order).is_ge()
+                && order_cmp(order, &extent.end_order).is_le()
+        }) {
+            return existing;
+        }
+        let next = cache.step_groups.len();
+        cache.step_groups.push((
+            turn.clone(),
+            StepGroupExtent {
+                start: position.clone(),
+                start_order: order.clone(),
+                end_order: order.clone(),
+                bounded: false,
+            },
+        ));
+        next
+    });
+    let extent = &mut cache.step_groups[index].1;
+    if order_cmp(order, &extent.start_order).is_lt() {
+        extent.start = position.clone();
+        extent.start_order = order.clone();
+    }
+    if order_cmp(order, &extent.end_order).is_gt() {
+        extent.end_order = order.clone();
+    }
+    index
+}
+async fn call_in_group(
+    tree: &SourceTree,
+    extent_idx: usize,
+    call_order: &wire::HistoryOrder,
+    turn: &Option<TurnKey>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    {
+        let extent = &cache.step_groups[extent_idx].1;
+        if order_cmp(call_order, &extent.end_order).is_gt() {
+            return Ok(false);
+        }
+        if order_cmp(call_order, &extent.start_order).is_ge() {
+            return Ok(true);
+        }
+        if extent.bounded {
+            return Ok(false);
+        }
+    }
+    let mut bound = cache.step_groups[extent_idx].1.start.clone();
+    loop {
+        // Non-step group boundaries and tool calls are never internal thinking rows.
+        let mut positions = tree
+            .transcript_positions(Some(bound.clone()), true, false, 32, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let full = positions.len() == 32;
+        let last = positions.last().map(|row| row.address.clone());
+        if positions.first().is_some_and(|row| row.address == bound) {
+            positions.remove(0);
+        }
+        let live_sequence = |row: &QualifiedRow| match row.address {
+            wire::HistoryRowAddress::Live { sequence, .. } => Some(sequence),
+            _ => None,
+        };
+        let mut sequences: Vec<_> = positions.iter().filter_map(live_sequence).collect();
+        sequences.dedup();
+        let mut live = if sequences.is_empty() {
+            Default::default()
+        } else {
+            let data::DataSource::Live { history, cut } = tree
+                .source_for_path(&[], None)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Err("agent_history_live_source_missing".into());
+            };
+            history
+                .items(&cut, sequences)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let mut positions = positions.into_iter().peekable();
+        while let Some(qualified) = positions.next() {
+            if stop.is_cancelled() {
+                return Err("agent_history_cancelled".into());
+            }
+            let item = match &qualified.address {
+                wire::HistoryRowAddress::Live { sequence, fact, .. } => {
+                    let item = if positions.peek().and_then(live_sequence) == Some(*sequence) {
+                        live.get(sequence).cloned()
+                    } else {
+                        live.remove(sequence)
+                    };
+                    SourceItem::Canonical(
+                        item.filter(|item| item.recorded.id == *fact)
+                            .ok_or("agent_history_source_missing")?,
+                    )
+                }
+                address => tree.item(address).await.map_err(|e| e.to_string())?,
+            };
+            if let SourceItem::Canonical(item) = &item
+                && !projection::visible(&item.recorded.fact)
+            {
+                continue;
+            }
+            let prev =
+                project_item(tree, &qualified.address, qualified.order, item, cache, stop).await?;
+            if !prev.row.visible {
+                continue;
+            }
+            if !step(&prev.row.chunk) || turn_key(&prev.row.chunk) != *turn {
+                cache.step_groups[extent_idx].1.bounded = true;
+                return Ok(false);
+            }
+            let extent = &mut cache.step_groups[extent_idx].1;
+            if order_cmp(&prev.row.chunk.order, &extent.start_order).is_lt() {
+                extent.start = prev.row.chunk.position.clone();
+                extent.start_order = prev.row.chunk.order.clone();
+            }
+            if order_cmp(&extent.start_order, call_order).is_le() {
+                return Ok(true);
+            }
+        }
+        if !full {
+            cache.step_groups[extent_idx].1.bounded = true;
+            return Ok(order_cmp(&cache.step_groups[extent_idx].1.start_order, call_order).is_le());
+        }
+        bound = last.expect("full page has last row");
+    }
+}
 #[derive(Default)]
 struct Pairing {
     call: Option<wire::RowPosition>,
+    call_order: Option<wire::HistoryOrder>,
     rank: (bool, u8),
 }
 impl Pairing {
@@ -1049,6 +1276,7 @@ impl Pairing {
                 return false;
             }
             self.call = Some(call.position.clone());
+            self.call_order = Some(selected.row.chunk.order.clone());
             paired.call = Some(call.clone());
         }
         let rank = match &selected.item {
@@ -1098,12 +1326,21 @@ pub(super) async fn pair(
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
+    let _ = pair_with_call_order(tree, row, cache, stop).await?;
+    Ok(())
+}
+async fn pair_with_call_order(
+    tree: &SourceTree,
+    row: &mut Selected,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<wire::HistoryOrder>, String> {
     let Some(tool) = &row.row.chunk.tool else {
-        return Ok(());
+        return Ok(None);
     };
     // Imported claims have their own recorded association, not native tool locators.
     if !matches!(row.item, SourceItem::Canonical(_)) {
-        return Ok(());
+        return Ok(None);
     }
     let address = &row.row.chunk.position;
     let key = (
@@ -1111,22 +1348,29 @@ pub(super) async fn pair(
         snapshot_id(address),
         tool.tool_use_id.clone(),
     );
-    if let Some(paired) = cache.tools.get(&key) {
-        if let Some(paired) = paired {
+    if let Some(cached) = cache.tools.get(&key) {
+        if let Some((paired, call_order)) = cached {
             row.row.chunk.tool = Some(paired.clone());
+            return Ok(call_order.clone());
         }
-        return Ok(());
+        return Ok(None);
     }
     let id = tool.tool_use_id.clone();
     let mut paired = tool.clone();
-    let mut pairing = Pairing::default();
+    let mut pairing = Pairing {
+        call: tool.call.as_ref().map(|call| call.position.clone()),
+        call_order: tool.call.as_ref().map(|_| row.row.chunk.order.clone()),
+        rank: (false, 0),
+    };
+    const TOOL_PAGE_LIMIT: u32 = 32;
     let mut after = None;
     loop {
         let positions = tree
-            .tool_positions(&id, after.clone(), 32)
+            .tool_positions(&id, after.clone(), TOOL_PAGE_LIMIT)
             .await
             .map_err(|error| error.to_string())?;
-        if positions.is_empty() {
+        let page_len = positions.len();
+        if page_len == 0 {
             break;
         }
         after = positions.last().map(|row| row.address.clone());
@@ -1143,13 +1387,17 @@ pub(super) async fn pair(
             }
             if !pairing.absorb(&mut paired, &selected) {
                 cache.tools.insert(key, None);
-                return Ok(());
+                return Ok(None);
             }
         }
+        if page_len < TOOL_PAGE_LIMIT as usize {
+            break;
+        }
     }
+    let call_order = pairing.call_order;
     row.row.chunk.tool = Some(paired.clone());
-    cache.tools.insert(key, Some(paired));
-    Ok(())
+    cache.tools.insert(key, Some((paired, call_order.clone())));
+    Ok(call_order)
 }
 pub(super) fn display_field(row: &projection::Row, view: wire::HistoryView) -> Option<SourceField> {
     if view == wire::HistoryView::Text
@@ -1194,7 +1442,12 @@ pub(super) async fn display(
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<RenderedExcerpt, String> {
     let row = &selected.row;
-    if view != wire::HistoryView::Text && row.chunk.role == wire::Role::Compaction {
+    if view != wire::HistoryView::Text
+        && matches!(
+            row.chunk.role,
+            wire::Role::Compaction | wire::Role::ToolCall | wire::Role::ToolResult
+        )
+    {
         return excerpt_ref(&Field::Text(TextBody::default()), None, position, limit);
     }
     if let Some(field) = display_field(row, view) {
@@ -1270,22 +1523,8 @@ pub(crate) async fn source(
         }
     };
     let mut cache = Cache::default();
-    if scope.identity.agent().is_some() {
-        cache.reader = Reader::ModelTool;
-    }
     let selected = selected(&tree, &address, &mut cache, &scope.cancellation).await?;
-    if scope.identity.agent().is_some()
-        && input.field == SourceField::Original
-        && let (data::DataSource::Snapshot(snapshot), SourceItem::Imported { message, .. }) =
-            (&selected.data, &selected.item)
-        && snapshot
-            .restricted_original(message)
-            .await
-            .map_err(|e| e.to_string())?
-    {
-        return Err("Restricted memory source".into());
-    }
-    let (mut source, indexed_field) = source_value(
+    let source = source_value(
         &selected,
         input.field,
         input.path,
@@ -1293,55 +1532,6 @@ pub(crate) async fn source(
         &scope.cancellation,
     )
     .await?;
-    if scope.identity.agent().is_some() {
-        let mut positions = std::collections::BTreeSet::from([address.clone()]);
-        if let Some(tool) = &source.tool {
-            positions.extend(tool_positions(tool).cloned());
-        }
-        let rows = restrictions(owner, scope, &tree, positions.into_iter().collect()).await?;
-        if let Some(tool) = &mut source.tool {
-            filter_tool(tool, &rows);
-        }
-        if let Some(spans) = rows.get(&address) {
-            mask_goal_objective(&mut source.origin, selected.goal_objective_offset(), spans);
-        }
-        let origin = selected.row.field_origin(source.field);
-        match field_access(&rows, &address, origin) {
-            FieldAccess::Hidden => return Err("Restricted memory source".into()),
-            FieldAccess::Open => {}
-            FieldAccess::Restricted(spans) => {
-                if source.path.as_ref().is_some_and(|path| !path.is_empty()) {
-                    return Err("Restricted memory source".into());
-                }
-                let start = if source.role == wire::SourceRole::User
-                    && source.field == SourceField::Body
-                {
-                    Some(0)
-                } else if let Some(start) = selected.row.evidence_text.source_offset(source.field) {
-                    Some(start)
-                } else if let Some(field) =
-                    indexed_field.or_else(|| selected.indexed_field(source.field, source.format))
-                    && let Some(excerpt) =
-                        field.excerpt(&address, source.offset, source.total_bytes, &source.text)
-                {
-                    history
-                        .excerpt_offsets(vec![excerpt])
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .get(&address)
-                        .copied()
-                } else {
-                    None
-                };
-                let start = start.ok_or("Restricted memory source")?;
-                maka_agent_state::memory::recall::mask(
-                    &mut source.text,
-                    start + source.offset,
-                    spans,
-                );
-            }
-        }
-    }
     let file_path = match &selected.item {
         SourceItem::Canonical(item) => {
             let original = selected
@@ -1353,7 +1543,7 @@ pub(crate) async fn source(
         }
         SourceItem::Imported { .. } => None,
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistorySourcePage::Ready {
         through: cut.through_sequence,
         source: Box::new(source),
@@ -1372,9 +1562,7 @@ pub(crate) async fn snapshot_source(
         .await
         .map_err(|error| error.to_string())?;
     let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
-    source_value(&selected, field, path, position, stop)
-        .await
-        .map(|(source, _)| source)
+    source_value(&selected, field, path, position, stop).await
 }
 async fn source_value(
     selected: &Selected,
@@ -1382,7 +1570,7 @@ async fn source_value(
     path: Option<Vec<SourceSegment>>,
     position: SourcePosition,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<(wire::HistorySource, Option<ProjectedField>), String> {
+) -> Result<wire::HistorySource, String> {
     let row = &selected.row;
     let value = &row
         .fields
@@ -1395,7 +1583,6 @@ async fn source_value(
         offset,
         total: total_bytes,
         text,
-        indexed_field,
     } = stream::field_excerpt(
         &selected.data,
         &selected.item,
@@ -1432,7 +1619,7 @@ async fn source_value(
         text,
         tool: row.chunk.tool.clone(),
     };
-    Ok((source, indexed_field))
+    Ok(source)
 }
 pub(crate) async fn prompt(
     owner: &Owner,
@@ -1452,9 +1639,7 @@ pub(crate) async fn prompt(
     )
     .await?;
     let result = if selected.row.chunk.role == wire::Role::User {
-        let RenderedExcerpt {
-            offset, mut text, ..
-        } = display(
+        let RenderedExcerpt { offset, text, .. } = display(
             &selected,
             wire::HistoryView::Text,
             SourcePosition::Start,
@@ -1462,12 +1647,7 @@ pub(crate) async fn prompt(
             &scope.cancellation,
         )
         .await?;
-        if scope.identity.agent().is_some() {
-            let rows = restrictions(owner, scope, &tree, vec![input.position.clone()]).await?;
-            if let Some(spans) = rows.get(&input.position) {
-                maka_agent_state::memory::recall::mask(&mut text, offset, spans);
-            }
-        }
+        let _ = offset;
         Some(ui::HistoryPrompt {
             position: input.position,
             text,
@@ -1475,7 +1655,7 @@ pub(crate) async fn prompt(
     } else {
         None
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(result)
 }
 
@@ -1509,43 +1689,61 @@ pub(super) fn excerpt_ref(
         }
         _ => return Err("agent_history_unresolved_content".into()),
     };
-    let (format, total) = match value {
-        ValueRef::Text(body) => (SourceFormat::Text, body.len_bytes() as u64),
-        ValueRef::String(text) => (SourceFormat::Text, text.len() as u64),
-        ValueRef::Json(value) => {
-            let mut count = Window::new(0, 0);
-            serde_json::to_writer(&mut count, value).map_err(|error| error.to_string())?;
-            (SourceFormat::Json, count.total)
-        }
-    };
-    let (start, end) = match position {
-        SourcePosition::Start => (0, total.min(limit as u64)),
-        SourcePosition::Tail => (total.saturating_sub(limit as u64), total),
-        SourcePosition::After { offset } => {
-            (offset, total.min(offset.saturating_add(limit as u64)))
-        }
-        SourcePosition::Before { offset } => (offset.saturating_sub(limit as u64), offset),
-    };
-    if start > end || end > total {
-        return Err("agent_cursor_invalid".into());
-    }
-    let mut window = Window::new(start, end);
     match value {
+        ValueRef::Json(value) => match position {
+            SourcePosition::Tail => {
+                let mut tail = TailWindow::new(limit);
+                serde_json::to_writer(&mut tail, value).map_err(|error| error.to_string())?;
+                let total = tail.total;
+                let start = total.saturating_sub(limit as u64);
+                finish(
+                    SourceFormat::Json,
+                    start,
+                    total,
+                    tail.into_bytes(),
+                    position,
+                )
+            }
+            SourcePosition::Start
+            | SourcePosition::After { .. }
+            | SourcePosition::Before { .. } => {
+                let (start, end, check_offset) = match position {
+                    SourcePosition::Start => (0, limit as u64, None),
+                    SourcePosition::After { offset } => {
+                        (offset, offset.saturating_add(limit as u64), Some(offset))
+                    }
+                    SourcePosition::Before { offset } => {
+                        (offset.saturating_sub(limit as u64), offset, Some(offset))
+                    }
+                    SourcePosition::Tail => unreachable!(),
+                };
+                let mut window = Window::new(start, end);
+                serde_json::to_writer(&mut window, value).map_err(|error| error.to_string())?;
+                let total = window.total;
+                if check_offset.is_some_and(|offset| offset > total) {
+                    return Err("agent_cursor_invalid".into());
+                }
+                finish(SourceFormat::Json, start, total, window.bytes, position)
+            }
+        },
         ValueRef::Text(body) => {
+            let total = body.len_bytes() as u64;
+            let (start, end) = resolve_range(position, total, limit)?;
+            let mut window = Window::new(start, end);
             for chunk in body.chunks() {
                 window
                     .write_all(chunk.as_bytes())
                     .map_err(|error| error.to_string())?;
             }
+            finish(SourceFormat::Text, start, total, window.bytes, position)
         }
-        ValueRef::String(text) => window
-            .write_all(text.as_bytes())
-            .map_err(|error| error.to_string())?,
-        ValueRef::Json(value) => {
-            serde_json::to_writer(&mut window, value).map_err(|error| error.to_string())?
+        ValueRef::String(text) => {
+            let total = text.len() as u64;
+            let (start, end) = resolve_range(position, total, limit)?;
+            let bytes = text.as_bytes()[start as usize..end as usize].to_vec();
+            finish(SourceFormat::Text, start, total, bytes, position)
         }
     }
-    finish(format, start, total, window.bytes, position)
 }
 
 pub(super) fn finish(
@@ -1582,9 +1780,151 @@ pub(super) fn finish(
         offset,
         total,
         text: String::from_utf8(bytes).map_err(|_| "agent_cursor_invalid")?,
-        indexed_field: None,
     })
 }
+pub(super) fn resolve_range(
+    position: SourcePosition,
+    total: u64,
+    limit: usize,
+) -> Result<(u64, u64), String> {
+    let (start, end) = match position {
+        SourcePosition::Start => (0, total.min(limit as u64)),
+        SourcePosition::Tail => (total.saturating_sub(limit as u64), total),
+        SourcePosition::After { offset } => {
+            (offset, total.min(offset.saturating_add(limit as u64)))
+        }
+        SourcePosition::Before { offset } => (offset.saturating_sub(limit as u64), offset),
+    };
+    if start > end || end > total {
+        return Err("agent_cursor_invalid".into());
+    }
+    Ok((start, end))
+}
+
+pub(super) async fn stream_text_display(
+    selected: &Selected,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_piece: impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let row = &selected.row;
+    if let Some(field) = display_field(row, wire::HistoryView::Text) {
+        let value = &row
+            .fields
+            .iter()
+            .find(|(kind, _)| *kind == field)
+            .ok_or("agent_history_display_field_missing")?
+            .1;
+        return match value {
+            Field::Text(_) | Field::Json(_) => {
+                stream_inline_field(value, chunk_limit, stop, &mut on_piece).await
+            }
+            _ => {
+                stream::stream_field(
+                    &selected.data,
+                    &selected.item,
+                    value,
+                    chunk_limit,
+                    stop,
+                    on_piece,
+                )
+                .await
+            }
+        };
+    }
+    match &row.body {
+        projection::Body::Text(body) => {
+            emit_text_body(body, chunk_limit, stop, &mut on_piece).await
+        }
+        projection::Body::Empty => on_piece(0, 0, String::new()).await,
+        projection::Body::Field(_) => Err("agent_history_display_field_missing".into()),
+    }
+}
+
+async fn stream_inline_field(
+    field: &Field,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    match field {
+        Field::Text(body) => emit_text_body(body, chunk_limit, stop, on_piece).await,
+        Field::Json(Value::String(text)) => emit_str(text, chunk_limit, stop, on_piece).await,
+        Field::Json(json) => {
+            let encoded = serde_json::to_string(json).map_err(|error| error.to_string())?;
+            emit_str(&encoded, chunk_limit, stop, on_piece).await
+        }
+        _ => Err("agent_history_unresolved_content".into()),
+    }
+}
+
+async fn emit_str(
+    text: &str,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = text.len() as u64;
+    if total == 0 {
+        return on_piece(0, 0, String::new()).await;
+    }
+    let mut pos = 0;
+    while pos < text.len() {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
+        let end = text.floor_char_boundary((pos + chunk_limit).min(text.len()));
+        on_piece(pos as u64, total, text[pos..end].to_owned()).await?;
+        pos = end;
+    }
+    Ok(())
+}
+
+async fn emit_text_body(
+    body: &TextBody,
+    chunk_limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    on_piece: &mut impl AsyncFnMut(u64, u64, String) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = body.len_bytes() as u64;
+    if total == 0 {
+        return on_piece(0, 0, String::new()).await;
+    }
+    let mut offset = 0u64;
+    let mut pending = String::new();
+    for piece in body.chunks() {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            if stop.is_cancelled() {
+                return Err("agent_observation_cancelled".into());
+            }
+            let space = chunk_limit.saturating_sub(pending.len());
+            if space == 0 {
+                let len = pending.len() as u64;
+                on_piece(offset, total, std::mem::take(&mut pending)).await?;
+                offset += len;
+                continue;
+            }
+            let take = rest.floor_char_boundary(space.min(rest.len()));
+            if take == 0 {
+                let len = pending.len() as u64;
+                on_piece(offset, total, std::mem::take(&mut pending)).await?;
+                offset += len;
+                continue;
+            }
+            pending.push_str(&rest[..take]);
+            rest = &rest[take..];
+        }
+    }
+    if !pending.is_empty() {
+        if stop.is_cancelled() {
+            return Err("agent_observation_cancelled".into());
+        }
+        on_piece(offset, total, pending).await?;
+    }
+    Ok(())
+}
+
 pub(super) struct Window {
     start: u64,
     end: u64,
@@ -1616,5 +1956,142 @@ impl Write for Window {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+pub(super) struct TailWindow {
+    limit: usize,
+    pub(super) total: u64,
+    bytes: std::collections::VecDeque<u8>,
+}
+impl TailWindow {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            total: 0,
+            bytes: std::collections::VecDeque::with_capacity(limit.min(32 * 1024)),
+        }
+    }
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes.into()
+    }
+}
+impl Write for TailWindow {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.total += bytes.len() as u64;
+        if self.limit == 0 || bytes.is_empty() {
+            return Ok(bytes.len());
+        }
+        if bytes.len() >= self.limit {
+            self.bytes.clear();
+            self.bytes.extend(&bytes[bytes.len() - self.limit..]);
+        } else {
+            let overflow = (self.bytes.len() + bytes.len()).saturating_sub(self.limit);
+            if overflow > 0 {
+                self.bytes.drain(..overflow);
+            }
+            self.bytes.extend(bytes);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpt_ref_json_single_pass_matches_all_positions_and_errors() {
+        let value = serde_json::json!({
+            "prefix": "a".repeat(120),
+            "utf8": "你好世界🚀尾端",
+            "nested": [1, 2, 3],
+        });
+        let encoded = serde_json::to_string(&value).unwrap();
+        let total = encoded.len() as u64;
+        let field = Field::Json(value);
+
+        let start = excerpt_ref(&field, None, SourcePosition::Start, 40).unwrap();
+        assert_eq!(start.format, SourceFormat::Json);
+        assert_eq!(start.offset, 0);
+        assert_eq!(start.total, total);
+        assert_eq!(start.text, &encoded[..40]);
+
+        let after = excerpt_ref(&field, None, SourcePosition::After { offset: 40 }, 100).unwrap();
+        assert_eq!(after.offset, 40);
+        assert_eq!(after.total, total);
+        assert!(encoded[40..].starts_with(&after.text));
+
+        let tail = excerpt_ref(&field, None, SourcePosition::Tail, 20).unwrap();
+        assert_eq!(tail.total, total);
+        assert_eq!(tail.offset + tail.text.len() as u64, total);
+        assert!(encoded.ends_with(&tail.text));
+
+        let before =
+            excerpt_ref(&field, None, SourcePosition::Before { offset: total }, 20).unwrap();
+        assert_eq!(before.offset, tail.offset);
+        assert_eq!(before.text, tail.text);
+
+        let at_end =
+            excerpt_ref(&field, None, SourcePosition::After { offset: total }, 10).unwrap();
+        assert_eq!(at_end.offset, total);
+        assert!(at_end.text.is_empty());
+
+        assert!(
+            excerpt_ref(
+                &field,
+                None,
+                SourcePosition::After { offset: total + 1 },
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            excerpt_ref(
+                &field,
+                None,
+                SourcePosition::Before { offset: total + 1 },
+                10
+            )
+            .is_err()
+        );
+
+        // Nested string path slices directly as SourceFormat::Text.
+        let path = [SourceSegment::Key("utf8".into())];
+        let nested = excerpt_ref(&field, Some(&path), SourcePosition::Tail, 10).unwrap();
+        assert_eq!(nested.format, SourceFormat::Text);
+        assert!("你好世界🚀尾端".ends_with(&nested.text));
+    }
+
+    #[tokio::test]
+    async fn stream_inline_field_matches_excerpt_ref_for_json_string_and_json_object() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let raw = "line1\n\"quoted\" 你好🚀";
+        let field = Field::Json(Value::String(raw.to_owned()));
+        let expected = excerpt_ref(&field, None, SourcePosition::Start, raw.len()).unwrap();
+        assert_eq!(expected.text, raw);
+        assert_eq!(expected.total, raw.len() as u64);
+
+        let mut chunks = Vec::new();
+        stream_inline_field(&field, 8, &stop, &mut async |offset, total, text| {
+            chunks.push((offset, total, text));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(chunks.len() >= 2);
+        let mut expected_offset = 0u64;
+        let mut joined = String::new();
+        for (offset, total, text) in chunks {
+            assert_eq!(offset, expected_offset);
+            assert_eq!(total, raw.len() as u64);
+            expected_offset += text.len() as u64;
+            joined.push_str(&text);
+        }
+        assert_eq!(joined, raw);
+        assert_eq!(expected_offset, raw.len() as u64);
     }
 }

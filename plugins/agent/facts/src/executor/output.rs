@@ -65,6 +65,9 @@ pub enum Output {
     TurnUsage {
         usage: TurnUsage,
     },
+    SessionTitle {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -114,6 +117,12 @@ impl Output {
             | Self::ToolResult {
                 tool_call_id, text, ..
             } => (Some(tool_call_id), Some(text)),
+            Self::SessionTitle { title } => {
+                if title.trim().is_empty() {
+                    return Err("invalid executor session title");
+                }
+                (None, Some(title))
+            }
             Self::ContextUsage(_) | Self::TurnUsage { .. } => (None, None),
         };
         if let Some(id) = id {

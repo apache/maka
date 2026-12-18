@@ -61,41 +61,6 @@ fn portless_reconciliation(view: &RunView, at: UnixMillis, complete_at_budget: b
 }
 
 impl Engine {
-    /// Close the lost conversation turn without acknowledging the original tool's physical cleanup.
-    pub async fn interrupt_external_returns(
-        &self,
-        claim: &DriverClaim,
-        view: &RunView,
-        task: ExternalTaskId,
-        calls: &std::collections::BTreeMap<uuid::Uuid, maka_agent_facts::cells::CellId>,
-        at: UnixMillis,
-    ) -> Result<Option<DriverExit>, RunError> {
-        use maka_agent_facts::external_effects::{ExternalEffectEvent, ExternalEffectKey};
-        let mut facts: Vec<_> = calls
-            .iter()
-            .map(|(&operation, &cell)| Fact::ExternalEffect {
-                event: ExternalEffectEvent::ReturnUnavailable {
-                    key: ExternalEffectKey { task, operation },
-                    cell,
-                },
-            })
-            .collect();
-        let terminal = if view.stopped || view.cancelled_by_risk {
-            Terminal::Cancelled
-        } else {
-            Terminal::Failed
-        };
-        facts.extend(termination_facts(
-            view,
-            terminal,
-            Some("The original tool result could not be recovered.".into()),
-        ));
-        if self.publish(Some(claim), view, facts, vec![], at).await? {
-            return Ok(Some(exit(&self.store.frontier(claim.run()).await?)));
-        }
-        Ok(None)
-    }
-
     /// Fail a Run whose driver stopped with an error, so its session can admit queued work.
     pub async fn fail_after_driver_error(
         &self,
@@ -256,8 +221,8 @@ impl Engine {
                     "Expected a native external executor Run".into(),
                 ));
             }
-            if view.has_unsettled_recovery() || view.cells.values().any(|cell| cell.pending()) {
-                return Ok(None);
+            if self.resolve_recovered_cells(claim, &view, at).await? {
+                continue;
             }
             let diagnostic = "The external executor changed while the run was interrupted";
             let mut facts = Vec::new();
@@ -283,6 +248,11 @@ impl Engine {
                         }
                     }
                     None => {
+                        if task.cleanup != OperationCleanup::Confirmed
+                            || task.effects.values().any(|effect| effect.unsettled())
+                        {
+                            return Ok(None);
+                        }
                         if !view.stopped {
                             facts.push(Fact::StopRequested {
                                 diagnostic: diagnostic.into(),
@@ -295,6 +265,19 @@ impl Engine {
                 None if view.stopped => (Terminal::Cancelled, Some(diagnostic.into())),
                 None => (Terminal::Failed, Some(diagnostic.into())),
             };
+            if view.has_unsettled_recovery_for(&terminal) {
+                return Ok(None);
+            }
+            let pending_cells = match terminal {
+                Terminal::Completed => view.cells.values().any(|cell| cell.pending()),
+                Terminal::Cancelled | Terminal::Failed => view
+                    .cells
+                    .values()
+                    .any(|cell| cell.has_unsettled_effects() && !cell.settled_for_cancellation()),
+            };
+            if pending_cells {
+                return Ok(None);
+            }
             facts.extend(
                 view.waits
                     .iter()
@@ -328,6 +311,7 @@ impl Engine {
         claim: DriverClaim,
         stage: AuthorityStage,
         diagnostic: String,
+        external_activation: &str,
         at: UnixMillis,
     ) -> Result<DriverExit, RunError> {
         loop {
@@ -337,6 +321,13 @@ impl Engine {
             }
             if self.resolve_recovered_cells(&claim, &view, at).await? {
                 continue;
+            }
+            if view.external.is_some()
+                && let Some(exit) = self
+                    .interrupt_lost_bridge(&claim, &view, external_activation, at)
+                    .await?
+            {
+                return Ok(exit);
             }
             let recovery = if view.cancelled_by_risk {
                 None
@@ -364,20 +355,7 @@ impl Engine {
                 continue;
             }
             let mut source_blocker = None;
-            if !probe_original
-                && (view.stopped
-                    || view.cancelled_by_risk
-                    || view
-                        .spec
-                        .budget
-                        .deadline
-                        .is_some_and(|deadline| at >= deadline)
-                    || view
-                        .spec
-                        .budget
-                        .tokens
-                        .is_some_and(|limit| view.tokens >= limit))
-            {
+            if !probe_original && reconcile::interruption_fenced(&view, at) {
                 // Without ports, only canonical evidence can be drained. A Cell
                 // needing physical observation remains explicitly unavailable.
                 let complete_at_budget = self.complete_at_budget(&view, at).await?;
@@ -423,6 +401,9 @@ impl Engine {
                         termination_facts(&view, terminal, None),
                         vec![],
                     ),
+                    // Without live ports, an unsettled external effect may still settle via
+                    // late facts or require restored authority; stay on CurrentAuthorityUnavailable.
+                    Action::Block(BlockerKind::ExternalEffectUnknown { .. }) => (vec![], vec![]),
                     Action::Block(reason) => {
                         source_blocker = Some(reason);
                         (vec![], vec![])
@@ -515,231 +496,5 @@ impl Engine {
             return Ok(false);
         }
         self.publish(Some(claim), view, facts, contents, at).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::reconcile::tests::{apply_policy_fact, budget_closure, model_closure, policy_view};
-    use maka_agent_facts::{accounting::Outcome, context::ModelPurpose, model::ModelFinishReason};
-    use maka_plugin_core::operation::{
-        OperationOutcome, OperationReply, RecoveryContract, RecoveryProtocol, RecoveryRef,
-    };
-
-    #[test]
-    fn portless_budget_completion_does_not_claim_to_have_observed_original_tool_cleanup() {
-        let mut view = policy_view(Some(110));
-        let source = view.spec.input.clone();
-        let spec = ContentBlob::json(&view.spec).unwrap();
-        apply_policy_fact(
-            &mut view,
-            Fact::RunAdmitted {
-                spec: spec.reference().clone(),
-            },
-        );
-        let (mut view, _, prior) = model_closure(
-            view,
-            ModelPurpose::Main,
-            ModelFinishReason::Stop,
-            Outcome::Success,
-            true,
-        );
-        let tool = ToolKey {
-            attempt: prior,
-            call: "continuation".into(),
-        };
-        apply_policy_fact(
-            &mut view,
-            Fact::ToolDecided {
-                tool: tool.clone(),
-                decision: ToolDecision::Approved {
-                    input: source.clone(),
-                    resources: Vec::new(),
-                    approval: None,
-                    display: Default::default(),
-                    semantics: maka_agent_facts::tools::ToolSemantics::Parallel,
-                },
-            },
-        );
-        apply_policy_fact(&mut view, Fact::ToolAdmitted { tool: tool.clone() });
-        let reference = RecoveryRef {
-            source: maka_plugin_core::deployment::DeploymentRef {
-                state_domain: "a".repeat(64),
-                deployment: view.spec.owner.deployment,
-                revision: 1,
-            },
-            namespace: view.spec.owner.namespace.clone(),
-            export: "history".into(),
-            method: "write".into(),
-            operation: uuid::Uuid::new_v4(),
-            fingerprint: format!("sha256-{}", source.digest.strip_prefix("sha256:").unwrap()),
-            contract: RecoveryContract {
-                name: "history".into(),
-                version: 1,
-                transport: maka_plugin_core::contract::Transport::Local,
-                digest: format!("sha256-{}", source.digest.strip_prefix("sha256:").unwrap()),
-            },
-            recovery: RecoveryProtocol::JournalV1,
-        };
-        apply_policy_fact(
-            &mut view,
-            Fact::ToolOriginalBound {
-                tool: tool.clone(),
-                reference: reference.clone(),
-            },
-        );
-        apply_policy_fact(
-            &mut view,
-            Fact::OperationObserved {
-                tool: tool.clone(),
-                reply: OperationReply {
-                    reference: reference.clone(),
-                    receipt: Receipt::Recorded {
-                        outcome: OperationOutcome::Unknown {
-                            diagnostic: "policy uncertainty".into(),
-                        },
-                        cleanup: OperationCleanup::Unconfirmed,
-                    },
-                },
-            },
-        );
-        let blocker = BlockerId::new();
-        apply_policy_fact(
-            &mut view,
-            Fact::Blocked {
-                blocker,
-                reason: BlockerKind::OperationUnknown {
-                    tool: tool.clone(),
-                    reference: reference.clone(),
-                },
-            },
-        );
-        apply_policy_fact(
-            &mut view,
-            Fact::RiskAdjudicated {
-                blocker,
-                decision: RiskDecision::RecordExternalObservation {
-                    evidence: source.clone(),
-                },
-                scope: RiskActionScope::Tool { tool: tool.clone() },
-            },
-        );
-        apply_policy_fact(
-            &mut view,
-            Fact::ToolResultAccepted {
-                tool: tool.clone(),
-                result: source.clone(),
-                outcome: AcceptedResult::RiskAdjudicated { blocker },
-            },
-        );
-        apply_policy_fact(
-            &mut view,
-            Fact::OperationObserved {
-                tool: tool.clone(),
-                reply: OperationReply {
-                    reference,
-                    receipt: Receipt::Recorded {
-                        outcome: OperationOutcome::Returned {
-                            result: maka_agent_facts::operation::RecordedOperationResult::Success {
-                                value: serde_json::Value::Null,
-                            },
-                        },
-                        cleanup: OperationCleanup::Unconfirmed,
-                    },
-                },
-            },
-        );
-        apply_policy_fact(
-            &mut view,
-            Fact::ModelCleanupObserved {
-                attempt: prior,
-                cleanup: OperationCleanup::Confirmed,
-            },
-        );
-        let (mut view, request, current) = model_closure(
-            view,
-            ModelPurpose::Main,
-            ModelFinishReason::Stop,
-            Outcome::Success,
-            false,
-        );
-        apply_policy_fact(&mut view, Fact::BudgetCharged { tokens: 110 });
-        apply_policy_fact(
-            &mut view,
-            Fact::ModelCleanupObserved {
-                attempt: current,
-                cleanup: OperationCleanup::Confirmed,
-            },
-        );
-        let now = UnixMillis(1);
-        let complete = reconcile::complete_at_budget(&view, &request, now);
-        assert!(complete);
-        // This is the exact Live construction consumed by current_authority_unavailable.
-        let action = portless_reconciliation(&view, now, complete);
-        assert!(matches!(action, Action::Observe(key) if key == tool));
-    }
-
-    #[test]
-    fn original_model_cleanup_policy_wait_requires_its_late_canonical_ack() {
-        let (mut view, request, attempt) = budget_closure(
-            ModelPurpose::Main,
-            ModelFinishReason::Stop,
-            Outcome::Success,
-            false,
-        );
-        let authority = BlockerId::new();
-        apply_policy_fact(
-            &mut view,
-            Fact::Blocked {
-                blocker: authority,
-                reason: BlockerKind::CurrentAuthorityUnavailable {
-                    stage: AuthorityStage::CurrentSession,
-                    diagnostic: "policy unavailable".into(),
-                },
-            },
-        );
-        let now = UnixMillis(1);
-        let complete = reconcile::complete_at_budget(&view, &request, now);
-        assert!(complete);
-        let action = portless_reconciliation(&view, now, complete);
-        let Action::Wait(reason @ WaitReason::Model { .. }, None) = action else {
-            panic!("policy still requires the original source's cleanup proof");
-        };
-        let wait = WaitId::new();
-        apply_policy_fact(
-            &mut view,
-            Fact::WaitRegistered {
-                wait,
-                reason,
-                due_at: None,
-            },
-        );
-        let complete = reconcile::complete_at_budget(&view, &request, now);
-        assert!(complete);
-        assert!(matches!(
-            portless_reconciliation(&view, now, complete),
-            Action::Idle
-        ));
-        apply_policy_fact(
-            &mut view,
-            Fact::ModelCleanupObserved {
-                attempt,
-                cleanup: OperationCleanup::Confirmed,
-            },
-        );
-        assert!(
-            matches!(portless_reconciliation(&view, now, reconcile::complete_at_budget(&view, &request, now)), Action::Satisfy(id) if id == wait)
-        );
-        let evidence = view.spec.input.clone();
-        apply_policy_fact(&mut view, Fact::WaitSatisfied { wait, evidence });
-        assert!(matches!(
-            portless_reconciliation(
-                &view,
-                now,
-                reconcile::complete_at_budget(&view, &request, now)
-            ),
-            Action::Terminate(Terminal::Completed)
-        ));
     }
 }

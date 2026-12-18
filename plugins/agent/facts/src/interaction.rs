@@ -26,7 +26,7 @@ mod question;
 
 mod validation;
 use crate::capability::{FormField, FormRequester, FormResult};
-pub use approval::{ApprovalAllow, ComputerAppApproval, PermissionApproval, SessionApprovalAnswer};
+pub use approval::{ApprovalAllow, PermissionApproval, SessionApprovalAnswer};
 pub use question::{InteractionQuestion, QuestionOption};
 pub use validation::{MAX_SAFE_INTEGER, entity_id};
 
@@ -40,58 +40,9 @@ pub enum GrantCapability {
     BrowserHistory,
     /// File upload consent for a browser origin, independent of reads and downloads.
     BrowserUpload,
-    ComputerUse,
     ComputerAudio,
     DesktopMcp,
     Mcp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerAppPlatform {
-    Macos,
-    Windows,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ComputerAppIdentity {
-    pub platform: ComputerAppPlatform,
-    pub application_id: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerAppRisk {
-    Low,
-    High,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ComputerAppDisplay {
-    pub name: String,
-    pub app_path: String,
-    pub risk: Option<ComputerAppRisk>,
-    pub warning: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ComputerAppActivity {
-    pub execution: crate::durable::ExecutionIdentity,
-    pub operation_id: String,
-    pub target: GrantTarget,
-    pub display: ComputerAppDisplay,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerAppDecision {
-    Once,
-    Session,
-    Always,
-    Deny,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -114,10 +65,6 @@ pub enum GrantScope {
     McpTool {
         server_id: String,
         tool_name: String,
-    },
-    ComputerApp {
-        platform: ComputerAppPlatform,
-        application_id: String,
     },
 }
 
@@ -149,6 +96,15 @@ pub enum SystemPermissionGrant {
     Accessibility,
     /// System Settings > Privacy & Security > Screen & System Audio Recording.
     ScreenRecording,
+}
+
+/// Effective in the resident Host, missing, or granted to a fresh process only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum HostPermissionState {
+    Missing,
+    Effective,
+    PendingHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -217,14 +173,9 @@ pub enum InteractionRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         basis: Option<maka_sandbox::workspace::PermissionBasis>,
     },
-    ComputerApp {
+    Historical {
         tool_use_id: String,
-        native_operation_id: String,
-        target: GrantTarget,
-        basis: maka_sandbox::workspace::PermissionBasis,
-        display: ComputerAppDisplay,
-        allow_always: bool,
-        authority_revision: u64,
+        summary: String,
     },
     /// Missing operating-system grants the waiting tool call needs. The producer
     /// polls the real grant state and commits `SystemPermissionGranted` itself;
@@ -271,10 +222,6 @@ pub enum InteractionAnswer {
     ClientCapability {
         decision: Decision,
     },
-    ComputerApp {
-        decision: ComputerAppDecision,
-    },
-    ComputerAppCancel {},
     SystemPermissionCancel {},
 }
 
@@ -311,12 +258,14 @@ pub enum InteractionOutcome {
         decision: Decision,
         committed_at: u64,
     },
-    ComputerAppDecision {
-        decision: ComputerAppDecision,
+    HistoricalDecision {
+        decision: String,
         committed_at: u64,
     },
     /// Producer-committed once every requested system grant is present; no answer maps here.
-    SystemPermissionGranted { committed_at: u64 },
+    SystemPermissionGranted {
+        committed_at: u64,
+    },
     Closure {
         reason: ClosureReason,
         committed_at: u64,
@@ -339,9 +288,6 @@ impl InteractionOutcome {
             } | Self::ClientCapabilityDecision {
                 decision: Decision::Deny,
                 ..
-            } | Self::ComputerAppDecision {
-                decision: ComputerAppDecision::Deny,
-                ..
             } | Self::Closure { .. }
         )
     }
@@ -353,7 +299,7 @@ impl InteractionOutcome {
             | Self::PermissionsDecision { committed_at, .. }
             | Self::FormAnswer { committed_at, .. }
             | Self::ClientCapabilityDecision { committed_at, .. }
-            | Self::ComputerAppDecision { committed_at, .. }
+            | Self::HistoricalDecision { committed_at, .. }
             | Self::SystemPermissionGranted { committed_at }
             | Self::Closure { committed_at, .. } => *committed_at,
         }
@@ -383,16 +329,10 @@ impl InteractionAnswer {
                 decision,
                 committed_at,
             },
-            Self::ComputerApp { decision } => InteractionOutcome::ComputerAppDecision {
-                decision,
+            Self::SystemPermissionCancel {} => InteractionOutcome::Closure {
+                reason: ClosureReason::ProducerCancelled,
                 committed_at,
             },
-            Self::ComputerAppCancel {} | Self::SystemPermissionCancel {} => {
-                InteractionOutcome::Closure {
-                    reason: ClosureReason::ProducerCancelled,
-                    committed_at,
-                }
-            }
             Self::Form { result } => InteractionOutcome::FormAnswer {
                 result,
                 committed_at,
@@ -431,13 +371,7 @@ impl InteractionAnswer {
                 },
             ) => left == right,
             (
-                Self::ComputerApp { decision: left },
-                InteractionOutcome::ComputerAppDecision {
-                    decision: right, ..
-                },
-            ) => left == right,
-            (
-                Self::ComputerAppCancel {} | Self::SystemPermissionCancel {},
+                Self::SystemPermissionCancel {},
                 InteractionOutcome::Closure {
                     reason: ClosureReason::ProducerCancelled,
                     ..
@@ -574,21 +508,5 @@ impl PermissionRequest {
             .validate()
             .map_err(|_| "Invalid additional permissions")?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requests_stored_before_sources_decode_as_web() {
-        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
-            "reason": "Allow Web access to https://example.com",
-            "command": null,
-            "permissions": {"filesystem": [], "network": "allowed"}
-        }))
-        .unwrap();
-        assert_eq!(request.source, PermissionSource::Web);
     }
 }

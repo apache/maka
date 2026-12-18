@@ -80,17 +80,26 @@ pub(crate) fn resolve<T: Clone>(
 /// typed at a mark's start or end stays outside it, text typed inside
 /// grows it; a mark whose text was replaced entirely shrinks to an empty
 /// one where the replacement starts. `reach` is at least the bytes of the
-/// longest mark (`app_highlight::reach`); returns that bound for the marks
-/// as they are now, which grow by what was typed into them at most.
+/// longest mark; returns that bound for the marks as they are now, which
+/// grow by what was typed into them at most.
 pub(crate) fn adjust<T>(marks: &mut [Mark<T>], reach: usize, changes: &[Change]) -> usize {
     let Some(first) = changes.iter().map(|change| change.range.start).min() else {
         return reach;
     };
     // The marks ending before every change stay as they are: by start,
-    // those starting more than `reach` bytes before the first one. A
-    // keystroke moves only the marks after it, and those keep their order
-    // unless a replacement collapsed some.
+    // those starting more than `reach` bytes before the first one.
     let from = marks.partition_point(|mark| mark.range.start.saturating_add(reach) < first);
+    adjust_from(marks, from, changes);
+    let typed: usize = changes.iter().map(|change| change.new_len).sum();
+    reach.saturating_add(typed)
+}
+
+/// The marks from index `from` on carried through `changes`, as
+/// [`adjust`] carries them; the caller knows those before it end before
+/// every change (`app_highlight::Reach::adjust`). A keystroke moves only
+/// the marks after it, and those keep their order unless a replacement
+/// collapsed some.
+pub(crate) fn adjust_from<T>(marks: &mut [Mark<T>], from: usize, changes: &[Change]) {
     let rest = &mut marks[from..];
     for mark in rest.iter_mut() {
         let start = map_offset(changes, mark.range.start, Bias::Right);
@@ -105,8 +114,6 @@ pub(crate) fn adjust<T>(marks: &mut [Mark<T>], reach: usize, changes: &[Change])
     if !rest.is_sorted_by_key(|mark| (mark.range.start, mark.range.end)) {
         sort(rest);
     }
-    let typed: usize = changes.iter().map(|change| change.new_len).sum();
-    reach.saturating_add(typed)
 }
 
 /// The marks overlapping lines `lines` (for rows to draw), in order. A
@@ -239,8 +246,13 @@ mod tests {
         resolve(buffer, ranges, |r| *r)
     }
 
+    /// The bytes of the longest of `marks`, the reach `adjust` takes.
+    fn longest<T>(marks: &[Mark<T>]) -> usize {
+        marks.iter().map(|m| m.range.len()).max().unwrap_or(0)
+    }
+
     fn adjust_marks<T>(marks: &mut [Mark<T>], changes: &[Change]) {
-        let reach = super::super::app_highlight::reach(marks);
+        let reach = longest(marks);
         adjust(marks, reach, changes);
     }
 
@@ -329,7 +341,7 @@ mod tests {
                 range(0, 15, 0, 19),
             ],
         );
-        let reach = super::super::app_highlight::reach(&marks);
+        let reach = longest(&marks);
         let changes = edit(&mut buffer, vec![(12..12, "XY")]);
         let reach = adjust(&mut marks, reach, &changes);
         assert_eq!(ranges(&marks), vec![0..4, 0..16, 5..9, 17..21]);

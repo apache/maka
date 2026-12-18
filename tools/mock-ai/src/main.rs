@@ -19,9 +19,10 @@
 
 use clap::{Parser, ValueEnum};
 use maka_mock_ai::{
-    ControlPlaneConfig, LatencyProfile, MockAiBuilder, MockServerConfig, ProxyRecordConfig,
-    RateLimitConfig, RateLimitScope, RecorderMode, ReplayConfig, ReplayMatchMode, ScenarioSchedule,
-    ServerTuning, TlsServerConfig, WatchdogConfig, WorkloadConfig, builder_from_config,
+    ControlPlaneConfig, LatencyProfile, MockAiBuilder, MockServerConfig, ProviderDialectProfile,
+    ProxyRecordConfig, RateLimitConfig, RateLimitScope, RecorderMode, ReplayConfig,
+    ReplayMatchMode, ScenarioSchedule, ScenarioSpec, ServerTuning, TlsServerConfig, WatchdogConfig,
+    WirePoisonConfig, WorkloadConfig, builder_from_config,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -39,6 +40,30 @@ enum LatencyPreset {
     Instant,
     Frontier,
     Degraded,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDialect {
+    #[value(name = "standard-openai", alias = "standard-open-ai")]
+    StandardOpenAi,
+    #[value(name = "deepseek-chat", alias = "deep-seek-chat")]
+    DeepSeekChat,
+    KimiChat,
+    AnthropicMessages,
+    #[value(name = "openai-responses", alias = "open-ai-responses")]
+    OpenAiResponses,
+}
+
+impl From<CliDialect> for ProviderDialectProfile {
+    fn from(dialect: CliDialect) -> Self {
+        match dialect {
+            CliDialect::StandardOpenAi => Self::StandardOpenAi,
+            CliDialect::DeepSeekChat => Self::DeepSeekChat,
+            CliDialect::KimiChat => Self::KimiChat,
+            CliDialect::AnthropicMessages => Self::AnthropicMessages,
+            CliDialect::OpenAiResponses => Self::OpenAiResponses,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -60,6 +85,30 @@ struct Cli {
     /// Path to a JSON or YAML MockServerConfig file.
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Benchmark scenario file (JSON or YAML).
+    #[arg(long, conflicts_with_all = ["preset", "proxy_record", "replay"])]
+    scenario: Option<PathBuf>,
+
+    /// Unicode scalars per scenario text or tool-argument delta (0 sends one delta).
+    #[arg(long, default_value_t = 0)]
+    chunk_chars: usize,
+
+    /// Enable scenario stream framing stress (SSE comments, CRLF and split UTF-8).
+    #[arg(long)]
+    wire_poison: bool,
+
+    /// Require requests to resolve to a registered benchmark session.
+    #[arg(long)]
+    strict_benchmark: bool,
+
+    /// Select the provider response dialect.
+    #[arg(long, value_enum)]
+    provider_dialect: Option<CliDialect>,
+
+    /// Reject missing, exhausted or truncated recordings instead of simulating them.
+    #[arg(long, requires = "replay")]
+    strict_replay: bool,
 
     /// Built-in workload preset when --config is omitted.
     #[arg(long, value_enum, default_value_t = Preset::Echo)]
@@ -105,6 +154,10 @@ struct Cli {
     #[arg(long)]
     replay: Option<PathBuf>,
 
+    /// Differentially calibrate a recorded NDJSON cassette against mock-ai codecs and exit.
+    #[arg(long)]
+    calibrate: Option<PathBuf>,
+
     /// Playback speed multiplier for --replay (1.0 = recorded speed, 10.0 = 10x faster, 0.0 = instant).
     #[arg(long, default_value_t = 1.0)]
     replay_speed: f64,
@@ -124,6 +177,10 @@ struct Cli {
     /// Disable the inline protocol invariant watchdog.
     #[arg(long)]
     no_watchdog: bool,
+
+    /// Override the watchdog's per-session prompt byte ceiling.
+    #[arg(long)]
+    max_session_prompt_bytes: Option<usize>,
 
     /// Optional PEM certificate path to serve HTTPS/WSS on the mock listener.
     #[arg(long)]
@@ -149,12 +206,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(cassette) = &cli.calibrate {
+        let report =
+            maka_mock_ai::proxy::calibrate_cassette(cassette).map_err(std::io::Error::other)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.passed() {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let tuning = ServerTuning {
         ws_read_buffer_size: cli.ws_read_buffer_bytes,
         http_keep_alive: true,
         ..Default::default()
     };
 
+    let scenario = if let Some(path) = &cli.scenario {
+        let source = tokio::fs::read_to_string(path).await?;
+        Some(
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                ScenarioSpec::from_json_str(&source)?
+            } else {
+                ScenarioSpec::from_yaml_str(&source)?
+            },
+        )
+    } else {
+        None
+    };
+    let mut strict_benchmark = cli.strict_benchmark;
     let mut builder = if let Some(path) = &cli.config {
         let mut cfg = MockServerConfig::from_file(path)?;
         if cli.admin {
@@ -165,6 +247,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if cli.no_watchdog {
             cfg.watchdog.enabled = false;
+        }
+        if let Some(limit) = cli.max_session_prompt_bytes {
+            cfg.watchdog.max_session_prompt_bytes = Some(limit);
+        }
+        if scenario.is_some() {
+            cfg.scenario = scenario;
+        }
+        strict_benchmark |= cfg.strict_benchmark;
+        cfg.strict_benchmark = strict_benchmark;
+        if let Some(dialect) = cli.provider_dialect {
+            cfg.provider_dialect = Some(dialect.into());
         }
         builder_from_config(cfg)?
     } else {
@@ -180,14 +273,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_bytes: 64 * 1024 * 1024,
             }
         };
-        let watchdog = WatchdogConfig {
+        let mut watchdog = WatchdogConfig {
             enabled: !cli.no_watchdog,
             ..Default::default()
         };
-        let b = MockAiBuilder::new()
+        if let Some(limit) = cli.max_session_prompt_bytes {
+            watchdog.max_session_prompt_bytes = Some(limit);
+        }
+        let mut b = MockAiBuilder::new()
             .control(control)
             .recorder(recorder)
-            .watchdog(watchdog);
+            .watchdog(watchdog)
+            .strict_benchmark(strict_benchmark);
+        if let Some(dialect) = cli.provider_dialect {
+            b = b.provider_dialect(dialect.into());
+        }
+        if let Some(scenario) = scenario {
+            b = b.scenario(scenario);
+        }
         match cli.preset {
             Preset::Echo => b,
             Preset::Stress => b.workload(WorkloadConfig::stress_preset(cli.seed)),
@@ -197,6 +300,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Preset::ChaosFuzz => b.workload(WorkloadConfig::chaos_fuzz_preset(cli.seed)),
         }
     };
+    builder = builder.scenario_streaming(
+        cli.chunk_chars,
+        WirePoisonConfig {
+            split_utf8_boundaries: cli.wire_poison,
+            crlf_line_endings: cli.wire_poison,
+            inject_sse_comments: cli.wire_poison,
+        },
+    );
 
     match cli.latency_profile {
         LatencyPreset::Instant => {}
@@ -248,12 +359,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             CliReplayMatch::Sequential => ReplayMatchMode::Sequential,
             CliReplayMatch::Fingerprint => ReplayMatchMode::Fingerprint,
         };
+        let mut replay = ReplayConfig::new(replay_path)
+            .with_speed(cli.replay_speed)
+            .with_match_mode(mode);
+        replay.strict_replay = cli.strict_replay || strict_benchmark;
         builder = builder
-            .replay(
-                ReplayConfig::new(replay_path)
-                    .with_speed(cli.replay_speed)
-                    .with_match_mode(mode),
-            )
+            .replay(replay)
             .map_err(|e| format!("replay setup failed: {e}"))?;
     }
 

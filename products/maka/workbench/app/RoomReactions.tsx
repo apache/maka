@@ -31,7 +31,6 @@ import {
   type JSX,
 } from 'nsh';
 import {
-  Button,
   ContextMenu,
   EmojiPicker,
   HoverCard,
@@ -54,13 +53,25 @@ import { tr } from './locale';
 import { roomAvatarColor, roomAvatarInitial } from './roomMessage';
 import { motionEnabled, popupMotionProps, ROOM_SPRING } from './roomMotion';
 import {
+  Button,
+  durations,
+  easeOut,
   C,
   captionTextStyle,
   controlFocusStyle,
   floatingStyle,
+  layered,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
+  radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  isTouchIdiom,
+  sectionHeaderTextStyle,
 } from './ui';
 
 const RECENT_KEY = 'maka.room.reactions.recent';
@@ -169,7 +180,7 @@ export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
 
   effect(() => {
     let alive = true;
-    void p.timing(1, { duration: 420, easing: Easing.out(Easing.cubic) }).then(() => {
+    void p.timing(1, { duration: 420, easing: Easing.bezier(...easeOut) }).then(() => {
       if (alive) props.onDone();
     });
     cleanup(() => {
@@ -367,7 +378,7 @@ export function RoomEmojiPickerPopover(props: {
       margin={10}
       popupClass={
         motionEnabled()
-          ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
           : undefined
       }
       {...popupMotionProps('up')}
@@ -384,7 +395,7 @@ export function RoomEmojiPickerPopover(props: {
         style={{
           width: 316,
           height: 344,
-          borderRadius: 12,
+          borderRadius: radius(12),
           overflow: 'hidden',
           backgroundColor: C.floating,
         }}
@@ -414,14 +425,14 @@ export function RoomEmojiPickerPopover(props: {
           height: 30,
           paddingLeft: 9,
           paddingRight: 4,
-          borderRadius: 8,
+          borderRadius: radius(8),
           backgroundColor: C.surface,
         }}
-        searchStyle={{ flex: 1, fontSize: 13, color: C.text }}
+        searchStyle={{ flex: 1, fontSize: fontSizes.secondary, color: C.text }}
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-100 motion-reduce:transition-none hover:bg-[${C.raised}] focus:bg-[${C.raised}] active:scale-90`}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-${durations.fast} motion-reduce:transition-none hover:bg-[${stateLayer('hover')}] focus:bg-[${stateLayer('hover')}] active:scale-90`}
         searchPrefix={<Icon name="search" size={13} color={C.muted} />}
         searchSuffix={
           <Button
@@ -430,13 +441,12 @@ export function RoomEmojiPickerPopover(props: {
             style={{
               width: 24,
               height: 24,
-              borderRadius: 6,
+              borderRadius: radius(6),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
           >
-            <Text style={{ fontSize: 14 }}>
+            <Text style={{ fontSize: fontSizes.body }}>
               {SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
             </Text>
           </Button>
@@ -451,7 +461,7 @@ export function RoomEmojiPickerPopover(props: {
               paddingTop: 6,
               paddingBottom: 2,
               borderBottomWidth: 1,
-              borderBottomColor: C.line,
+              borderBottomColor: C.lineSoft,
             }}
           >
             <Each of={visibleGroups()} key={(g) => g.id}>
@@ -465,14 +475,14 @@ export function RoomEmojiPickerPopover(props: {
                   style={{
                     width: 28,
                     height: 26,
-                    borderRadius: 6,
+                    borderRadius: radius(6),
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: activeGroup() === g().id ? C.surface : 'transparent',
+                    backgroundColor:
+                      activeGroup() === g().id ? stateLayer('selected') : 'transparent',
                   }}
-                  hoverStyle={{ backgroundColor: C.surface }}
                 >
-                  <Text style={{ fontSize: 14 }}>{g().glyph}</Text>
+                  <Text style={{ fontSize: fontSizes.body }}>{g().glyph}</Text>
                 </Button>
               )}
             </Each>
@@ -487,7 +497,7 @@ export function RoomEmojiPickerPopover(props: {
               gap: 8,
               paddingHorizontal: 12,
               borderTopWidth: 1,
-              borderTopColor: C.line,
+              borderTopColor: C.lineSoft,
             }}
           >
             <If
@@ -498,7 +508,7 @@ export function RoomEmojiPickerPopover(props: {
             >
               {(entry) => (
                 <>
-                  <Text style={{ fontSize: 18 }}>{entry().emoji}</Text>
+                  <Text style={{ fontSize: fontSizes.title }}>{entry().emoji}</Text>
                   <Text
                     style={[
                       { ...captionTextStyle, color: C.secondary, flex: 1 },
@@ -517,9 +527,7 @@ export function RoomEmojiPickerPopover(props: {
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No emoji found')}</Text>
           </View>
         }
-        renderGroup={(g: EmojiGroup) => (
-          <Text style={{ fontSize: 11, fontWeight: '600', color: C.muted }}>{g.label}</Text>
-        )}
+        renderGroup={(g: EmojiGroup) => <Text style={sectionHeaderTextStyle()}>{g.label}</Text>}
       />
     </Popover>
   );
@@ -532,8 +540,10 @@ export function RoomQuickReactBar(props: {
   onReact(emoji: string): void;
   onReply(): void;
   align?: 'left' | 'right';
+  timestampLabel?: () => string | null;
+  timestampTooltip?: () => string | undefined;
 }) {
-  if (platform.idiom === 'terminal') return null;
+  if (platform.idiom === 'terminal' || isTouchIdiom()) return null;
   const choices = () => quickReactionChoices();
   return (
     <View
@@ -552,12 +562,26 @@ export function RoomQuickReactBar(props: {
         gap: 1,
         paddingHorizontal: 5,
         paddingVertical: 3,
-        borderRadius: 999,
+        borderRadius: radius(PILL),
         backgroundColor: C.floating,
-        borderWidth: 1,
-        borderColor: C.line,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
       }}
     >
+      <If when={Boolean(props.timestampLabel?.())}>
+        <Text
+          tooltip={textTooltip(() => props.timestampTooltip?.())}
+          style={{
+            fontSize: fontSizes.caption,
+            color: C.muted,
+            paddingLeft: 5,
+            paddingRight: 4,
+          }}
+        >
+          {props.timestampLabel?.()}
+        </Text>
+        <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
+      </If>
       <Each of={choices()} key={(emoji) => emoji}>
         {(emoji) => (
           <ContextMenu
@@ -571,26 +595,34 @@ export function RoomQuickReactBar(props: {
                   recordRecentReaction(emoji());
                   props.onReact(emoji());
                 }}
-                class={motionEnabled() ? 'transition-transform duration-120 ease-out' : undefined}
+                class={
+                  motionEnabled()
+                    ? `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
+                    : undefined
+                }
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: 12,
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
                 hoverStyle={
                   motionEnabled()
                     ? {
-                        backgroundColor: C.surface,
+                        backgroundColor: stateLayer('hover'),
                         transform: [{ scale: 1.24 }, { translateY: -2 }],
                       }
-                    : { backgroundColor: C.surface }
+                    : { backgroundColor: stateLayer('hover') }
                 }
-                activeStyle={motionEnabled() ? { transform: [{ scale: 0.9 }] } : undefined}
+                activeStyle={
+                  motionEnabled()
+                    ? { backgroundColor: stateLayer('press'), transform: [{ scale: 0.9 }] }
+                    : { backgroundColor: stateLayer('press') }
+                }
                 focusStyle={controlFocusStyle()}
               >
-                <Text style={{ fontSize: 13 }}>{emoji()}</Text>
+                <Text style={{ fontSize: fontSizes.secondary }}>{emoji()}</Text>
               </Button>
             }
           >
@@ -609,7 +641,7 @@ export function RoomQuickReactBar(props: {
         )}
       </Each>
 
-      <View style={{ width: 1, height: 14, backgroundColor: C.line, marginHorizontal: 3 }} />
+      <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
 
       <RoomEmojiPickerPopover
         open={props.pickerOpen}
@@ -623,11 +655,10 @@ export function RoomQuickReactBar(props: {
             style={{
               width: 24,
               height: 24,
-              borderRadius: 12,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
             focusStyle={controlFocusStyle()}
           >
             <Icon name="smilePlus" size={13} color={C.secondary} />
@@ -642,11 +673,10 @@ export function RoomQuickReactBar(props: {
         style={{
           width: 24,
           height: 24,
-          borderRadius: 12,
+          borderRadius: radius(PILL),
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
         focusStyle={controlFocusStyle()}
       >
         <Icon name="reply" size={13} color={C.secondary} />
@@ -694,7 +724,7 @@ function MiniActorAvatar(props: {
       <Text
         style={{
           fontSize: Math.max(8, Math.round(size * 0.6)),
-          fontWeight: '600',
+          fontWeight: fontWeights.semibold,
           color: '#FFFFFF',
         }}
       >
@@ -758,7 +788,7 @@ function RoomReactionPill(props: {
       if (motionEnabled()) {
         scale.stop();
         scale.set(0.92);
-        void scale.timing(1, { duration: 110, easing: Easing.out(Easing.quad) });
+        void scale.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
       }
     } else if (nextCount > prevCount && nextMine === prevMine) {
       // Passive remote reaction from an Agent or another client: gentle spring pop without particle burst.
@@ -767,7 +797,7 @@ function RoomReactionPill(props: {
     if (nextCount !== prevCount && nextCount >= 3 && motionEnabled()) {
       countSlide.stop();
       countSlide.set(nextCount > prevCount ? 6 : -6);
-      void countSlide.timing(0, { duration: 140, easing: Easing.out(Easing.quad) });
+      void countSlide.timing(0, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
     }
     prevMine = nextMine;
     prevCount = nextCount;
@@ -809,16 +839,17 @@ function RoomReactionPill(props: {
           gap: 5,
           paddingHorizontal: 8,
           paddingVertical: 3,
-          borderRadius: 999,
+          borderRadius: radius(PILL),
           backgroundColor: mine() ? C.accent + '22' : C.surface,
           transform: [{ scale }],
         }}
-        hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : C.raised }}
+        hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : layered(C.surface, 'hover') }}
+        activeStyle={{ backgroundColor: mine() ? C.accent + '42' : layered(C.surface, 'press') }}
         focusStyle={controlFocusStyle()}
       >
         <Text
           style={{
-            fontSize: 13,
+            fontSize: fontSizes.secondary,
             transform: [
               {
                 rotate: tilt.interpolate({
@@ -837,9 +868,9 @@ function RoomReactionPill(props: {
             <View style={{ overflow: 'hidden', height: 15, justifyContent: 'center' }}>
               <Text
                 style={{
-                  fontSize: 11.5,
-                  fontWeight: mine() ? '600' : '500',
-                  color: mine() ? C.accent : C.secondary,
+                  fontSize: fontSizes.small,
+                  fontWeight: fontWeights.medium,
+                  color: mine() ? C.accentText : C.secondary,
                   transform: [{ translateY: countSlide }],
                 }}
               >
@@ -875,7 +906,7 @@ function RoomReactionPill(props: {
       margin={8}
       popupClass={
         motionEnabled()
-          ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
           : undefined
       }
       {...popupMotionProps('up')}
@@ -889,7 +920,7 @@ function RoomReactionPill(props: {
       trigger={pillButton}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-        <Text style={{ fontSize: 18 }}>{props.reaction().emoji}</Text>
+        <Text style={{ fontSize: fontSizes.title }}>{props.reaction().emoji}</Text>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{String(count())}</Text>
       </View>
       <View style={{ gap: 4 }}>
@@ -911,9 +942,8 @@ function RoomReactionPill(props: {
                   gap: 6,
                   paddingHorizontal: 4,
                   paddingVertical: 2,
-                  borderRadius: 6,
+                  borderRadius: radius(6),
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
               >
                 <MiniActorAvatar actor={actor()} name={props.name} size={16} />
                 <Text
@@ -992,19 +1022,20 @@ export function RoomReactionStrip(props: {
               accessibilityLabel={tr('Add reaction')}
               tooltip={textTooltip(() => tr('Add reaction'))}
               class={
-                pickerOpen() || platform.idiom === 'terminal'
+                pickerOpen() || platform.idiom === 'terminal' || isTouchIdiom()
                   ? 'opacity-100'
                   : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
               }
               style={{
                 width: 24,
                 height: 22,
-                borderRadius: 999,
+                borderRadius: radius(PILL),
                 alignItems: 'center',
                 justifyContent: 'center',
                 backgroundColor: C.surface,
               }}
-              hoverStyle={{ backgroundColor: C.raised }}
+              surface="filled"
+              fill={C.surface}
               focusStyle={controlFocusStyle()}
             >
               <Icon name="smilePlus" size={12} color={C.secondary} />

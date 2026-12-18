@@ -354,26 +354,38 @@ pub(crate) fn insert(
     advance_catalog(tx)
 }
 
+/// Read a Session inside an already-authorized Root SQL snapshot using the same
+/// creation/retirement visibility boundary as `RootStore::get_session`.
+pub fn read_visible_session<T: DeserializeOwned>(
+    connection: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<SessionRecord<T>>, StoreError> {
+    validate_id(id)?;
+    if !crate::root_store::catalog::session_visible(connection, id)? {
+        return Ok(None);
+    }
+    read(connection, id)
+}
+
 pub(crate) fn read<T: DeserializeOwned>(
     connection: &rusqlite::Connection,
     id: &str,
 ) -> Result<Option<SessionRecord<T>>, StoreError> {
     let raw = connection
-        .query_row(
+        .prepare_cached(
             "SELECT id, revision, created_at, updated_at, archived, configuration
          FROM session_control WHERE id = ?",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, bool>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
         .optional()?;
     if let Some(row) = raw {
         let configuration: String = row.5;

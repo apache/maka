@@ -31,6 +31,7 @@ use std::rc::Rc;
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, TransformKind, ViewKind, ViewStyle,
+    canvas::Damage,
     transition::{self, Extra},
 };
 
@@ -104,7 +105,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // step would end.
         let mut looping = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(&view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -199,11 +200,32 @@ pub(crate) fn frame_changed(
     view.moved();
 }
 
+/// Properties macOS currently animates per frame. Foreground `filter: blur()`
+/// is excluded here: `<Image>` bakes filters into decoded pixels in
+/// `decor::style_changed` right after this call (deferring it would leave the
+/// image stuck on old baked pixels), and non-`Image` views do not render
+/// foreground blur on macOS yet (avoiding invisible display-link ticks).
+const SUPPORTED_PROPS: nsh_core::TransitionProps =
+    nsh_core::TransitionProps(nsh_core::TransitionProps::ALL & !nsh_core::TransitionProps::FILTER);
+
 /// `view`'s style changed from `old` (the new one is in its state).
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
     // The old values show until the first frame of a transition.
-    let restyle = transition::restyle(old, &mut view.state_mut().style, reduce);
+    let restyle = {
+        let mut s = view.state_mut();
+        if s.style.is_none() && old.animation.is_none() {
+            None
+        } else {
+            let was_none = s.style.is_none();
+            let restyle =
+                transition::restyle_supported(old, s.style_box_mut(), reduce, SUPPORTED_PROPS);
+            if was_none && s.style.as_deref() == Some(crate::view::ViewState::default_style()) {
+                s.style = None;
+            }
+            restyle
+        }
+    };
     let Some(restyle) = restyle else {
         if let Some(live) = view.state_mut().live.as_deref_mut() {
             live.stop_style();
@@ -222,7 +244,7 @@ pub(crate) fn text_changed(
     old: &AttributedText,
     text: &AttributedText,
 ) {
-    let recolor = transition::recolor(old, text, &view.state().style, reduce_motion(surface));
+    let recolor = transition::recolor(old, text, view.state().style(), reduce_motion(surface));
     if recolor.starts() {
         animate(surface, view, |live| live.recolor(recolor));
     } else if let Some(live) = view.state_mut().live.as_deref_mut() {
@@ -243,9 +265,9 @@ fn ancestor_dying(view: &NshView) -> bool {
     false
 }
 
-/// One display frame (`now` in ms) of `view`'s animations: what it has
-/// left, its next end in seconds.
-fn tick(view: &NshView, now: f64) -> Next {
+/// One frame (`now` in ms, a display frame's or a deadline's) of
+/// `view`'s animations: what it has left, its next end in seconds.
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
@@ -261,7 +283,16 @@ fn tick(view: &NshView, now: f64) -> Next {
         if inherited {
             live.leave_with_ancestor();
         }
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let was_none = s.style.is_none();
+        let style = s.style.get_or_insert_with(Box::default);
+        let step = if surface.display_frame() {
+            live.step_frame(now, &mut s.frame, style)
+        } else {
+            live.step(now, &mut s.frame, style)
+        };
+        if was_none && !step.restyled {
+            s.style = None;
+        }
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
@@ -275,13 +306,147 @@ fn tick(view: &NshView, now: f64) -> Next {
         return Next::Done;
     }
     view.moved();
+    if step.resized {
+        crate::shader::resized(surface, view);
+    }
     if step.restyled {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
+    }
+    // Endless keyframes are cosmetic drawing work. While the view cannot
+    // be seen, park the run without touching its wall-clock start: logical
+    // time continues, no display frame is demanded, and `shown` wakes it at
+    // the true phase when the view is visible again.
+    if deadline.is_none() && !step.finished && !step.removed && !view.shown() {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return Next::Frame;
+        };
+        if mounter.views.get(&view.id()) == Some(view) {
+            if let Some(live) = view.state_mut().live.as_deref_mut() {
+                live.set_ticking(false);
+            }
+            mounter.draw_when_shown(view, Damage::All);
+        } else {
+            // A deleted view leaves the mounter before its removal
+            // animation starts. Once only endless keyframes are left, they
+            // must not keep it (or display frames) alive.
+            view.state_mut().live = None;
+        }
+        return Next::Done;
     }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         None => Next::Frame,
+    }
+}
+
+/// `view` can be seen again after its endless keyframes were parked while
+/// hidden: step once at the true wall-clock time, paint that phase at once,
+/// and reattach the frame callback.
+pub(crate) fn shown(view: &NshView) {
+    let parked = view
+        .state()
+        .live
+        .as_ref()
+        .is_some_and(|live| !live.ticking() && !live.idle());
+    if !parked {
+        return;
+    }
+    let Some(surface) = view.surface() else {
+        return;
+    };
+    let now = objc2_quartz_core::CACurrentMediaTime() * 1000.0;
+    let step = {
+        let mut state = view.state_mut();
+        let state = &mut *state;
+        let Some(mut live) = state.live.take() else {
+            return;
+        };
+        let was_none = state.style.is_none();
+        let style = state.style.get_or_insert_with(Box::default);
+        let step = live.step(now, &mut state.frame, style);
+        if was_none && !step.restyled {
+            state.style = None;
+        }
+        if !live.idle() {
+            state.live = Some(live);
+        }
+        step
+    };
+    if step.removed {
+        view.unparent();
+        return;
+    }
+    view.moved();
+    if step.resized {
+        crate::shader::resized(&surface, view);
+    }
+    if step.restyled {
+        view.redraw();
+    }
+    if !step.finished {
+        animate(&surface, view, |_| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{Style, StyleValue};
+
+    use super::*;
+
+    fn styled(pairs: &[(&str, StyleValue<'_>)]) -> Box<ViewStyle> {
+        let mut s = Style::default();
+        for &(k, v) in pairs {
+            s.set(k, v).unwrap();
+        }
+        Box::new(s.view)
+    }
+
+    #[test]
+    fn macos_skips_filter_transition_and_preserves_declared_policy_through_final_frame() {
+        let old = styled(&[
+            ("opacity", StyleValue::Number(0.2)),
+            ("filter", StyleValue::Str("blur(18px)")),
+            ("transitionProperty", StyleValue::Str("filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let mut new = styled(&[
+            ("opacity", StyleValue::Number(0.2)),
+            ("filter", StyleValue::Str("none")),
+            ("transitionProperty", StyleValue::Str("filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let saved = new.transition;
+
+        assert!(transition::restyle_supported(&old, &mut new, false, SUPPORTED_PROPS).is_none());
+        assert!(new.effects.is_none());
+        assert_eq!(new.transition, saved);
+
+        // Sibling properties (e.g. opacity) still animate while filter applies
+        // immediately, and the final frame keeps the declared transition props.
+        let mut both_new = styled(&[
+            ("opacity", StyleValue::Number(1.0)),
+            ("filter", StyleValue::Str("none")),
+            ("transitionProperty", StyleValue::Str("opacity, filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let both_saved = both_new.transition;
+        let restyle = transition::restyle_supported(&old, &mut both_new, false, SUPPORTED_PROPS)
+            .expect("opacity transition should start");
+        assert_eq!(both_new.opacity, 0.2);
+        assert!(both_new.effects.is_none());
+        assert_eq!(both_new.transition, both_saved);
+
+        let mut live = Live::default();
+        live.restyle(restyle);
+        let mut frame = Bounds::default();
+        let _ = live.step(0.0, &mut frame, &mut both_new);
+        let step = live.step(1000.0, &mut frame, &mut both_new);
+        assert!(step.finished);
+        assert_eq!(both_new.opacity, 1.0);
+        assert!(both_new.effects.is_none());
+        assert_eq!(both_new.transition, both_saved);
     }
 }

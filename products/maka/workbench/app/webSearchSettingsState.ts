@@ -93,13 +93,18 @@ export function createWebSearchSettings(
   };
   const disabled = () =>
     loading() || operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
-  const discarding = createSettingsDiscard(
-    () => dirty() || !!secret(),
-    () => {
-      setDraft(snapshot()?.settings ?? null);
-      secret.set('');
-    },
-  );
+  const resetDraft = () => {
+    setDraft(snapshot()?.settings ?? null);
+    secret.set('');
+  };
+  const discarding = createSettingsDiscard(() => dirty() || !!secret(), resetDraft);
+  const discard = () => {
+    if (!active() || disabled() || discarding.asking() || !dirty()) return;
+    resetDraft();
+    operations.error.set('');
+    operations.notice.set('');
+    return load();
+  };
   const req = async (
     method: 'save' | 'saveKey' | 'deleteKey' | 'checkKey',
     input: unknown,
@@ -194,6 +199,7 @@ export function createWebSearchSettings(
     supported,
     disabled,
     dirty,
+    discard,
     discarding,
     edit,
     selectBackend,

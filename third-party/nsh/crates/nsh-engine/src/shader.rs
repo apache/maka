@@ -43,21 +43,18 @@
 
 use std::{
     borrow::Cow,
-    sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU8, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
 use nsh_core::{
     animation::AnimationValue,
     geometry::{Percentage, Points, Size},
-    shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, builtins},
+    shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, SlotKind, builtins},
 };
 use rustc_hash::FxHashMap;
 
+use crate::frames::{FrameTarget, Submission, Writes, texture_format};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
@@ -75,13 +72,6 @@ static NO_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Whether [`Renderer::new`] found no GPU in this process.
 pub(crate) fn no_gpu() -> bool {
     NO_GPU.load(Ordering::Relaxed)
-}
-
-fn texture_format(format: PixelFormat) -> wgpu::TextureFormat {
-    match format {
-        PixelFormat::Rgba => wgpu::TextureFormat::Rgba8Unorm,
-        PixelFormat::Bgra => wgpu::TextureFormat::Bgra8Unorm,
-    }
 }
 
 /// A pipeline in the cache: compiling on the worker, or done (`None`: the
@@ -141,6 +131,27 @@ pub struct Renderer {
     /// The worker thread's queue, started with the first pipeline asked for
     /// (the thread ends when the renderer is dropped).
     worker: OnceLock<Option<mpsc::Sender<Job>>>,
+    /// Metal: finishes and submits draws and texture transfers in order, so
+    /// a later write cannot overtake a draw that samples the same texture.
+    #[cfg(target_vendor = "apple")]
+    submitter: OnceLock<Option<mpsc::Sender<Submit>>>,
+    /// Android: the instance and adapter the device came from, which make
+    /// and configure the surfaces of views shown on `TextureView`s
+    /// ([`ShaderView::show_on_window`]).
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
+}
+
+/// Work for the submitting thread ([`Renderer::submitter`]).
+#[cfg(target_vendor = "apple")]
+enum Submit {
+    Commands(Submission),
+    #[cfg(test)]
+    Pause(mpsc::Receiver<()>),
+    /// Once the commands sent before are submitted.
+    WhenDone(Box<dyn FnOnce() + Send>),
 }
 
 /// The backends to open a device on, in order: the renderer takes the
@@ -156,8 +167,10 @@ pub struct Renderer {
 /// once, wgpu takes the Vulkan adapter where the driver has one, and its
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
 /// every backend at once, as before, for a machine whose only Direct3D 12
-/// adapter is the software one ([`takes`]).
-fn backend_order() -> Vec<wgpu::Backends> {
+/// adapter is the software one ([`takes`]). Android offers OpenGL ES alone
+/// second, for a phone whose Vulkan driver the renderer passes over
+/// ([`broken_vulkan`]).
+pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
     } else if cfg!(windows) {
@@ -165,18 +178,49 @@ fn backend_order() -> Vec<wgpu::Backends> {
             wgpu::Backends::DX12,
             wgpu::Backends::PRIMARY | wgpu::Backends::GL,
         ]
+    } else if cfg!(target_os = "android") {
+        vec![
+            wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            wgpu::Backends::GL,
+        ]
     } else {
         vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     }
 }
 
-/// Whether the renderer tries an adapter of `device_type` found by an entry
-/// of [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
+/// Whether the renderer tries `adapter`, found by an entry of
+/// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
 /// from the last entry, which offers every backend, so that a hardware
-/// adapter of another one sorts ahead of it.
-fn takes(device_type: wgpu::DeviceType, last_entry: bool) -> bool {
-    last_entry || !cfg!(windows) || device_type != wgpu::DeviceType::Cpu
+/// adapter of another one sorts ahead of it. On Android never one whose
+/// Vulkan driver crashes ([`broken_vulkan`]): OpenGL ES is next.
+pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
+    if cfg!(target_os = "android") && broken_vulkan(adapter) {
+        log::info!(
+            "shaders: passing over the Vulkan driver of {}; trying OpenGL ES",
+            adapter.name
+        );
+        return false;
+    }
+    last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
+}
+
+/// Imagination's PCI vendor id.
+const IMAGINATION: u32 = 0x1010;
+
+/// Whether `adapter` is Vulkan on one of the low-end PowerVR Rogue GE8xxx
+/// GPUs (GE8300, GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35
+/// and their kin), whose driver opens a device fine and then dereferences
+/// a null pointer inside `vkQueueSubmit`, taking the app's main thread
+/// with it (#5057; Unity, Flutter and Godot route around the same parts).
+/// A crash in the driver leaves nothing to fall back from, so the adapter
+/// is passed over before its device opens. Matched by name, not vendor:
+/// later Imagination GPUs (the PowerVR D-Series of the Pixel 10) share the
+/// vendor id and run Vulkan well.
+fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan
+        && adapter.vendor == IMAGINATION
+        && adapter.name.contains("PowerVR Rogue GE8")
 }
 
 impl Renderer {
@@ -186,15 +230,22 @@ impl Renderer {
     /// ([`crate::EngineControl::shaders_unavailable`]).
     pub fn new(format: PixelFormat) -> Option<Renderer> {
         // The first backend that gives a device: an adapter found may still
-        // refuse its device, and the next backend then gets its turn. On
-        // NVIDIA's driver OpenGL does (wgpu's validation of indirect calls
-        // needs compute shaders its GL context lacks), and Vulkan opens.
+        // refuse its device, and the next backend then gets its turn.
         let mut opened = None;
         let mut last = None;
         let order = backend_order();
         for (i, &backends) in order.iter().enumerate() {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends,
+                // None, in debug builds as in release ones (wgpu's `WGPU_*`
+                // variables still turn them on). Shader views never draw or
+                // dispatch indirectly, and the validation of indirect calls
+                // needs compute shaders: an OpenGL context without them
+                // (NVIDIA's driver) would refuse the device, wgpu logging its
+                // pipeline's failure as an error. The backends' validation
+                // layers are for wgpu's own development: OpenGL's debug
+                // output logs the driver's performance notes as warnings.
+                flags: wgpu::InstanceFlags::empty().with_env(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             let adapter =
@@ -208,9 +259,9 @@ impl Renderer {
                         continue;
                     }
                 };
-            if !takes(adapter.get_info().device_type, i + 1 == order.len()) {
+            if !takes(&adapter.get_info(), i + 1 == order.len()) {
                 log::debug!(
-                    "shaders: only a software adapter on {backends:?}; trying the next backends"
+                    "shaders: passing over the adapter on {backends:?}; trying the next backends"
                 );
                 continue;
             }
@@ -230,7 +281,7 @@ impl Renderer {
                 ..Default::default()
             })) {
                 Ok((device, queue)) => {
-                    opened = Some((adapter, device, queue));
+                    opened = Some((instance, adapter, device, queue));
                     break;
                 }
                 Err(e) => {
@@ -242,7 +293,7 @@ impl Renderer {
                 }
             }
         }
-        let Some((adapter, device, queue)) = opened else {
+        let Some((_instance, adapter, device, queue)) = opened else {
             let e = last.unwrap_or_default();
             log::warn!("shaders: {e}; shader views draw nothing");
             NO_GPU.store(true, Ordering::Relaxed);
@@ -322,6 +373,12 @@ impl Renderer {
             sampler,
             cache: Default::default(),
             worker: OnceLock::new(),
+            #[cfg(target_vendor = "apple")]
+            submitter: OnceLock::new(),
+            #[cfg(target_os = "android")]
+            instance: _instance,
+            #[cfg(target_os = "android")]
+            adapter,
         })
     }
 
@@ -402,6 +459,13 @@ impl Renderer {
         self.format
     }
 
+    #[cfg(all(test, target_vendor = "apple"))]
+    pub(crate) fn metal_device_for_test() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let renderer = Self::new(PixelFormat::Bgra)?;
+        crate::shader_surfaces::is_metal(&renderer.queue)
+            .then_some((renderer.device, renderer.queue))
+    }
+
     /// Windows: the adapter of its device when that is Direct3D 12's.
     #[cfg(all(windows, test))]
     fn adapter_luid(&self) -> Option<windows_sys::Win32::Foundation::LUID> {
@@ -414,6 +478,17 @@ impl Renderer {
     /// they are [`ShaderView::pending`]. `false` (and `f` dropped) where the
     /// device cannot tell: the backend polls.
     pub fn when_done(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        // After the frames still on the submitting thread, which asks.
+        #[cfg(target_vendor = "apple")]
+        if let Some(thread) = self.submitter() {
+            return match thread.send(Submit::WhenDone(Box::new(f))) {
+                Ok(()) => true,
+                Err(mpsc::SendError(Submit::WhenDone(f))) => {
+                    crate::shader_surfaces::when_done(&self.queue, f)
+                }
+                Err(_) => false,
+            };
+        }
         #[cfg(target_vendor = "apple")]
         return crate::shader_surfaces::when_done(&self.queue, f);
         #[cfg(not(target_vendor = "apple"))]
@@ -457,6 +532,142 @@ impl Renderer {
         // No worker: compiled here, as before there was one.
         compile(&self.device, &self.cache, job);
         self.pipeline(layer, format)
+    }
+
+    /// Metal's submitting thread, started with the first submission.
+    #[cfg(target_vendor = "apple")]
+    fn submitter(&self) -> Option<&mpsc::Sender<Submit>> {
+        self.submitter
+            .get_or_init(|| {
+                if !crate::shader_surfaces::is_metal(&self.queue) {
+                    return None;
+                }
+                let (tx, rx) = mpsc::channel::<Submit>();
+                let queue = self.queue.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("nsh-shader-submit".into())
+                    .spawn(move || {
+                        // Ends once the renderer (the sender) is dropped.
+                        while let Ok(work) = rx.recv() {
+                            match work {
+                                Submit::Commands(submission) => submission.run(&queue),
+                                #[cfg(test)]
+                                Submit::Pause(until) => {
+                                    let _ = until.recv();
+                                }
+                                Submit::WhenDone(f) => {
+                                    crate::shader_surfaces::when_done(&queue, f);
+                                }
+                            }
+                        }
+                    });
+                match spawned {
+                    Ok(_) => Some(tx),
+                    Err(e) => {
+                        log::warn!("shaders: no thread to submit frames on ({e})");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Sends the commands to the submitting thread, or submits them here without
+    /// one.
+    fn submit(&self, submission: Submission) {
+        #[cfg(target_vendor = "apple")]
+        if let Some(thread) = self.submitter() {
+            if let Err(mpsc::SendError(Submit::Commands(submission))) =
+                thread.send(Submit::Commands(submission))
+            {
+                submission.run(&self.queue);
+            }
+            return;
+        }
+        submission.run(&self.queue);
+    }
+
+    fn write_picture(&self, texture: &wgpu::Texture, pixels: &[u8], stride: u32) {
+        #[cfg(target_vendor = "apple")]
+        if self.submitter().is_some() {
+            self.stage_picture(texture, pixels, stride);
+            return;
+        }
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(texture.height()),
+            },
+            texture.size(),
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn stage_picture(&self, texture: &wgpu::Texture, pixels: &[u8], stride: u32) {
+        let (width, height) = (texture.width(), texture.height());
+        let row_bytes = width * 4;
+        let pitch = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        // Fill GPU staging memory directly: no second CPU copy to move
+        // borrowed pixels to the submitter. A valid texture can be larger
+        // than a single device buffer.
+        let rows_per_buffer =
+            (self.device.limits().max_buffer_size / u64::from(pitch)).min(u64::from(height)) as u32;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for y in (0..height).step_by(rows_per_buffer as usize) {
+            let rows = (height - y).min(rows_per_buffer);
+            let bytes = u64::from(rows - 1) * u64::from(pitch) + u64::from(row_bytes);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh shader picture upload"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            });
+            {
+                let mut mapped = buffer
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("a buffer mapped at creation maps its whole range");
+                let start = y as usize * stride as usize;
+                if stride == pitch {
+                    mapped.copy_from_slice(&pixels[start..start + bytes as usize]);
+                } else {
+                    let row_bytes = row_bytes as usize;
+                    for row in 0..rows as usize {
+                        let src = start + row * stride as usize;
+                        let dst = row * pitch as usize;
+                        mapped
+                            .slice(dst..dst + row_bytes)
+                            .copy_from_slice(&pixels[src..src + row_bytes]);
+                    }
+                }
+            }
+            buffer.unmap();
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(pitch),
+                        rows_per_image: Some(rows),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    ..texture.as_image_copy()
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.submit(Submission::transfer(encoder));
     }
 
     /// The worker's queue, its thread started the first time.
@@ -609,31 +820,6 @@ struct Picture {
     format: wgpu::TextureFormat,
 }
 
-/// Where a read-back buffer is.
-mod state {
-    pub(super) const IDLE: u8 = 0;
-    pub(super) const MAPPING: u8 = 1;
-    pub(super) const MAPPED: u8 = 2;
-    pub(super) const FAILED: u8 = 3;
-}
-
-struct Readback {
-    buffer: wgpu::Buffer,
-    state: Arc<AtomicU8>,
-    /// The frame's number.
-    serial: u64,
-}
-
-/// What a view renders into, for one size.
-struct Target {
-    width: u32,
-    height: u32,
-    stride: u32,
-    view: wgpu::TextureView,
-    texture: wgpu::Texture,
-    readbacks: [Readback; 2],
-}
-
 /// The buffers of a view's uniforms and the bind group naming them.
 struct Bindings {
     builtins: wgpu::Buffer,
@@ -663,6 +849,18 @@ impl Clock {
     }
 }
 
+/// How a call to [`ShaderView::update_size`] changed the view's geometry.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeChange {
+    /// Same size and scale as before.
+    Unchanged,
+    /// New non-zero size or scale.
+    Resized,
+    /// Collapsed to zero pixels: frames and active transitions were retired.
+    Collapsed,
+}
+
 /// A shader view's state on the main thread: what it shows, at what size,
 /// and its frames.
 #[derive(Default)]
@@ -670,17 +868,25 @@ pub struct ShaderView {
     layer: Option<Arc<ShaderLayer>>,
     /// The uniforms with the animated slots written in.
     words: Vec<u32>,
-    size: Size<Points>,
-    scale: f32,
+    /// The uniforms' bytes the last frame was written with
+    /// ([`frame_uniform_bytes`]).
+    uniform_bytes: Option<Arc<[u8]>>,
+    /// `None` until the platform first supplies its geometry.
+    layout: Option<(Size<Points>, f32)>,
     clock: Clock,
     /// Something it reads changed since the last frame rendered.
     dirty: bool,
     /// The last [`Self::render`] found its pipeline compiling.
     compiling: bool,
-    target: Option<Target>,
+    /// Last fill source installation whose refusal the backend was told of.
+    refused_revision: u64,
+    /// Last source installation whose first frame was submitted.
+    drawn_revision: u64,
+    /// A first frame the backend was not told of yet ([`Self::take_first_frame`]).
+    first_frame: Option<u64>,
     bindings: Option<Bindings>,
-    serial: u64,
-    frame: Frame,
+    /// Where its frames go, and the last one read back.
+    frames: FrameTarget,
     /// The pictures the platform gave, by [`ShaderInput::index`].
     pictures: [Option<Picture>; 4],
     /// The pictures changed since the bind group was made.
@@ -691,17 +897,6 @@ pub struct ShaderView {
     transition: Option<(Instant, Duration)>,
     /// It runs backwards: `nsh.progress` goes from 1 to 0.
     backwards: bool,
-    /// Its frames go to IOSurfaces ([`Self::show_on_surfaces`]).
-    #[cfg(any(target_vendor = "apple", windows))]
-    on_surfaces: bool,
-    /// The surfaces, once a frame was rendered into one.
-    #[cfg(any(target_vendor = "apple", windows))]
-    surfaces: Option<crate::shader_surfaces::Surfaces>,
-    /// Windows: the textures of the size before the last resize, while the
-    /// new size has no frame to show: their frame shows until one does, as
-    /// a read-back frame stays shown until the next comes back.
-    #[cfg(windows)]
-    previous: Option<crate::shader_surfaces::Surfaces>,
 }
 
 impl ShaderView {
@@ -717,11 +912,7 @@ impl ShaderView {
                 // Constant words from the new layer, animated ones kept.
                 let mut words = l.uniforms.to_vec();
                 for slot in &l.slots {
-                    let n = match slot.kind {
-                        nsh_core::shader::SlotKind::Rgb => 3,
-                        nsh_core::shader::SlotKind::Rgba => 4,
-                        _ => 1,
-                    };
+                    let n = slot_len(slot.kind);
                     let at = slot.word as usize;
                     if let (Some(dst), Some(src)) =
                         (words.get_mut(at..at + n), self.words.get(at..at + n))
@@ -734,9 +925,8 @@ impl ShaderView {
             Some(l) => self.words = l.uniforms.to_vec(),
             None => {
                 self.words.clear();
-                self.frame = Frame::default();
-                // A queued frame must not restore a layer that was cleared.
-                self.target = None;
+                self.uniform_bytes = None;
+                self.frames.clear_frame();
                 self.compiling = false;
             }
         }
@@ -759,7 +949,14 @@ impl ShaderView {
             self.transition = None;
         }
         self.layer = layer;
-        self.dirty = true;
+        if self.collapsed() {
+            self.frames.clear_frame();
+            self.finish_transition();
+            self.compiling = false;
+            self.dirty = false;
+        } else {
+            self.dirty = self.active();
+        }
     }
 
     /// Takes the picture of `input` the platform made: `height` rows of
@@ -802,25 +999,7 @@ impl ShaderView {
             self.pictures_changed = true;
         }
         let picture = slot.as_ref().expect("a picture");
-        renderer.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &picture.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        renderer.write_picture(&picture.texture, pixels, stride);
         self.dirty = true;
     }
 
@@ -829,11 +1008,7 @@ impl ShaderView {
     /// when it shows none. On the GPU when the frame is on a surface.
     pub fn set_input_from_frame(&mut self, renderer: &Renderer, input: ShaderInput) -> bool {
         #[cfg(any(target_vendor = "apple", windows))]
-        let shown = self.surfaces.as_ref().and_then(|s| s.shown_texture());
-        #[cfg(windows)]
-        let shown = shown.or_else(|| self.previous.as_ref().and_then(|s| s.shown_texture()));
-        #[cfg(any(target_vendor = "apple", windows))]
-        if let Some(texture) = shown {
+        if let Some(texture) = self.frames.shown_texture() {
             let (width, height) = (texture.width(), texture.height());
             let slot = &mut self.pictures[input.index()];
             if picture_slot(renderer, slot, width, height, texture.format()) {
@@ -848,21 +1023,21 @@ impl ShaderView {
                 picture.texture.as_image_copy(),
                 texture.size(),
             );
-            renderer.queue.submit([encoder.finish()]);
+            renderer.submit(Submission::transfer(encoder));
             self.dirty = true;
             return true;
         }
-        if self.frame.width == 0 {
+        if self.frames.frame().width == 0 {
             return false;
         }
-        let frame = std::mem::take(&mut self.frame);
+        let frame = self.frames.take_frame();
         let (width, height) = (frame.width, frame.height);
         self.set_input(
             renderer,
             input,
             Some((&frame.tight(), width, height, width * 4)),
         );
-        self.frame = frame;
+        self.frames.restore_frame(frame);
         true
     }
 
@@ -874,6 +1049,10 @@ impl ShaderView {
     /// Starts a transition: `nsh.progress` goes from 0 to 1 over
     /// `duration` from `now` (the platform gives the `from` picture first).
     pub fn start_transition(&mut self, duration: Duration, now: Instant) {
+        if self.collapsed() {
+            self.finish_transition();
+            return;
+        }
         self.transition = Some((now, duration));
         self.backwards = false;
         self.dirty = true;
@@ -884,7 +1063,28 @@ impl ShaderView {
     /// coming, the other way).
     pub fn start_transition_backwards(&mut self, duration: Duration, now: Instant) {
         self.start_transition(duration, now);
-        self.backwards = true;
+        if self.transition.is_some() {
+            self.backwards = true;
+        }
+    }
+
+    /// Whether a transition has been started and not yet finished.
+    #[doc(hidden)]
+    pub fn has_transition(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    /// Whether a transition is running at `now` without mutating state.
+    #[doc(hidden)]
+    pub fn is_transitioning(&self, now: Instant) -> bool {
+        self.transition
+            .is_some_and(|(since, duration)| now.saturating_duration_since(since) < duration)
+    }
+
+    /// When the running transition ends, if one is active.
+    #[doc(hidden)]
+    pub fn transition_end(&self) -> Option<Instant> {
+        self.transition.map(|(since, duration)| since + duration)
     }
 
     /// Whether a transition runs at `now`; one that ended lets its `from`
@@ -893,13 +1093,23 @@ impl ShaderView {
         match self.transition {
             Some((since, duration)) if now.saturating_duration_since(since) < duration => true,
             Some(_) => {
-                self.transition = None;
-                self.pictures[ShaderInput::From.index()] = None;
-                self.pictures_changed = true;
+                self.finish_transition();
                 false
             }
             None => false,
         }
+    }
+
+    /// Ends a running transition and releases the picture it replaced. Returns
+    /// whether a transition was active.
+    #[doc(hidden)]
+    pub fn finish_transition(&mut self) -> bool {
+        if self.transition.take().is_none() {
+            return false;
+        }
+        self.pictures[ShaderInput::From.index()] = None;
+        self.pictures_changed = true;
+        true
     }
 
     /// Whether the platform shows the frames instead of the children: an
@@ -936,11 +1146,10 @@ impl ShaderView {
     /// Writes animated slot `slot`'s value ([`ShaderLayer::write_slot`]).
     pub fn set_slot(&mut self, slot: u16, value: AnimationValue) {
         let Some(layer) = &self.layer else { return };
-        if layer
-            .slots
-            .get(slot as usize)
-            .is_some_and(|s| s.word == PROGRESS_WORD)
-        {
+        let Some(s) = layer.slots.get(slot as usize) else {
+            return;
+        };
+        if s.word == PROGRESS_WORD {
             let progress = value.number();
             if self.progress != Some(progress) {
                 self.progress = Some(progress);
@@ -948,26 +1157,85 @@ impl ShaderView {
             }
             return;
         }
-        let before = self.words.clone();
+        // Only the words the slot writes can change (at most 4, an `Rgba`):
+        // those are compared, rather than all the uniforms copied, on every
+        // frame its value moves.
+        let len = self.words.len();
+        let at = (s.word as usize).min(len);
+        let end = (s.word as usize).saturating_add(slot_len(s.kind)).min(len);
+        let mut saved = [0; 4];
+        let saved = &mut saved[..end - at];
+        saved.copy_from_slice(&self.words[at..end]);
         layer.write_slot(&mut self.words, slot, value);
-        if before != self.words {
+        if self.words[at..end] != *saved {
             self.dirty = true;
         }
     }
 
     /// The view's size in points and the pixels per point it shows at.
+    ///
+    /// When either pixel dimension collapses to zero, any displayed or
+    /// in-flight frame and any running transition are retired synchronously.
+    /// Use [`Self::update_size`] when the caller needs to observe [`SizeChange`].
     pub fn set_size(&mut self, size: Size<Points>, scale: f32) {
-        if self.size != size || self.scale != scale {
-            self.size = size;
-            self.scale = scale;
+        let _ = self.update_size(size, scale);
+    }
+
+    /// Updates the view's size in points and display scale, returning how its
+    /// geometry changed.
+    ///
+    /// When either pixel dimension collapses to zero, any displayed or
+    /// in-flight frame and any running transition are retired synchronously.
+    #[doc(hidden)]
+    pub fn update_size(&mut self, size: Size<Points>, scale: f32) -> SizeChange {
+        let layout = Some((size, scale));
+        if self.layout == layout {
+            return SizeChange::Unchanged;
+        }
+        self.layout = layout;
+        if self.collapsed() {
+            self.frames.clear_frame();
+            self.finish_transition();
+            self.dirty = false;
+            self.compiling = false;
+            return SizeChange::Collapsed;
+        }
+        if self.active() {
             self.dirty = true;
         }
+        SizeChange::Resized
+    }
+
+    /// Whether this view renders frames now: a fill, effect, or screen effect
+    /// whenever mounted; a transition only while one runs.
+    fn active(&self) -> bool {
+        match self.layer.as_ref().map(|l| l.role) {
+            Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
+                self.transition.is_some()
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether a known size has zero area in pixels.
+    #[doc(hidden)]
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed()
+    }
+
+    /// Whether a known size has zero area in pixels.
+    fn collapsed(&self) -> bool {
+        self.layout.is_some_and(|(size, scale)| {
+            let (width, height) = self.pixels_for(size, scale);
+            width == 0 || height == 0
+        })
     }
 
     /// Whether a call to [`Self::render`] has something to do: a frame to
     /// render (something changed, or its time runs) or one to collect.
     pub fn wants_frame(&self) -> bool {
-        self.due() || (self.layer.is_some() && self.pending())
+        self.due() || (self.layer.is_some() && !self.collapsed() && self.pending())
     }
 
     /// Whether [`Self::render`] renders a new frame: something changed, or
@@ -975,13 +1243,17 @@ impl ShaderView {
     /// [`Self::pending`] waits for the GPU ([`Renderer::when_done`]); one
     /// whose pipeline compiles stays due ([`Self::compiling`]).
     pub fn due(&self) -> bool {
-        self.layer.is_some() && (self.dirty || self.animates())
+        self.active() && !self.collapsed() && (self.dirty || self.time_runs())
     }
 
     /// Whether its frames change with time alone: it reads `nsh.time` and
     /// is not paused, or a transition runs. Such a view renders on every
     /// display frame; one that does not, only when something changed.
     pub fn animates(&self) -> bool {
+        self.active() && !self.collapsed() && self.time_runs()
+    }
+
+    fn time_runs(&self) -> bool {
         let Some(layer) = &self.layer else {
             return false;
         };
@@ -992,27 +1264,19 @@ impl ShaderView {
     /// worker compiles: it stays [`Self::due`], and renders nothing until
     /// the pipeline is ready ([`Renderer::on_pipeline_ready`]).
     pub fn compiling(&self) -> bool {
-        self.layer.is_some() && self.compiling
+        self.active() && !self.collapsed() && self.compiling
     }
 
     /// Whether a frame is on its way back from the GPU.
     pub fn pending(&self) -> bool {
-        #[cfg(any(target_vendor = "apple", windows))]
-        if self.surfaces.as_ref().is_some_and(|s| s.pending()) {
-            return true;
-        }
-        self.target.as_ref().is_some_and(|t| {
-            t.readbacks
-                .iter()
-                .any(|r| r.state.load(Ordering::Acquire) != state::IDLE)
-        })
+        self.frames.pending()
     }
 
     /// The last frame collected (empty until one is, and while its frames
     /// go to surfaces; on Windows its serial still counts the frames shown
     /// on shared textures).
     pub fn frame(&self) -> &Frame {
-        &self.frame
+        self.frames.frame()
     }
 
     /// Renders its frames into IOSurfaces the backend shows as they are
@@ -1028,18 +1292,41 @@ impl ShaderView {
     /// adapter, no shared fences) passes `false`.
     #[cfg(any(target_vendor = "apple", windows))]
     pub fn show_on_surfaces(&mut self, on: bool) {
-        if self.on_surfaces == on {
-            return;
-        }
-        self.on_surfaces = on;
-        if !on {
-            self.surfaces = None;
-            #[cfg(windows)]
-            {
-                self.previous = None;
-            }
+        if self.frames.show_on_surfaces(on) {
             self.dirty = true;
         }
+    }
+
+    /// Android: renders its frames into `window` (an `ANativeWindow` of a
+    /// `TextureView`'s `SurfaceTexture`, which the caller keeps alive while
+    /// it is set) and presents them there, with no read-back; `None` reads
+    /// them back again. `false` when no surface could be made on it, which
+    /// leaves it reading frames back. The next [`Self::render`] renders.
+    ///
+    /// # Safety
+    ///
+    /// `window` must stay valid until it is replaced or the view dropped.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        renderer: &Renderer,
+        window: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    ) -> bool {
+        self.dirty = true;
+        match window {
+            // SAFETY: as the caller promises.
+            Some(window) => unsafe { self.frames.show_on_window(&renderer.instance, window) },
+            None => {
+                self.frames.drop_window();
+                true
+            }
+        }
+    }
+
+    /// Android: whether its frames go to a window ([`Self::show_on_window`]).
+    #[cfg(target_os = "android")]
+    pub fn on_window(&self) -> bool {
+        self.frames.on_window()
     }
 
     /// Windows: the texture of the last frame collected, while its frames go
@@ -1049,8 +1336,7 @@ impl ShaderView {
     /// backend signals the value returned once its frame is submitted.
     #[cfg(windows)]
     pub fn surface(&self) -> Option<SharedTexture> {
-        (self.surfaces.as_ref().and_then(|s| s.shown()))
-            .or_else(|| self.previous.as_ref().and_then(|s| s.shown()))
+        self.frames.surface()
     }
 
     /// The surface of the last frame collected, while its frames go to
@@ -1059,132 +1345,79 @@ impl ShaderView {
     /// each time [`Self::render`] says the frame is new.
     #[cfg(target_vendor = "apple")]
     pub fn surface(&self) -> Option<&objc2_io_surface::IOSurfaceRef> {
-        self.surfaces.as_ref().and_then(|s| s.shown())
+        self.frames.surface()
     }
 
     /// Collects a frame that came back without rendering another; `true`
-    /// when [`Self::frame`] is new. A page's or a dialog's overlay whose
-    /// transition ended shows the frames still on their way this way.
+    /// when [`Self::frame`] is new or cleared. A page's or a dialog's overlay
+    /// whose transition ended shows the frames still on their way this way.
     pub fn collect_frame(&mut self, renderer: &Renderer) -> bool {
+        if self.collapsed() {
+            return self.frames.clear_frame();
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
-        self.collect()
+        self.frames.collect()
     }
 
     /// Renders a frame if one is due and collects one that came back;
-    /// `true` when [`Self::frame`] is new. `now` is the frame clock's time.
+    /// `true` when [`Self::frame`] is new or cleared. `now` is the frame
+    /// clock's time.
     pub fn render(&mut self, renderer: &Renderer, now: Instant) -> bool {
-        let mut collected = self.collect_frame(renderer);
+        self.render_with_refusal(renderer, now, &mut |_| {})
+    }
+
+    /// Renders as [`Self::render`] does. The first time the device refuses a
+    /// mounted fill's pipeline, reports that source installation to the backend.
+    pub fn render_with_refusal(
+        &mut self,
+        renderer: &Renderer,
+        now: Instant,
+        refused: &mut dyn FnMut(u64),
+    ) -> bool {
         let Some(layer) = self.layer.clone() else {
-            return collected;
+            return false;
+        };
+        let Some((box_size, box_scale)) = self.layout else {
+            return false;
         };
         let running = self.transitioning(now);
+        let (width, height) = self.pixels_for(box_size, box_scale);
+        if width == 0 || height == 0 {
+            self.dirty = false;
+            self.compiling = false;
+            return self.frames.clear_frame();
+        }
+        let collected = self.collect_frame(renderer);
+        if !self.active() {
+            self.dirty = false;
+            self.compiling = false;
+            return collected;
+        }
         let due = self.dirty || (layer.shader.animated() && !layer.paused) || running;
         let progress = self.progress_at(now);
         if !due {
             return collected;
         }
-        let (width, height) = self.pixels();
-        if width == 0 || height == 0 {
-            if self.frame.width != 0 {
-                self.frame = Frame::default();
-                collected = true;
-            }
-            self.dirty = false;
+        // On surfaces where asked and possible (else read back); none free:
+        // the frame is skipped.
+        #[cfg(target_os = "android")]
+        self.frames
+            .configure_window(&renderer.adapter, &renderer.device, width, height);
+        let Some(format) =
+            self.frames
+                .surface_format(&renderer.device, renderer.format, width, height)
+        else {
             return collected;
-        }
-        // On surfaces where asked and possible (else read back): a free one,
-        // or none (all busy: the frame is skipped).
-        #[cfg(any(target_vendor = "apple", windows))]
-        let mut surface = None;
-        #[cfg(any(target_vendor = "apple", windows))]
-        if self.on_surfaces {
-            if self
-                .surfaces
-                .as_ref()
-                .is_none_or(|s| (s.width, s.height) != (width, height))
-            {
-                // The old size's frame shows until the new size has one.
-                #[cfg(windows)]
-                if let Some(old) = (self.surfaces.take()).filter(|s| s.shown_texture().is_some()) {
-                    self.previous = Some(old);
-                }
-                self.surfaces = Some(crate::shader_surfaces::Surfaces::new(width, height));
-            }
-            match self
-                .surfaces
-                .as_mut()
-                .expect("surfaces")
-                .free(&renderer.device)
-            {
-                Ok(Some(i)) => surface = Some(i),
-                Ok(None) => return collected,
-                Err(_) => {
-                    log::debug!("shaders: no shared frames on this device; reading frames back");
-                    self.on_surfaces = false;
-                    self.surfaces = None;
-                    #[cfg(windows)]
-                    {
-                        self.previous = None;
-                    }
-                }
-            }
-        }
-        #[cfg(any(target_vendor = "apple", windows))]
-        let on_surfaces = self.on_surfaces;
-        #[cfg(not(any(target_vendor = "apple", windows)))]
-        let on_surfaces = false;
-        let format = if on_surfaces {
-            #[cfg(any(target_vendor = "apple", windows))]
-            {
-                crate::shader_surfaces::FORMAT
-            }
-            #[cfg(not(any(target_vendor = "apple", windows)))]
-            unreachable!()
-        } else {
-            texture_format(renderer.format)
         };
-        let pipeline = match renderer.pipeline(&layer, format) {
-            Pipeline::Ready(pipeline) => {
-                self.compiling = false;
-                pipeline
-            }
-            Pipeline::Refused => {
-                self.compiling = false;
-                self.dirty = false;
-                return collected;
-            }
-            // Still due: rendered once the worker has it.
-            Pipeline::Compiling => {
-                self.compiling = true;
-                return collected;
-            }
+        let Some(pipeline) = self.ready_pipeline(renderer.pipeline(&layer, format), refused) else {
+            return collected;
         };
-        // Where the frame goes: a free surface, or the texture and a free
-        // read-back buffer. None free: the GPU is behind, skip this frame.
-        let destination = if on_surfaces {
-            #[cfg(any(target_vendor = "apple", windows))]
-            {
-                Destination::Surface(surface.expect("a free surface"))
-            }
-            #[cfg(not(any(target_vendor = "apple", windows)))]
-            unreachable!()
-        } else {
-            if self
-                .target
-                .as_ref()
-                .is_none_or(|t| (t.width, t.height) != (width, height))
-            {
-                self.target = Some(target(renderer, width, height));
-            }
-            let target = self.target.as_ref().expect("target");
-            match target
-                .readbacks
-                .iter()
-                .position(|r| r.state.load(Ordering::Acquire) == state::IDLE)
-            {
-                Some(i) => Destination::Readback(i),
-                None => return collected,
-            }
+        // None free: the GPU is behind, skip this frame.
+        let Some(destination) =
+            self.frames
+                .destination(&renderer.device, renderer.format, width, height)
+        else {
+            return collected;
         };
         let size = layer.shader.uniform_size();
         let layout = layout_index(&layer);
@@ -1198,29 +1431,26 @@ impl ShaderView {
         }
         let bindings = self.bindings.as_ref().expect("bindings");
         let overflow = layer.overflow;
-        let scale = width as f32 / (self.size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
+        let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
         let time = self.clock.time(now);
-        renderer.queue.write_buffer(
-            &bindings.builtins,
-            0,
-            &words_bytes(&builtins(
-                self.size,
-                time,
-                scale,
-                Percentage(progress),
-                overflow,
+        // Written with the frame, wherever it is submitted.
+        let writes = Writes {
+            builtins: Some((
+                bindings.builtins.clone(),
+                builtin_bytes(builtins(
+                    box_size,
+                    time,
+                    scale,
+                    Percentage(progress),
+                    overflow,
+                )),
             )),
-        );
-        if let Some(buffer) = &bindings.uniforms {
-            renderer
-                .queue
-                .write_buffer(buffer, 0, &words_bytes(&self.words));
-        }
-        let view = match destination {
-            Destination::Readback(_) => &self.target.as_ref().expect("target").view,
-            #[cfg(any(target_vendor = "apple", windows))]
-            Destination::Surface(i) => self.surfaces.as_ref().expect("surfaces").view(i),
+            uniforms: bindings.uniforms.as_ref().map(|buffer| {
+                let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
+                (buffer.clone(), bytes)
+            }),
         };
+        let view = self.frames.view(destination);
         let mut encoder = renderer
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -1245,139 +1475,86 @@ impl ShaderView {
             pass.set_bind_group(0, &bindings.group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.serial += 1;
-        match destination {
-            #[cfg(any(target_vendor = "apple", windows))]
-            Destination::Surface(i) => {
-                renderer.queue.submit([encoder.finish()]);
-                self.surfaces.as_mut().expect("surfaces").submitted(
-                    i,
-                    self.serial,
-                    &renderer.queue,
-                );
-            }
-            Destination::Readback(i) => {
-                let target = self.target.as_mut().expect("target");
-                let readback = &mut target.readbacks[i];
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &target.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &readback.buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(target.stride),
-                            rows_per_image: Some(height),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                renderer.queue.submit([encoder.finish()]);
-                readback.serial = self.serial;
-                readback.state.store(state::MAPPING, Ordering::Release);
-                let flag = readback.state.clone();
-                readback
-                    .buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let s = if result.is_ok() {
-                            state::MAPPED
-                        } else {
-                            state::FAILED
-                        };
-                        flag.store(s, Ordering::Release);
-                    });
-            }
-        }
+        self.frames.submit_on(
+            &renderer.queue,
+            Some(&|frame| renderer.submit(frame)),
+            destination,
+            encoder,
+            writes,
+        );
         self.dirty = false;
+        let revision = layer.source_revision;
+        if revision != 0 && self.drawn_revision != revision {
+            self.drawn_revision = revision;
+            self.first_frame = Some(revision);
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
-        self.collect() || collected
+        self.frames.collect() || collected
     }
 
-    /// The frame's size in pixels: the box and the overflow around it.
+    /// The source revision whose first frame [`Self::render`] drew since the
+    /// last call, once: the backend reports it with
+    /// [`EngineControl::shader_first_frame`](crate::EngineControl::shader_first_frame)
+    /// (`onReady`). It shows within a display frame or two.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        self.first_frame.take()
+    }
+
+    fn ready_pipeline(
+        &mut self,
+        pipeline: Pipeline,
+        refused: &mut dyn FnMut(u64),
+    ) -> Option<Arc<wgpu::RenderPipeline>> {
+        self.compiling = matches!(pipeline, Pipeline::Compiling);
+        match pipeline {
+            Pipeline::Ready(pipeline) => Some(pipeline),
+            Pipeline::Compiling => None,
+            Pipeline::Refused => {
+                self.dirty = false;
+                if let Some(layer) = &self.layer
+                    && layer.role == ShaderRole::Fill
+                    && layer.source_revision != 0
+                    && self.refused_revision != layer.source_revision
+                {
+                    self.refused_revision = layer.source_revision;
+                    refused(layer.source_revision);
+                }
+                None
+            }
+        }
+    }
+
+    /// The frame's size in pixels: the box and the overflow around it, at
+    /// the layer's `render_scale` of the view's scale (at least a pixel a
+    /// side).
+    #[cfg(test)]
     fn pixels(&self) -> (u32, u32) {
-        if self.size.width.0 <= 0.0 || self.size.height.0 <= 0.0 {
+        self.layout
+            .map_or((0, 0), |(size, scale)| self.pixels_for(size, scale))
+    }
+
+    fn pixels_for(&self, size: Size<Points>, scale: f32) -> (u32, u32) {
+        if size.width.0 <= 0.0 || size.height.0 <= 0.0 {
             return (0, 0);
         }
         let grow = 2.0 * self.overflow().0;
-        let (w, h) = (self.size.width.0 + grow, self.size.height.0 + grow);
-        let mut scale = self.scale.max(0.0);
+        let (w, h) = (size.width.0 + grow, size.height.0 + grow);
+        let render_scale = self.layer.as_ref().map_or(1.0, |l| l.render_scale);
+        let mut scale = scale.max(0.0) * render_scale;
         let side = w.max(h) * scale;
         if side > MAX_SIDE as f32 {
             scale *= MAX_SIDE as f32 / side;
         }
-        ((w * scale).round() as u32, (h * scale).round() as u32)
-    }
-
-    /// Shows the newest frame done: on its surface, or copied into
-    /// [`Self::frame`] from the newest mapped buffer.
-    fn collect(&mut self) -> bool {
-        #[cfg(any(target_vendor = "apple", windows))]
-        if let Some(surfaces) = &mut self.surfaces
-            && surfaces.collect()
-        {
-            #[cfg(windows)]
-            {
-                self.frame.serial = surfaces.shown_serial();
-                self.previous = None;
+        let side = |n: f32| {
+            let pixels = (n * scale).round() as u32;
+            if render_scale < 1.0 && scale > 0.0 {
+                pixels.max(1)
+            } else {
+                pixels
             }
-            return true;
-        }
-        let Some(target) = &mut self.target else {
-            return false;
         };
-        let mut newest: Option<usize> = None;
-        for (i, r) in target.readbacks.iter().enumerate() {
-            match r.state.load(Ordering::Acquire) {
-                state::MAPPED if newest.is_none_or(|n| target.readbacks[n].serial < r.serial) => {
-                    newest = Some(i)
-                }
-                state::FAILED => r.state.store(state::IDLE, Ordering::Release),
-                _ => {}
-            }
-        }
-        let Some(newest) = newest else {
-            return false;
-        };
-        let mut changed = false;
-        for (i, r) in target.readbacks.iter().enumerate() {
-            if r.state.load(Ordering::Acquire) != state::MAPPED {
-                continue;
-            }
-            if i == newest && r.serial > self.frame.serial {
-                let data = r.buffer.slice(..).get_mapped_range();
-                self.frame.pixels.clear();
-                self.frame.pixels.extend_from_slice(&data);
-                drop(data);
-                self.frame.width = target.width;
-                self.frame.height = target.height;
-                self.frame.stride = target.stride;
-                self.frame.serial = r.serial;
-                changed = true;
-            }
-            r.buffer.unmap();
-            r.state.store(state::IDLE, Ordering::Release);
-        }
-        changed
+        (side(w), side(h))
     }
-}
-
-/// Where [`ShaderView::render`] draws a frame.
-#[derive(Clone, Copy)]
-enum Destination {
-    /// The target's texture, then read-back buffer `.0`.
-    Readback(usize),
-    /// Surface `.0`.
-    #[cfg(any(target_vendor = "apple", windows))]
-    Surface(usize),
 }
 
 /// Makes `slot` a picture of `width` × `height` pixels in `format` unless
@@ -1407,42 +1584,6 @@ fn picture_slot(
         format,
     });
     true
-}
-
-fn target(renderer: &Renderer, width: u32, height: u32) -> Target {
-    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nsh shader"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: texture_format(renderer.format),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let readback = || Readback {
-        buffer: renderer.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nsh shader frame"),
-            size: u64::from(stride) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }),
-        state: Arc::new(AtomicU8::new(state::IDLE)),
-        serial: 0,
-    };
-    Target {
-        width,
-        height,
-        stride,
-        view: texture.create_view(&Default::default()),
-        texture,
-        readbacks: [readback(), readback()],
-    }
 }
 
 fn bindings(
@@ -1506,6 +1647,55 @@ fn words_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_ne_bytes()).collect()
 }
 
+/// Writes `words` into `bytes`, four bytes each.
+fn write_words(bytes: &mut [u8], words: &[u32]) {
+    for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *to = word.to_ne_bytes();
+    }
+}
+
+/// The built-ins' bytes, inline: they are new with every frame.
+fn builtin_bytes(words: [u32; 8]) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    write_words(&mut bytes, &words);
+    bytes
+}
+
+/// The bytes of a frame's uniforms `words`, kept in `last` for the next
+/// frame: the last frame's bytes written again in place once no frame on
+/// its way holds them (Apple's submitting thread lets go of a frame's once
+/// it wrote them), shared while they stay the same, else new ones. A frame
+/// on its way keeps the values it was encoded with.
+fn frame_uniform_bytes(last: &mut Option<Arc<[u8]>>, words: &[u32]) -> Arc<[u8]> {
+    if let Some(bytes) = last
+        && bytes.len() == std::mem::size_of_val(words)
+    {
+        if let Some(unique) = Arc::get_mut(bytes) {
+            write_words(unique, words);
+            return bytes.clone();
+        }
+        if bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(words)
+            .all(|(b, w)| *b == w.to_ne_bytes())
+        {
+            return bytes.clone();
+        }
+    }
+    last.insert(Arc::from(words_bytes(words))).clone()
+}
+
+/// How many words a slot of `kind` writes ([`ShaderLayer::write_slot`]).
+fn slot_len(kind: SlotKind) -> usize {
+    match kind {
+        SlotKind::F32 | SlotKind::I32 | SlotKind::U32 => 1,
+        SlotKind::Rgb => 3,
+        SlotKind::Rgba => 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::{
@@ -1525,6 +1715,162 @@ mod tests {
         let layer = ShaderLayer::new(Shader::compile(source).unwrap(), &values, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
         Arc::new(layer)
+    }
+
+    #[test]
+    fn a_refused_pipeline_reports_once_per_mounted_fill_source() {
+        fn lookup(view: &mut ShaderView, pipeline: Pipeline) -> Option<u64> {
+            let mut revision = None;
+            assert!(
+                view.ready_pipeline(pipeline, &mut |r| revision = Some(r))
+                    .is_none()
+            );
+            revision
+        }
+
+        let source = "struct Uniforms { x: f32 }\nfn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x); }";
+        let fill = |revision, x| {
+            let mut layer = layer(source, &[("x", UniformValue::Number(x))]);
+            Arc::make_mut(&mut layer).source_revision = revision;
+            Some(layer)
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(1, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Compiling), None);
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(1));
+        view.set_layer(fill(1, 1.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
+
+        let mut other = ShaderView::default();
+        other.set_layer(fill(2, 0.0));
+        assert_eq!(lookup(&mut other, Pipeline::Refused), Some(2));
+        view.set_layer(None);
+        view.set_layer(fill(3, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(3));
+
+        let mut effect = layer(source, &[]);
+        Arc::make_mut(&mut effect).role = ShaderRole::Effect;
+        Arc::make_mut(&mut effect).source_revision = 4;
+        view.set_layer(Some(effect));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
+    }
+
+    #[test]
+    fn a_frame_keeps_its_uniform_bytes_while_it_is_on_its_way() {
+        let mut last = None;
+        let first = frame_uniform_bytes(&mut last, &[1, 2]);
+        assert_eq!(*first, *words_bytes(&[1, 2]));
+        // A frame on its way keeps its bytes: new ones for new words...
+        let second = frame_uniform_bytes(&mut last, &[3, 4]);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, *words_bytes(&[1, 2]));
+        assert_eq!(*second, *words_bytes(&[3, 4]));
+        // ...and the same ones while the words stay the same.
+        let same = frame_uniform_bytes(&mut last, &[3, 4]);
+        assert!(Arc::ptr_eq(&second, &same));
+        // Once no frame holds them, they are written again in place.
+        drop((first, second, same));
+        let kept = last.as_ref().map(Arc::as_ptr);
+        let third = frame_uniform_bytes(&mut last, &[5, 6]);
+        assert_eq!(Some(Arc::as_ptr(&third)), kept);
+        assert_eq!(*third, *words_bytes(&[5, 6]));
+        // Another size: new bytes.
+        drop(third);
+        let fourth = frame_uniform_bytes(&mut last, &[7, 8, 9]);
+        assert_eq!(*fourth, *words_bytes(&[7, 8, 9]));
+    }
+
+    #[test]
+    fn an_animated_slot_dirties_the_view_only_when_its_words_change() {
+        let mut view = ShaderView::default();
+        view.set_layer(Some(layer(
+            "struct Uniforms { x: f32, color: vec4f }\n\
+             fn shade(uv: vec2f) -> vec4f { return uniforms.color * uniforms.x; }",
+            &[
+                ("x", UniformValue::Animated(3)),
+                ("color", UniformValue::Animated(4)),
+            ],
+        )));
+        let slots = view.layer().unwrap().slots.clone();
+        let slot = |kind: SlotKind| slots.iter().position(|s| s.kind == kind).unwrap() as u16;
+        let (x, color) = (slot(SlotKind::F32), slot(SlotKind::Rgba));
+        view.dirty = false;
+        view.set_slot(color, AnimationValue::Color(0x00ff00ff));
+        assert!(view.dirty, "a new color");
+        view.dirty = false;
+        view.set_slot(color, AnimationValue::Color(0x00ff00ff));
+        assert!(!view.dirty, "the same color");
+        view.set_slot(color, AnimationValue::Color(0x00ff0080));
+        assert!(view.dirty, "its alpha, the slot's last word");
+        view.dirty = false;
+        view.set_slot(x, AnimationValue::Number(0.5));
+        assert!(view.dirty, "a new number");
+        view.dirty = false;
+        view.set_slot(x, AnimationValue::Number(0.5));
+        assert!(!view.dirty, "the same number");
+        view.set_slot(9, AnimationValue::Number(1.0));
+        assert!(!view.dirty, "a slot it does not have");
+    }
+
+    /// An animated frame's main-thread work on its uniforms: a slot moved
+    /// and the frame's writes, before (the uniforms copied to compare, a
+    /// list of two writes with bytes of their own) and after (the slot's
+    /// words compared, the built-ins inline, the uniform bytes reused):
+    /// `cargo test --release -p nsh-engine --features shader --lib
+    /// bench_animated_frame_writes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_animated_frame_writes() {
+        use std::hint::black_box;
+        const FRAMES: u32 = 1_000_000;
+        let mut view = ShaderView::default();
+        view.set_layer(Some(layer(
+            "struct Uniforms { x: f32, color: vec4f }\n\
+             fn shade(uv: vec2f) -> vec4f { return uniforms.color * uniforms.x; }",
+            &[
+                ("x", UniformValue::Number(0.5)),
+                ("color", UniformValue::Animated(4)),
+            ],
+        )));
+        let layer = view.layer().unwrap().clone();
+        let color = layer
+            .slots
+            .iter()
+            .position(|s| s.kind == SlotKind::Rgba)
+            .unwrap() as u16;
+        let nsh = |i: u32| {
+            builtins(
+                size(px(64.0), px(14.0)),
+                i as f32 / 120.0,
+                2.0,
+                Percentage(0.0),
+                Points::ZERO,
+            )
+        };
+        let start = Instant::now();
+        for i in 0..FRAMES {
+            let before = view.words.clone();
+            layer.write_slot(&mut view.words, color, AnimationValue::Color(i));
+            let changed = before != view.words;
+            let mut writes = vec![((), words_bytes(&nsh(i)))];
+            writes.push(((), words_bytes(&view.words)));
+            black_box((changed, writes));
+        }
+        let before = start.elapsed();
+        let start = Instant::now();
+        for i in 0..FRAMES {
+            view.set_slot(color, AnimationValue::Color(i));
+            let builtins = builtin_bytes(nsh(i));
+            let uniforms = frame_uniform_bytes(&mut view.uniform_bytes, &view.words);
+            black_box((builtins, uniforms));
+        }
+        let after = start.elapsed();
+        let each = |d: Duration| d.as_secs_f64() * 1e9 / f64::from(FRAMES);
+        eprintln!(
+            "animated frame writes, {FRAMES} frames: before {:.1} ns, after {:.1} ns a frame",
+            each(before),
+            each(after)
+        );
     }
 
     /// Renders until a frame comes back (the GPU answers within a second).
@@ -1614,29 +1960,11 @@ mod tests {
 
         // Remap the real rendered pixels without polling, so clearing always
         // precedes collection regardless of how quickly the GPU renders.
-        view.serial += 1;
-        let readback = &mut view.target.as_mut().unwrap().readbacks[0];
-        readback.serial = view.serial;
-        readback.state.store(state::MAPPING, Ordering::Release);
-        let completion = readback.state.clone();
-        let flag = completion.clone();
-        readback
-            .buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                flag.store(
-                    if result.is_ok() {
-                        state::MAPPED
-                    } else {
-                        state::FAILED
-                    },
-                    Ordering::Release,
-                );
-            });
+        let completion = view.frames.remap_readback_for_test();
         assert!(view.pending());
         view.set_layer(None);
         let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-        assert_ne!(completion.load(Ordering::Acquire), state::MAPPING);
+        assert!(!FrameTarget::is_readback_mapping(&completion));
         assert!(!view.render(&renderer, Instant::now()));
         assert!(view.frame().pixels.is_empty());
         assert_eq!((view.frame().width, view.frame().height), (0, 0));
@@ -1672,46 +2000,207 @@ mod tests {
         paused.paused = true;
         view.set_layer(Some(Arc::new(paused)));
         frame(&mut view, &renderer);
-        // What was still on its way comes back; then nothing is due.
-        for _ in 0..10 {
+        // The last frame can still be queued on the Metal submitter.
+        let start = Instant::now();
+        while view.wants_frame() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "paused shader did not settle"
+            );
             let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
             view.render(&renderer, Instant::now());
+            std::thread::yield_now();
         }
-        assert!(!view.wants_frame());
     }
 
     /// Renders until a frame shows on a surface; its pixels as RGBA rows.
     #[cfg(target_vendor = "apple")]
     fn surface_frame(view: &mut ShaderView, renderer: &Renderer) -> Vec<Vec<[u8; 4]>> {
-        use objc2_io_surface::IOSurfaceLockOptions;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             if view.render(renderer, Instant::now()) {
-                let surface = view.surface().expect("a surface");
-                assert_eq!(view.frame().width, 0, "nothing is read back");
-                // SAFETY: the surface is locked while its rows are read.
-                unsafe {
-                    surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
-                    let base = surface.base_address().as_ptr().cast::<u8>();
-                    let stride = surface.bytes_per_row();
-                    let rows = (0..surface.height())
-                        .map(|y| {
-                            (0..surface.width())
-                                .map(|x| {
-                                    let p = base.add(y * stride + x * 4);
-                                    // 'BGRA' in memory.
-                                    [*p.add(2), *p.add(1), *p, *p.add(3)]
-                                })
-                                .collect()
-                        })
-                        .collect();
-                    surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
-                    return rows;
-                }
+                return surface_pixels(view);
             }
             let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
         }
         panic!("no frame");
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn surface_pixels(view: &ShaderView) -> Vec<Vec<[u8; 4]>> {
+        use objc2_io_surface::IOSurfaceLockOptions;
+
+        let surface = view.surface().expect("a surface");
+        assert_eq!(view.frame().width, 0, "nothing is read back");
+        // SAFETY: the surface is locked while its rows are read.
+        unsafe {
+            surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            let rows = (0..surface.height())
+                .map(|y| {
+                    (0..surface.width())
+                        .map(|x| {
+                            let p = base.add(y * stride + x * 4);
+                            // 'BGRA' in memory.
+                            [*p.add(2), *p.add(1), *p, *p.add(3)]
+                        })
+                        .collect()
+                })
+                .collect();
+            surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+            rows
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_queued_metal_frame_samples_the_input_it_was_rendered_with() {
+        let Some(renderer) = Renderer::new(PixelFormat::Bgra)
+            .filter(|renderer| crate::shader_surfaces::is_metal(&renderer.queue))
+        else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let effect = layer(
+            "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }",
+            &[],
+        );
+        let _ = renderer.pipeline(&effect, wgpu::TextureFormat::Bgra8Unorm);
+        assert!(renderer.wait_for_pipelines(Duration::from_secs(5)));
+        // Two one-pixel rows with padding between them, but not after the last.
+        let red = [0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255];
+        let green = [0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255];
+        for on_surfaces in [true, false] {
+            let mut view = ShaderView::default();
+            view.show_on_surfaces(on_surfaces);
+            view.set_size(size(px(1.0), px(2.0)), 1.0);
+            view.set_layer(Some(effect.clone()));
+            view.set_input(&renderer, ShaderInput::Content, Some((&red, 1, 2, 8)));
+            let pause = pause_submitter(&renderer);
+            let collected = view.render(&renderer, Instant::now());
+            view.set_input(&renderer, ShaderInput::Content, Some((&green, 1, 2, 8)));
+            drop(pause);
+            collect_submitted_frame(&mut view, &renderer, collected);
+            if on_surfaces {
+                assert_eq!(surface_pixels(&view), [[[255, 0, 0, 255]]; 2]);
+            } else {
+                for y in 0..2 {
+                    assert_eq!(pixel(view.frame(), 0, y), [0, 0, 255, 255]);
+                }
+            }
+        }
+    }
+
+    // Keep a draw encoded but not submitted while the next input is set.
+    #[cfg(target_vendor = "apple")]
+    fn pause_submitter(renderer: &Renderer) -> mpsc::Sender<()> {
+        let (resume, until) = mpsc::channel();
+        assert!(
+            renderer
+                .submitter()
+                .unwrap()
+                .send(Submit::Pause(until))
+                .is_ok()
+        );
+        resume
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn collect_submitted_frame(view: &mut ShaderView, renderer: &Renderer, collected: bool) {
+        if !collected {
+            let start = Instant::now();
+            while !view.collect_frame(renderer) {
+                assert!(start.elapsed() < Duration::from_secs(5), "no frame");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn copying_the_shown_surface_does_not_overtake_a_queued_draw() {
+        let Some(renderer) = Renderer::new(PixelFormat::Bgra)
+            .filter(|renderer| crate::shader_surfaces::is_metal(&renderer.queue))
+        else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.show_on_surfaces(true);
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }",
+            &[],
+        )));
+        assert_eq!(surface_frame(&mut view, &renderer)[0][0], [0, 255, 0, 255]);
+
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }",
+            &[],
+        )));
+        prepare(&mut view, &renderer);
+        view.set_input(
+            &renderer,
+            ShaderInput::Content,
+            Some((&[0, 0, 255, 255], 1, 1, 4)),
+        );
+        let pause = pause_submitter(&renderer);
+        let collected = view.render(&renderer, Instant::now());
+        assert!(view.set_input_from_frame(&renderer, ShaderInput::Content));
+        drop(pause);
+        collect_submitted_frame(&mut view, &renderer, collected);
+        assert_eq!(surface_pixels(&view)[0][0], [255, 0, 0, 255]);
+        assert_eq!(surface_frame(&mut view, &renderer)[0][0], [0, 255, 0, 255]);
+    }
+
+    /// The main thread's cost of rendering an animated shader on surfaces,
+    /// as the display link does each frame (`cargo test -p nsh-engine --lib
+    /// main_thread_cost -- --ignored --nocapture`).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    #[ignore = "a measurement"]
+    fn main_thread_cost_of_an_animated_frame_on_surfaces() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut views: Vec<ShaderView> = (0..3)
+            .map(|_| {
+                let mut view = ShaderView::default();
+                view.show_on_surfaces(true);
+                view.set_size(size(px(64.0), px(14.0)), 2.0);
+                view.set_layer(Some(layer(
+                    "struct Uniforms { color: vec4f }\n\
+                     fn shade(uv: vec2f) -> vec4f { return uniforms.color * fract(nsh.time + uv.x); }",
+                    &[("color", UniformValue::Color(Color(0xff0000ff)))],
+                )));
+                prepare(&mut view, &renderer);
+                view
+            })
+            .collect();
+        let start = Instant::now();
+        let mut spent = Vec::new();
+        let mut shown = 0;
+        for i in 0..400u32 {
+            let now = start + Duration::from_millis(u64::from(i) * 8);
+            let t = Instant::now();
+            for view in &mut views {
+                shown += usize::from(view.render(&renderer, now));
+            }
+            spent.push(t.elapsed().as_secs_f64() * 1000.0);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        spent.sort_by(f64::total_cmp);
+        let at = |q: f64| spent[((spent.len() - 1) as f64 * q) as usize];
+        eprintln!(
+            "3 views, ms per display frame: p50 {:.3} p95 {:.3} max {:.3}; {shown} frames shown",
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+        // Frames are not skipped for want of a free surface.
+        assert!(shown > 3 * 350, "{shown} frames shown");
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1750,6 +2239,10 @@ mod tests {
         let rows = surface_frame(&mut view, &renderer);
         assert_eq!(rows[1][0], [0, 255, 0, 255]);
         assert_ne!(view.surface().map(|s| s as *const _), first);
+
+        view.set_layer(None);
+        assert!(view.surface().is_none(), "the cleared layer has no surface");
+        assert!(!view.collect_frame(&renderer), "no stale frame can show");
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1783,6 +2276,84 @@ mod tests {
         let rows = surface_frame(&mut view, &renderer);
         assert_eq!(rows[0][0], [0, 0, 255, 255]);
         assert_eq!(rows[0][1], [0, 0, 255, 255]);
+
+        assert_eq!(
+            view.update_size(size(px(0.0), px(0.0)), 1.0),
+            SizeChange::Collapsed,
+            "collapsing synchronously retires the shown frame"
+        );
+        assert!(
+            view.surface().is_none(),
+            "a zero-sized shader has no surface"
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_resized_view_keeps_its_previous_surface_until_the_new_size_has_one() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba)
+            .filter(|renderer| crate::shader_surfaces::is_metal(&renderer.queue))
+        else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.show_on_surfaces(true);
+        view.set_size(size(px(4.0), px(2.0)), 1.0);
+        let solid = |r: f32| {
+            layer(
+                "struct Uniforms { r: f32 }\n\
+                 fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.r, 0.0, 0.0, 1.0); }",
+                &[("r", UniformValue::Number(r))],
+            )
+        };
+        view.set_layer(Some(solid(0.5)));
+        surface_frame(&mut view, &renderer);
+        let shown = view.surface().expect("initial surface");
+        assert_eq!((shown.width(), shown.height()), (4, 2));
+
+        // Submit another 4x2 frame and let it finish on Metal without
+        // collecting it yet, then resize to 8x4 while pausing the submitter so
+        // the 8x4 frame stays in flight. render() collects the completed 4x2
+        // frame (returning true) and immediately swaps the pool to 8x4 in the
+        // same call. Without keeping the previous pool, view.surface() became
+        // None while render() returned true, causing Apple backends'
+        // display_frame to clear layer contents.
+        view.set_layer(Some(solid(1.0)));
+        let _ = view.render(&renderer, Instant::now());
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(renderer.when_done(move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second 4x2 frame finished on Metal");
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+
+        let pause = pause_submitter(&renderer);
+        view.set_size(size(px(8.0), px(4.0)), 1.0);
+        let showed = view.render(&renderer, Instant::now());
+        assert!(
+            showed,
+            "the finished 4x2 frame was collected on the resize tick"
+        );
+        let during_resize = view
+            .surface()
+            .expect("the previous surface must stay available when render() returns true");
+        assert_eq!((during_resize.width(), during_resize.height()), (4, 2));
+        assert!(
+            view.set_input_from_frame(&renderer, ShaderInput::Content),
+            "mid-resize transitions still capture the shown surface"
+        );
+        drop(pause);
+
+        let rows = surface_frame(&mut view, &renderer);
+        assert_eq!((rows[0].len(), rows.len()), (8, 4));
+        let resized = view.surface().expect("the new size's surface shows");
+        assert_eq!((resized.width(), resized.height()), (8, 4));
     }
 
     #[test]
@@ -1903,6 +2474,143 @@ mod tests {
     }
 
     #[test]
+    fn collapsing_retires_frames_and_idles_until_expanded() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        assert_eq!(
+            view.update_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }",
+            &[],
+        )));
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (4, 4));
+        assert!(!view.wants_frame());
+
+        assert_eq!(
+            view.update_size(size(px(0.0), px(4.0)), 1.0),
+            SizeChange::Collapsed
+        );
+        assert_eq!(
+            view.frame().width,
+            0,
+            "collapsed view retires its frame immediately"
+        );
+        assert!(!view.due() && !view.wants_frame() && !view.animates() && !view.compiling());
+        assert_eq!(
+            view.update_size(size(px(0.0), px(4.0)), 1.0),
+            SizeChange::Unchanged
+        );
+
+        assert_eq!(
+            view.update_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        assert!(view.due(), "expanding a static shader marks it due again");
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (4, 4));
+
+        // Animated shaders stay idle while collapsed and resume when expanded.
+        let mut animated = ShaderView::default();
+        animated.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(fract(nsh.time), 0.0, 0.0, 1.0); }",
+            &[],
+        )));
+        assert_eq!(
+            animated.update_size(size(px(0.0), px(0.0)), 1.0),
+            SizeChange::Collapsed
+        );
+        assert!(!animated.animates() && !animated.due() && !animated.wants_frame());
+        assert_eq!(
+            animated.update_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        assert!(animated.animates() && animated.due());
+    }
+
+    #[test]
+    fn collapsed_and_idle_transitions_do_not_resurrect_or_render() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let now = Instant::now();
+        for role in [ShaderRole::Transition, ShaderRole::ScreenTransition] {
+            let mut view = ShaderView::default();
+            let fade = ShaderLayer::new(crossfade.clone(), &[], &mut Vec::new()).with_role(role);
+            view.set_layer(Some(Arc::new(fade)));
+            assert_eq!(
+                view.update_size(size(px(4.0), px(4.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.due() && !view.wants_frame() && !view.replaces_children(now),
+                "{role:?}: idle transition renders nothing"
+            );
+            assert_eq!(
+                view.update_size(size(px(8.0), px(8.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.due() && !view.wants_frame(),
+                "{role:?}: resizing an idle transition does not schedule a GPU draw"
+            );
+
+            view.set_input(
+                &renderer,
+                ShaderInput::From,
+                Some((&[255, 0, 0, 255], 1, 1, 4)),
+            );
+            view.set_input(
+                &renderer,
+                ShaderInput::To,
+                Some((&[0, 0, 255, 255], 1, 1, 4)),
+            );
+            view.start_transition(Duration::from_secs(5), now);
+            assert!(
+                view.has_transition()
+                    && view.is_transitioning(now)
+                    && view.transition_end().is_some()
+                    && view.due()
+            );
+            let _ = frame_at(&mut view, &renderer, now + Duration::from_millis(50));
+
+            assert_eq!(
+                view.update_size(size(px(0.0), px(8.0)), 1.0),
+                SizeChange::Collapsed
+            );
+            assert!(
+                !view.has_transition()
+                    && !view.is_transitioning(now)
+                    && view.transition_end().is_none()
+                    && !view.replaces_children(now)
+                    && !view.has_input(ShaderInput::From)
+                    && view.frame().width == 0
+                    && !view.wants_frame(),
+                "{role:?}: collapsing synchronously ends transition and retires frames"
+            );
+
+            assert_eq!(
+                view.update_size(size(px(8.0), px(8.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.has_transition() && !view.due() && !view.wants_frame(),
+                "{role:?}: expanding after collapse does not resurrect the transition"
+            );
+        }
+    }
+
+    #[test]
     fn overflow_grows_the_frame_and_animated_progress_moves() {
         let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
             eprintln!("no GPU: skipped");
@@ -1931,6 +2639,61 @@ mod tests {
             "left of the box: progress 1"
         );
         assert_eq!(pixel(&f, 2, 2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn render_scale_renders_fewer_pixels_at_any_size() {
+        let mut view = ShaderView::default();
+        view.set_size(size(px(100.0), px(50.0)), 3.0);
+        let fill = |scale: f32| {
+            Arc::new(
+                ShaderLayer::new(
+                    Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").unwrap(),
+                    &[],
+                    &mut Vec::new(),
+                )
+                .with_render_scale(scale),
+            )
+        };
+        view.set_layer(Some(fill(1.0)));
+        assert_eq!(view.pixels(), (300, 150));
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (150, 75), "half the pixels a side");
+        view.set_layer(Some(fill(0.0)));
+        assert_eq!(view.pixels(), (1, 1), "never below a pixel");
+        view.set_layer(Some(fill(2.0)));
+        assert_eq!(view.pixels(), (300, 150), "no more than the screen's");
+        // The 4096 limit still holds, on the scaled size.
+        view.set_size(size(px(4000.0), px(100.0)), 3.0);
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (4096, 102));
+    }
+
+    #[test]
+    fn a_lower_render_scale_reports_its_own_nsh_scale() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(8.0), px(4.0)), 2.0);
+        let half = ShaderLayer::new(
+            Shader::compile(
+                "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.scale * 0.5, nsh.size.x / 16.0, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &[],
+            &mut Vec::new(),
+        )
+        .with_render_scale(0.5);
+        view.set_layer(Some(Arc::new(half)));
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (8, 4), "1 pixel per point");
+        let p = pixel(&f, 3, 2);
+        assert!(
+            (126..=129).contains(&p[0]) && (126..=129).contains(&p[1]),
+            "nsh.scale 1, nsh.size still 8 points: {p:?}"
+        );
     }
 
     #[test]
@@ -2044,21 +2807,83 @@ mod tests {
 
     #[test]
     fn a_software_adapter_is_tried_only_from_the_last_backends() {
-        assert_eq!(takes(wgpu::DeviceType::Cpu, false), !cfg!(windows));
-        assert!(takes(wgpu::DeviceType::Cpu, true));
+        let cpu = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", wgpu::DeviceType::Cpu);
+        assert_eq!(takes(&cpu, false), !cfg!(windows));
+        assert!(takes(&cpu, true));
         for hardware in [
             wgpu::DeviceType::DiscreteGpu,
             wgpu::DeviceType::IntegratedGpu,
             wgpu::DeviceType::VirtualGpu,
             wgpu::DeviceType::Other,
         ] {
-            assert!(takes(hardware, false), "{hardware:?}");
+            let info = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", hardware);
+            assert!(takes(&info, false), "{hardware:?}");
         }
         if cfg!(windows) {
             assert_eq!(
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    fn adapter_info(
+        backend: wgpu::Backend,
+        vendor: u32,
+        name: &str,
+        device_type: wgpu::DeviceType,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
+            subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn only_the_vulkan_driver_of_powervr_rogue_ge8_parts_is_passed_over() {
+        let integrated = wgpu::DeviceType::IntegratedGpu;
+        let info = |backend, vendor, name| adapter_info(backend, vendor, name, integrated);
+        use wgpu::Backend::{Gl, Vulkan};
+        for name in [
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8322",
+            "PowerVR Rogue GE8300",
+        ] {
+            assert!(broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+            assert!(
+                !broken_vulkan(&info(Gl, IMAGINATION, name)),
+                "{name} on GLES"
+            );
+        }
+        for name in [
+            // The Pixel 10's: same vendor, a working driver.
+            "PowerVR D-Series DXT-48-1536",
+            "PowerVR B-Series BXM-8-256",
+            "PowerVR Rogue GM9446",
+        ] {
+            assert!(!broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+        }
+        assert!(!broken_vulkan(&info(Vulkan, 0x13b5, "Mali-G57")));
+        assert_eq!(
+            takes(&info(Vulkan, IMAGINATION, "PowerVR Rogue GE8320"), true),
+            !cfg!(target_os = "android")
+        );
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                backend_order().last(),
+                Some(&wgpu::Backends::GL),
+                "OpenGL ES alone comes after a passed-over Vulkan adapter"
             );
         }
     }
@@ -2071,11 +2896,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(5) {
             if view.render(renderer, Instant::now()) {
                 assert_eq!(view.frame().width, 0, "nothing is read back");
-                let texture = view
-                    .surfaces
-                    .as_ref()
-                    .and_then(|s| s.shown_texture())
-                    .expect("a texture");
+                let texture = view.frames.shown_texture().expect("a texture");
                 let (width, height) = (texture.width(), texture.height());
                 let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
                 let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2102,7 +2923,10 @@ mod tests {
                 renderer.queue.submit([encoder.finish()]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
                 let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-                let data = buffer.slice(..).get_mapped_range();
+                let data = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped readback");
                 return (0..height as usize)
                     .map(|y| {
                         (0..width as usize)
@@ -2226,7 +3050,7 @@ mod tests {
         assert!(!view.render(&renderer, Instant::now()), "skipped");
         assert!(!view.pending(), "no texture was free");
         let last = drawn.last().expect("drawn").value;
-        view.surfaces.as_ref().expect("textures").signal(last);
+        view.frames.signal_surfaces(last);
         assert_eq!(texture_frame(&mut view, &renderer)[0][0], [255, 0, 0, 255]);
     }
 

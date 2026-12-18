@@ -17,22 +17,47 @@
  * under the License.
  */
 
-import { cleanup, effect, Image, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, importModule, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { host } from 'maka/host';
-import { diagramSvg, type DiagramPalette } from './mermaid';
+import type { DiagramPalette, diagramSvg as DiagramSvgFn } from './mermaid';
+
+const MERMAID_CHUNK_ID = 'maka-mermaid.js';
+let mermaidModule: Promise<{ diagramSvg: typeof DiagramSvgFn }> | null = null;
+
+export function loadDiagramSvg() {
+  if (!mermaidModule) {
+    const hostLoader = (
+      host as unknown as {
+        loadDiagramSvg?: () => Promise<{ diagramSvg: typeof DiagramSvgFn }>;
+      }
+    ).loadDiagramSvg;
+    const loader =
+      typeof hostLoader === 'function'
+        ? hostLoader()
+        : importModule<{ diagramSvg: typeof DiagramSvgFn }>(MERMAID_CHUNK_ID);
+    mermaidModule = loader.catch((error) => {
+      mermaidModule = null;
+      throw error;
+    });
+  }
+  return mermaidModule;
+}
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { Icon } from './Icon';
 import { ImageViewer, type ViewerImage } from './ImageViewer';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlHoverStyle,
   defaultColors,
   isDark,
+  PILL,
+  quietFocusStyle,
+  radius,
   textTooltip,
 } from './ui';
 
@@ -111,6 +136,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     const maxWidth = Math.max(Math.floor(width()), selected.width);
     void (async () => {
       try {
+        const { diagramSvg } = await loadDiagramSvg();
         const darkDiagram = diagramSvg(source, DARK_PALETTE, maxWidth);
         const uri = await host.diagramImage(darkDiagram.svg);
         if (alive && viewerGeneration === current) {
@@ -129,6 +155,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     pending = null;
     running = true;
     try {
+      const { diagramSvg } = await loadDiagramSvg();
       const diagram = diagramSvg(request.source, request.palette, request.maxWidth);
       const uri = await host.diagramImage(diagram.svg);
       if (alive && generation === request.generation)
@@ -211,8 +238,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 accessibilityLabel={tr('Open diagram full screen')}
                 tooltip={textTooltip(() => tr('Open full screen'))}
                 style={{ padding: 4, alignItems: 'center', justifyContent: 'center' }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
                 onPress={() => {
                   const current = state();
                   if (current.kind === 'image') openViewer(current, expandButton);
@@ -223,9 +249,8 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
             </If>
             <Button
               accessibilityLabel={sourceLabel()}
-              style={{ padding: 4 }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              style={{ padding: 4, borderRadius: radius(PILL) }}
+              focusStyle={quietFocusStyle()}
               onPress={() => sourceShown.set(!sourceShown())}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{sourceLabel()}</Text>
@@ -262,6 +287,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
               ref={(node) => {
                 diagramButton = node;
               }}
+              surface="bare"
               accessibilityLabel={tr('Mermaid diagram')}
               tooltip={textTooltip(() => tr('Open full screen'))}
               style={{
@@ -270,7 +296,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 padding: 0,
                 backgroundColor: 'transparent',
               }}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={() => openViewer(selected, diagramButton)}
             >
               {diagram}
@@ -285,7 +311,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
       </If>
       <If when={sourceShown() || state().kind === 'error'}>{code()}</If>
       <If when={viewerImage()}>
-        <ImageViewer image={viewerImage()!} close={closeViewer} />
+        <ImageViewer images={[viewerImage()!]} close={closeViewer} />
       </If>
     </View>
   );

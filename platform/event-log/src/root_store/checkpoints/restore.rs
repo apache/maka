@@ -122,14 +122,14 @@ impl Commit {
         }
         Ok(())
     }
-    pub(crate) fn record(self, db: &Connection, revision: u64) -> Result<(), StoreError> {
+    pub(crate) fn record(&self, db: &Connection, revision: u64) -> Result<(), StoreError> {
         let result = RestoredSession {
             operation: self.request.operation.operation,
-            session_id: self.request.session,
+            session_id: self.request.session.clone(),
             session_revision: revision,
-            prepared: self.prepared,
+            prepared: self.prepared.clone(),
         };
-        db.execute("UPDATE checkpoint_workspace_restores SET result_json=? WHERE restore_key=? AND result_json IS NULL", rusqlite::params![serde_json::to_string(&result)?, self.key])?;
+        db.execute("UPDATE checkpoint_workspace_restores SET result_json=? WHERE restore_key=? AND result_json IS NULL", rusqlite::params![serde_json::to_string(&result)?, &self.key])?;
         Ok(())
     }
 }
@@ -469,7 +469,7 @@ enum RestoreMetadata {
     },
 }
 impl RestoreMetadata {
-    fn execute(self, db: &Connection) -> Result<(String, bool), StoreError> {
+    fn execute(&self, db: &Connection) -> Result<(String, bool), StoreError> {
         match self {
             Self::Committed {
                 key,
@@ -480,11 +480,13 @@ impl RestoreMetadata {
                     "SELECT request_json,result_json FROM checkpoint_workspace_restores WHERE restore_key=?",
                     rusqlite::params![key], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional()?;
-                if current != Some((request.clone(), Some(result))) {
+                if current.as_ref().is_none_or(|(req, res)| {
+                    req != request || res.as_deref() != Some(result.as_str())
+                }) {
                     return Err(invalid("checkpoint restore receipt changed"));
                 }
                 Ok((
-                    serde_json::from_str::<RequestIdentity>(&request)?.session,
+                    serde_json::from_str::<RequestIdentity>(request)?.session,
                     false,
                 ))
             }
@@ -497,16 +499,16 @@ impl RestoreMetadata {
                 crate::sessions::removal::require_mutable(db, &session)?;
                 commit.validate(db)?;
                 if crate::workspace_bindings::current_session_revision(db, &session)?
-                    != Some(expected)
+                    != Some(*expected)
                 {
                     return Err(invalid("prepared Session metadata changed"));
                 }
-                crate::workspace_bindings::require_current_reference(db, &configuration)?;
-                let revision = next_revision(expected)?;
+                crate::workspace_bindings::require_current_reference(db, configuration)?;
+                let revision = next_revision(*expected)?;
                 if db.execute(
                     "UPDATE session_control SET configuration=?,revision=? WHERE id=?",
                     rusqlite::params![
-                        serde_json::to_string(&configuration)?,
+                        serde_json::to_string(configuration)?,
                         revision as i64,
                         &session
                     ],
@@ -531,6 +533,9 @@ impl<S: Statement> Statement for WorkspaceRestore<S> {
     type Value = S::Value;
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut inputs = self.statement.retain();
         inputs.push(self.custody.clone());
@@ -540,7 +545,7 @@ impl<S: Statement> Statement for WorkspaceRestore<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, db: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let (session, changed) = self.metadata.execute(db)?;
         let domain = self.statement.execute(db)?;
         Ok(Prepared {
@@ -572,10 +577,7 @@ fn verify_destination(
     identity: &DirectoryIdentity,
     fence: &WorkspaceFence,
 ) -> Result<(), StoreError> {
-    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-    use cap_std::fs::{Dir, OpenOptions};
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
+    use cap_fs_ext::DirExt;
     fence.validate_owner(&objects.owner)?;
     let (parent, name) = fence.child_parent()?;
     if !operation.parent_identity.matches(parent)? {
@@ -595,7 +597,19 @@ fn verify_destination(
     if !identity.matches(root)? {
         return Err(invalid("restore destination directory changed"));
     }
-    let entries = workspace::inventory(objects, &prepared.workspace)?;
+    verify_workspace(objects, &prepared.workspace, root)
+}
+
+pub(super) fn verify_workspace(
+    objects: &Objects,
+    snapshot: &crate::checkpoints::WorkspaceSnapshot,
+    root: &cap_std::fs::Dir,
+) -> Result<(), StoreError> {
+    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, OpenOptions};
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let entries = workspace::inventory(objects, snapshot)?;
     let expected: std::collections::BTreeSet<_> = entries
         .iter()
         .map(|entry| match entry {

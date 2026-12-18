@@ -20,7 +20,7 @@
 use super::*;
 use serde::Deserialize;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(super) enum Creation {
     Session {

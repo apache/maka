@@ -21,11 +21,12 @@ fn wrapping_prefers_spaces_and_keeps_utf16_grapheme_ranges() {
     text.push("ab 界👩‍💻z", Default::default());
     let prepared = engine.prepare(&text);
     let measured = engine.measure(&prepared, Some(Points(32.0)));
-    assert_eq!(measured, nsh_core::Size::new(Points(32.0), Points(48.0)));
+    // An ideograph allows a break after it, so `界` ends the second line.
+    assert_eq!(measured, nsh_core::Size::new(Points(24.0), Points(48.0)));
     let lines = engine.lines(&engine.layout(&prepared, measured));
     assert_eq!(
         lines.iter().map(|l| (l.start, l.end)).collect::<Vec<_>>(),
-        [(0, 2), (3, 9), (9, 10)]
+        [(0, 2), (3, 4), (4, 10)]
     );
     assert_eq!(lines[1].y, Points(16.0));
 }
@@ -388,4 +389,90 @@ fn a_tables_cells_that_wrap_keep_its_sides_on_every_line() {
     for row in body {
         assert_eq!(row.matches('│').count(), 3, "{rows:#?}");
     }
+}
+
+/// A source chip: a pressable view in a line of text, padded, a 16 pt
+/// bordered mark with an initial, a gap and the source's name, outlined
+/// by a `ring` or raised by a small shadow.
+fn chip(raised: bool) -> nsh_core::prelude::AnyElement {
+    use nsh_core::prelude::*;
+    view()
+        .on_press(|_: &()| {})
+        .label("Source 1")
+        .ml(px(4.0))
+        .h(px(20.0))
+        .pl(px(4.0))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(4.0))
+        .bg(nsh_core::color::rgb(0x333333))
+        .map(|v| {
+            if raised {
+                v.shadow_sm()
+            } else {
+                v.ring(px(0.5)).ring_color(nsh_core::color::rgb(0x777777))
+            }
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .border_1()
+                        .border_color(nsh_core::color::rgb(0x777777))
+                        .items_center()
+                        .justify_center()
+                        .child(text("E").text_size(px(8.0))),
+                )
+                .child(text("Example").text_size(px(12.0))),
+        )
+        .into_element()
+}
+
+/// The chips in sentences, wide characters right after them, and a
+/// ringed box in a row right after a word.
+#[nsh_core::prelude::component]
+fn InlineChips() -> impl nsh_core::prelude::IntoElement {
+    use nsh_core::prelude::*;
+    view()
+        .w(px(480.0))
+        .child(text("据").child(chip(false)).child("收入"))
+        .child(text("据").child(chip(true)).child("收入"))
+        .child(
+            view().flex_row().child(text("Total")).child(
+                view()
+                    .ring(px(1.0))
+                    .ring_color(nsh_core::color::rgb(0x777777))
+                    .child(text("Ring")),
+            ),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn rings_and_inline_views_leave_the_characters_beside_them() {
+    use nsh_platform_tui::{App, Root};
+    use ratatui_core::{backend::TestBackend, terminal::Terminal};
+
+    use super::app::{draw_until, surface};
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+    view.load(App::Rust(Root::new::<InlineChips>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..3)
+        .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+    // A floating box's shadow blanks a Cell each side of it; a ring is
+    // an outline and casts none, and a view in a line of text floats over
+    // nothing: the characters beside each are drawn whole.
+    assert!(rows[0].contains("Example收 入"), "{rows:#?}");
+    assert!(rows[1].contains("Example收 入"), "{rows:#?}");
+    assert!(rows[2].starts_with("TotalRing"), "{rows:#?}");
 }

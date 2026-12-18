@@ -22,9 +22,9 @@
 use crate::{Change, ContentBlob, Head};
 use maka_agent_facts::durable::*;
 use maka_event_log::{
-    StoreError,
+    CommitTopic, StoreError,
     connection::Query,
-    root_store::{DataWriter, SessionWorkFence},
+    root_store::DataWriter,
     writeback::{Notification, Prepared, Statement},
 };
 use rusqlite::Connection;
@@ -32,10 +32,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod sql;
+mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
+    migrate_memory_admissions, read as read_queue, rebuild as rebuild_session,
     rebuild_queue_projections, release_steering, stop_completions, stop_queue,
 };
+pub use submission::{SubmissionKey, WithdrawMessage};
 
 pub const GOAL_CONTROL_STOP: &str = "goal_control";
 pub const USER_STOP: &str = "user_requested_stop";
@@ -50,12 +53,33 @@ pub struct PreparedRequest {
     pub id: RequestId,
     pub message_id: String,
     pub spec: RunSpec,
+    /// Original enqueue grant. Edits can narrow the grant on the current spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue_memory_epoch: Option<u64>,
     /// Exact RootSourceMessage, including trusted attribution and submission digest.
     pub source: ContentRef,
     /// Native-owned immutable resource recovery descriptors, never live handles.
     pub resources: ContentRef,
     pub required_tools: BTreeSet<String>,
 }
+impl PreparedRequest {
+    /// Compare the original queued input and execution contract. Memory and
+    /// the live-guarded Goal token allowance are selected at Run admission.
+    pub(crate) fn matches_run_input(&self, mut admitted: RunSpec) -> bool {
+        admitted.memory_admission = self.spec.memory_admission;
+        admitted
+            .memory_projection
+            .clone_from(&self.spec.memory_projection);
+        if matches!(self.spec.trigger, Trigger::Goal { .. })
+            && self.spec.budget_basis.is_some()
+            && admitted.budget_basis.is_some()
+        {
+            admitted.budget.tokens = self.spec.budget.tokens;
+        }
+        admitted == self.spec
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SteeringTarget {
@@ -188,6 +212,40 @@ impl InterruptHandoff {
 pub struct QueueStore {
     data: DataWriter,
 }
+pub fn retract_pending_in_transaction(
+    c: &rusqlite::Connection,
+    session: &str,
+    message: &str,
+    request: RequestId,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        sql::resolve(c, session, message)?,
+        MessageResolution::Pending
+    ) {
+        return Ok(false);
+    }
+    let current = sql::read(c, session, None)?;
+    if !current
+        .entries
+        .iter()
+        .any(|entry| entry.request.id == request)
+    {
+        return Ok(false);
+    }
+    let command = QueueCommand {
+        id: sql::derived_id(
+            b"schedule-delete-retract",
+            &[session.as_bytes(), request.0.as_bytes()],
+        ),
+        at,
+        expected_revision: current.revision,
+        edit: QueueEdit::Retract { request },
+    };
+    let (_, changed) = sql::write(c, session, command, Vec::new(), None)?;
+    Ok(changed)
+}
+
 impl QueueStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }
@@ -205,44 +263,6 @@ impl QueueStore {
             command,
             contents,
             followup: None,
-            work_fence: None,
-        })
-    }
-    /// Native supplies the original positive fence selected for this same Root and Session.
-    /// Retain that original owner through SQL settlement; this is not a grant.
-    pub fn prepare_after_stop(
-        &self,
-        session: String,
-        command: QueueCommand,
-        contents: Vec<ContentBlob>,
-        fence: SessionWorkFence,
-    ) -> maka_event_log::root_store::DataChange {
-        self.data.prepare(PreparedEnqueue {
-            session,
-            command,
-            contents,
-            followup: None,
-            work_fence: Some(Arc::new(fence)),
-        })
-    }
-    pub fn prepare_with<S: Statement>(
-        &self,
-        session: String,
-        command: QueueCommand,
-        contents: Vec<ContentBlob>,
-        followup: Option<Followup>,
-        fence: Option<SessionWorkFence>,
-        extra: S,
-    ) -> maka_event_log::root_store::DataChange {
-        self.data.prepare(WithExtra {
-            queue: PreparedEnqueue {
-                session,
-                command,
-                contents,
-                followup,
-                work_fence: fence.map(Arc::new),
-            },
-            extra,
         })
     }
     pub async fn execute(
@@ -257,12 +277,24 @@ impl QueueStore {
                 command,
                 contents,
                 followup: None,
-                work_fence: None,
             })
             .await
     }
+    pub async fn revision(&self, session: String) -> Result<u64, StoreError> {
+        self.data.query(ReadRevision(session)).await
+    }
     pub async fn read(&self, session: String) -> Result<Queue, StoreError> {
         self.data.query(Read(session)).await
+    }
+    pub async fn admittable_followup(
+        &self,
+        owner: RunOwner,
+        session: String,
+        completion_owner: String,
+    ) -> Result<Option<(u64, QueueEntry)>, StoreError> {
+        self.data
+            .query(ReadAdmittableFollowup(owner, session, completion_owner))
+            .await
     }
     pub async fn entry(
         &self,
@@ -277,6 +309,9 @@ impl QueueStore {
         request: RequestId,
     ) -> Result<Option<UnixMillis>, StoreError> {
         self.data.query(ReadEntryEnqueuedAt(session, request)).await
+    }
+    pub async fn is_holding(&self, session: String) -> Result<bool, StoreError> {
+        self.data.query(IsHolding(session)).await
     }
     /// Resolve the immutable source request by its submitted message identity.
     pub async fn message_entry(
@@ -299,7 +334,6 @@ impl QueueStore {
         message: String,
         cursor: Option<(RunId, u64)>,
         limit: u32,
-        model_read: bool,
     ) -> Result<(MessageResolution, Option<crate::store::RunObservation>), StoreError> {
         self.data
             .query(MessageWork {
@@ -307,7 +341,6 @@ impl QueueStore {
                 message,
                 cursor,
                 limit,
-                model_read,
             })
             .await
     }
@@ -405,7 +438,7 @@ struct RecoverUndeliveredSteering {
 impl Statement for RecoverUndeliveredSteering {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let sessions =
             sql::recover_undelivered_steering(c, &self.owner, self.session.as_deref(), self.at)?;
         Ok(Prepared {
@@ -414,7 +447,9 @@ impl Statement for RecoverUndeliveredSteering {
             notification: if sessions.is_empty() {
                 Notification::NONE
             } else {
-                Notification::METADATA.with_sessions(sessions)
+                Notification::METADATA
+                    .with_sessions(sessions)
+                    .with_topic(CommitTopic::Queue)
             },
         })
     }
@@ -429,38 +464,30 @@ pub struct PreparedEnqueue {
     pub command: QueueCommand,
     pub contents: Vec<ContentBlob>,
     pub followup: Option<Followup>,
-    pub work_fence: Option<Arc<SessionWorkFence>>,
 }
 impl PreparedEnqueue {
-    /// Execute a Room delivery inside the RoomPost transaction, refreshing target queue/Run
-    /// heads (or falling back to Followup if the target Run just completed) so concurrent
-    /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
-    pub fn execute_for_room(mut self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
-        if self.followup.is_none() && matches!(self.command.edit, QueueEdit::Enqueue { .. }) {
-            sql::refresh_room_enqueue(c, &self.session, &mut self.command)?;
-        }
-        self.execute(c)
-    }
-}
-
-impl Statement for PreparedEnqueue {
-    type Value = QueueCommit;
-    type Output = QueueCommit;
-    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        vec![Arc::new((self.contents.clone(), self.work_fence.clone()))]
-    }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let at = self.command.at;
+    fn execute_with_command(
+        &self,
+        c: &Connection,
+        command: QueueCommand,
+    ) -> Result<Prepared<QueueCommit>, StoreError> {
+        let at = command.at;
         let (value, changed) = sql::write(
             c,
             &self.session,
-            self.command,
-            self.contents,
+            command,
+            self.contents.clone(),
             self.followup.as_ref(),
         )?;
+        let mut notification = Notification::NONE;
+        if changed {
+            notification = Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_topic(CommitTopic::Queue);
+        }
         if changed && let Some(Followup::Interrupt { run, stop }) = self.followup {
             // The queue entry and Stop share the same Root receipt transaction.
-            crate::store::StopRun {
+            let stopped = crate::store::StopRun {
                 run,
                 change: Change {
                     id: stop,
@@ -473,16 +500,104 @@ impl Statement for PreparedEnqueue {
                 retract_pending: false,
             }
             .execute(c)?;
+            notification = notification.combine(stopped.notification);
         }
         Ok(Prepared {
             value,
             changed,
-            notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
-            } else {
-                Notification::NONE
-            },
+            notification,
         })
+    }
+
+    /// An independent append has no client-observed queue revision. Execute
+    /// against the committed head without relaxing the captured Run/Stop fence
+    /// or mutating `self` (so optimistic rollback + retry recomputes cleanly).
+    pub fn execute_with_current_revision(
+        &self,
+        c: &Connection,
+    ) -> Result<Prepared<QueueCommit>, StoreError> {
+        let mut command = self.command.clone();
+        command.expected_revision = sql::revision(c, &self.session)?;
+        self.execute_with_command(c, command)
+    }
+
+    /// Execute a Room delivery inside the RoomPost transaction, refreshing target queue/Run
+    /// heads (or falling back to Followup if the target Run just completed) so concurrent
+    /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
+    pub fn execute_for_room(&self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
+        let mut command = self.command.clone();
+        if matches!(command.edit, QueueEdit::Enqueue { .. }) {
+            sql::refresh_room_enqueue(c, &self.session, &mut command)?;
+        }
+        self.execute_with_command(c, command)
+    }
+
+    /// Execute a Bot inline choice response inside its atomic settlement transaction,
+    /// refreshing queue revision and active Run head (falling back to Followup if the
+    /// target Run stopped or completed). Returns `(prepared, steered)`.
+    pub fn execute_for_bot_choice(
+        &self,
+        c: &Connection,
+    ) -> Result<(Prepared<QueueCommit>, bool), StoreError> {
+        let mut command = self.command.clone();
+        let steered = if matches!(command.edit, QueueEdit::Enqueue { .. }) {
+            sql::refresh_bot_choice_enqueue(c, &self.session, &mut command)?
+        } else {
+            false
+        };
+        let effective_followup = match self.followup.as_ref() {
+            Some(Followup::Queued(run)) if sql::run_is_stopped(c, *run)? => None,
+            other => other,
+        };
+        let at = command.at;
+        let (value, changed) = sql::write(
+            c,
+            &self.session,
+            command,
+            self.contents.clone(),
+            effective_followup,
+        )?;
+        let mut notification = Notification::NONE;
+        if changed {
+            notification = Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_topic(CommitTopic::Queue);
+        }
+        if changed && let Some(&Followup::Interrupt { run, stop }) = effective_followup {
+            let stopped = crate::store::StopRun {
+                run,
+                change: Change {
+                    id: stop,
+                    at,
+                    fact: Fact::StopRequested {
+                        diagnostic: "steering_interrupt".into(),
+                        requester: StopRequester::Internal,
+                    },
+                },
+                retract_pending: false,
+            }
+            .execute(c)?;
+            notification = notification.combine(stopped.notification);
+        }
+        Ok((
+            Prepared {
+                value,
+                changed,
+                notification,
+            },
+            steered,
+        ))
+    }
+}
+
+impl Statement for PreparedEnqueue {
+    type Value = QueueCommit;
+    type Output = QueueCommit;
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        vec![Arc::new(self.contents.clone())]
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        self.execute_with_command(c, self.command.clone())
     }
     fn committed(value: Self::Value) -> Self::Output {
         value
@@ -501,11 +616,13 @@ struct Rebuild(String);
 impl Statement for Rebuild {
     type Value = QueueCommit;
     type Output = QueueCommit;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         Ok(Prepared {
             value: sql::rebuild(c, &self.0)?,
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.0]),
+            notification: Notification::METADATA
+                .with_sessions([self.0.clone()])
+                .with_topic(CommitTopic::Queue),
         })
     }
     fn committed(value: Self::Value) -> Self::Output {
@@ -513,6 +630,21 @@ impl Statement for Rebuild {
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         PreparedEnqueue::isolated_rejection(error)
+    }
+}
+struct ReadAdmittableFollowup(RunOwner, String, String);
+impl Query for ReadAdmittableFollowup {
+    type Output = Option<(u64, QueueEntry)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::admittable_followup(c, &self.0, &self.1, &self.2)
+    }
+}
+
+struct ReadRevision(String);
+impl Query for ReadRevision {
+    type Output = u64;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::revision(c, &self.0)
     }
 }
 struct Read(String);
@@ -590,6 +722,13 @@ impl Query for ReadEntryEnqueuedAt {
         sql::entry_enqueued_at(c, &self.0, &self.1)
     }
 }
+struct IsHolding(String);
+impl Query for IsHolding {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::holding(c, &self.0)
+    }
+}
 struct Resolve(String, String);
 impl Query for Resolve {
     type Output = MessageResolution;
@@ -602,7 +741,6 @@ struct MessageWork {
     message: String,
     cursor: Option<(RunId, u64)>,
     limit: u32,
-    model_read: bool,
 }
 impl Query for MessageWork {
     type Output = (MessageResolution, Option<crate::store::RunObservation>);
@@ -617,7 +755,6 @@ impl Query for MessageWork {
                     run,
                     self.cursor.map_or(0, |(_, offset)| offset),
                     self.limit,
-                    self.model_read,
                 )?
             }
             _ => None,
@@ -652,40 +789,5 @@ impl Query for ReadMessageEntry {
     type Output = Option<QueueEntry>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::message_entry(c, &self.0, &self.1)
-    }
-}
-
-struct WithExtra<S> {
-    queue: PreparedEnqueue,
-    extra: S,
-}
-impl<S: Statement> Statement for WithExtra<S> {
-    type Value = (QueueCommit, S::Value);
-    type Output = QueueCommit;
-    const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
-    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        let mut retained = self.queue.retain();
-        retained.extend(self.extra.retain());
-        retained
-    }
-    fn prepare(mut self) -> Result<Self, StoreError> {
-        self.extra = self.extra.prepare()?;
-        Ok(self)
-    }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let queue = self.queue.execute(c)?;
-        let extra = self.extra.execute(c)?;
-        Ok(Prepared {
-            value: (queue.value, extra.value),
-            changed: queue.changed || extra.changed,
-            notification: queue.notification.combine(extra.notification),
-        })
-    }
-    fn committed((queue, extra): Self::Value) -> Self::Output {
-        S::committed(extra);
-        queue
-    }
-    fn isolated_rejection(error: &StoreError) -> bool {
-        PreparedEnqueue::isolated_rejection(error)
     }
 }

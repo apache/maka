@@ -24,7 +24,6 @@ use maka_agent_facts::{
 };
 use maka_event_log::content;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum ArtifactBatch {
@@ -106,17 +105,51 @@ struct Declaration {
     origin: BindingOrigin,
     result: ContentRef,
 }
+pub(super) struct ProjectedImageBinding {
+    pub fact: FactId,
+    pub revision: u64,
+    pub source: ContentRef,
+    pub origin: BindingOrigin,
+    pub images: Vec<maka_agent_facts::tool_output::ImageOutput>,
+}
+struct ReturnScan {
+    declarations: Vec<Declaration>,
+    projected_images: Vec<ProjectedImageBinding>,
+}
 fn declarations(
     c: &Connection,
     run: RunId,
     facts: &[RecordedFact],
-) -> Result<Vec<Declaration>, StoreError> {
+) -> Result<ReturnScan, StoreError> {
     let mut records = Vec::new();
+    let mut projected_images = Vec::new();
     for recorded in facts {
-        let (origin, result, artifacts) = match &recorded.fact {
+        if recorded.run != run {
+            match &recorded.fact {
+                Fact::LocalToolReturned { .. }
+                | Fact::HostToolResultRecorded { .. }
+                | Fact::Cell {
+                    event:
+                        CellEvent::LocalChildReturned { .. } | CellEvent::ChildResultRecorded { .. },
+                }
+                | Fact::ExternalEffect {
+                    event: maka_agent_facts::external_effects::ExternalEffectEvent::Returned { .. },
+                } => return Err(invalid("artifact fact belongs to another Run")),
+                _ => continue,
+            }
+        }
+        let (origin, result, artifacts, images) = match &recorded.fact {
             Fact::LocalToolReturned { tool, result, .. }
             | Fact::HostToolResultRecorded { tool, result, .. } => {
-                (BindingOrigin::Tool { tool: tool.clone() }, result, None)
+                let returned: ToolReturn<super::cell::ToolReturnBody> =
+                    owned_decode(c, run, result)?;
+                returned.validate().map_err(invalid)?;
+                (
+                    BindingOrigin::Tool { tool: tool.clone() },
+                    result,
+                    returned.artifacts,
+                    returned.body.into_images(),
+                )
             }
             Fact::Cell {
                 event:
@@ -132,14 +165,20 @@ fn declarations(
                         result,
                         ..
                     },
-            } => (
-                BindingOrigin::CellChild {
-                    cell: *cell,
-                    operation: *operation,
-                },
-                result,
-                None,
-            ),
+            } => {
+                let returned: ToolReturn<super::cell::ToolReturnBody> =
+                    owned_decode(c, run, result)?;
+                returned.validate().map_err(invalid)?;
+                (
+                    BindingOrigin::CellChild {
+                        cell: *cell,
+                        operation: *operation,
+                    },
+                    result,
+                    returned.artifacts,
+                    returned.body.into_images(),
+                )
+            }
             Fact::ExternalEffect {
                 event:
                     maka_agent_facts::external_effects::ExternalEffectEvent::Returned {
@@ -152,26 +191,22 @@ fn declarations(
                 struct Manifest {
                     #[serde(default)]
                     artifacts: Vec<PublishedArtifact>,
+                    #[serde(default)]
+                    projection: Option<super::cell::ProjectionView>,
                 }
                 let manifest: Manifest = owned_decode(c, run, output)?;
+                let images = manifest
+                    .projection
+                    .map(super::cell::ProjectionView::into_images)
+                    .unwrap_or_default();
                 (
                     BindingOrigin::ExternalTool { key: *key },
                     output,
-                    Some(manifest.artifacts),
+                    manifest.artifacts,
+                    images,
                 )
             }
             _ => continue,
-        };
-        if recorded.run != run {
-            return Err(invalid("artifact fact belongs to another Run"));
-        }
-        let artifacts = match artifacts {
-            Some(artifacts) => artifacts,
-            None => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
-                returned.validate().map_err(invalid)?;
-                returned.artifacts
-            }
         };
         let mut ids = BTreeSet::new();
         for record in artifacts {
@@ -186,11 +221,23 @@ fn declarations(
                 result: result.clone(),
             });
         }
+        if !images.is_empty() {
+            projected_images.push(ProjectedImageBinding {
+                fact: recorded.id,
+                revision: recorded.revision,
+                source: result.clone(),
+                origin,
+                images,
+            });
+        }
     }
-    Ok(records)
+    Ok(ReturnScan {
+        declarations: records,
+        projected_images,
+    })
 }
 pub(super) fn run_spec(c: &Connection, run: RunId) -> Result<RunSpec, StoreError> {
-    let row:Option<(u32,Vec<u8>)>=c.query_row("SELECT r.schema_version,c.payload FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",[run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row:Option<(u32,Vec<u8>)>=c.query_row("SELECT r.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",[run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (version, bytes) = row.ok_or_else(|| invalid("artifact Run not found"))?;
     let spec: RunSpec = serde_json::from_slice(&bytes)?;
     if version != SCHEMA_VERSION || spec.schema_version != SCHEMA_VERSION {
@@ -199,9 +246,21 @@ pub(super) fn run_spec(c: &Connection, run: RunId) -> Result<RunSpec, StoreError
     Ok(spec)
 }
 pub(super) fn content_id(c: &Connection, reference: &ContentRef) -> Result<i64, StoreError> {
+    content_id_with_encoding(c, reference, true)
+}
+pub(super) fn content_id_with_encoding(
+    c: &Connection,
+    reference: &ContentRef,
+    encoded: bool,
+) -> Result<i64, StoreError> {
     reference.validate().map_err(invalid)?;
+    let sql = if encoded {
+        "SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?"
+    } else {
+        "SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?"
+    };
     c.query_row(
-        "SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?",
+        sql,
         params![reference.digest, to_sql_integer(reference.bytes)?],
         |r| r.get(0),
     )
@@ -213,22 +272,24 @@ pub(super) fn project_record(
     owner: &RunOwner,
     record: &PublishedArtifact,
 ) -> Result<i64, StoreError> {
-    let content_id = content_id(c, &record.payload)?;
+    let mut normalized = record.clone();
+    crate::migrate_v96::normalize_media_kind(&mut normalized);
+    let content_id = content_id(c, &normalized.payload)?;
     let existing: Option<(String, String)> = c
         .query_row(
             "SELECT owner,record_json FROM agent_artifacts WHERE session=? AND artifact=?",
-            params![record.artifact.session_id, record.artifact.id],
+            params![normalized.artifact.session_id, normalized.artifact.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     if let Some((original_owner, body)) = existing {
         if serde_json::from_str::<RunOwner>(&original_owner)? != *owner
-            || serde_json::from_str::<PublishedArtifact>(&body)? != *record
+            || serde_json::from_str::<PublishedArtifact>(&body)? != normalized
         {
             return Err(StoreError::EventConflict);
         }
     } else {
-        c.execute("INSERT INTO agent_artifacts(session,artifact,owner,record_json,content_id) VALUES(?,?,?,?,?)",params![record.artifact.session_id,record.artifact.id,serde_json::to_string(owner)?,serde_json::to_string(record)?,content_id])?;
+        c.execute("INSERT INTO agent_artifacts(session,artifact,owner,record_json,content_id) VALUES(?,?,?,?,?)",params![normalized.artifact.session_id,normalized.artifact.id,serde_json::to_string(owner)?,serde_json::to_string(&normalized)?,content_id])?;
     }
     Ok(content_id)
 }
@@ -238,8 +299,8 @@ pub(super) fn owned_decode<T: serde::de::DeserializeOwned>(
     reference: &ContentRef,
 ) -> Result<T, StoreError> {
     reference.validate().map_err(invalid)?;
-    let rowid:i64=c.query_row("SELECT x.id FROM agent_run_content p JOIN contents x ON x.id=p.content_id WHERE p.run=? AND x.content_sha256=? AND length(x.payload)=?",params![run.to_string(),reference.digest,to_sql_integer(reference.bytes)?],|row|row.get(0)).optional()?.ok_or_else(||invalid("artifact source is not pinned by original Run"))?;
-    let mut blob = c.blob_open("main", "contents", "payload", rowid, true)?;
+    let rowid:i64=c.query_row("SELECT x.id FROM agent_run_content p JOIN contents x ON x.id=p.content_id WHERE p.run=? AND x.content_sha256=? AND COALESCE(x.logical_bytes,length(x.payload))=?",params![run.to_string(),reference.digest,to_sql_integer(reference.bytes)?],|row|row.get(0)).optional()?.ok_or_else(||invalid("artifact source is not pinned by original Run"))?;
+    let mut blob = maka_event_log::content::open_by_id(c, rowid)?;
     let decoded = serde_json::from_reader(std::io::BufReader::new(&mut blob));
     blob.close()?;
     Ok(decoded?)
@@ -320,8 +381,8 @@ pub(crate) fn append(
     batch: &ArtifactBatch,
 ) -> Result<(), StoreError> {
     let checked = batch.checked()?;
-    let declarations = declarations(c, run, facts)?;
-    if declarations.is_empty() && checked.is_empty() {
+    let scan = declarations(c, run, facts)?;
+    if scan.declarations.is_empty() && scan.projected_images.is_empty() && checked.is_empty() {
         return project_inputs(c, run, facts);
     }
     let spec = run_spec(c, run)?;
@@ -337,7 +398,7 @@ pub(crate) fn append(
             )
         })
         .collect();
-    for declaration in &declarations {
+    for declaration in &scan.declarations {
         let record = &declaration.record;
         if let Some(prepared) = pending.remove(&(
             record.artifact.session_id.as_str(),
@@ -365,7 +426,20 @@ pub(crate) fn append(
             "pending artifact has no canonical tool-return manifest",
         ));
     }
+    super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
     project_inputs(c, run, facts)
+}
+pub(crate) fn bind_projected_facts(
+    c: &Connection,
+    run: RunId,
+    facts: &[RecordedFact],
+) -> Result<(), StoreError> {
+    let scan = declarations(c, run, facts)?;
+    if scan.projected_images.is_empty() {
+        return Ok(());
+    }
+    let spec = run_spec(c, run)?;
+    super::cell::bind_projected(c, run, &spec, &scan.projected_images)
 }
 fn project_inputs(c: &Connection, run: RunId, facts: &[RecordedFact]) -> Result<(), StoreError> {
     for recorded in facts {
@@ -393,13 +467,15 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<(), StoreError> {
                 super::input::admit(c, run, &spec, recorded.id)?;
             }
         }
-        for declaration in declarations(c, run, &facts)? {
+        let scan = declarations(c, run, &facts)?;
+        for declaration in &scan.declarations {
             let retained:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_run_content p JOIN contents x ON x.id=p.content_id WHERE p.run=? AND x.content_sha256=?)",params![run.to_string(),declaration.record.payload.digest],|r|r.get(0))?;
             if !retained {
                 return Err(invalid("canonical artifact evidence pin is missing"));
             }
-            project(c, run, &spec, &declaration)?;
+            project(c, run, &spec, declaration)?;
         }
+        super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
         project_inputs(c, run, &facts)?;
     }
     Ok(())

@@ -69,8 +69,10 @@ export function mountSelect(root: HTMLElement): SelectApi {
     const now = performance.now();
     typed = now - typedAt > 600 ? key : typed + key;
     typedAt = now;
-    const needle = typed.toLowerCase();
-    const start = typed.length === 1 ? highlighted + 1 : highlighted;
+    const lower = typed.toLowerCase();
+    const repeated = lower.length > 1 && lower === lower[0].repeat(lower.length);
+    const needle = repeated ? lower[0] : lower;
+    const start = needle.length === 1 ? highlighted + 1 : highlighted;
     for (let k = 0; k < items.length; k++) {
       const i = (start + k) % items.length;
       if (labelOf(items[i]).toLowerCase().startsWith(needle)) return highlight(i);
@@ -78,6 +80,10 @@ export function mountSelect(root: HTMLElement): SelectApi {
   };
 
   trigger.addEventListener('click', () => (isOpen() ? close() : open()));
+  // Safari does not focus a clicked button, so the list would see focus leave before the click closes it.
+  trigger.addEventListener('mousedown', (e) => {
+    if (isOpen()) e.preventDefault();
+  });
   trigger.addEventListener('keydown', (e) => {
     if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
       e.preventDefault();

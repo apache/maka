@@ -23,10 +23,14 @@ mod client;
 pub mod discovery;
 mod execution;
 mod lifecycle;
+mod local_peers;
 pub mod startup;
+pub mod update;
+pub use local_peers::{call_root_client, open_root_stream};
 pub mod websocket;
-pub use access::Pairing;
+pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
+pub mod remote_access;
 pub use client::{CallChannelOpener, Channel, Client, LocalCall, OpenChannel};
 pub use discovery::Registration;
 pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
@@ -34,17 +38,27 @@ pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 use super::transport::{
     Catalogue, Endpoints, HostEndpoint, Peer, PeerPolicy, Peers, Server, wire, with_gateway,
 };
-use super::{Application, NativeRegistry, Result};
+use super::{
+    Application, NativeRegistry, Result, RootIngressGrant, RootStream, RootStreamPeer,
+    RootStreamRegistry,
+};
 use crate::ipc::{LocalListener, LocalStream};
+pub use access::DirectoryPeerAccess;
 use access::{Authority, Principal};
-pub use maka_config::access::PeerId;
+use maka_config::access::PeerGrant;
+pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
+use maka_remote_pairing::RelayEndpoint;
+pub use maka_remote_pairing::default_host_name;
 use protocol::{Connected, Opening, Request, Response, SessionControl};
 use sha2::Digest;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -52,18 +66,46 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use websocket::WebSocketListener;
 
+/// Startup failed after all acquired resources were offered explicit cleanup.
+#[derive(Debug)]
+pub struct StartupFailure {
+    pub cause: String,
+    pub cleanup: std::result::Result<(), String>,
+}
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)?;
+        if let Err(cleanup) = &self.cleanup {
+            write!(f, "; startup cleanup unconfirmed: {cleanup}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for StartupFailure {}
+
+pub type RequestPermission = fn(
+    &[maka_agent_facts::interaction::SystemPermissionGrant],
+    &(dyn Fn() -> bool + Sync),
+) -> std::result::Result<(), String>;
+
 #[derive(Clone)]
 pub struct Options {
+    pub update: Option<update::Handler>,
+    pub request_permission: Option<RequestPermission>,
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
     pub handshake_timeout: Duration,
+    pub shutdown_recovery_grace: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
+            update: None,
+            request_permission: None,
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
             handshake_timeout: Duration::from_secs(10),
+            shutdown_recovery_grace: super::owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
         }
     }
 }
@@ -76,16 +118,33 @@ pub struct AuthenticatedPeerStream {
     pub stream: Channel,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StartupTimings {
+    pub endpoints_start: Duration,
+    pub access_prepare: Duration,
+    pub release_superseded: Duration,
+    pub total: Duration,
+    pub slowest_plugin: Option<(String, Duration)>,
+}
+
 /// Opened only from a checked, persisted source and trusted endpoint grants.
 /// The caller retains this owner after any failed cleanup acknowledgement.
 pub struct Host {
     root: Arc<maka_event_log::root::RootOwner>,
     options: Options,
+    startup_timings: StartupTimings,
     application: Application,
     store: Arc<RootStore>,
     access: Arc<maka_config::ConfigurationStore>,
+    identity: maka_remote_pairing::DeviceIdentity,
     access_grant: Mutex<String>,
+    device_grant: String,
+    root_ingress_grant: Option<RootIngressGrant>,
+    root_streams: Arc<RootStreamRegistry>,
+    local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
+    native_relays: Mutex<Vec<RelayEndpoint>>,
+    remote_access: remote_access::Runtime,
     revoked_peers: broadcast::Sender<PeerId>,
     epoch: Uuid,
     source: DeploymentRef,
@@ -98,7 +157,9 @@ pub struct Host {
     residency: Mutex<lifecycle::Residency>,
 }
 struct Session {
+    revoked: AtomicBool,
     principal: Principal,
+    internal: bool,
     peer: Arc<Peers>,
     transport: Arc<Server>,
     mode: SessionMode,
@@ -114,6 +175,38 @@ enum SessionMode {
         selections: BTreeMap<String, HostEndpoint>,
     },
 }
+fn publication_grant(source: &DeploymentRef, configuration: &Configuration) -> Result<String> {
+    let publication =
+        serde_json::to_vec(&(source, configuration)).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "application.owner:{}",
+        hex::encode(sha2::Sha256::digest(publication))
+    ))
+}
+
+fn device_grant(source: &DeploymentRef) -> String {
+    format!("host.peer.v1:{}:{}", source.state_domain, source.deployment)
+}
+
+/// Called under the Root lease before replacing the persisted publication.
+pub async fn migrate_host_peer_grants(
+    store: &RootStore,
+    source: &DeploymentRef,
+    configuration: &Configuration,
+) -> Result<()> {
+    let legacy = publication_grant(source, configuration)?;
+    let access = maka_config::ConfigurationStore::for_root(
+        store.owned_root().map_err(|error| error.to_string())?,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let migrated = access
+        .migrate_host_peer_grants(legacy, device_grant(source))
+        .await;
+    let closed = access.close().await;
+    migrated.and(closed).map_err(|error| error.to_string())
+}
+
 impl Host {
     pub async fn open(
         store: Arc<RootStore>,
@@ -157,86 +250,210 @@ impl Host {
         configuration: Configuration,
         options: Options,
     ) -> Result<Arc<Self>> {
-        if options.handshake_timeout.is_zero()
-            || options
-                .generation
-                .as_ref()
-                .is_some_and(|value| value.is_empty())
-        {
-            return Err("invalid Host options".into());
-        }
-        if let Some(execution) = store.checkpoint_execution() {
-            let grant = execution.grant();
-            if grant.binding.source.scope.deployment != loaded.source().reference.deployment {
-                return Err("execution grant belongs to another deployment".into());
-            }
-            execution.check().await.map_err(|e| e.to_string())?;
-        }
-        configuration.validate()?;
-        let Configuration::PublicHost {
-            endpoints,
-            native: grants,
-            ..
-        } = &configuration;
-        let root = store.owned_root().map_err(|error| error.to_string())?;
-        let policy = Arc::new(PeerPolicy::with_native_grants(grants.clone())?);
-        let application = Application::start_loaded(
-            store.clone(),
-            loaded,
-            with_gateway(native)?,
-            policy.issuer(),
-            policy.clone(),
-            scripts,
-        )?;
-        if let Err(error) = Endpoints::start(&application.client(), endpoints).await {
-            application.shutdown().await?;
-            return Err(error);
-        }
-        let access = match maka_config::ConfigurationStore::for_root(root.clone()).await {
-            Ok(access) => Arc::new(access),
-            Err(error) => {
-                application.shutdown().await?;
-                return Err(error.to_string());
-            }
-        };
-        let access_grant = format!(
-            "application.owner:{}",
-            hex::encode(sha2::Sha256::digest(
-                serde_json::to_vec(&(application.source(), &configuration))
-                    .map_err(|error| error.to_string())?
-            ))
-        );
-        let source = application.source().expect("persisted Host").clone();
-        // Only this running revision and newer ones can still have callers.
-        if let Err(error) = store.release_superseded_application_sources(&source).await {
-            tracing::error!(%error, "Superseded application sources remain installed");
-        }
-        let host = Arc::new(Self {
-            root,
-            options,
-            source,
-            application,
-            store,
-            access,
-            access_grant: Mutex::new(access_grant),
-            access_gate: tokio::sync::Mutex::new(()),
-            // Keep room for a burst of peer revocations without disconnecting
-            // healthy peers. Subscribers still fail closed if they fall behind.
-            revoked_peers: broadcast::channel(64).0,
-            policy,
-            epoch: Uuid::new_v4(),
-            configuration: Mutex::new(configuration),
-            sessions: Mutex::default(),
-            stop: CancellationToken::new(),
-            accept_closed: CancellationToken::new(),
-            shutdown: tokio::sync::OnceCell::new(),
-            residency: Mutex::new(lifecycle::Residency::default()),
-        });
-        host.watch_execution();
-        Ok(host)
+        Self::open_loaded_with_cleanup(store, loaded, native, scripts, configuration, options)
+            .await
+            .map_err(|error| error.to_string())
     }
 
-    async fn publication(&self) -> Result<Publication> {
+    /// Preserve cleanup evidence for an embedding that must release an execution grant.
+    pub async fn open_loaded_with_cleanup(
+        store: Arc<RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
+        mut native: NativeRegistry,
+        scripts: Option<Arc<dyn super::backend::Factory>>,
+        configuration: Configuration,
+        options: Options,
+    ) -> std::result::Result<Arc<Self>, StartupFailure> {
+        let startup_started = tokio::time::Instant::now();
+        let mut application_owner: Option<Application> = None;
+        let mut access_owner: Option<Arc<maka_config::ConfigurationStore>> = None;
+        let mut access_cleanup = None;
+        let result: Result<Arc<Self>> = async {
+            if options.handshake_timeout.is_zero()
+                || options
+                    .generation
+                    .as_ref()
+                    .is_some_and(|value| value.is_empty())
+            {
+                return Err("invalid Host options".into());
+            }
+            if let Some(execution) = store.checkpoint_execution() {
+                let grant = execution.grant();
+                if grant.binding.source.scope.deployment != loaded.source().reference.deployment {
+                    return Err("execution grant belongs to another deployment".into());
+                }
+                execution.check().await.map_err(|e| e.to_string())?;
+            }
+            configuration.validate()?;
+            let Configuration::PublicHost { endpoints, .. } = &configuration;
+            let root = store.owned_root().map_err(|error| error.to_string())?;
+            let source = loaded.source().reference.clone();
+            let access_grant = publication_grant(&source, &configuration)?;
+            let device_grant = device_grant(&source);
+            let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
+            let root_streams = Arc::new(RootStreamRegistry::default());
+            native.root_streams = Some(root_streams.clone());
+            if let Some(inner) = native.root_router.take() {
+                native.root_router = Some(local_peers::CombinedRootRouter::new(
+                    local_peers.clone(),
+                    inner,
+                ));
+            }
+            let root_ingress_grant = native
+                .root_router
+                .as_ref()
+                .and_then(|router| router.ingress_grant());
+            let policy = Arc::new(PeerPolicy::default());
+            let priority_consumers = endpoints
+                .values()
+                .map(|endpoint| endpoint.consumer.clone())
+                .collect();
+            application_owner = Some(Application::start_loaded_with_options(
+                store.clone(),
+                loaded,
+                with_gateway(native)?,
+                policy.issuer(),
+                policy.clone(),
+                scripts,
+                options.shutdown_recovery_grace,
+                priority_consumers,
+            )?);
+            let application_client = application_owner
+                .as_ref()
+                .expect("application started")
+                .client();
+            let identity_path = root
+                .canonical_path()
+                .join(maka_remote_pairing::HOST_IDENTITY_FILE);
+            let access_root = root.clone();
+            let endpoints_fut = async {
+                let started = tokio::time::Instant::now();
+                let res = Endpoints::start(&application_client, endpoints).await;
+                (res, started.elapsed())
+            };
+            let identity_fut = async {
+                tokio::task::spawn_blocking(move || {
+                    maka_remote_pairing::DeviceIdentity::load_or_create(&identity_path)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+            };
+            let access_open_fut = async {
+                let started = tokio::time::Instant::now();
+                match maka_config::ConfigurationStore::for_root(access_root).await {
+                    Ok(opened) => (Ok(Arc::new(opened)), None, started.elapsed()),
+                    Err(error) => {
+                        let cleanup = matches!(
+                            &error,
+                            maka_config::ConfigError::Store(
+                                maka_event_log::StoreError::StartupCleanupFailed { .. }
+                            )
+                        )
+                        .then(|| error.to_string());
+                        (Err(error.to_string()), cleanup, started.elapsed())
+                    }
+                }
+            };
+            let (
+                (endpoints_res, endpoints_start),
+                identity_res,
+                (access_res, cleanup_err, access_open_elapsed),
+            ) = tokio::join!(endpoints_fut, identity_fut, access_open_fut);
+            if let Some(err) = cleanup_err {
+                access_cleanup = Some(err);
+            }
+            let access = match access_res {
+                Ok(access) => {
+                    access_owner = Some(access.clone());
+                    access
+                }
+                Err(error) => return Err(error),
+            };
+            let identity = identity_res?;
+            endpoints_res?;
+            // Mutates persisted peer grants and prunes prior pairing invites, so
+            // it must only run after endpoint startup and identity load succeed.
+            let peer_access_started = tokio::time::Instant::now();
+            access
+                .prepare_host_peer_access(access_grant.clone(), device_grant.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let access_prepare = access_open_elapsed + peer_access_started.elapsed();
+            let release_started = tokio::time::Instant::now();
+            // Only this running revision and newer ones can still have callers.
+            if let Err(error) = store.release_superseded_application_sources(&source).await {
+                tracing::error!(%error, "Superseded application sources remain installed");
+            }
+            let release_superseded = release_started.elapsed();
+            let slowest_plugin = application_client.snapshot().slowest_init;
+            let startup_timings = StartupTimings {
+                endpoints_start,
+                access_prepare,
+                release_superseded,
+                total: startup_started.elapsed(),
+                slowest_plugin,
+            };
+            let host = Arc::new(Self {
+                root,
+                options,
+                startup_timings,
+                source,
+                application: application_owner.take().expect("application started"),
+                store,
+                access,
+                identity,
+                access_grant: Mutex::new(access_grant),
+                device_grant,
+                root_ingress_grant,
+                root_streams,
+                local_peers,
+                access_gate: tokio::sync::Mutex::new(()),
+                native_relays: Mutex::new(Vec::new()),
+                remote_access: remote_access::Runtime::default(),
+                // Keep room for a burst of peer revocations without disconnecting
+                // healthy peers. Subscribers still fail closed if they fall behind.
+                revoked_peers: broadcast::channel(64).0,
+                policy,
+                epoch: Uuid::new_v4(),
+                configuration: Mutex::new(configuration),
+                sessions: Mutex::default(),
+                stop: CancellationToken::new(),
+                accept_closed: CancellationToken::new(),
+                shutdown: tokio::sync::OnceCell::new(),
+                residency: Mutex::new(lifecycle::Residency::default()),
+            });
+            host.watch_execution();
+            Ok(host)
+        }
+        .await;
+        match result {
+            Ok(host) => Ok(host),
+            Err(cause) => {
+                let mut errors: Vec<_> = access_cleanup.into_iter().collect();
+                if let Some(application) = application_owner
+                    && let Err(error) = application.shutdown().await
+                {
+                    errors.push(error);
+                }
+                if let Some(access) = access_owner
+                    && let Err(error) = access.shutdown().await
+                {
+                    errors.push(error.to_string());
+                }
+                Err(StartupFailure {
+                    cause,
+                    cleanup: if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(errors.join("; "))
+                    },
+                })
+            }
+        }
+    }
+
+    async fn publication(&self, include_authorized_methods: bool) -> Result<Publication> {
         let _gate = self.access_gate.lock().await;
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
@@ -247,10 +464,76 @@ impl Host {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("Host deployment source missing")?;
+        let configuration = self.configuration.lock().unwrap().clone();
+        let authorized_methods = if include_authorized_methods {
+            let Configuration::PublicHost { endpoints, .. } = &configuration;
+            let resolved = Endpoints::capture(&self.application.client(), endpoints).await?;
+            Some(
+                endpoints
+                    .keys()
+                    .map(|name| Ok((name.clone(), resolved.authorized_methods(name)?)))
+                    .collect::<Result<BTreeMap<_, _>>>()?,
+            )
+        } else {
+            None
+        };
         Ok(Publication {
             source,
-            configuration: self.configuration.lock().unwrap().clone(),
+            configuration,
+            authorized_methods,
         })
+    }
+
+    async fn normalize_product_methods(&self, configuration: &mut Configuration) -> Result<()> {
+        let Configuration::PublicHost {
+            endpoints,
+            product_methods,
+        } = configuration;
+        if product_methods.is_empty() {
+            return Ok(());
+        }
+        let app = self.application.client();
+        for name in product_methods.iter() {
+            let Some(endpoint) = endpoints.get_mut(name) else {
+                continue;
+            };
+            let captured = app
+                .capture_import(endpoint.consumer.clone(), endpoint.import.clone())
+                .await?;
+            let (contract, allowed) = match &captured {
+                super::CapturedImport::Ready(binding) => {
+                    (binding.contract(), binding.allowed_methods())
+                }
+                super::CapturedImport::Unavailable {
+                    contract,
+                    allowed_methods,
+                    ..
+                } => (contract, allowed_methods.as_deref()),
+            };
+            let Some(allowed) = allowed else {
+                continue;
+            };
+            if contract.transport != maka_plugin_core::contract::Transport::Remote {
+                continue;
+            }
+            let maka_plugin_core::contract::Interface::Service { methods } = &contract.interface
+            else {
+                continue;
+            };
+            let provider_methods: std::collections::BTreeSet<String> =
+                methods.keys().cloned().collect();
+            if endpoint.grant.methods == provider_methods {
+                let authorized: std::collections::BTreeSet<String> = methods
+                    .keys()
+                    .filter(|method| allowed.contains(method.as_str()))
+                    .cloned()
+                    .collect();
+                if !authorized.is_empty() {
+                    endpoint.grant.methods = authorized;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// This configuration step is durable independently of source replacement.
@@ -259,7 +542,7 @@ impl Host {
         &self,
         source: DeploymentRef,
         previous: Configuration,
-        configuration: Configuration,
+        mut configuration: Configuration,
     ) -> Result<()> {
         previous.validate()?;
         configuration.validate()?;
@@ -270,9 +553,10 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
+        self.normalize_product_methods(&mut configuration).await?;
         let Configuration::PublicHost { endpoints, .. } = &configuration;
         let resolved = Endpoints::capture(&self.application.client(), endpoints).await?;
-        configuration.validate_product_methods(&previous, &Catalogue::captured(&resolved))?;
+        configuration.validate_product_methods(&previous, &resolved)?;
         let current = self.configuration.lock().unwrap().clone();
         let current = serde_json::to_value(current).map_err(|error| error.to_string())?;
         let previous = serde_json::to_value(previous).map_err(|error| error.to_string())?;
@@ -298,13 +582,8 @@ impl Host {
         if persisted != previous && persisted != desired {
             return Err("Host configuration conflicts with persisted authority".into());
         }
-        let access_grant = format!(
-            "application.owner:{}",
-            hex::encode(sha2::Sha256::digest(
-                serde_json::to_vec(&(Some(&self.source), &configuration))
-                    .map_err(|error| error.to_string())?
-            ))
-        );
+        let access_grant = publication_grant(&self.source, &configuration)?;
+        let grant_changed = *self.access_grant.lock().unwrap() != access_grant;
         if !self
             .store
             .compare_and_set_application_launch_configuration(source, record.configuration, desired)
@@ -315,16 +594,32 @@ impl Host {
         }
         // Fence obsolete native bindings before publishing the new authority.
         // Jobs that already started still belong to their original transport.
-        let grant_changed = *self.access_grant.lock().unwrap() != access_grant;
         if grant_changed {
             self.revoke_native_sessions();
+            if let Err(error) = self
+                .access
+                .prune_host_peer_pairing_invites(access_grant.clone())
+                .await
+            {
+                // The durable publication moved. Do not admit under the old
+                // grant; cold startup will reconcile the invitations.
+                self.cancel_stop();
+                return Err(error.to_string());
+            }
         }
-        let Configuration::PublicHost { native, .. } = &configuration;
-        self.policy.replace_native_grants(native.clone());
         *self.configuration.lock().unwrap() = configuration;
         *self.access_grant.lock().unwrap() = access_grant;
         Ok(())
     }
+    /// The native transport must use the same key that signs pairing tickets.
+    pub fn device_identity(&self) -> &maka_remote_pairing::DeviceIdentity {
+        &self.identity
+    }
+
+    pub fn root_owner(&self) -> &Arc<maka_event_log::root::RootOwner> {
+        &self.root
+    }
+
     pub fn root_id(&self) -> &str {
         self.root.root_id()
     }
@@ -354,6 +649,44 @@ impl Host {
                 .map(|instance| instance.calls)
                 .sum(),
         }
+    }
+    pub fn startup_timings(&self) -> &StartupTimings {
+        &self.startup_timings
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: Duration,
+        open_store: Duration,
+        catalog: Duration,
+        prepare: Duration,
+        host_open: Duration,
+        publish_registration: Duration,
+        total: Duration,
+    ) {
+        let host = &self.startup_timings;
+        let (slowest_plugin, slowest_plugin_ms) = match &host.slowest_plugin {
+            Some((name, duration)) => (name.as_str(), duration.as_millis() as u64),
+            None => ("none", 0),
+        };
+        tracing::info!(
+            target: "maka::startup",
+            mode,
+            root_open_ms = root_open.as_millis() as u64,
+            open_store_ms = open_store.as_millis() as u64,
+            catalog_ms = catalog.as_millis() as u64,
+            prepare_ms = prepare.as_millis() as u64,
+            endpoints_start_ms = host.endpoints_start.as_millis() as u64,
+            access_prepare_ms = host.access_prepare.as_millis() as u64,
+            release_superseded_ms = host.release_superseded.as_millis() as u64,
+            host_open_ms = host_open.as_millis() as u64,
+            publish_registration_ms = publish_registration.as_millis() as u64,
+            total_ms = total.as_millis() as u64,
+            slowest_plugin,
+            slowest_plugin_ms,
+            "Host startup ready"
+        );
     }
     pub fn wait_for_drain(&self) -> impl Future<Output = ()> + Send + 'static {
         let stop = self.stop.clone();
@@ -546,7 +879,7 @@ impl Host {
         drop(peers);
         drop(rejected);
         self.accept_closed.cancel();
-        self.stop.cancel();
+        self.cancel_stop();
         tasks.wait().await;
         self.shutdown().await?;
         accepted
@@ -566,10 +899,17 @@ impl Host {
     {
         let (input, mut output) = tokio::io::split(stream);
         let mut input = wire::Reader::new(input);
+        // Local administration may submit whole application configurations.
+        const MAX_NATIVE_OPENING: usize = 64 * 1024;
+        let limit = if matches!(authority, Authority::AuthenticatedPeer { .. }) {
+            MAX_NATIVE_OPENING
+        } else {
+            usize::MAX
+        };
         let opening: Opening = tokio::select! {
             biased;
             () = self.accept_closed.cancelled() => return Err("Host is closing".into()),
-            value = tokio::time::timeout(self.options.handshake_timeout, input.read()) => value.map_err(|_| "Host handshake timed out")??,
+            value = tokio::time::timeout(self.options.handshake_timeout, input.read_bounded(limit)) => value.map_err(|_| "Host handshake timed out")??,
         };
         if opening.version != VERSION || opening.epoch.is_some_and(|epoch| epoch != self.epoch) {
             return Err("Host protocol or incarnation changed".into());
@@ -582,11 +922,18 @@ impl Host {
                 drop(gate);
                 wire::write(&mut output, &Response::Status(self.status())).await
             }
-            Request::Publication => {
+            Request::IdleStatus { allow_observations } => {
+                authority.local()?;
+                let result = self.is_idle(allow_observations).await;
+                wire::write(&mut output, &Response::Idle(result)).await
+            }
+            Request::Publication {
+                include_authorized_methods,
+            } => {
                 authority.local()?;
                 wire::write(
                     &mut output,
-                    &Response::Publication(self.publication().await),
+                    &Response::Publication(self.publication(include_authorized_methods).await),
                 )
                 .await
             }
@@ -615,24 +962,288 @@ impl Host {
                 )
                 .await
             }
-            Request::FinalizeAccess => {
+            Request::RequestComputerPermission { grant } => {
+                authority.local()?;
+                let request = self
+                    .options
+                    .request_permission
+                    .ok_or("Host permission requests unavailable")?;
+                let stop = self.accept_closed.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || request(&[grant], &|| stop.is_cancelled()))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                wire::write(&mut output, &Response::ComputerPermissionRequested(result)).await
+            }
+            Request::RemoteAccessStatus { invite_id } => {
+                authority.local()?;
+                wire::write(
+                    &mut output,
+                    &Response::RemoteAccessStatus(self.remote_access_status(invite_id).await),
+                )
+                .await
+            }
+            Request::UpdateRemoteAccess(update) => {
+                authority.local()?;
+                wire::write(
+                    &mut output,
+                    &Response::RemoteAccessUpdated(self.request_remote_access_update(update).await),
+                )
+                .await
+            }
+            Request::JoinServer(request) => {
+                authority.local()?;
+                let result = self.request_server_join(request).await;
+                wire::write(&mut output, &Response::ServerJoined(result)).await
+            }
+            Request::LeaveServer => {
+                authority.local()?;
+                let result = self.request_server_leave().await;
+                wire::write(&mut output, &Response::ServerLeft(result)).await
+            }
+            Request::BuiltinServerStatus => {
+                authority.local()?;
+                wire::write(
+                    &mut output,
+                    &Response::BuiltinServerStatus(self.builtin_server_status().await),
+                )
+                .await
+            }
+            Request::UpdateBuiltinServer(config) => {
+                authority.local()?;
+                let result = self.request_builtin_server_update(config).await;
+                wire::write(&mut output, &Response::BuiltinServerUpdated(result)).await
+            }
+            Request::BuiltinServerInvite(request) => {
+                authority.local()?;
+                let result = self.request_builtin_server_invite(request).await;
+                wire::write(&mut output, &Response::BuiltinServerInvited(result)).await
+            }
+            Request::PreparePeerPairing(options) => {
+                authority.local()?;
+                let result = self.prepare_peer_pairing(options).await;
+                wire::write(&mut output, &Response::PeerPairingInvite(result)).await
+            }
+            Request::ListPeerPairings => {
+                authority.local()?;
+                let result = self.list_peer_pairings().await;
+                wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
+            Request::ListPeerAccess => {
+                authority.local()?;
+                let result = self.list_peer_access().await;
+                wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
+            Request::HostUpdate { request } => {
+                let result = self.host_update(authority, request).await;
+                wire::write(&mut output, &Response::HostUpdate(result)).await
+            }
+            Request::RevokePeerAccess { peer_id } => {
+                authority.local()?;
+                let peer_id = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self.revoke_peer_access(peer_id).await;
+                wire::write(&mut output, &Response::Revoked(result)).await
+            }
+            Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            } => {
+                authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self
+                    .set_server_device_access(roster_id, peer, allowed)
+                    .await;
+                wire::write(&mut output, &Response::ServerDeviceAccessSet(result)).await
+            }
+            Request::PeerPairingInfo => {
+                if !matches!(authority, Authority::AuthenticatedPeer { .. }) {
+                    return Err("pairing info requires authenticated QUIC".into());
+                }
+                wire::write(
+                    &mut output,
+                    &Response::PeerPairingInfo(maka_remote_pairing::HostPlatform::current()),
+                )
+                .await
+            }
+            Request::RedeemPeerPairing {
+                invite_secret,
+                device_label,
+            } => {
+                let result = self
+                    .redeem_peer_pairing(&authority, invite_secret, device_label)
+                    .await;
+                wire::write(&mut output, &Response::PeerPairingReceipt(result)).await
+            }
+            Request::FinalizeAccessForRoot { expected_root_id } => {
                 wire::write(
                     &mut output,
                     &Response::Finalized(
-                        self.finalize_access(&authority, opening.client_instance)
-                            .await,
+                        self.finalize_access(
+                            &authority,
+                            opening.client_instance,
+                            &expected_root_id,
+                        )
+                        .await,
                     ),
                 )
                 .await
+            }
+            Request::AttachLocalPeer {
+                root_id,
+                name,
+                initiator,
+            } => {
+                authority.local()?;
+                if self.root_ingress_grant.is_none() {
+                    return Err("Cross-Root ingress is unavailable on this Host".into());
+                }
+                if root_id.is_empty() || root_id == self.root_id() {
+                    return Err("invalid co-located peer Root ID".into());
+                }
+                let name = name.trim().to_owned();
+                if name.is_empty() {
+                    return Err("co-located peer name cannot be empty".into());
+                }
+                wire::write(&mut output, &Response::LocalPeerAttached).await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let stream = tokio::io::join(input.inner, output);
+                self.local_peers
+                    .clone()
+                    .run_link(self.clone(), root_id, name, initiator, stream)
+                    .await;
+                Ok(())
+            }
+            Request::OpenRootStream { channel } => {
+                let mut gate = Some(self.access_gate.lock().await);
+                let principal = match &authority {
+                    Authority::AuthenticatedPeer { peer_id } => {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
+                            drop(gate.take());
+                            return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
+                        }
+                    }
+                    Authority::CoLocatedRoot { .. } => {
+                        self.identify(&authority, opening.client_instance.as_deref())
+                            .await?
+                    }
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires an authenticated peer Root".into(),
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let (peer, peer_id_for_revoke) = match principal {
+                    Principal::AuthenticatedPeer {
+                        id,
+                        grant: PeerGrant::Root(root_id),
+                    } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: false,
+                        },
+                        Some(id),
+                    ),
+                    Principal::CoLocatedRoot { root_id, .. } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: true,
+                        },
+                        None,
+                    ),
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires a Root peer grant".into()
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let mut revoked_rx = peer_id_for_revoke
+                    .as_ref()
+                    .map(|_| self.revoked_peers.subscribe());
+                drop(gate.take());
+                let Some(handler) = self.root_streams.get(&channel) else {
+                    return wire::write(
+                        &mut output,
+                        &Response::RootStream(Err(format!(
+                            "Root stream channel '{channel}' is unavailable"
+                        ))),
+                    )
+                    .await;
+                };
+                wire::write(
+                    &mut output,
+                    &Response::RootStream(Ok(self.source.state_domain.clone())),
+                )
+                .await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let cancel = self.stop.child_token();
+                let revoke_task = if let (Some(peer_id), Some(mut rx)) =
+                    (peer_id_for_revoke, revoked_rx.take())
+                {
+                    let cancel = cancel.clone();
+                    Some(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                msg = rx.recv() => match msg {
+                                    Ok(revoked) if revoked == peer_id => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Ok(_) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let stream: RootStream = Box::new(tokio::io::join(input.inner, output));
+                handler(peer, stream, cancel.clone()).await;
+                cancel.cancel();
+                if let Some(task) = revoke_task {
+                    task.abort();
+                }
+                Ok(())
             }
             Request::Retire {
                 interrupt,
                 allow_idle_connections,
                 refuse_active_sessions,
+                allow_observations,
             } => {
                 authority.local()?;
                 let result = self
-                    .retire(interrupt, allow_idle_connections, refuse_active_sessions)
+                    .retire_with_options(
+                        interrupt,
+                        allow_idle_connections,
+                        refuse_active_sessions,
+                        allow_observations,
+                    )
                     .await;
                 wire::write(&mut output, &Response::Retired(result)).await
             }
@@ -641,24 +1252,23 @@ impl Host {
                 ephemeral_only,
             } => {
                 authority.local()?;
-                let session = self.sessions.lock().unwrap().get(&id).cloned();
-                if let Some(session) = session {
-                    session.peer.replace(vec![])?;
-                    session.transport.request_close();
-                    self.close_ui_children(id).await?;
-                    session.transport.close().await?;
-                }
+                self.close_session_by_id(id).await?;
                 let stop = {
                     // Admission and the last-session decision share the same gate.
                     let _gate = self.access_gate.lock().await;
                     let mut sessions = self.sessions.lock().unwrap();
                     sessions.remove(&id);
-                    let stop = sessions.is_empty()
-                        && (!ephemeral_only
-                            || self.options.lifecycle_mode == LifecycleMode::Ephemeral);
+                    let has_local_owner = sessions.values().any(|session| {
+                        matches!(session.principal, Principal::Local) && !session.internal
+                    });
+                    let stop = if ephemeral_only {
+                        self.options.lifecycle_mode == LifecycleMode::Ephemeral && !has_local_owner
+                    } else {
+                        sessions.is_empty()
+                    };
                     if stop {
                         self.residency.lock().unwrap().paused = true;
-                        self.stop.cancel();
+                        self.cancel_stop();
                     }
                     stop
                 };
@@ -667,19 +1277,71 @@ impl Host {
                 }
                 wire::write(&mut output, &Response::Closed).await
             }
+            Request::CloseSession { session: id } => {
+                authority.local()?;
+                self.close_session_by_id(id).await?;
+                {
+                    let _gate = self.access_gate.lock().await;
+                    self.sessions.lock().unwrap().remove(&id);
+                }
+                wire::write(&mut output, &Response::Closed).await
+            }
             request @ (Request::Connect
+            | Request::ConnectInternal
             | Request::ConnectPeer { .. }
             | Request::ConnectUi { .. }) => {
                 let mut gate = Some(self.access_gate.lock().await);
-                let principal = self
-                    .identify(&authority, opening.client_instance.as_deref())
-                    .await?;
+                let principal = match &authority {
+                    Authority::AuthenticatedPeer { peer_id } => {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
+                            drop(gate.take());
+                            return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
+                        }
+                    }
+                    _ => {
+                        self.identify(&authority, opening.client_instance.as_deref())
+                            .await?
+                    }
+                };
+                let root = match &principal {
+                    Principal::AuthenticatedPeer {
+                        grant: PeerGrant::Root(root),
+                        ..
+                    }
+                    | Principal::CoLocatedRoot { root_id: root, .. } => Some(root),
+                    _ => None,
+                };
+                let internal = matches!(request, Request::ConnectInternal);
                 let (mode, peer, endpoints, consumers, source, ui, parent) = match request {
-                    Request::Connect => {
+                    Request::Connect | Request::ConnectInternal => {
+                        if internal {
+                            authority.local()?;
+                        }
                         let selections = {
                             let configuration = self.configuration.lock().unwrap();
                             let Configuration::PublicHost { endpoints, .. } = &*configuration;
-                            endpoints.clone()
+                            if root.is_some() {
+                                let grant = self
+                                    .root_ingress_grant
+                                    .as_ref()
+                                    .expect("admitted Root grant");
+                                let mut endpoint = endpoints
+                                    .get(grant.endpoint)
+                                    .ok_or("Cross-Root endpoint is not published")?
+                                    .clone();
+                                endpoint
+                                    .grant
+                                    .methods
+                                    .retain(|method| grant.methods.contains(&method.as_str()));
+                                endpoint.grant.recovery = false;
+                                BTreeMap::from([(grant.endpoint.to_owned(), endpoint)])
+                            } else {
+                                endpoints.clone()
+                            }
                         };
                         let consumers: BTreeMap<_, _> = selections
                             .iter()
@@ -726,6 +1388,9 @@ impl Host {
                         source,
                         instance,
                     } => {
+                        if root.is_some() {
+                            return Err("Directory Host peers cannot connect to UI imports".into());
+                        }
                         let parent = self.ui_parent(owner, &principal)?;
                         if source.state_domain != self.source.state_domain
                             || source.deployment != self.source.deployment
@@ -762,7 +1427,11 @@ impl Host {
                                     return Err("UI import requires a service".into());
                                 };
                                 let grant = super::transport::Grant {
-                                    methods: methods.keys().cloned().collect(),
+                                    methods: methods
+                                        .keys()
+                                        .filter(|method| binding.allows_method(method))
+                                        .cloned()
+                                        .collect(),
                                     recovery: false,
                                 };
                                 if endpoints
@@ -803,9 +1472,15 @@ impl Host {
                     }
                     _ => unreachable!(),
                 };
+                let peer = match root {
+                    Some(root) => peer.with_authenticated_root(root.clone()),
+                    None => peer,
+                };
                 let id = Uuid::new_v4();
                 let session = Arc::new(Session {
+                    revoked: AtomicBool::new(false),
                     principal,
+                    internal,
                     peer: Peers::new(peer),
                     transport: Server::new(
                         self.application.client(),
@@ -825,9 +1500,24 @@ impl Host {
                     sessions.insert(id, session.clone());
                 }
                 drop(gate);
+                #[derive(PartialEq, Eq)]
+                enum AnchorExit {
+                    PeerClose,
+                    PeerEof,
+                    Interrupted,
+                }
                 let result = async {
                     let connected = Connected {
                         version: VERSION,
+                        update_supported: opening.client_instance.is_some()
+                            && self.supports_host_update()
+                            && matches!(
+                                &session.principal,
+                                Principal::AuthenticatedPeer {
+                                    grant: PeerGrant::Device,
+                                    ..
+                                }
+                            ),
                         epoch: self.epoch,
                         session: id,
                         source,
@@ -839,31 +1529,49 @@ impl Host {
                     tokio::select! {
                         biased;
                         () = self.stop.cancelled() => return Err("Host is closing".into()),
-                        () = session.transport.wait_for_close() => return Ok(false),
+                        () = session.transport.wait_for_close() => return Ok(AnchorExit::Interrupted),
                         result = wire::write(&mut output, &response) => result?,
                     }
                     let mut captured = None;
                     loop {
                         let command = tokio::select! {
                             biased;
-                            () = self.stop.cancelled() => break Ok(false),
-                            () = session.transport.wait_for_close() => break Ok(false),
-                            result = input.read::<SessionControl>() => result?,
+                            () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                            () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
+                            result = input.read_opt::<SessionControl>() => match result? {
+                                Some(command) => command,
+                                None => break Ok(AnchorExit::PeerEof),
+                            },
                         };
                         if matches!(command, SessionControl::Close) {
-                            break Ok(true);
+                            break Ok(AnchorExit::PeerClose);
                         }
                         let response = if matches!(command, SessionControl::Refresh) {
-                            let result = async {
-                                let SessionMode::Owned { selections } = &session.mode else {
-                                    return Err("Peer sessions require captured approval".into());
-                                };
-                                let application = self.application.client();
-                                let endpoints = tokio::select! {
+                            let SessionMode::Owned { selections } = &session.mode else {
+                                let response = Response::Refreshed(Err(
+                                    "Peer sessions require captured approval".into(),
+                                ));
+                                tokio::select! {
                                     biased;
-                                    () = session.transport.wait_for_close() => return Err("Host session is closing".into()),
-                                    endpoints = Endpoints::start(&application, selections) => endpoints?,
-                                };
+                                    () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                                    () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
+                                    result = wire::write(&mut output, &response) => result?,
+                                }
+                                continue;
+                            };
+                            let application = self.application.client();
+                            let endpoints = tokio::select! {
+                                biased;
+                                () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                                () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
+                                next = input.read_opt::<SessionControl>() => match next? {
+                                    Some(SessionControl::Close) => break Ok(AnchorExit::PeerClose),
+                                    Some(_) => break Err("unexpected Host control frame during refresh".into()),
+                                    None => break Ok(AnchorExit::PeerEof),
+                                },
+                                endpoints = Endpoints::start(&application, selections) => endpoints,
+                            };
+                            let result = endpoints.and_then(|endpoints| {
                                 let catalogue = Catalogue::captured(&endpoints);
                                 wire::encode_bounded(
                                     &Response::Refreshed(Ok(catalogue.clone())),
@@ -871,8 +1579,7 @@ impl Host {
                                 )?;
                                 session.transport.replace_endpoints(endpoints)?;
                                 Ok(catalogue)
-                            }
-                            .await;
+                            });
                             Response::Refreshed(result)
                         } else {
                             let SessionMode::Peer {
@@ -951,8 +1658,8 @@ impl Host {
                         };
                         tokio::select! {
                             biased;
-                            () = self.stop.cancelled() => break Ok(false),
-                            () = session.transport.wait_for_close() => break Ok(false),
+                            () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                            () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
                             result = wire::write(&mut output, &response) => result?,
                         }
                     }
@@ -962,10 +1669,35 @@ impl Host {
                 // drains all original calls before releasing the session.
                 session.peer.replace(vec![])?;
                 session.transport.request_close();
-                // Native streams close on revocation without waiting for a
-                // terminal-ack reader. Only an explicit Close requests an ack.
+                // Give a reading peer the reason before closing the anchor,
+                // but an unreading peer must not hold up session cleanup.
                 let mut output = Some(output);
-                if matches!(authority, Authority::AuthenticatedPeer { .. }) && result != Ok(true) {
+                let is_peer = matches!(
+                    authority,
+                    Authority::AuthenticatedPeer { .. } | Authority::CoLocatedRoot { .. }
+                );
+                let peer_half_close = matches!(result, Ok(AnchorExit::PeerEof));
+                let drop_peer_output = is_peer
+                    && (session.revoked.load(Ordering::Acquire)
+                        || !matches!(result, Ok(AnchorExit::PeerClose | AnchorExit::PeerEof)));
+                if drop_peer_output {
+                    if session.revoked.load(Ordering::Acquire) {
+                        match tokio::time::timeout(
+                            Duration::from_millis(100),
+                            wire::write(
+                                output.as_mut().expect("live anchor"),
+                                &Response::PeerAccessRevoked,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::debug!(%error, "could not notify revoked peer")
+                            }
+                            Err(_) => tracing::debug!("revoked peer notification timed out"),
+                        }
+                    }
                     drop(input);
                     drop(output.take());
                 }
@@ -979,7 +1711,15 @@ impl Host {
                 // session's drain. Only the completed cleanup above authorizes
                 // its acknowledgement; writing that acknowledgement may fail.
                 if let Some(mut output) = output {
-                    wire::write(&mut output, &Response::Closed).await?;
+                    if is_peer && peer_half_close {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            wire::write(&mut output, &Response::Closed),
+                        )
+                        .await;
+                    } else {
+                        wire::write(&mut output, &Response::Closed).await?;
+                    }
                 }
                 result.map(|_| ())
             }
@@ -1089,15 +1829,32 @@ impl Host {
         }
         Ok(())
     }
+    async fn close_session_by_id(&self, id: Uuid) -> Result<()> {
+        let session = self.sessions.lock().unwrap().get(&id).cloned();
+        if let Some(session) = session {
+            session.peer.replace(vec![])?;
+            session.transport.request_close();
+            self.close_ui_children(id).await?;
+            session.transport.close().await?;
+        }
+        Ok(())
+    }
+
     /// Physical transport cleanup precedes Application cleanup and SQL drain.
     /// Errors retain this Host and its original Root for the embedding to hold.
+    pub(super) fn cancel_stop(&self) {
+        self.stop.cancel();
+        self.application.notify_retiring();
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.accept_closed.cancel();
         self.shutdown.get_or_init(|| self.drain()).await.clone()
     }
 
     async fn drain(&self) -> Result<()> {
-        self.stop.cancel();
+        self.cancel_stop();
+        self.local_peers.close_all();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         let mut errors = Vec::new();
         for session in sessions {

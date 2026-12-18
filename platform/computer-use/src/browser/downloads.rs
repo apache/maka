@@ -24,6 +24,7 @@
 
 use super::*;
 use cua_driver_core::browser::ExtensionBrowserProvider;
+use std::sync::Arc;
 
 mod coordinator;
 mod metadata;
@@ -42,19 +43,12 @@ impl Store {
         &mut self,
         owner: uuid::Uuid,
         identity: BrowserIdentity,
-        provider: &ExtensionBrowserProvider,
+        provider: Arc<ExtensionBrowserProvider>,
     ) -> Result<Option<metadata::Metadata>, ToolError> {
-        if !provider
-            .capabilities()
-            .map_err(failed)?
-            .download_notifications
-        {
-            return Ok(None);
-        }
         Ok(Some(
             self.owners
                 .entry((owner, identity))
-                .or_insert_with(|| metadata::MetadataOwner::start(provider))
+                .or_insert_with(|| metadata::MetadataOwner::start(provider.clone()))
                 .metadata(),
         ))
     }
@@ -67,7 +61,7 @@ impl Store {
         extension_id: &str,
     ) -> Result<Value, ToolError> {
         if extension_id.is_empty() {
-            return Err(failed("playwright_download_path requires a download_id"));
+            return Err(failed("download requires a download_id"));
         }
         let metadata = self
             .owners
@@ -143,13 +137,7 @@ impl Browsers {
             .get(&handle)
             .ok_or_else(|| failed("stale_tab: bind it again"))?
             .identity()?;
-        self.use_tab(
-            &identity,
-            invocation.turn(),
-            invocation.execution_correlation(),
-            cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         let tab = self
             .targets
             .get_mut(&handle)
@@ -160,40 +148,15 @@ impl Browsers {
         // purpose before numeric CDP, including already attached claims. Arm
         // needs no content permission for the current page; response-time
         // effective Origin and Download authorization remain independent.
-        tab.prepare_origin_transport(
-            invocation,
-            cancellation,
-            language,
-            super::extension::ClaimIntent::Implicit,
-        )
-        .await?;
+        tab.prepare_origin_transport(invocation, cancellation, language)
+            .await?;
         // Browser services are obtained through the original local or remote
         // Host scope, rather than direct fields absent in the Windows worker.
-        let document = tab.document();
-        let source = tab.document_identity().await?;
-        let services = invocation
-            .prepare_browser_services(
-                crate::BrowserAccess::Metadata {
-                    document: document.clone(),
-                },
-                cancellation,
-            )
-            .await?;
-        tab.refresh_info(super::BrowserCall::new(invocation, cancellation, language))
-            .await?;
-        if tab.document() != document || tab.document_identity().await? != source {
-            return Err(failed(
-                "Download document changed during Host service admission",
-            ));
-        }
-        let settlement = services.settlement.ok_or_else(|| {
+        let settlement = invocation.operation_settlement().ok_or_else(|| {
             failed("Download waits require their original Host settlement custody")
         })?;
-        let host = services.effects.ok_or_else(|| {
-            failed("Download response handling requires current Host effect admission")
-        })?;
         let armed = tab
-            .arm_download(options, invocation, &wait_cancellation, host)
+            .arm_download(options, invocation, &wait_cancellation)
             .await?;
         let future = armed.shared();
         let retained = future.clone();
@@ -221,15 +184,7 @@ impl Browsers {
 
 impl Tab {
     pub(super) async fn ensure_downloads(&mut self) -> Result<(), ToolError> {
-        self.ensure_downloads_with_host(self.dialog_host.clone())
-            .await
-    }
-
-    async fn ensure_downloads_with_host(
-        &mut self,
-        host: Option<std::sync::Arc<dyn crate::BrowserHostEffects>>,
-    ) -> Result<(), ToolError> {
-        let Some(provider) = self.provider.extension() else {
+        let Some(provider) = self.provider.extension().cloned() else {
             return Ok(());
         };
         let socket = self
@@ -239,15 +194,15 @@ impl Tab {
             .ok_or_else(|| failed("Download tab is not attached"))?
             .clone();
         if let Some(controller) = &self.downloads {
-            controller.update(socket, host);
+            controller.update(socket);
             return controller.install().await;
         }
-        let metadata = self.cursor_host.lock().await.download_metadata.metadata(
+        let metadata = self.cursor_host.lock().await.downloads.metadata(
             self.cursor_owner,
             self.identity()?.browser,
             provider,
         )?;
-        self.downloads = Some(Controller::start(socket, metadata, host));
+        self.downloads = Some(Controller::start(socket, metadata));
         // Install custody is retained in Tab before the first Fetch request is polled.
         self.downloads
             .as_ref()
@@ -264,41 +219,22 @@ impl Tab {
         Ok(())
     }
 
-    /// Explicit Close still owns its current admitted operation. A held
-    /// response must use that current socket, not a completed producer clone.
-    pub(super) async fn cleanup_downloads_current(&mut self) -> Result<(), ToolError> {
-        let socket = self.connection.as_ref().map(TabConnection::socket).cloned();
-        if let Some(downloads) = self.downloads.as_mut() {
-            let socket = socket.ok_or_else(|| {
-                cleanup("Explicit Close lost its current admitted browser transport")
-            })?;
-            downloads.close_with_socket(Some(socket)).await?;
-        }
-        self.downloads = None;
-        Ok(())
-    }
-
     async fn arm_download(
         &mut self,
         options: BrowserDownloadOptions,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
-        host: std::sync::Arc<dyn crate::BrowserHostEffects>,
     ) -> Result<Armed, ToolError> {
-        self.ensure_downloads_with_host(Some(host)).await?;
+        self.ensure_downloads().await?;
         let authorization = invocation
             .browser_authorization()
             .ok_or_else(|| failed("Browser downloads require Host authorization"))?;
         let controller = self.downloads.as_ref().ok_or_else(|| {
             failed("Extension download notifications are unavailable for this browser provider")
         })?;
-        let session_metadata = self
-            .session_metadata(BrowserCall::new(invocation, cancellation, Language::EN))
-            .await?;
         controller
             .arm(
                 self.document(),
-                session_metadata,
                 authorization,
                 cancellation.clone(),
                 timeout(&options)?,
@@ -306,6 +242,3 @@ impl Tab {
             .await
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -17,15 +17,15 @@
  * under the License.
  */
 
-import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text, View, Image } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { TextViewImage } from 'nsh/base';
 import { useHost, type Host } from './host';
+import { diskFileActions, type FileActions } from './fileActions';
 import { ImageViewer } from './ImageViewer';
 import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
-import { C, captionTextStyle, controlFocusStyle } from './ui';
+import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
 
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
 const close = async (reading: Reading | null) => {
@@ -46,7 +46,7 @@ export function MarkdownImageView(props: {
   const host = useHost();
   const target = props.image().src;
   const sessionId = props.sessionId;
-  const source = signal<{ uri: string } | null>(null);
+  const source = signal<{ uri: string; actions?: FileActions } | null>(null);
   const dimensions = signal<{ width: number; height: number } | null>(null);
   const error = createText();
   const viewing = signal(false);
@@ -68,10 +68,17 @@ export function MarkdownImageView(props: {
       const selected = await host.markdownSource(sessionId, target);
       if (!owns() || reading !== request) return;
       if (selected.kind !== 'disk') {
-        source.set({ uri: selected.uri });
+        const uri =
+          host.resolveImageUri &&
+          (selected.uri.startsWith('asset:/tool-image/') ||
+            selected.uri.startsWith('asset:/attachment-image/'))
+            ? await host.resolveImageUri(selected.uri)
+            : selected.uri;
+        if (!owns() || reading !== request) return;
+        source.set({ uri });
         return;
       }
-      const stream = await host.readFile({ sessionId, path: selected.path });
+      const stream = await host.readFile({ sessionId, path: selected.path, imageOnly: true });
       if (!owns() || reading !== request) {
         await stream.close();
         return;
@@ -86,7 +93,10 @@ export function MarkdownImageView(props: {
             'This file changed while it was being read. Refresh to capture it again.',
           );
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
-        source.set({ uri: captured.uri });
+        source.set({
+          uri: captured.uri,
+          actions: diskFileActions(host, platform.idiom, sessionId, selected.path),
+        });
       } finally {
         await close(request);
       }
@@ -156,7 +166,7 @@ export function MarkdownImageView(props: {
         </Text>
       </If>
       <If when={error() && !props.linked}>
-        <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Retry image')}</Text>
+        <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry image')}</Text>
       </If>
     </View>
   );
@@ -172,20 +182,21 @@ export function MarkdownImageView(props: {
           ref={(node) => {
             button = node;
           }}
+          surface="bare"
           accessibilityLabel={tr(error() ? 'Retry image: {name}' : 'View full image: {name}', {
             name: name(),
           })}
           disabled={!error() && !dimensions()}
           onPress={inputAction(activate, { sessionId, target })}
           style={{ padding: 0, alignItems: 'flex-start', backgroundColor: 'transparent' }}
-          focusStyle={controlFocusStyle()}
+          focusStyle={quietFocusStyle()}
         >
           {content()}
         </Button>
       </If>
       <If when={viewing() && source() && dimensions()}>
         <ImageViewer
-          image={{ uri: source()!.uri, ...dimensions()!, title: name() }}
+          images={[{ ...source()!, ...dimensions()!, title: name() }]}
           close={() => {
             viewing.set(false);
             if (owns()) button?.focus();

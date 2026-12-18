@@ -29,7 +29,7 @@ Set `PUBLIC_SITE_BASE=/sub/path/` to build for a sub-path.
 
 This repository holds English and Chinese only, and a change updates only those.
 Every other language is machine translated in
-[longbridge/nsh-website-translates](https://github.com/longbridge/nsh-website-translates),
+[native-shell/nsh-website-translates](https://github.com/native-shell/nsh-website-translates),
 which also lists the languages and runs the translation. The published root clones
 it to `translations/` (git-ignored); older versions, pull requests and local builds
 do without. The home page is translated too: its words are `src/home/en.json`
@@ -162,14 +162,19 @@ test without deploying.
 The published site holds every version of the documentation, as GPUI Kit's
 does: the latest release at `/`, `main` at `/versions/main` and each earlier
 release (from v0.2.0) at `/versions/<tag>`, with a menu in the header that
-opens the same page in another version. `bun run build:versions`
+opens the same page in another version. Every release stays published, but
+the menu lists only `main` and the newest patch of each minor release from
+v0.5. `bun run build:versions`
 (`scripts/versions.js`) builds them all into `dist/`. Every version uses this
 checkout's site (layouts, components, styles); a release takes from its tag
 only its pages (`docs`, `elements`, `modules`, `zh-CN`) and its demos, which
 run on the player its own `cargo xtask web` builds, so a page and its demo
-always match. A release's xtask runs on the toolchain's own Cargo
-(`rustup which cargo`): those up to v0.4.0 read the playground from the
-`--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
+always match. A release's player is published with it (`nsh-web-play.tar.gz`
+on the release, built by native-shell/publisher) and the deployment unpacks it
+into `.versions/<tag>/play`, so a release's WebAssembly is built only once.
+Without it, the script builds the player with the tag's own xtask, on the
+toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
+playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
 rebuilt only when the site's own files change or, for the latest, the catalog's
 commit. Versions other than the latest are not indexed (their canonical link is
 the latest's page) and link to the latest's App Stories. The Release workflow's completion deploys the site, so

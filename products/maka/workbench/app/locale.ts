@@ -39,10 +39,13 @@ type WorkbenchTranslator = (
   values?: Readonly<Record<string, string | number>>,
 ) => string;
 
+const DEFAULT_LOCALE_ROOT = '__default__';
+
 interface WorkbenchLocaleState {
   readonly nativeLocale: unknown;
   readonly currentLocale: Signal<string>;
-  observedRevision: number;
+  readonly observedRevisions: Map<string, number>;
+  authorityRootId: string | null;
   translate: WorkbenchTranslator | null;
   nshSynced: boolean;
 }
@@ -76,12 +79,21 @@ const state: WorkbenchLocaleState =
   (globals[WORKBENCH_LOCALE_KEY] = {
     nativeLocale: nativeHost.systemLocale,
     currentLocale: signal(resolveUiLocale(resolveLocale('auto', nativeHost.systemLocale))),
-    observedRevision: -1,
+    observedRevisions: new Map<string, number>(),
+    authorityRootId: null,
     translate: null,
     nshSynced: false,
   });
 
 export const currentLocale = state.currentLocale;
+
+export function setLocaleAuthorityRoot(rootId: string | null): void {
+  state.authorityRootId = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+}
+
+export function localeAuthorityRoot(): string | null {
+  return state.authorityRootId;
+}
 
 /** Register the single window-owned catalog and NSH locale sync (idempotent). */
 export function registerWorkbenchLocaleRuntime(
@@ -100,9 +112,12 @@ export function applyLanguagePreference(
   preference: LanguagePreference,
   revision: number,
   resolvedLanguage?: string,
+  rootId?: string | null,
 ) {
-  if (revision < state.observedRevision) return;
-  state.observedRevision = revision;
+  const key = typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_LOCALE_ROOT;
+  const previous = state.observedRevisions.get(key) ?? -1;
+  if (revision < previous) return;
+  state.observedRevisions.set(key, revision);
   if (preference !== 'auto') {
     currentLocale.set(resolveUiLocale(resolveLocale(preference, state.nativeLocale)));
     return;
@@ -115,7 +130,10 @@ export function applyLanguagePreference(
   }
 }
 
-/** Render selects one immutable catalog and formats ICU placeholders/plurals for the active locale. */
+/**
+ * Render selects one immutable catalog and formats ICU placeholders/plurals for the active locale.
+ * Numeric values and `#` are locale-formatted automatically; pass identifiers, line numbers, or dimensions as `string`.
+ */
 export function tr(key: MessageKey, values?: Readonly<Record<string, string | number>>): string {
   const locale = currentLocale();
   if (state.translate) {
@@ -124,23 +142,22 @@ export function tr(key: MessageKey, values?: Readonly<Record<string, string | nu
   return formatMessage(key, locale, values);
 }
 
-/** Merge stable ASCII shortcuts with localized search keywords for the active locale. */
+/** Keep English and Chinese search terms available in every interface language. */
+export function searchLabels(key: MessageKey): string[] {
+  return [
+    ...new Set(
+      ['en', 'zh-CN', currentLocale()].map((locale) => state.translate?.(locale, key) ?? key),
+    ),
+  ];
+}
+
+/** Preserve the built-in alias at index zero. */
 export function localizedKeywords(base: readonly string[], key: MessageKey): string[] {
-  const extra = tr(key)
-    .split(',')
+  const extra = searchLabels(key)
+    .flatMap((label) => label.split(','))
     .map((item) => item.trim())
     .filter(Boolean);
   return [...new Set([...base, ...extra])];
-}
-
-export function messageTime(at: number): string {
-  const date = new Date(at);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
-
-/** A recorded chat message's local date and time in the compact transcript. */
-export function messageDateTime(at: number): string {
-  return new Date(at).toLocaleString(currentLocale(), { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 /** A plugin's name and description in the interface's language, as its manifest translates them. */

@@ -36,7 +36,6 @@ use std::{
 pub struct Command {
     #[cfg(target_os = "macos")]
     pub(crate) private_stdio: bool,
-    #[cfg(unix)]
     pub(crate) external_owner: Option<PathBuf>,
     pub(crate) executable: PathBuf,
     pub(crate) args: Vec<Argument>,
@@ -91,7 +90,8 @@ impl WorkingDirectory {
 /// conversion off Command makes forgetting the sandbox a compile-time error.
 pub(crate) struct Prepared(Command);
 
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(unix, serde(untagged))]
 pub(crate) enum Argument {
     Quoted(OsString),
     #[cfg(windows)]
@@ -139,7 +139,6 @@ impl Command {
 
     fn with_directory(executable: PathBuf, cwd: WorkingDirectory) -> Self {
         Self {
-            #[cfg(unix)]
             external_owner: None,
             #[cfg(target_os = "macos")]
             private_stdio: false,
@@ -256,18 +255,13 @@ impl Command {
         #[cfg(target_os = "macos")]
         let mut command = self;
         #[cfg(target_os = "macos")]
-        if let maka_sandbox::Sandbox::Managed {
-            network: maka_sandbox::Network::Restricted { .. },
-            ..
-        } = &command.sandbox
-        {
-            let maka_sandbox::Sandbox::Managed { network, .. } = &command.sandbox else {
-                unreachable!()
-            };
-            let (address, proxy) =
-                maka_network::proxy::Proxy::start(network.clone(), command.network_route.clone())
-                    .await
-                    .map_err(crate::failed)?;
+        if command.sandbox.uses_network_route() {
+            let (address, proxy) = maka_network::proxy::Proxy::start(
+                command.sandbox.network().clone(),
+                command.network_route.clone(),
+            )
+            .await
+            .map_err(crate::failed)?;
             let url = format!("http://{address}");
             for key in [
                 "HTTP_PROXY",
@@ -286,11 +280,7 @@ impl Command {
         #[cfg(target_os = "linux")]
         let mut command = self;
         #[cfg(target_os = "linux")]
-        if let maka_sandbox::Sandbox::Managed {
-            network: network @ maka_sandbox::Network::Restricted { .. },
-            ..
-        } = &command.sandbox
-        {
+        if command.sandbox.uses_network_route() {
             use std::os::fd::AsRawFd;
             let helper = command
                 .network_helper
@@ -302,9 +292,11 @@ impl Command {
                     )
                 })
                 .map_err(crate::failed)?;
-            let (control, proxy) =
-                crate::network_namespace::prepare(network.clone(), command.network_route.clone())
-                    .map_err(crate::failed)?;
+            let (control, proxy) = crate::network_namespace::prepare(
+                command.sandbox.network().clone(),
+                command.network_route.clone(),
+            )
+            .map_err(crate::failed)?;
             let mut args = vec![
                 Argument::Quoted(crate::network_namespace::HELPER.into()),
                 Argument::Quoted(control.as_raw_fd().to_string().into()),
@@ -479,17 +471,24 @@ impl Command {
     pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
         let key = key.as_ref();
         #[cfg(windows)]
-        self.environment.retain(|existing, _| {
-            existing.to_string_lossy().to_uppercase() != key.to_string_lossy().to_uppercase()
-        });
+        self.remove_env(key);
         self.environment
             .insert(key.to_owned(), value.as_ref().to_owned());
         self
     }
+    pub(crate) fn remove_env(&mut self, key: &OsStr) {
+        #[cfg(unix)]
+        self.environment.remove(key);
+        #[cfg(windows)]
+        {
+            let key = key.to_string_lossy().to_uppercase();
+            self.environment
+                .retain(|existing, _| existing.to_string_lossy().to_uppercase() != key);
+        }
+    }
 }
 
 impl Prepared {
-    #[cfg(unix)]
     pub(crate) fn take_external_owner(&mut self) -> Option<PathBuf> {
         self.0.external_owner.take()
     }
@@ -552,6 +551,20 @@ impl Prepared {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_mount_lease(&mut self) -> Option<maka_sandbox::launch::MountLease> {
         self.0.mount_lease.take()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn spawn_piped(&self) -> std::io::Result<crate::stdio_exec::SpawnedPipe> {
+        use std::os::fd::AsRawFd;
+        let plan = &self.0;
+        let directory = plan.directory.as_ref().map(|dir| dir.file.as_raw_fd());
+        crate::stdio_exec::spawn_piped(
+            &plan.executable,
+            &plan.args,
+            &plan.environment,
+            plan.cwd.captured(),
+            directory,
+        )
     }
 
     #[cfg(unix)]

@@ -17,22 +17,40 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import {
+  Button,
+  quietActiveStyle,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+  captionTextStyle,
+  menuDetailTextStyle,
+} from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
-import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  platform,
+  signal,
+  Text,
+  View,
+  List,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
-import { Button, Dialog } from 'nsh/base';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { host as shell, platform } from 'nsh';
+import { host as shell } from 'nsh';
 import { useHost } from './host';
+import type { RootClient } from './rootClient';
 import type {
   AgentDirectory,
   AgentDirectoryPage,
   AgentWorkspaceSelection,
-  DirectoryRootSpec,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   C,
@@ -40,16 +58,15 @@ import {
   compact,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  lineWidth,
   shortcut,
+  stateLayer,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
-import { WorkspaceLocations } from './WorkspaceLocations';
 import { dialogTop, ownTitleBar } from './chrome';
-import { dialogCardStyle } from './ModalDialog';
-import { createSettingsOperations } from './settingsOperations';
+import { dialogCardStyle, WindowDialog } from './ModalDialog';
 
 type Location = {
   id: number;
@@ -58,49 +75,46 @@ type Location = {
   entries: Signal<AgentDirectory[]>;
   reading: boolean;
 };
+type BrowseAction = { location: number; name: string };
 type FolderAction = { location: number; path: string };
-const pathNames = (path: string) =>
-  path.split(platform.os === 'windows' ? /[\\/]/ : /\//).filter(Boolean);
-/** The names from `root` down to `path`, or null when `path` is not in it. */
-const below = (root: string, path: string) => {
-  const [base, names] = [pathNames(root), pathNames(path)];
-  return base.length <= names.length && base.every((name, i) => name === names[i])
-    ? names.slice(base.length)
-    : null;
+
+export type WorkspacePickerTarget = {
+  rootId: string;
+  name: string;
+  kind: 'local' | 'wsl' | 'remote';
+  hostFs: boolean;
+  wslDistro?: string | null;
+  query: RootClient['query'];
 };
-/** The innermost Host location containing a path, and the names below it. */
-const locateWorkspaceDirectory = (rows: AgentDirectory[], path: string) =>
-  rows
-    .map((root) => ({ root, names: root.path ? below(root.path, path) : null }))
-    .filter((found) => found.names !== null)
-    .sort((a, b) => a.names!.length - b.names!.length)[0] ?? null;
-const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function WorkspacePicker(props: {
   instance: number;
   current(): boolean;
   close(instance: number): boolean;
-  create(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
-  changed(): void;
+  create(workspace: AgentWorkspaceSelection, label?: string, rootId?: string): Promise<void> | void;
+  purpose?: 'workspace' | 'project';
+  target?: {
+    name: string;
+    hostFs: boolean;
+    wslDistro?: string | null;
+    query: RootClient['query'];
+  };
+  targets?: readonly WorkspacePickerTarget[];
+  initialRootId?: string;
+  validateTarget?(rootId: string): string | null;
 }) {
   const host = useHost();
-  const managing = signal(false);
+  const selectedTargetId = signal<string | null>(
+    props.initialRootId ?? props.targets?.[0]?.rootId ?? null,
+  );
+  const activeTarget = () =>
+    props.targets?.find((item) => item.rootId === selectedTargetId()) ??
+    props.targets?.[0] ??
+    props.target;
+  const queryHost: RootClient['query'] = (...args) =>
+    (activeTarget()?.query ?? host.query)(...args);
+  const localFilesystem = () => activeTarget()?.hostFs ?? host.localFolderPicker !== false;
   const picking = signal(false);
-  const operations = createSettingsOperations(host);
-  const awaitingRoots = signal<DirectoryRootSpec[] | null>(null);
-  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let refreshSession = false;
-  const sameRoots = (left: DirectoryRootSpec[], right: DirectoryRootSpec[]) =>
-    left.length === right.length &&
-    left.every(
-      (root, index) => root.label === right[index]?.label && root.path === right[index]?.path,
-    );
-  const scheduleRefresh = (read: Location) => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => {
-      if (owns(read) && awaitingRoots()) void load(read);
-    }, 500);
-  };
   const query = signal('');
   const selected = signal(0);
   const loading = signal(false);
@@ -118,9 +132,9 @@ export function WorkspacePicker(props: {
   const location = signal(newLocation([]));
   const entries = () => location().entries();
   let list: ListRef | undefined;
-  let removeKeys = () => {};
-  let removeSearchKeys = () => {};
-  const owns = (read: Location) => alive && props.current() && !managing() && location() === read;
+  const cardFocused = signal(false);
+  const searchFocused = signal(false);
+  const owns = (read: Location) => alive && props.current() && location() === read;
   const matches = computed(() => {
     const needle = query().trim().toLowerCase();
     return entries().filter((directory) => directory.name.toLowerCase().includes(needle));
@@ -129,7 +143,7 @@ export function WorkspacePicker(props: {
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
   const isSelected = (directory: AgentDirectory) => {
     const row = matches()[index()];
-    return !!row && row.path === directory.path;
+    return !!row && row.name === directory.name;
   };
   const currentDirectory = (read = location()) => {
     const page = read.page();
@@ -147,10 +161,10 @@ export function WorkspacePicker(props: {
     loading.set(true);
     error.set('');
     try {
-      if (!read.trail.length) await host.refresh();
+      if (!read.trail.length && !props.target) await host.refresh();
       const directory = read.trail.at(-1);
       const after = previous?.kind === 'children' ? previous.after : null;
-      const page: AgentDirectoryPage = await host.query(
+      const page: AgentDirectoryPage = await queryHost(
         'agent',
         'directories',
         directory ? { kind: 'children', path: directory.path, after } : { kind: 'roots' },
@@ -160,32 +174,14 @@ export function WorkspacePicker(props: {
         throw new UiError('The Host returned a different directory view. Reopen the folder.');
       if (page.kind === 'children' && page.after !== null && page.after === after)
         throw new UiError('Folder paging did not advance. Reopen the folder.');
-      if (page.kind === 'roots' && awaitingRoots()) {
-        const published = page.roots.map((root) => ({ label: root.name, path: root.path }));
-        if (!sameRoots(published, awaitingRoots()!)) {
-          const desired = await host.query('settings', 'workspaceLocations', {});
-          if (!owns(read)) return;
-          if (desired) awaitingRoots.set(desired.roots);
-          if (desired && !sameRoots(published, desired.roots)) {
-            scheduleRefresh(read);
-            return;
-          }
-        }
-        awaitingRoots.set(null);
-      }
-      if (page.kind === 'roots' && refreshSession) {
-        refreshSession = false;
-        props.changed();
-      }
-      const rows = new Map(read.entries().map((entry) => [entry.path, entry]));
+      const rows = new Map(read.entries().map((entry) => [entry.name, entry]));
       for (const entry of page.kind === 'children' ? page.children : page.roots)
-        rows.set(entry.path, entry);
+        rows.set(entry.name, entry);
       batch(() => {
         read.page.set(page);
         read.entries.set([...rows.values()]);
       });
     } catch (reason) {
-      if (owns(read) && awaitingRoots()) scheduleRefresh(read);
       if (owns(read))
         error.set(
           reason instanceof Error && reason.message.includes('agent_directory_unavailable')
@@ -215,10 +211,10 @@ export function WorkspacePicker(props: {
     list = undefined;
     void load(read);
   };
-  const browse = (action: FolderAction) => {
+  const browse = (action: BrowseAction) => {
     const read = location();
     if (!owns(read) || action.location !== read.id || error()) return;
-    const directory = read.entries().find((entry) => entry.path === action.path);
+    const directory = read.entries().find((entry) => entry.name === action.name);
     if (directory) navigate([...read.trail, directory]);
   };
   const back = ({ location: original, roots = false }: { location: number; roots?: boolean }) => {
@@ -241,62 +237,46 @@ export function WorkspacePicker(props: {
       directory.path !== action.path
     )
       return;
-    if (props.close(props.instance))
-      void props.create({ kind: 'directory', path: directory.path }, directory.path);
-  };
-  const roots = async () => {
-    await host.refresh();
-    const page: AgentDirectoryPage = await host.query('agent', 'directories', { kind: 'roots' });
-    if (page.kind !== 'roots')
-      throw new UiError('The Host returned a different directory view. Reopen the folder.');
-    return page.roots;
-  };
-  /** Adds `path` as a workspace location and waits until the Host serves it. */
-  const addLocation = async (path: string) => {
-    if (operations.pending().length)
-      throw new UiError('Recover the unfinished settings action in Manage locations first.');
-    const current = await host.query('settings', 'workspaceLocations', {});
-    if (!current) throw new UiError('This Host does not manage workspace locations.');
-    const name =
-      (pathNames(path).at(-1) ?? path).replace(/[\u0000-\u001f\u007f]/g, ' ').trim() ||
-      tr('Workspace');
-    const labels = new Set(current.roots.map((root: DirectoryRootSpec) => root.label));
-    let label = name;
-    let suffix = 2;
-    while (labels.has(label)) label = `${name} (${suffix++})`;
-    const value: any = await operations.mutate('settings', 'updateWorkspaceLocations', {
-      source: current.source,
-      roots: [...current.roots, { label, path }],
-    });
-    if (value?.status === 'conflict')
-      throw new UiError('Workspace locations changed elsewhere. Reload before saving again.');
-    if (value?.status !== 'committed')
-      throw new UiError('The Host rejected these workspace locations.');
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const found = locateWorkspaceDirectory(await roots(), path);
-      if (found) return found;
-      await pause(500);
+    const targetRootId = props.targets
+      ? (activeTarget() as WorkspacePickerTarget | undefined)?.rootId
+      : undefined;
+    if (targetRootId && props.validateTarget) {
+      const invalid = props.validateTarget(targetRootId);
+      if (invalid) {
+        error.set(invalid);
+        return;
+      }
     }
-    throw new UiError('Locations saved. Waiting for the Host to apply them…');
-  };
-  /** Makes sure a workspace location holds `path`, adding one when none does. */
-  const resolve = async (path: string) => {
-    if (!locateWorkspaceDirectory(await roots(), path)) await addLocation(path);
-    return path;
+    if (props.close(props.instance))
+      void props.create({ kind: 'directory', path: directory.path }, directory.path, targetRootId);
   };
   /** Chooses the workspace with the system's folder dialog (the desktop window's). */
   const chooseFolder = () => {
-    if (!alive || !props.current() || picking() || managing()) return;
+    if (!alive || !props.current() || picking()) return;
     picking.set(true);
     error.set('');
     void (async () => {
       try {
         // The dialog stays open as long as the user needs it.
-        const path: string | null = await shell.call('workspace.chooseFolder', {}, { timeout: 0 });
+        const currentTarget = activeTarget();
+        const wslDistro = currentTarget ? currentTarget.wslDistro : host.wslDistro;
+        const folderParams = wslDistro ? { wslDistro } : {};
+        const path: string | null = await shell.call('workspace.chooseFolder', folderParams, {
+          timeout: 0,
+        });
         if (!path || !alive || !props.current()) return;
-        const resolved = await resolve(path);
-        if (alive && props.close(props.instance))
-          void props.create({ kind: 'directory', path: resolved }, path);
+        const targetRootId = props.targets
+          ? (currentTarget as WorkspacePickerTarget | undefined)?.rootId
+          : undefined;
+        if (targetRootId && props.validateTarget) {
+          const invalid = props.validateTarget(targetRootId);
+          if (invalid) {
+            error.set(invalid);
+            return;
+          }
+        }
+        if (props.close(props.instance))
+          void props.create({ kind: 'directory', path }, path, targetRootId);
       } catch (reason) {
         if (alive)
           error.set(
@@ -324,26 +304,23 @@ export function WorkspacePicker(props: {
   const activate = (read: Location) => {
     if (!owns(read)) return;
     const directory = matches()[index()];
-    if (directory) browse({ location: read.id, path: directory.path });
+    if (directory) browse({ location: read.id, name: directory.name });
   };
   effect(() => {
-    if (!awaitingRoots() && !loading() && !error() && matches().length < count()) void load();
+    if (!loading() && !error() && matches().length < count()) void load();
   });
   cleanup(() => {
     alive = false;
-    clearTimeout(refreshTimer);
-    removeKeys();
-    removeSearchKeys();
   });
   void load();
   return (
-    <Dialog
+    <WindowDialog
       animation="none"
-      closeOnEscape={!managing()}
-      closeOnBackdropPress={!managing()}
-      closeOnSwipe={!managing()}
+      closeOnEscape
+      closeOnBackdropPress
+      closeOnSwipe
       onOpenChange={() => {
-        if (!managing()) props.close(props.instance);
+        props.close(props.instance);
       }}
       style={{
         flex: 1,
@@ -354,19 +331,7 @@ export function WorkspacePicker(props: {
         paddingTop: dialogTop(16),
       }}
     >
-      <If when={managing()}>
-        <WorkspaceLocations
-          close={(roots) =>
-            batch(() => {
-              refreshSession = true;
-              awaitingRoots.set(roots);
-              managing.set(false);
-              navigate([]);
-            })
-          }
-        />
-      </If>
-      <Each of={managing() ? [] : [location().id]} key={(id: number) => id}>
+      <Each of={[location().id]} key={(id: number) => id}>
         {() => {
           const read = location();
           const status = () => (
@@ -374,18 +339,13 @@ export function WorkspacePicker(props: {
               when={Boolean(error()) && !matches().length}
               else={
                 <View style={{ gap: 8, padding: 12 }}>
-                  <If when={awaitingRoots()}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
-                      {tr('Locations saved. Waiting for the Host to apply them…')}
-                    </Text>
-                  </If>
-                  <If when={loading() && !awaitingRoots()}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
+                  <If when={loading()}>
+                    <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {tr('Loading folders…')}
                     </Text>
                   </If>
-                  <If when={!awaitingRoots() && !loading() && !error() && !matches().length}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
+                  <If when={!loading() && !error() && !matches().length}>
+                    <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {query()
                         ? tr('No matching folders.')
                         : read.trail.length
@@ -405,22 +365,22 @@ export function WorkspacePicker(props: {
               />
             </If>
           );
+          effect(() => {
+            if (!cardFocused()) return;
+            cleanup(keymap.bind('alt+up', () => back({ location: read.id }), { when: 'always' }));
+            cleanup(keymap.bind('mod+enter', () => chooseCurrent(read), { when: 'always' }));
+          });
+          effect(() => {
+            if (!searchFocused()) return;
+            cleanup(keymap.bind('up', () => move(read, -1), { when: 'always', repeat: true }));
+            cleanup(keymap.bind('down', () => move(read, 1), { when: 'always', repeat: true }));
+            cleanup(keymap.bind('enter', () => activate(read), { when: 'always' }));
+            cleanup(keymap.bind('escape', () => props.close(props.instance), { when: 'always' }));
+          });
           return (
             <View
-              ref={(node) => {
-                removeKeys();
-                const unbind = [
-                  keymap.bind('alt+up', () => back({ location: read.id }), {
-                    when: 'always',
-                    within: node,
-                  }),
-                  keymap.bind('mod+enter', () => chooseCurrent(read), {
-                    when: 'always',
-                    within: node,
-                  }),
-                ];
-                removeKeys = () => unbind.forEach((remove) => remove());
-              }}
+              onFocusIn={() => cardFocused.set(true)}
+              onFocusOut={() => cardFocused.set(false)}
               style={{
                 width: '100%',
                 maxWidth: 720,
@@ -445,30 +405,93 @@ export function WorkspacePicker(props: {
                   style={{
                     flex: 1,
                     color: C.text,
-                    fontSize: 18,
+                    fontSize: fontSizes.title,
                     lineHeight: 24,
-                    fontWeight: '600',
+                    fontWeight: fontWeights.semibold,
                   }}
                 >
-                  {tr('Choose workspace')}
+                  {props.purpose === 'project'
+                    ? tr('Add project')
+                    : activeTarget() && !props.targets
+                      ? tr('Choose workspace on {computer}', { computer: activeTarget()!.name })
+                      : tr('Choose workspace')}
                 </Text>
                 <Button
                   accessibilityLabel={tr('Close workspace picker')}
                   tooltip={textTooltip(() => tr('Close · Esc'))}
                   onPress={inputAction(props.close, props.instance)}
                   style={{
-                    ...controlStyle,
+                    ...controlStyle(),
                     width: 32,
                     paddingHorizontal: 8,
                     alignItems: 'center',
                   }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="close" color={C.muted} />
                 </Button>
               </View>
+              <If when={(props.targets?.length ?? 0) > 1}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    gap: 6,
+                    paddingHorizontal: 16,
+                    paddingBottom: 8,
+                  }}
+                >
+                  <Each of={props.targets ?? []} key={(item) => item.rootId}>
+                    {(item) => {
+                      const active = () => selectedTargetId() === item().rootId;
+                      return (
+                        <Button
+                          accessibilityLabel={item().name}
+                          selected={active()}
+                          onPress={() => {
+                            if (selectedTargetId() === item().rootId) return;
+                            selectedTargetId.set(item().rootId);
+                            navigate([]);
+                          }}
+                          style={{
+                            ...controlStyle(),
+                            height: 28,
+                            paddingHorizontal: 10,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                            backgroundColor: active() ? stateLayer('selected') : 'transparent',
+                            borderColor: active() ? C.accent : C.line,
+                          }}
+                          surface="subtle"
+                          disabledStyle={controlDisabledStyle}
+                        >
+                          <Icon
+                            name={
+                              item().kind === 'wsl'
+                                ? 'terminal'
+                                : item().kind === 'remote'
+                                  ? 'globe'
+                                  : 'app'
+                            }
+                            size={13}
+                            color={active() ? C.text : C.secondary}
+                          />
+                          <Text
+                            style={{
+                              fontSize: fontSizes.small,
+                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                              color: active() ? C.text : C.secondary,
+                            }}
+                          >
+                            {item().kind === 'local' ? tr('This computer') : item().name}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
               <View
                 style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingBottom: 8 }}
               >
@@ -477,53 +500,42 @@ export function WorkspacePicker(props: {
                   accessibilityLabel={tr('Parent workspace folder')}
                   tooltip={textTooltip(() => shortcut(tr('Parent folder'), 'alt+up'))}
                   onPress={inputAction(back, { location: read.id })}
-                  style={{ ...controlStyle, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="back" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Parent')}</Text>
+                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                    {tr('Parent')}
+                  </Text>
                 </Button>
                 <Button
                   disabled={!read.trail.length}
                   accessibilityLabel={tr('Workspace locations')}
                   onPress={inputAction(back, { location: read.id, roots: true })}
-                  style={{ ...controlStyle, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="folder" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Locations')}</Text>
+                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                    {tr('Locations')}
+                  </Text>
                 </Button>
-                <Button
-                  accessibilityLabel={tr('Manage workspace locations')}
-                  onPress={inputAction(() => {
-                    removeKeys();
-                    removeSearchKeys();
-                    managing.set(true);
-                  }, null)}
-                  style={controlStyle}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Text style={{ color: C.accent, fontSize: 13 }}>{tr('Manage locations')}</Text>
-                </Button>
-                <If when={ownTitleBar && host.localFolderPicker !== false}>
+                <If when={ownTitleBar && localFilesystem()}>
                   <View style={{ flex: 1 }} />
                   <Button
                     disabled={picking()}
                     accessibilityLabel={tr('Choose a folder on this computer')}
                     onPress={inputAction(chooseFolder, null)}
-                    style={{ ...controlStyle, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                    hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
+                    style={{
+                      ...controlStyle(),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name="folder" color={C.accent} />
-                    <Text style={{ color: C.accent, fontSize: 13 }}>
+                    <Icon name="folder" color={C.accentText} />
+                    <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
                       {picking() ? tr('Opening folder…') : tr('Choose folder…')}
                     </Text>
                   </Button>
@@ -531,28 +543,9 @@ export function WorkspacePicker(props: {
               </View>
               <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
                 <Input
-                  ref={(node) => {
-                    removeSearchKeys();
-                    const unbind = [
-                      keymap.bind('up', () => move(read, -1), {
-                        when: 'always',
-                        repeat: true,
-                        within: node,
-                      }),
-                      keymap.bind('down', () => move(read, 1), {
-                        when: 'always',
-                        repeat: true,
-                        within: node,
-                      }),
-                      keymap.bind('enter', () => activate(read), { when: 'always', within: node }),
-                      keymap.bind('escape', () => props.close(props.instance), {
-                        when: 'always',
-                        within: node,
-                      }),
-                    ];
-                    removeSearchKeys = () => unbind.forEach((remove) => remove());
-                  }}
-                  autoFocus
+                  onFocus={() => searchFocused.set(true)}
+                  onBlur={() => searchFocused.set(false)}
+                  autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                   accessibilityLabel={tr('Search workspace folders')}
                   value={query()}
                   onChange={({ value: text }) => {
@@ -567,15 +560,18 @@ export function WorkspacePicker(props: {
                     color: C.text,
                     height: compact() ? 32 : 40,
                     backgroundColor: C.background,
-                    borderRadius: inputBorderRadius,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
+                    borderRadius: inputBorderRadius(),
                     paddingHorizontal: 12,
-                    fontSize: 14,
+                    fontSize: fontSizes.body,
                   }}
+                  focusStyle={{ borderColor: C.accent }}
                 />
               </View>
               <List
                 each={matches()}
-                keyExtractor={(entry) => entry.path}
+                keyExtractor={(entry) => entry.name}
                 ref={(node) => {
                   list = node;
                 }}
@@ -583,21 +579,20 @@ export function WorkspacePicker(props: {
                 header={() => (
                   <View style={{ gap: 4, paddingHorizontal: 16, paddingBottom: 12 }}>
                     <Text
-                      style={{ color: C.text, fontSize: 13, lineHeight: 16, fontWeight: '600' }}
+                      style={{ color: C.text, ...captionTextStyle, fontWeight: fontWeights.medium }}
                     >
                       {read.trail.length
                         ? tr('Folder · {name}', { name: read.trail.at(-1)!.name })
                         : tr('Workspace locations')}
                     </Text>
                     <Text
-                      style={[
-                        { color: C.muted, fontSize: 12, lineHeight: 16 },
-                        { userSelect: 'text' },
-                      ]}
+                      style={[{ color: C.muted, ...menuDetailTextStyle }, { userSelect: 'text' }]}
                     >
                       {currentDirectory(read)?.path ??
                         read.trail.at(-1)?.path ??
-                        tr('Open a location, then choose a workspace folder.')}
+                        (props.purpose === 'project'
+                          ? tr('Open a location, then choose a project folder.')
+                          : tr('Open a location, then choose a workspace folder.'))}
                     </Text>
                     <If when={matches().length > 0 && Boolean(error())}>
                       <InlineCallout
@@ -631,7 +626,7 @@ export function WorkspacePicker(props: {
                     selected={isSelected(entry())}
                     onPress={inputAction(browse, {
                       location: read.id,
-                      path: entry().path,
+                      name: entry().name,
                     })}
                     style={{
                       height: 32,
@@ -639,14 +634,18 @@ export function WorkspacePicker(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 12,
-                      backgroundColor: isSelected(entry()) ? C.line : C.surface,
+                      backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
-                    hoverStyle={{ backgroundColor: C.raised }}
-                    focusStyle={{ backgroundColor: C.raised }}
+                    focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name="folder" color={C.muted} />
-                    <Text style={[{ flex: 1, color: C.text, fontSize: 13 }, { numberOfLines: 1 }]}>
+                    <Icon name="folder" color={C.secondary} />
+                    <Text
+                      style={[
+                        { flex: 1, color: C.text, fontSize: fontSizes.secondary },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
                       {entry().name}
                     </Text>
                     <Icon name="right" color={C.muted} />
@@ -657,16 +656,36 @@ export function WorkspacePicker(props: {
                 style={{
                   flexDirection: 'row',
                   justifyContent: 'flex-end',
+                  alignItems: 'center',
+                  gap: 8,
                   paddingHorizontal: 16,
                   paddingVertical: 12,
                   borderTopWidth: 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
                 <Button
+                  accessibilityLabel={tr('Cancel')}
+                  onPress={inputAction(props.close, props.instance)}
+                  style={controlStyle()}
+                  hoverStyle={controlHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                >
+                  <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>
+                </Button>
+                <Button
                   disabled={!currentDirectory(read) || !!error()}
-                  accessibilityLabel={tr('Use this workspace folder')}
-                  tooltip={textTooltip(() => shortcut(tr('Use this folder'), 'mod+enter'))}
+                  accessibilityLabel={
+                    props.purpose === 'project'
+                      ? tr('Add this project folder')
+                      : tr('Use this workspace folder')
+                  }
+                  tooltip={textTooltip(() =>
+                    shortcut(
+                      props.purpose === 'project' ? tr('Add project') : tr('Use this folder'),
+                      'mod+enter',
+                    ),
+                  )}
                   onPress={
                     currentDirectory(read)
                       ? inputAction(choose, {
@@ -675,20 +694,21 @@ export function WorkspacePicker(props: {
                         })
                       : undefined
                   }
-                  style={{ ...controlStyle, backgroundColor: C.accent }}
-                  hoverStyle={{ backgroundColor: C.accentHover }}
-                  focusStyle={{ backgroundColor: C.accentHover }}
-                  disabledStyle={{ ...controlDisabledStyle, backgroundColor: C.line }}
+                  style={{ ...controlStyle(), backgroundColor: C.action }}
+                  surface="action"
+                  disabledStyle={controlDisabledStyle}
                 >
                   <Text
                     style={{
-                      color: currentDirectory(read) && !error() ? C.background : C.muted,
-                      fontSize: 13,
-                      lineHeight: 16,
-                      fontWeight: '600',
+                      color:
+                        platform.idiom === 'terminal' && (!currentDirectory(read) || !!error())
+                          ? C.muted
+                          : C.onAction,
+                      ...captionTextStyle,
+                      fontWeight: fontWeights.medium,
                     }}
                   >
-                    {tr('Use this folder')}
+                    {props.purpose === 'project' ? tr('Add project') : tr('Use this folder')}
                   </Text>
                 </Button>
               </View>
@@ -696,6 +716,6 @@ export function WorkspacePicker(props: {
           );
         }}
       </Each>
-    </Dialog>
+    </WindowDialog>
   );
 }

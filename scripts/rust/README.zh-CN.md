@@ -25,8 +25,9 @@
 
 ## 编译环境与 V8 预编译包
 
-- **macOS** — 需要 Xcode 26+ 以及 `libclang`（用于生成 SQLite preupdate-hook 绑定）。
-- **Linux** — 需要 GLib、X11/XCB、`xkbcommon`、Wayland、Fontconfig、FreeType 开发头文件、`libclang`、`cargo-zigbuild` 与 Zig（具体环境对齐 [`.github/workflows/npm-publication.yml`](../../.github/workflows/npm-publication.yml)）。
+- **macOS** — 需要 Xcode 26+ 以及 `libclang`（用于生成 SQLite preupdate-hook 绑定）。本地开发可运行一次 `just setup-dev-signing` 创建 `Maka Local Dev` 自签代码签名证书，避免每次重建导致 macOS 录屏/辅助功能/麦克风权限失效（也可手动指定 `MAKA_CODESIGN_IDENTITY`）。
+- **Linux** — 需要 GLib、X11/XCB、`xkbcommon`、Wayland、Fontconfig、FreeType 开发头文件、`libclang`、`cargo-zigbuild` 与 Zig（具体环境对齐 [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml)）。
+- **Windows** — 需要 Visual Studio Build Tools（MSVC）、Git for Windows（`sh` 加入 `PATH`）以及 LLVM（支持 `wasm32` 目标的 `clang` 加入 `PATH` 并提供 `libclang`，如 `LIBCLANG_PATH=C:\Program Files\LLVM\bin`，用于 `maka-server-web` 构建内嵌 NSH Web 资源与 `bindgen`）。
 - **V8 缓存** — Release 构建按 [`v8-prebuilts.json`](v8-prebuilts.json) 下载关闭了 LGPL glibc 数学库的预编译 V8 静态库并缓存至 `target/v8`（或 `$CARGO_TARGET_DIR/v8`），校验 SHA-256 摘要后复用；若未命中锁定配置则会回退到耗时的 V8 源码编译（需 Python、Git 与 Clang/libclang 19+）。
 
 ## 依赖与许可证清单
@@ -44,14 +45,15 @@ node scripts/rust/notices.mjs check
 
 ## CI
 
-测试套件统一在 [`scripts/ci/suites.mjs`](../ci/suites.mjs) 定义，本地 `just` 与 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 共用 [`scripts/ci.mjs`](../ci.mjs) 执行：
+测试套件统一在 [`scripts/ci/suites.mjs`](../ci/suites.mjs) 定义，本地 `just`、[`.github/workflows/pr.yml`](../../.github/workflows/pr.yml) 与 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 共用 [`scripts/ci.mjs`](../ci.mjs) 执行：
 
 ```sh
-node scripts/ci.mjs plan --base origin/rust-preview
+node scripts/ci.mjs check pr
+node scripts/ci.mjs plan --base origin/main
 node scripts/ci.mjs run bridge
 ```
 
-PR 计划根据 Cargo 反向依赖图以及声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）精准计算受影响套件；改动公共配置则触发全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。
+PR 仅运行轻量 `test` 门禁（`node scripts/ci.mjs check pr`）；合入 `main` 后按 Cargo 反向依赖图与声明的运行时资源（如内置 `skills/`、产品包与辅助子进程二进制）执行全量 root 验证，并由每日定时任务跑全量矩阵。主构建任务产出一份包含运行时资源的 `cargo nextest` 归档，由各平台测试节点分片消费。
 
 ## 性能基准测试
 

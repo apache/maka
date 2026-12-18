@@ -21,18 +21,19 @@ import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/inde
 import { createText, UiError, errorText } from './text';
 import { tr } from './locale';
 import { cleanup, Clipboard, computed, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { AgentHistorySourceRead } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import type { Host } from './host';
 import { messageBytes } from './history';
 import { Icon } from './Icon';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   controlStyle,
   quietFocusStyle,
+  stateLayer,
   textTooltip,
 } from './ui';
 
@@ -66,6 +67,7 @@ export function createToolSource(
     path: path === null ? null : (path.slice() as NonNullable<AgentHistorySourceRead['path']>),
   };
   const content = signal(''),
+    loadedBytes = signal(0),
     total = signal<number | null>(null),
     format = signal('');
   const busy = signal(false),
@@ -74,10 +76,10 @@ export function createToolSource(
   cleanup(() => {
     alive = false;
   });
-  const complete = () => total() !== null && messageBytes(content()) === total();
+  const complete = () => total() !== null && loadedBytes() === total();
   const read = async () => {
     if (!alive || busy() || complete()) return;
-    const offset = messageBytes(content());
+    const offset = loadedBytes();
     busy.set(true);
     error.set('');
     try {
@@ -108,7 +110,7 @@ export function createToolSource(
         (original.presentation !== undefined &&
           tool?.call?.presentation !== original.presentation) ||
         source.offset !== offset ||
-        messageBytes(content()) !== offset ||
+        loadedBytes() !== offset ||
         !Number.isSafeInteger(source.totalBytes) ||
         source.totalBytes < 0 ||
         end > source.totalBytes ||
@@ -124,6 +126,7 @@ export function createToolSource(
         throw new UiError('The original tool source could not be verified.');
       total.set(source.totalBytes);
       format.set(source.format);
+      loadedBytes.set(end);
       content.set(content() + source.text);
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not read the tool details.'));
@@ -143,7 +146,18 @@ export function createToolSource(
       return undefined;
     }
   };
-  return { original, content, total, format, busy, error, complete, read, json };
+  return {
+    original,
+    content,
+    bytes: loadedBytes,
+    total,
+    format,
+    busy,
+    error,
+    complete,
+    read,
+    json,
+  };
 }
 export type ToolSource = ReturnType<typeof createToolSource>;
 
@@ -152,7 +166,7 @@ export function ToolFieldDivider() {
     <If when={platform.idiom !== 'terminal'}>
       <View
         accessibilityElementsHidden
-        style={[{ height: 1, backgroundColor: C.line }, { pointerEvents: 'none' }]}
+        style={[{ height: 1, backgroundColor: C.lineSoft }, { pointerEvents: 'none' }]}
       />
     </If>
   );
@@ -198,8 +212,8 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
           accessibilityLabel={props.label}
           tooltip={textTooltip(() => (copied() ? tr('Copied') : props.label))}
           onPress={action()}
-          style={{ ...controlStyle, width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
+          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           activeStyle={{ opacity: 0.72 }}
           focusStyle={quietFocusStyle()}
         >
@@ -247,9 +261,8 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
       <If when={!source.complete()}>
         <Button
           disabled={!source.error()}
-          style={controlStyle}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
-          focusStyle={{ backgroundColor: C.line }}
+          style={controlStyle()}
+          focusStyle={quietFocusStyle()}
           onPress={inputAction(source.read, {
             sessionId: source.original.sessionId,
             key: source.original.key,
@@ -257,8 +270,8 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
           })}
         >
           <Text style={{ color: C.muted }}>
-            {source.error() ? tr('Retry original source') : tr('Reading…')} ·{' '}
-            {messageBytes(source.content())}/{source.total() ?? '?'} {tr('bytes')}
+            {source.error() ? tr('Retry original source') : tr('Reading…')} · {source.bytes()}/
+            {source.total() ?? '?'} {tr('bytes')}
           </Text>
         </Button>
       </If>

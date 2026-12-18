@@ -272,6 +272,10 @@ covers [globals] Headers
 covers [globals] Request
 covers [globals] Response
 covers [globals] fetch
+# web-fetch-stream: no network here, so the request fails; StubParts.test.tsx streams it.
+tap id:case-web-fetch-stream
+expect stream.state=failed
+expect stream.lines=[]
 # web-streams
 tap id:case-web-streams
 expect readable.read=[a:false,b:false,undefined:true]

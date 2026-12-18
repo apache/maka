@@ -626,7 +626,7 @@ fn ButtonRows() -> impl IntoElement {
         .flex_1()
         .child(text(move || format!("pressed {:?}", pressed.get())))
         .child(
-            virtual_list(20, move |at| {
+            list(20, move |at| {
                 crate::test_ui::button()
                     .title(move || format!("row {}", at.index()))
                     .on_press(move || pressed.set(Some(at.index())))

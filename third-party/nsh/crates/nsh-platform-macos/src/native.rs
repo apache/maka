@@ -71,8 +71,8 @@ use objc2::{
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue, NSPoint,
-    NSRect, NSString, NSURL,
+    NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSRect, NSString, NSURL,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -282,6 +282,17 @@ impl NativeState {
     /// its image loads check their redirects against.
     pub(crate) fn access(&self) -> Arc<Access> {
         self.access.borrow().clone().unwrap_or_default()
+    }
+
+    /// Whether a hosted web view is still being made, loading its page or
+    /// painting the finished page for the first time.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hosted_content_loading(&self) -> bool {
+        let waiting = self.waiting.borrow();
+        self.hosts.borrow().iter().any(|(id, host)| match host {
+            Host::Web(web) => waiting.contains_key(id) || web.busy(),
+            _ => false,
+        })
     }
 
     /// Drops every control (the app stopped): media stops playing.
@@ -740,8 +751,10 @@ pub(crate) fn resized(view: &NshView) {
         return;
     }
     let rect = bounds(s.frame.size.width.0, s.frame.size.height.0);
-    for native in &mut s.natives {
-        native.rect = rect;
+    if let Some(natives) = s.natives.as_deref_mut() {
+        for native in natives {
+            native.rect = rect;
+        }
     }
 }
 
@@ -760,7 +773,7 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
     match (hosts.get_mut(&view.id()), props) {
         (Some(Host::Video(video)), NativeProps::Video(p)) => {
             let base = surface.native.asset_base.borrow();
-            video.set(p, base.as_ref());
+            video.set(surface, p, base.as_ref());
         }
         (Some(Host::Web(web)), NativeProps::WebView(p)) => web.set(p),
         _ => log::debug!("native: props for a view of another kind"),
@@ -817,6 +830,11 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
         Command::Seek(seconds) => {
             if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
                 video.seek(*seconds);
+            }
+        }
+        Command::CaptureFrame { request, time } => {
+            if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
+                video.capture_frame(surface, request, *time);
             }
         }
         Command::Native { name, args } => {
@@ -921,7 +939,7 @@ pub(crate) fn web_focused(surface: &Surface) -> bool {
     let Some(responder) = crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| w.firstResponder())
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
     else {
         return false;
     };
@@ -1023,12 +1041,17 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
             continue;
         };
         if let Some(window) = shown.window() {
-            let focused = window.firstResponder().is_some_and(|r| {
-                r.downcast_ref::<NSView>()
-                    .is_some_and(|v| v.isDescendantOf(&shown))
-            });
+            let focused = crate::popup::focus_window(&window)
+                .firstResponder()
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSView>()
+                        .is_some_and(|v| v.isDescendantOf(&shown))
+                });
             if focused {
-                window.makeFirstResponder(Some(crate::input::root_in(surface, &window).ns()));
+                crate::popup::make_first_responder(
+                    &window,
+                    Some(crate::input::root_in(surface, &window).ns()),
+                );
             }
         }
         // SAFETY: NSView's designated initializer.
@@ -1045,10 +1068,15 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
                 }
             }
             image.addSubview(&clip);
-            holder
-                .state_mut()
-                .natives
-                .retain(|n| !std::ptr::eq(&*n.view, &*shown));
+            {
+                let mut s = holder.state_mut();
+                if let Some(natives) = s.natives.as_deref_mut() {
+                    natives.retain(|n| !std::ptr::eq(&*n.view, &*shown));
+                    if natives.is_empty() {
+                        s.natives = None;
+                    }
+                }
+            }
             clip.addSubview(&shown);
             let (f, c) = (place.frame, place.clip);
             shown.setFrame(NSRect::new(
@@ -1351,6 +1379,11 @@ unsafe impl Encode for CMTime {
     );
 }
 
+// SAFETY: pointer encoding for CoreMedia's `CMTime*`.
+unsafe impl objc2::RefEncode for CMTime {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+}
+
 impl CMTime {
     fn from_seconds(seconds: f64) -> Self {
         Self {
@@ -1395,6 +1428,8 @@ struct Status {
     loaded: Cell<bool>,
     failed: Cell<bool>,
     buffering: Cell<bool>,
+    /// The poster layer, until the video's first frame is ready.
+    poster: RefCell<Option<Retained<objc2_quartz_core::CALayer>>>,
 }
 
 /// A video: its player and the view showing it.
@@ -1407,6 +1442,8 @@ struct VideoHost {
     shown: Option<Retained<NSView>>,
     /// The `AVPlayerLayer` (without controls).
     layer: Option<Retained<AnyObject>>,
+    /// The image shown until the first frame loads.
+    poster: Option<Retained<objc2_quartz_core::CALayer>>,
     time_observer: Option<Retained<AnyObject>>,
     end_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     status: Rc<Status>,
@@ -1428,6 +1465,7 @@ impl VideoHost {
             player: None,
             shown: None,
             layer: None,
+            poster: None,
             time_observer: None,
             end_observer: None,
             status: Rc::default(),
@@ -1445,7 +1483,7 @@ impl VideoHost {
         self.prepared = Some(p.source.clone());
     }
 
-    fn set(&mut self, p: &VideoProps, base: Option<&AssetBase>) {
+    fn set(&mut self, surface: &Rc<Surface>, p: &VideoProps, base: Option<&AssetBase>) {
         if !av_foundation() {
             return;
         }
@@ -1460,6 +1498,13 @@ impl VideoHost {
         };
         if reopened {
             self.open(p.source.as_deref(), base);
+        }
+        if reopened || p.poster != old.poster {
+            self.set_poster(surface, p.poster.as_deref(), p.resize_mode);
+        } else if p.resize_mode != old.resize_mode
+            && let Some(poster) = &self.poster
+        {
+            poster.setContentsGravity(gravity(p.resize_mode));
         }
         if first || reopened || p.controls != old.controls {
             self.show(p.controls);
@@ -1514,6 +1559,59 @@ impl VideoHost {
             }
         }
         self.props = Some(p.clone());
+    }
+
+    /// Shows `source` (an image) under the player until its first frame is
+    /// ready; `None` shows nothing.
+    fn set_poster(&mut self, surface: &Rc<Surface>, source: Option<&str>, mode: ResizeMode) {
+        self.clear_poster();
+        // The first frame is there: it replaces the poster.
+        if self.status.loaded.get() {
+            return;
+        }
+        let Some(source) = source else { return };
+        let layer = objc2_quartz_core::CALayer::new();
+        layer.setContentsGravity(gravity(mode));
+        layer.setFrame(self.view.bounds());
+        layer.setAutoresizingMask(
+            objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
+                | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
+        );
+        if let Some(parent) = self.view.layer() {
+            parent.insertSublayer_atIndex(&layer, 0);
+        }
+        self.poster = Some(layer.clone());
+        *self.status.poster.borrow_mut() = Some(layer.clone());
+        let scale = self
+            .view
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor()) as f32;
+        let name = source.to_owned();
+        crate::image::load(
+            surface,
+            source,
+            scale.max(1.0),
+            move |result| match result {
+                Ok(bitmap) => {
+                    // SAFETY: a CGImage is a valid CALayer contents object.
+                    unsafe {
+                        layer.setContents(Some(
+                            &*(&*bitmap.image as *const objc2_core_graphics::CGImage
+                                as *const AnyObject),
+                        ))
+                    };
+                }
+                Err(message) => log::warn!("video poster {name}: {message}"),
+            },
+        );
+    }
+
+    /// Removes the poster, if one shows.
+    fn clear_poster(&mut self) {
+        self.status.poster.take();
+        if let Some(layer) = self.poster.take() {
+            layer.removeFromSuperlayer();
+        }
     }
 
     /// Opens `source` (or nothing).
@@ -1598,6 +1696,7 @@ impl VideoHost {
 
     /// Stops the player and stops observing it.
     fn close(&mut self) {
+        self.clear_poster();
         if let (Some(player), Some(token)) = (&self.player, self.time_observer.take()) {
             // SAFETY: removes the observer this host added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
@@ -1698,6 +1797,156 @@ impl VideoHost {
             let _: () = unsafe { msg_send![player, setRate: props.rate] };
         }
     }
+
+    fn capture_frame(&self, surface: &Rc<Surface>, request: &str, time: Option<f64>) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter
+                .emit(EventKind::FrameCapture, || frame_capture_error(req, msg));
+        };
+        let Some(player) = &self.player else {
+            emit_err("video player is not ready");
+            return;
+        };
+        // SAFETY: AVPlayer's documented properties.
+        let item: Option<Retained<AnyObject>> = unsafe { msg_send![player, currentItem] };
+        let Some(item) = item else {
+            emit_err("video has no loaded item");
+            return;
+        };
+        let asset: Option<Retained<AnyObject>> = unsafe { msg_send![&*item, asset] };
+        let Some(asset) = asset else {
+            emit_err("video has no asset");
+            return;
+        };
+        let target = match time {
+            Some(secs) => CMTime::from_seconds(secs.max(0.0)),
+            None => unsafe { msg_send![player, currentTime] },
+        };
+        let Some(cls) = class(c"AVAssetImageGenerator") else {
+            emit_err("AVAssetImageGenerator is unavailable");
+            return;
+        };
+        // SAFETY: AVAssetImageGenerator factory & configuration on main thread.
+        let generator: Option<Retained<AnyObject>> =
+            unsafe { msg_send![cls, assetImageGeneratorWithAsset: &*asset] };
+        let Some(generator) = generator else {
+            emit_err("failed to create AVAssetImageGenerator");
+            return;
+        };
+        let zero = CMTime::from_seconds(0.0);
+        unsafe {
+            let _: () = msg_send![&*generator, setAppliesPreferredTrackTransform: true];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
+        }
+        let Some(control) = surface.event_control() else {
+            return;
+        };
+        let id = self.view.id();
+        let req = request.to_owned();
+        let generator = SendObj(generator);
+        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
+            dispatch2::DispatchQueueGlobalPriority::Default,
+        ))
+        .exec_async(move || {
+            let generator = generator;
+            objc2::rc::autoreleasepool(|_| {
+                let payload = capture_av_frame(&generator.0, target, req);
+                control.dispatch_event(id, EventKind::FrameCapture, payload);
+            });
+        });
+    }
+}
+
+struct SendObj(Retained<AnyObject>);
+// SAFETY: the AVAssetImageGenerator is configured before transfer and is
+// exclusively owned and used on one background dispatch task.
+unsafe impl Send for SendObj {}
+
+fn frame_capture_error(request: String, message: String) -> EventPayload {
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("error", PayloadValue::Str(message)),
+    ])
+}
+
+fn cg_image_to_png(image: &objc2_core_graphics::CGImage) -> Option<Vec<u8>> {
+    use objc2_core_foundation::{CFMutableData, CFString};
+    use objc2_image_io::CGImageDestination;
+    let out = CFMutableData::new(None, 0)?;
+    // SAFETY: valid mutable PNG image destination for 1 CGImage.
+    let writer =
+        unsafe { CGImageDestination::with_data(&out, &CFString::from_str("public.png"), 1, None) }?;
+    unsafe {
+        writer.add_image(image, None);
+        if !writer.finalize() {
+            return None;
+        }
+    }
+    Some(out.to_vec())
+}
+
+fn capture_av_frame(generator: &AnyObject, target: CMTime, request: String) -> EventPayload {
+    let mut err: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: AVAssetImageGenerator::copyCGImageAtTime:actualTime:error: returns
+    // a +1 retained CGImageRef (or null) and writes an autoreleased NSError on failure.
+    let mut raw: *mut objc2_core_graphics::CGImage = unsafe {
+        msg_send![
+            generator,
+            copyCGImageAtTime: target,
+            actualTime: std::ptr::null_mut::<CMTime>(),
+            error: &mut err
+        ]
+    };
+    if raw.is_null() {
+        let relaxed = CMTime::from_seconds(1.0);
+        err = std::ptr::null_mut();
+        unsafe {
+            let _: () = msg_send![generator, setRequestedTimeToleranceBefore: relaxed];
+            let _: () = msg_send![generator, setRequestedTimeToleranceAfter: relaxed];
+            raw = msg_send![
+                generator,
+                copyCGImageAtTime: target,
+                actualTime: std::ptr::null_mut::<CMTime>(),
+                error: &mut err
+            ];
+        }
+    }
+    let Some(ptr) = std::ptr::NonNull::new(raw) else {
+        let message = if !err.is_null() {
+            // SAFETY: err is a valid NSError pointer returned by copyCGImageAtTime.
+            let desc: Retained<NSString> = unsafe { msg_send![err, localizedDescription] };
+            desc.to_string()
+        } else {
+            "failed to extract video frame".to_owned()
+        };
+        return frame_capture_error(request, message);
+    };
+    // SAFETY: copyCGImageAtTime follows the Create rule (+1 retained CGImageRef).
+    let cg = unsafe { objc2_core_foundation::CFRetained::from_raw(ptr) };
+    let width = objc2_core_graphics::CGImage::width(Some(&cg)) as f64;
+    let height = objc2_core_graphics::CGImage::height(Some(&cg)) as f64;
+    let Some(png) = cg_image_to_png(&cg) else {
+        return frame_capture_error(request, "failed to encode video frame as PNG".to_owned());
+    };
+    let uri = nsh_core::platform::clipboard::data_uri("image/png", &png);
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("uri", PayloadValue::Str(uri)),
+        ("width", PayloadValue::Number(width)),
+        ("height", PayloadValue::Number(height)),
+    ])
+}
+
+/// How a poster fits its box, as the video's own gravity does.
+fn gravity(mode: ResizeMode) -> &'static objc2_quartz_core::CALayerContentsGravity {
+    match mode {
+        ResizeMode::Cover => unsafe { objc2_quartz_core::kCAGravityResizeAspectFill },
+        ResizeMode::Stretch => unsafe { objc2_quartz_core::kCAGravityResize },
+        _ => unsafe { objc2_quartz_core::kCAGravityResizeAspect },
+    }
 }
 
 /// Seeks `player` to `seconds`, to the frame.
@@ -1773,6 +2022,9 @@ fn report(player: &AnyObject, emitter: &Emitter, status: &Status) {
         // AVPlayerItemStatus: 1 ready to play, 2 failed.
         let state: isize = msg_send![&item, status];
         if state == 1 && !status.loaded.replace(true) {
+            if let Some(poster) = status.poster.take() {
+                poster.removeFromSuperlayer();
+            }
             let size: CGSize = msg_send![&item, presentationSize];
             emitter.emit(EventKind::Load, || {
                 EventPayload::Map(vec![
@@ -1828,8 +2080,12 @@ struct WebIvars {
     file: RefCell<Option<String>>,
     /// The web view's `allowOrigin`, from its latest props.
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
+    /// The web view's `allowNavigation`, from its latest props.
+    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+    /// A navigation whose page may not have painted yet is under way.
+    loading: Rc<Cell<bool>>,
 }
 
 define_class!(
@@ -1880,7 +2136,12 @@ define_class!(
                 ivars.file.borrow().as_deref(),
                 main,
                 &url,
-            );
+            ) && (!main
+                || ivars
+                    .allow_navigation
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|h| h.allows(&url)));
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
                 let message = format!("navigation to {url} is not granted");
@@ -1897,6 +2158,9 @@ define_class!(
             // and later).
             let download =
                 allowed && self.wants_download() && web_download::should_download(action);
+            if !allowed || download {
+                self.ivars().loading.set(false);
+            }
             // WKNavigationActionPolicyCancel = 0, Allow = 1, Download = 2.
             decide.call((if download { 2 } else { allowed as isize },));
         }
@@ -1927,6 +2191,30 @@ define_class!(
             }
             // WKPermissionDecisionGrant = 1, Deny = 2.
             decide.call((if granted { 1 } else { 2 },));
+        }
+
+        /// `<input type="file">`: the open panel, the files the user chose
+        /// to the page. Without this method WebKit shows nothing.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web: &AnyObject,
+            parameters: &AnyObject,
+            _frame: &AnyObject,
+            complete: &block2::Block<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            // SAFETY: WebKit's documented WKOpenPanelParameters.
+            let (multiple, folders) = unsafe {
+                let multiple: bool = msg_send![parameters, allowsMultipleSelection];
+                let folders: bool = msg_send![parameters, allowsDirectories];
+                (multiple, folders)
+            };
+            crate::file_requests::web_open_panel(
+                self.ivars().emitter.surface.upgrade(),
+                multiple,
+                folders,
+                complete.copy(),
+            );
         }
 
         /// What the page cannot show, or the server sends as an attachment,
@@ -1966,6 +2254,7 @@ define_class!(
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
             self.ivars().evaluations.navigated();
+            self.ivars().loading.set(true);
             self.ivars().navigation.set(navigation.map(download_key));
             self.emit(EventKind::LoadStart, || navigation_state(web, true));
             self.emit(EventKind::NavigationStateChange, || {
@@ -1976,6 +2265,7 @@ define_class!(
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
             self.ivars().evaluations.process_terminated();
+            self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
             self.emit(EventKind::Error, || {
                 EventPayload::Map(vec![
@@ -1993,6 +2283,7 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
+            self.ivars().loading.set(false);
             if let Some(navigation) = navigation {
                 self.ivars().downloading.borrow_mut().remove(&download_key(navigation));
             }
@@ -2026,6 +2317,7 @@ impl WebHandler {
         access: Option<Arc<Access>>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+        loading: Rc<Cell<bool>>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             emitter,
@@ -2036,7 +2328,9 @@ impl WebHandler {
             downloading: RefCell::default(),
             file: RefCell::new(None),
             allow_origin: RefCell::default(),
+            allow_navigation: RefCell::default(),
             evaluations,
+            loading,
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -2066,7 +2360,14 @@ impl WebHandler {
         *self.ivars().allow_origin.borrow_mut() = origin;
     }
 
+    /// The web view's `allowNavigation`: its next navigations are checked
+    /// with it.
+    fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
+        *self.ivars().allow_navigation.borrow_mut() = hosts;
+    }
+
     fn failed(&self, navigation: Option<&AnyObject>, err: &AnyObject) {
+        self.ivars().loading.set(false);
         let downloading = navigation.is_some_and(|navigation| {
             self.ivars()
                 .downloading
@@ -2271,6 +2572,10 @@ struct WebHost {
     /// Its surface's key, whose idle moments make the next spare web view
     /// after it takes one ([`Self::adopt`]).
     surface: u64,
+    /// A navigation whose page may not have painted yet is under way.
+    /// Only `busy` reads it, which only `dev` builds.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    loading: Rc<Cell<bool>>,
 }
 
 impl WebHost {
@@ -2302,12 +2607,14 @@ impl WebHost {
         let allows: web_download::Allows =
             Rc::new(move |url: &str| navigation_allowed(grant.as_deref(), None, None, true, url));
         let download = web_download::Transport::new(surface.mtm, emit, allows);
+        let loading = Rc::new(Cell::new(false));
         let handler = WebHandler::new(
             surface.mtm,
             Emitter::new(surface, view),
             access,
             download,
             evaluations,
+            loading.clone(),
         );
         WebHost {
             holder: objc2::rc::Weak::new(&**view),
@@ -2321,7 +2628,14 @@ impl WebHost {
             load_pending: false,
             load_waits: None,
             surface: surface.key(),
+            loading,
         }
+    }
+
+    /// Whether this view's page is still being made, loaded or first painted.
+    #[cfg(feature = "dev")]
+    fn busy(&self) -> bool {
+        self.hold_load || self.load_pending || self.loading.get()
     }
 
     /// Takes the spare `WKWebView` ([`SpareWeb`]) when one is there and `p`
@@ -2383,6 +2697,12 @@ impl WebHost {
                 if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
                     let _: () = msg_send![&config, setProcessPool: &*pool];
                 }
+                // A page's own full-screen control (`element.requestFullscreen`)
+                // is off unless the configuration turns it on, and Safari has
+                // it on: without it every page that asks for the screen does
+                // nothing when its button is clicked.
+                let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+                let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
                 if p.incognito {
                     let store: Retained<AnyObject> =
                         msg_send![class(c"WKWebsiteDataStore")?, nonPersistentDataStore];
@@ -2461,6 +2781,8 @@ impl WebHost {
         self.handler.set_defer_downloads(p.defer_downloads);
         // Before the source loads: it applies to that navigation.
         self.handler.set_allow_origin(p.allow_origin.clone());
+        self.handler
+            .set_allow_navigation(p.allow_navigation.clone());
         if self.props.is_none() && self.web.is_none() {
             // The core keeps `incognito` and the URL schemes from changing
             // once it is made.
@@ -2541,6 +2863,7 @@ impl WebHost {
             *self.handler.ivars().file.borrow_mut() = None;
             if p.source != WebSource::None {
                 self.handler.ivars().evaluations.navigated();
+                self.handler.ivars().loading.set(true);
             }
             match &p.source {
                 WebSource::Uri(uri) => {

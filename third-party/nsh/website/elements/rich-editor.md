@@ -61,15 +61,36 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
+`onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
+the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
+typing and an input method's commit, once per change. An app can use it to offer editing, as a
+reading view that turns to editing when someone starts typing. Text the app inserts itself, deleting and pasting are not reported. A keyboard that replaces a word it typed
+(autocorrect, a picked suggestion) fires again, so treat it as a sign of typing, not a character count.
+
+```tsx
+<RichEditor editor={editor} editable={false} onReadonlyInput={() => showEditHint()} />
+```
+
 ## Styling
 
 The editor draws the document with the app's look: `classes` and `styles` style its parts (`root`, `content`, `caret`,
-`selection`, `placeholder`, `composition`, `selectedNode`, `listMarker`, the touch selection's handles
+`selection`, `placeholder`, `composition`, `selectedNode`, `bulletMarker`, `orderedMarker`, a task item's `taskCheckbox` and the
+`taskCheckmark` in it, the touch selection's handles
 `selectionHandle`, `selectionHandleStart`, `selectionHandleEnd`, and for tables `selectedCell`,
 `tableGrip`, `tableResizeHandle`, `tableDropIndicator`), its nodes by type (`nodes: { heading:
 "text-2xl font-bold", "heading[level=2]": "text-xl" }`) and its marks (`marks: { bold: "font-bold" }`). The items of
 lists whose node spec sets `extra.listMarker` to `"bullet"` or `"ordered"` (the starter schema's lists) show a marker
-in the `listMarker` part: `•`, `◦`, `▪` by depth, or numbers from the list's `start`, placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
+in the `bulletMarker` part (`•`, `◦`, `▪` by depth) or the `orderedMarker` part (numbers from the list's `start`), placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
+A task item's checkbox is a box of the app's (`taskCheckbox`, whose `checked:` classes follow the item). Give the
+`taskCheckmark` part classes or a style and the box shows a `✓` while the item is done (12 points, bold,
+`foreground` by default: `text-primary` on an outlined box, `text-primary-foreground` on a filled one); without it the
+box draws nothing of its own.
 
 ```tsx
 <RichEditor
@@ -77,7 +98,8 @@ in the `listMarker` part: `•`, `◦`, `▪` by depth, or numbers from the list
   classes={{
     nodes: { heading: "text-2xl font-bold", bulletList: "pl-6", codeBlock: "font-mono bg-muted p-3 rounded-md" },
     marks: { bold: "font-bold", italic: "italic", code: "font-mono bg-muted" },
-    listMarker: "text-muted-foreground",
+    bulletMarker: "text-muted-foreground",
+    orderedMarker: "text-muted-foreground",
   }}
 />
 ```
@@ -103,17 +125,34 @@ document scrolls in. A chat composer is an editor with a `maxHeight` and no heig
 the viewport and excluding the `content` part's padding. It stays independent of a fixed viewport height.
 Scrolling does not report a change; use `onScroll` for the offset.
 
+### Scrolling
+
+Use `onScroll={({ offset, contentSize, size }) => …}` to follow the reading position. It reports after the first
+layout and whenever the offset, scrollable content size, or viewport size changes. All three are in points.
+`offset.x` is zero. `contentSize` includes the `content` padding and spans at least the viewport.
+
+| Ref method | Description |
+| --- | --- |
+| `scrollOffset()` | Resolves to the current offset. Save it to restore the reading position later. |
+| `setScrollOffset(offset)` | Scrolls immediately to the `y` coordinate of the offset, within the scrollable range. |
+| `scrollToPosition(pos, options?)` | Scrolls to a ProseMirror document position without changing the selection. Align the block or line with `block: "start"`, `"center"`, `"end"`, or `"nearest"` (the default). |
+
+`scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
+long document can be revealed before its block has been laid out.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
 finger, and moving the finger after it extends the selection by whole words; a long press on blank space places the
 caret. A double tap selects a word, a triple tap the paragraph. The selection a touch made has a handle at each end
-(`selectionHandle`, a dot in the theme's `primary`), which the finger drags to move that end. When the finger lifts,
+(`selectionHandle`, a dot in the theme's `primary`; on iOS it ends a stem of the same color along the end's line), which the finger drags to move that end. When the finger lifts,
 the system's edit menu opens over the selection with Cut, Copy, Paste and Select All; a tap on the selection opens it
 again, and a tap on the caret opens Paste and Select All. The menu offers only what applies: Select All is left out
 once everything is selected, and a read-only editor offers Copy and Select All. Each action is a transaction of the editor, so the
-toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. Taps,
-keys, input methods and the mouse select as before.
+toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. On iOS 17
+and later the keyboard's trackpad (the space bar held down, or two fingers on an iPad's keyboard) moves the caret as
+in a text view, along the line and from line to line, scrolling to keep it in view. Taps, keys, input methods and the
+mouse select as before.
 
 ### A bar over the keyboard
 
@@ -142,6 +181,21 @@ import { InputAccessoryView } from "nsh/mobile";
 ```
 
 Input accessories are iOS's; elsewhere the editor shows none.
+
+### Corrections and capitals
+
+`autoCorrect` and `autoCapitalize` (Rust `.auto_correct(true)`, `.auto_capitalize(AutoCapitalize::Sentences)`) are an
+[`Input`](./input.md)'s props of the same names, set on the input the editor types with. Both are off by default,
+since a document may hold code and identifiers. Turn them on for an editor of prose, such as notes or a message:
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`, and a soft keyboard shows its
+suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
+or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
+the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
 
 ### Bubble menu
 
@@ -184,18 +238,22 @@ A copy or cut puts the selection on the clipboard in two forms at once, as Prose
 `markdown` extension's `copyAsMarkdown`) and as HTML written by the schema's `renderHTML`, which mail, documents and
 other editors paste with its formatting. The HTML marks the copied slice (`data-pm-slice`), so a paste into a
 `RichEditor` gets the same nodes back, mentions and other inline nodes included, a part of a list item stays a part of
-one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. A Rust plugin changes what
-is copied with `transform_copied`.
+one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. Text pasted without
+formatting (a clipboard with text alone) takes a format turned on or off with nothing selected (a toolbar's Bold just
+before the paste), as typed text does, and otherwise the format where it goes in; a paste with formatting keeps its
+own. A Rust plugin changes what is copied with `transform_copied`.
 
 ### Pasted and dropped files
 
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
-images or of files copied in a file manager calls `onPasteFiles` with `{ files, uris }`: `files` the images with
-their bytes, `uris` the copied files' `file:` URLs. On the desktops, files dragged from another application onto
-the editor call its `onFileDrop` with `{ uris, mimeTypes }`, as a [view's file drops](./view.md#desktop-file-drops)
+images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. On native platforms, receiving the event grants read access to those exact local paths, as with a paste into an `Input`. Set `pasteMaxSize` in bytes to limit which
+files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
+On the desktops, files or web links dragged from another application onto
+the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
@@ -204,10 +262,15 @@ the text goes in as a paste of it would (with its HTML when the drag has some, t
 ```tsx
 <RichEditor
   editor={editor}
-  onPasteFiles={({ files }) => attach(files)}
-  onFileDrop={({ uris, mimeTypes }) => attachFiles(uris, mimeTypes)}
+  onPasteFiles={({ paste }) => attach(paste.files)}
+  onFileDrop={({ uris, mimeTypes, links }) => attachFiles(uris, mimeTypes, links)}
 />
 ```
+
+When the selection scrolls into view (typing, moving the caret, the `scrollIntoView` command), the editor keeps
+`scrollMargin` between it and the editor's edges, as ProseMirror's `scrollMargin` does: one number for every side, or
+`{ top, right, bottom, left }`. A toolbar floating over the editor's top keeps the caret clear of it with
+`scrollMargin={{ top: 58 }}`; the layout does not change. Default 0.
 
 ## Schemas
 
@@ -237,7 +300,8 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+definition anywhere in the document. Export writes their destinations and optional titles inline.
 
 ## Commands
 
@@ -269,6 +333,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## The session
 
+`createRichEditor(options)` returns a `RichEditorSession`, the object a `RichEditor` shows (`editor={…}`):
+
 | Member | What it is |
 | --- | --- |
 | `state`, `doc`, `selection` | The state, the document and the selection as JSON, made when read |
@@ -281,6 +347,13 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
 | `on(event, listener)` | Calls `listener` with the payload of every `event`, in JS's next turn: `revision` (`{ revision }`, after every change, from any source), `update`, `selectionUpdate`, `transaction`, `focus`, `blur`, `delete`. Returns a function that stops it; a listener added while a component renders stops with the component |
 | `focus()`, `blur()` | Moves the keyboard focus to or from the views showing the editor |
+
+When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
+caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline
+remain blocks. An HTML string follows Tiptap's `insertContent`: bare text or inline markup joins the text, and
+explicit block elements insert as blocks. A block put where only inline content fits, inside a node that cannot be
+split without making up the content its halves require (`details`, whose summary line holds text alone), goes after
+that node instead: the fold stays one fold and the block is placed next to it.
 
 Positions count as ProseMirror's do: a text counts its UTF-16 code units, a leaf node one, a node with content its
 two boundaries. Anything that must outlive edits keeps an id in a node's attributes or a mark. A position query
@@ -316,13 +389,44 @@ editor.run(command("toggleBold"));
 ```
 
 `StarterKit` brings `Document`, `Paragraph`, the text node, `Heading`, `Blockquote`, `BulletList`, `OrderedList`,
-`ListItem`, `TaskList`, `TaskItem`, `CodeBlock`, `HardBreak`, `HorizontalRule`, `RichImage` (Tiptap's `Image`),
+`ListItem`, `TaskList`, `TaskItem`, `CodeBlock`, `CodeBlockHighlight`, `HardBreak`, `HorizontalRule`, `RichImage` (Tiptap's `Image`),
 `Bold`, `Italic`, `Strike`, `Code`, `Underline`, `RichLink` (Tiptap's `Link`), `Highlight`, `Subscript`, `Superscript`, `RichTextStyle` (Tiptap's `TextStyle`),
 `TextAlign`, `History`, `TrailingNode`, `Typography` and `ListKeymap`. An option named as one set to `false` leaves
 it out, an object configures it (`heading: { levels }`, `history: { depth }`, `textAlign: { types }`,
 `codeBlock: { enableTabIndentation }`). Each class's `configure(options)` and `extend({...})` make a
 `RichExtension`, which has `name`, `type`, `priority` and `options`. Every editor also gets the core keymap (Enter,
 Backspace, Delete, select all).
+
+Code blocks that name a language (` ```rust `, `toggleCodeBlock({ language: "rust" })`) are colored as `TextView`
+colors fenced code, with the same syntaxes and palette: that is `CodeBlockHighlight`, which plays the part of Tiptap's
+`CodeBlockLowlight` without a highlighter to pass in. `StarterKit.configure({ codeBlockHighlight: false })` leaves
+code plain. Typing in a long block does not wait for the colors: they are worked out off the engine thread and arrive
+a moment later. On the web the syntaxes come from the page once, the first time a block needs them, shared with
+`TextView`; they are not in the first download. Without the platform's feature `highlight` code stays plain.
+A block's `language` takes the names highlight.js and lowlight use (`objectivec`, `plist`, `shellsession`, ...), and a
+whole fence info string is read by its first word (`ts title="a.ts"`, `rust,ignore`), so documents from other editors
+keep their colors.
+
+A block that names no language stays plain, unless the extension names one for it. `defaultLanguage` (Tiptap's
+option) gives every such block a language: `CodeBlockHighlight.configure({ defaultLanguage: "rust" })`, or
+`StarterKit.configure({ codeBlockHighlight: { defaultLanguage: "rust" } })`. The language only colors the block: the
+document keeps no language, so collaborators and saved content see no change.
+
+In Rust it is `kit::code_block_highlight()`, part of `kit::starter_kit()` and of `starter::plugins`.
+`kit::code_block_highlight_with(options)` also takes `CodeBlockHighlightOptions`: `default_language`, and
+`detect_language` (an `Arc<dyn Fn(&str) -> Option<String> + Send + Sync>`), the app's own guess of a block's language
+from its code, as Tiptap's `CodeBlockLowlight` guesses one when no `defaultLanguage` is set. A block's own `language` comes first, then `detect_language`, then
+`default_language`; when none gives one, the block stays plain. `detect_language` is asked once each time an unlabelled
+block's code changes, on the engine thread, so keep it quick. It is Rust only: functions in a built-in extension's TSX
+options would run JS while typing.
+
+```rust
+let mut options = CodeBlockHighlightOptions::default();
+options.detect_language = Some(Arc::new(|code: &str| {
+    code.trim_start().starts_with("fn ").then(|| "rust".to_owned())
+}));
+let highlight = kit::code_block_highlight_with(options);
+```
 
 Each extension adds Tiptap's commands, which `command(name, args)` runs: `toggleBold`, `setItalic`,
 `unsetStrike`, `toggleHeading({ level })`, `setParagraph`, `toggleBlockquote`, `toggleBulletList`,
@@ -368,8 +472,10 @@ to other types; `addProseMirrorPlugins` returns plugins, `RichEditorPlugin`s inc
 ### Node views
 
 `addNodeView` returns the component that renders every node of the extension's node type: a stock tag in the text, a
-card between paragraphs, a mention, an embed. The node type must be an atom (`atom: true`, or a leaf): the caret steps
-over it as one character or one block and Backspace deletes it. A node with content is refused.
+card between paragraphs, a mention, an embed. The node type must be an atom (`atom: true`, or a leaf): an arrow key
+that reaches it selects it as a node and the next one moves past it, as in ProseMirror and Tiptap (a node with
+`selectable: false`, such as a mention, is stepped over as one character), and Backspace deletes it. A node with
+content is refused.
 
 ```tsx
 import { RichEditor, StarterKit, createRichEditor, defineExtension, type RichNodeViewProps } from "nsh/base";
@@ -488,9 +594,10 @@ const paste = new RichEditorPlugin("paste")
 An app that cleans up the clipboard's HTML itself (Word's lists, Google Docs' wrapper, Markdown turned into HTML)
 hands the result on with `editor.pasteHTML(html)` and returns `true`; plain text goes on with `editor.pasteText(text)`.
 They are ProseMirror's `pasteHTML` and `pasteText`: the content is read as a paste is, by the schema's parse rules and
-fitted to the selection, so a node marked `isolating` (a figure with its caption) stays whole where
-`insertContent(html, "html")` would open it, and the editor's own paste steps (links, character limits, paste rules)
-apply. The plugins' `transformPasted` and `handlePaste` are not asked again. They return whether something was pasted.
+fitted to the selection, so a node marked `isolating` (a figure with its caption) stays whole where JSON or Markdown
+given to `insertContent` opens even through such a node at the content's edges. The editor's own paste steps (links,
+character limits, paste rules) apply. The plugins' `transformPasted` and `handlePaste` are not asked again. They
+return whether something was pasted.
 
 ```tsx
 const paste = new RichEditorPlugin("paste").handlePaste((_slice, clipboard) => {
@@ -575,6 +682,45 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 The popup is the app's: it reads the suggestion's state, places itself at `coordsAtPos(range.from)` and draws the
 items its own way.
 
+## Find and replace
+
+The `search` plugin is ProseMirror's [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search), with
+its names: set a query, every match is highlighted, and commands step through the matches and replace them.
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// The find bar's fields changed:
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // select the next match (Enter), wrapping
+editor.run(findPrev()); // the one before (Shift-Enter)
+editor.run(replaceNext()); // replace the selected match, select the next
+editor.run(replaceAll()); // every match, one undo step
+```
+
+- `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
+  `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
+  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
+  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  a regular expression that is not valid, finds nothing.
+- A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
+  image or a mention.
+- `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
+  `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
+  (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
+  `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
+  matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
+- Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
+  (`bg-amber-400/70`): `search({ matchClass, activeMatchClass })`. `search({ initialQuery, initialRange })` starts
+  with a query.
+
+The find bar is the app's: its fields, keys (Mod-f, Enter, Escape) and where it shows.
+
 ## A block editor
 
 A Notion-style editor is made of the pieces above, with the UI around the document the app's own. The gallery's Block editor demo (`examples/gallery/demos/BlockEditorDemo.tsx`) is one: a `/` menu of blocks, a handle on each block and a toolbar over a selection.
@@ -605,6 +751,46 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // then dragTo(point) whil
 - `pageNodeRect(pos)` and `posAtPageCoords(point)` answer in page points, the coordinates of `Overlay`'s `anchor` and of pointer events, so a handle sits in the editor's margin as an overlay that follows the block.
 - `dragBlock(pos, point)`, `dragTo(point)` and `endDrag()` move a block with the pointer: the drop line follows it and the drop is one undo step. A handle that also opens a menu on a tap claims the pointer only once it has moved (`onMoveShouldSetResponder`), so the tap keeps its `onPress`; a `Button` takes its own presses and passes the drag no responder.
 
+## Details
+
+`Details` brings a block that folds away: a summary line, and content that is not drawn while it
+is closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
+yourself:
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "More" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+    },
+  ],
+}));
+```
+
+Three nodes, as Tiptap's Details has them: `details` holds `detailsSummary` (the line, inline
+content edited in place, marks and undo like any text) and `detailsContent` (the blocks it hides,
+a `<div>`).
+
+`open` (default `true`) is the state a block is first drawn in: it reads the document's
+(`<details open>`) and the view keeps the fold from there. A press on the marker, the triangle
+before the summary, opens or closes it. The fold is the view's, not an edit: it is not an undo
+step, does not mark the document changed, and a read-only editor folds too. What a closed block
+does not draw it does not take the caret into — a caret inside one goes to the end of its summary
+line, and a key that would step into it stops at the summary.
+
+A fold that holds nothing — an empty summary line and an empty body — is deleted by Backspace from
+anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
+content, so the whole block goes. A paragraph takes its place, joined into the textblock before
+when there is one, which takes the caret.
+
 ## Tables
 
 `TableKit` brings Tiptap's tables: `RichTable` (Tiptap's `Table`), `RichTableRow`, `RichTableHeader` and
@@ -622,7 +808,7 @@ editor.run(addRowAfter());
 ```
 
 The table takes the options `resizable` (true), `cellMinWidth` (25), `lastColumnResizable` (true),
-`allowTableNodeSelection` (false) and `HTMLAttributes`; `TableKit.configure({ tableHeader: false })` leaves one
+`allowTableNodeSelection` (false), `fullWidth` (false) and `HTMLAttributes`; `TableKit.configure({ tableHeader: false })` leaves one
 extension out. Cells hold blocks and have `colspan`, `rowspan` and `colwidth` (a width in points per column they
 span); rows have a `height`.
 
@@ -633,7 +819,9 @@ the selected cells, and delete the table when all its cells are selected.
 
 Columns fit the text and components in their cells. Long paragraphs wrap, and a table wider than the editor
 scrolls horizontally inside the document. A saved or dragged column width takes precedence. Each column is at
-least `cellMinWidth` wide and each row is at least its saved `height`. Its look starts from the theme: a
+least `cellMinWidth` wide and each row is at least its saved `height`. With `fullWidth: true` the table is at least
+as wide as the editor's text: the columns without a saved width share the room the others leave, and once every
+column has a width the last one takes that room, its saved width the least it gets. Its look starts from the theme: a
 1-point `border` grid, header cells on `muted`, padded cells, and each selected cell under the `selectedCell` part in
 the selection color. `classes.nodes` (`table`, `tableCell`, `tableHeader`) and the parts restyle
 all of it. Up and Down on a cell's first or last line go to the cell above or below.
@@ -647,6 +835,20 @@ While the document can be edited:
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
   (`tableDropIndicator`) and moves it there on release.
+- A grip pressed and let go without dragging (a tap on touch screens) calls `onTableMenu` after it selected its
+  column or row, with `{ table, row, column, bounds }`: `table` is the position before the table, `row` is set for a
+  row's grip and `column` for a column's, and `bounds` is the grip's box in the root view, where the app opens its own
+  menu for that row or column. A drag moves the row or column and does not call it, nor does a
+  release after the grip's table or line went away.
+
+```tsx
+<RichEditor
+  editor={editor}
+  onTableMenu={({ table, row, column, bounds }) =>
+    openLineMenu({ table, row, column, anchor: bounds })
+  }
+/>
+```
 
 ```tsx
 <RichEditor

@@ -18,19 +18,20 @@
  */
 
 import { Canvas, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import type { ComposerContextUsage } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar } from './composerToolbar';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
-  quietFocusStyle,
   quietHoverStyle,
+  radius,
   textTooltip,
 } from './ui';
-import { formatCompactCount } from './numberFormat';
+import { formatCompactCount, formatDecimal } from './numberFormat';
 import { TokenCount } from './TokenCount';
 
 // A ring for how much of the model's context the conversation uses; the
@@ -44,7 +45,7 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
   };
   const speed = () => {
     const speed = props.usage().outputTokensPerSecond;
-    return speed === null ? '' : tr('{speed} tok/s', { speed: speed.toFixed(1) });
+    return speed === null ? '' : tr('{speed} tok/s', { speed: formatDecimal(speed, 1, 1) });
   };
   const summary = () =>
     [
@@ -75,33 +76,31 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
           <Button
             accessibilityLabel={summary()}
             tooltip={textTooltip(() => (open() ? undefined : summary()))}
-            hoverStyle={quietHoverStyle()}
-            focusStyle={quietFocusStyle()}
             style={{
               width: 24,
-              height: 32,
+              height: 28,
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
-              borderRadius: 4,
+              borderRadius: radius(6),
               cursor: 'pointer',
             }}
           >
             <Canvas
               accessibilityElementsHidden
-              style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
+              style={[{ width: 14, height: 14 }, { pointerEvents: 'none' }]}
               draw={(cx) => {
                 cx.lineWidth = 1.5;
                 cx.lineCap = 'round';
-                cx.strokeStyle = C.line;
+                cx.strokeStyle = C.pressed;
                 cx.beginPath();
-                cx.arc(8, 8, 6.25, 0, Math.PI * 2);
+                cx.arc(7, 7, 5.5, 0, Math.PI * 2);
                 cx.stroke();
                 // A small share still shows as a short arc.
                 const start = -Math.PI / 2;
                 cx.strokeStyle = color();
                 cx.beginPath();
-                cx.arc(8, 8, 6.25, start, start + Math.max(0.04, share()) * Math.PI * 2);
+                cx.arc(7, 7, 5.5, start, start + Math.max(0.04, share()) * Math.PI * 2);
                 cx.stroke();
               }}
             />

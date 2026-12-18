@@ -71,11 +71,16 @@ enum PhysicalCleanup {
 }
 
 struct OriginalBatch {
+    // The final observation change is the result or observation acknowledged to the driver.
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     artifacts: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
-    fact: FactId,
     observation: Option<OperationReply>,
+    // Optional coalesced ToolResultAccepted (and its content blob) committed atomically
+    // with the observation when the run is live and unfenced; falls back to observation-only
+    // with identical original FactIds if control/Stop/steering raced.
+    accepted: Option<(Change, ContentBlob)>,
+    coalesce_accepted: std::sync::atomic::AtomicBool,
     attempted: std::sync::atomic::AtomicBool,
     local: Option<super::LocalCompletion>,
 }
@@ -84,31 +89,50 @@ impl OriginalBatch {
         key: &ToolKey,
         reply: OperationReply,
         at: UnixMillis,
+        record_host_return: bool,
     ) -> Result<Self, RunError> {
+        let recovered = record_host_return
+            .then(|| crate::tools::recovered_operation(&reply))
+            .flatten();
         let (stored, content) = maka_agent_state::operation::prepare_reply(reply.clone()).await?;
-        let observed = Change::new(
-            Fact::OperationObserved {
-                tool: key.clone(),
-                reply: stored,
-            },
-            at,
-        );
-        let fact = observed.id;
+        let mut changes = vec![
+            Change::new(
+                Fact::ToolOriginalBound {
+                    tool: key.clone(),
+                    reference: reply.reference.clone(),
+                },
+                at,
+            ),
+            Change::new(
+                Fact::OperationObserved {
+                    tool: key.clone(),
+                    reply: stored.clone(),
+                },
+                at,
+            ),
+        ];
+        let mut contents: Vec<ContentBlob> = content.into_iter().collect();
+        if let Some((is_error, projection)) = recovered {
+            let blob =
+                maka_agent_state::operation::recovered_host_return(&stored, is_error, projection)?;
+            changes.push(Change::new(
+                Fact::HostToolResultRecorded {
+                    tool: key.clone(),
+                    reference: stored.reference,
+                    result: blob.reference().clone(),
+                    is_error,
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
         Ok(Self {
-            changes: vec![
-                Change::new(
-                    Fact::ToolOriginalBound {
-                        tool: key.clone(),
-                        reference: reply.reference.clone(),
-                    },
-                    at,
-                ),
-                observed,
-            ],
-            contents: content.into_iter().collect(),
+            changes,
+            contents,
             artifacts: vec![],
-            fact,
             observation: Some(reply),
+            accepted: None,
+            coalesce_accepted: std::sync::atomic::AtomicBool::new(false),
             attempted: std::sync::atomic::AtomicBool::new(false),
             local: None,
         })
@@ -118,11 +142,15 @@ impl OriginalBatch {
         &self,
         state: &maka_agent_state::Store,
         access: &RunAccess,
-    ) -> Result<(), RunError> {
+    ) -> Result<RecordedFact, RunError> {
         use std::sync::atomic::Ordering;
         let run = access.execution().run_id;
         let mut submit = !self.attempted.swap(true, Ordering::SeqCst);
         loop {
+            let try_combined = self.local.is_none()
+                && self.artifacts.is_empty()
+                && self.accepted.is_some()
+                && self.coalesce_accepted.load(Ordering::Acquire);
             if submit {
                 let committed = match &self.local {
                     Some(local) => {
@@ -136,6 +164,39 @@ impl OriginalBatch {
                             )
                             .await
                     }
+                    None if try_combined => {
+                        let (accepted_change, accepted_blob) =
+                            self.accepted.as_ref().expect("checked accepted");
+                        let mut changes = Vec::with_capacity(self.changes.len() + 1);
+                        changes.extend(self.changes.iter().cloned());
+                        changes.push(accepted_change.clone());
+                        let mut contents = Vec::with_capacity(self.contents.len() + 1);
+                        contents.extend(self.contents.iter().cloned());
+                        contents.push(accepted_blob.clone());
+                        match state
+                            .append_driver_result(access.claim(), changes, contents)
+                            .await
+                        {
+                            Ok(commit) => Ok(commit),
+                            Err(
+                                StoreError::InvalidTransition(_)
+                                | StoreError::RevisionConflict { .. },
+                            ) => {
+                                // Control state fenced coalesced acceptance; fall back to
+                                // late observation using the exact original observation FactIds.
+                                self.coalesce_accepted.store(false, Ordering::Release);
+                                state
+                                    .observe_artifacts(
+                                        run,
+                                        self.changes.clone(),
+                                        self.contents.clone(),
+                                        self.artifacts.clone(),
+                                    )
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     None => {
                         state
                             .observe_artifacts(
@@ -148,7 +209,10 @@ impl OriginalBatch {
                     }
                 };
                 match committed {
-                    Ok(_) => return Ok(()),
+                    Ok(mut commit) => {
+                        let idx = self.changes.len() - 1;
+                        return Ok(commit.facts.swap_remove(idx));
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -159,10 +223,22 @@ impl OriginalBatch {
             }
             // One FIFO barrier and one SQL snapshot for the complete original
             // batch. Mixing individual reads could manufacture a partial view.
-            let publication = state
+            let expected_changes: Vec<&Change> = if self.local.is_none()
+                && self.artifacts.is_empty()
+                && self.coalesce_accepted.load(Ordering::Acquire)
+                && let Some((accepted_change, _)) = &self.accepted
+            {
+                self.changes
+                    .iter()
+                    .chain(std::iter::once(accepted_change))
+                    .collect()
+            } else {
+                self.changes.iter().collect()
+            };
+            let mut publication = state
                 .publication(
                     run,
-                    self.changes.iter().map(|change| change.id).collect(),
+                    expected_changes.iter().map(|change| change.id).collect(),
                     None,
                 )
                 .await?;
@@ -170,11 +246,11 @@ impl OriginalBatch {
                 submit = true;
                 continue;
             }
-            if publication.facts.len() != self.changes.len()
+            if publication.facts.len() != expected_changes.len()
                 || !publication
                     .facts
                     .iter()
-                    .zip(&self.changes)
+                    .zip(&expected_changes)
                     .all(|(fact, change)| {
                         fact.id == change.id
                             && fact.run == run
@@ -185,7 +261,8 @@ impl OriginalBatch {
             {
                 return Err(StoreError::EventConflict.into());
             }
-            return Ok(());
+            let idx = self.changes.len() - 1;
+            return Ok(publication.facts.swap_remove(idx));
         }
     }
 }
@@ -235,6 +312,33 @@ impl OriginalEffects {
                 )),
                 other => other,
             })
+    }
+    pub(super) fn cached_selection(
+        &self,
+    ) -> Result<Option<(ContentRef, Arc<crate::tools::SelectionSnapshot>)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        let reference = self.access.spec().tool_selection.clone();
+        Ok(owner
+            .cached_selection_snapshot(&reference)
+            .map(|snapshot| (reference, snapshot)))
+    }
+    pub(super) fn selected_from_snapshot(
+        &self,
+        snapshot: &crate::tools::SelectionSnapshot,
+        name: &str,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        snapshot
+            .selected_service(&self.services, &owner.tool_basis, name)
+            .map_err(recovery_unavailable)
     }
     pub(super) async fn selected_for_tool(
         &self,
@@ -316,6 +420,25 @@ impl OriginalEffects {
         }
         Ok(tool)
     }
+    pub(super) async fn lookup_prospective_operation(
+        &self,
+        tool: Tool,
+    ) -> Result<maka_agent_engine::ports::OriginalLookup, RunError> {
+        let source = ReadSource::Intent(tool.key.clone());
+        self.finish_readers(Some(&source)).await?;
+        let Some((reference, request)) = self
+            .recovery_request_for_tool(&source, tool, None, None)
+            .await?
+        else {
+            return Ok(maka_agent_engine::ports::OriginalLookup::Absent);
+        };
+        if let Err(error) = request.finish().await {
+            self.retain_reader(source, request);
+            return Err(RunError::Tool(ToolError::CleanupUnconfirmed(error)));
+        }
+        Ok(maka_agent_engine::ports::OriginalLookup::Found(reference))
+    }
+
     pub(super) async fn recovery_request(
         &self,
         source: &ReadSource,
@@ -324,6 +447,17 @@ impl OriginalEffects {
     ) -> Result<Option<(RecoveryRef, NativeRequest)>, RunError> {
         self.finish_readers(Some(source)).await?;
         let tool = self.canonical_tool(source).await?;
+        self.recovery_request_for_tool(source, tool, pinned, expected)
+            .await
+    }
+
+    async fn recovery_request_for_tool(
+        &self,
+        source: &ReadSource,
+        tool: Tool,
+        pinned: Option<&(crate::tools::SelectedTool, NativeServices)>,
+        expected: Option<&RecoveryRef>,
+    ) -> Result<Option<(RecoveryRef, NativeRequest)>, RunError> {
         let owner = self
             .access
             .owner
@@ -649,8 +783,7 @@ impl OriginalEffects {
         }
         material.observation = batch.observation.clone();
         material.batch = Some(batch);
-        self.publish_material(&mut material).await?;
-        let fact = material.batch.as_ref().expect("original T2 material").fact;
+        let committed = self.publish_material(&mut material).await?;
         material.acknowledged = true;
         let custody = if matches!(material.physical, PhysicalCleanup::Confirmed) {
             material.custody.take()
@@ -663,9 +796,14 @@ impl OriginalEffects {
         if released {
             self.release(&original);
         }
-        Ok(DispatchOutcome::Recorded { fact })
+        Ok(DispatchOutcome::Recorded {
+            original: committed,
+        })
     }
-    async fn publish_material(&self, material: &mut OriginalEffect) -> Result<(), RunError> {
+    async fn publish_material(
+        &self,
+        material: &mut OriginalEffect,
+    ) -> Result<RecordedFact, RunError> {
         let result = material
             .batch
             .as_ref()
@@ -770,21 +908,27 @@ impl OriginalEffects {
         ) && !matches!(material.physical, PhysicalCleanup::Confirmed)
             && let Some(reply) = material.observe(self).await?
         {
-            if cleanup_confirmed(&reply) {
-                material.physical = PhysicalCleanup::Confirmed;
-            }
             if material.observation.as_ref() != Some(&reply) {
                 // This is a new actual observation of the *same* Host
                 // operation, not replacement IDs for an uncertain batch.
+                let view = self.state.frontier(self.access.execution().run_id).await?;
+                let record_host_return = view
+                    .tools
+                    .get(&maka_agent_state::fold::tool_key(&material.key))
+                    .is_none_or(|tool| tool.host_returned.is_none());
                 let batch = OriginalBatch::operation(
                     &material.key,
                     reply.clone(),
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
+                    record_host_return,
                 )
                 .await?;
                 material.batch = Some(batch);
                 material.acknowledged = false;
                 material.observation = Some(reply.clone());
+            }
+            if cleanup_confirmed(&reply) {
+                material.physical = PhysicalCleanup::Confirmed;
             }
             if let Some(batch) = &material.batch
                 && !material.acknowledged
@@ -914,7 +1058,7 @@ async fn prepare_result(
         Err(
             ToolError::OperationUnknown { observation, .. }
             | ToolError::OperationCleanupUnconfirmed { observation, .. },
-        ) => return OriginalBatch::operation(key, *observation, at).await,
+        ) => return OriginalBatch::operation(key, *observation, at, true).await,
         Err(
             error @ (ToolError::OutcomeUnknown(_)
             | ToolError::CleanupUnconfirmed(_)
@@ -928,26 +1072,6 @@ async fn prepare_result(
     prepare_local_result(execution, key, result, settlement).await
 }
 
-#[cfg(test)]
-pub(super) async fn publish_return_for_test(
-    state: &maka_agent_state::Store,
-    access: &RunAccess,
-    key: &ToolKey,
-    result: ToolSuccess,
-    original_evidence: Option<ContentBlob>,
-) -> Result<Fact, RunError> {
-    let mut batch = prepare_local_result(
-        access.execution(),
-        key,
-        result,
-        maka_agent_facts::tool_call::ToolSettlement::Returned,
-    )
-    .await?;
-    batch.contents.extend(original_evidence);
-    batch.publish(state, access).await?;
-    Ok(batch.changes.pop().expect("published return").fact)
-}
-
 async fn prepare_local_result(
     execution: &ExecutionIdentity,
     key: &ToolKey,
@@ -957,8 +1081,9 @@ async fn prepare_local_result(
     let at = UnixMillis(now().try_into().expect("Unix milliseconds"));
     let execution = execution.clone();
     let key = key.clone();
+    let operation_binding_confirmed = result.operation_binding_confirmed();
     // The original worker retains its physical leases across this CPU work.
-    let (changes, contents, artifacts, fact, observation) =
+    let (changes, contents, projection_artifacts, observation, accepted) =
         tokio::task::spawn_blocking(move || {
             let mut normalized = result
                 .into_durable(
@@ -981,20 +1106,22 @@ async fn prepare_local_result(
                     }
                 })
                 .collect();
-            let cell_observation = match &mut normalized.output {
+            let (cell_observation, pre_strip_cell_observation) = match &mut normalized.output {
                 ToolOutput::Cell(reply) => match &reply.state {
                     maka_agent_facts::cells::CellReplyState::Completed { result }
                     | maka_agent_facts::cells::CellReplyState::Interrupted { report: result } => {
-                        reply.observation = serde_json::Value::Null;
-                        Some(result.clone())
+                        let prev =
+                            std::mem::replace(&mut reply.observation, serde_json::Value::Null);
+                        (Some(result.clone()), Some(prev))
                     }
-                    _ => None,
+                    _ => (None, None),
                 },
-                _ => None,
+                _ => (None, None),
             };
             use maka_agent_facts::tool_output::{
                 OperationProjection, StoredOperationReturn, StoredToolResult,
             };
+            let loaded_tools_empty = normalized.loaded_tools.is_empty();
             let (body, observation, stored, content) = match normalized.output {
                 ToolOutput::Operation(reply) => {
                     let (stored, content) =
@@ -1009,13 +1136,14 @@ async fn prepare_local_result(
                     (body, Some(*reply), Some(stored), content)
                 }
                 output => (
-                    StoredToolResult::Inline(Box::new(ReturnedToolResult {
+                    StoredToolResult::from_local(
                         output,
-                        projection: normalized.projection,
-                        is_error: normalized.is_error,
-                        loaded_tools: normalized.loaded_tools,
-                        display_budget_chars: normalized.display_budget_chars,
-                    })),
+                        pre_strip_cell_observation.as_ref(),
+                        normalized.projection,
+                        normalized.is_error,
+                        normalized.loaded_tools,
+                        normalized.display_budget_chars,
+                    ),
                     None,
                     None,
                     None,
@@ -1026,15 +1154,60 @@ async fn prepare_local_result(
                 artifacts,
                 body,
             })?;
-            let mut changes = vec![];
-            if let Some(reply) = stored {
-                changes.push(Change::new(
-                    Fact::ToolOriginalBound {
+            let return_ref = blob.reference().clone();
+            let can_accept = settlement != maka_agent_facts::tool_call::ToolSettlement::Unknown
+                && cell_observation.is_none()
+                && loaded_tools_empty
+                && normalized.artifacts.is_empty()
+                && observation.as_ref().is_none_or(|reply| {
+                    cleanup_confirmed(reply)
+                        && matches!(
+                            reply.receipt,
+                            maka_plugin_core::operation::Receipt::Recorded {
+                                outcome: maka_plugin_core::operation::OperationOutcome::Returned { .. },
+                                ..
+                            }
+                        )
+                });
+            let accepted = if can_accept {
+                let accepted_body = if stored.is_some() {
+                    maka_agent_facts::tool_output::AcceptedToolResult::Host {
+                        result: return_ref.clone(),
+                    }
+                } else {
+                    maka_agent_facts::tool_output::AcceptedToolResult::Local {
+                        result: return_ref.clone(),
+                    }
+                };
+                let accepted_blob = ContentBlob::json(&accepted_body)?;
+                let outcome = if normalized.is_error {
+                    maka_agent_facts::durable::AcceptedResult::Failed
+                } else {
+                    maka_agent_facts::durable::AcceptedResult::Succeeded
+                };
+                let accepted_change = Change::new(
+                    Fact::ToolResultAccepted {
                         tool: key.clone(),
-                        reference: reply.reference.clone(),
+                        result: accepted_blob.reference().clone(),
+                        outcome,
                     },
                     at,
-                ));
+                );
+                Some((accepted_change, accepted_blob))
+            } else {
+                None
+            };
+            let mut changes = vec![];
+            if let Some(reply) = stored {
+                if !operation_binding_confirmed {
+                    changes.push(Change::new(
+                        Fact::ToolOriginalBound {
+                            tool: key.clone(),
+                            reference: reply.reference.clone(),
+                        },
+                        at,
+                    ));
+                }
                 changes.push(Change::new(
                     Fact::OperationObserved {
                         tool: key.clone(),
@@ -1046,7 +1219,7 @@ async fn prepare_local_result(
                     Fact::HostToolResultRecorded {
                         tool: key,
                         reference: reply.reference,
-                        result: blob.reference().clone(),
+                        result: return_ref,
                         is_error: normalized.is_error,
                     },
                     at,
@@ -1055,7 +1228,7 @@ async fn prepare_local_result(
                 changes.push(Change::new(
                     Fact::LocalToolReturned {
                         tool: key,
-                        result: blob.reference().clone(),
+                        result: return_ref,
                         is_error: normalized.is_error,
                         settlement,
                         cell_observation,
@@ -1063,18 +1236,19 @@ async fn prepare_local_result(
                     at,
                 ));
             }
-            let fact = changes.last().expect("original return evidence").id;
             let contents = std::iter::once(blob).chain(content).collect();
-            Ok::<_, RunError>((changes, contents, normalized.artifacts, fact, observation))
+            Ok::<_, RunError>((changes, contents, normalized.artifacts, observation, accepted))
         })
         .await
         .map_err(|error| RunError::Internal(error.to_string()))??;
+    let coalesce_accepted = std::sync::atomic::AtomicBool::new(accepted.is_some());
     Ok(OriginalBatch {
         changes,
         contents,
-        artifacts,
-        fact,
+        artifacts: projection_artifacts,
         observation,
+        accepted,
+        coalesce_accepted,
         attempted: std::sync::atomic::AtomicBool::new(false),
         local: None,
     })

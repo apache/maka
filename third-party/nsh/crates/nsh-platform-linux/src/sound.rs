@@ -31,15 +31,15 @@
 //! outputs mix at, so the output's own conversion is usually none.
 
 use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
-use gstreamer::{self as gst, prelude::*};
-use gstreamer_app as gst_app;
-use gstreamer_audio as gst_audio;
+use crate::gst::{self, Buffer, Caps, Object};
 
 /// The samples' rate.
 pub(crate) const RATE: u32 = 48_000;
@@ -51,12 +51,19 @@ const FRAME_BYTES: usize = CHANNELS * 4;
 const SILENCE_SAMPLES: i32 = 480;
 /// How long a sound may take to decode.
 const DECODE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one GStreamer call on a mixer's thread may take before the
+/// mixer counts as broken (its thread is left behind, a new one made).
+const STUCK: Duration = Duration::from_secs(2);
 /// Voices at once (`nsh_core::audio::MAX_VOICES`).
 const MAX_VOICES: usize = 32;
 /// The outputs a mixer plays into, the first installed: the system's
 /// default, then PipeWire, PulseAudio and ALSA directly (`alsasink` is a
 /// base plug-in).
-const OUTPUTS: &[&str] = &["autoaudiosink", "pipewiresink", "pulsesink", "alsasink"];
+///
+/// `pulsesink` goes before `pipewiresink`: with PipeWire's PulseAudio server
+/// (the usual setup) both reach the same daemon, and `pipewiresink`'s state
+/// changes can block for good when voices come and go (#5411).
+const OUTPUTS: &[&str] = &["autoaudiosink", "pulsesink", "pipewiresink", "alsasink"];
 
 /// A decoded sound: interleaved 32-bit float frames, little-endian, at
 /// [`RATE`]. Cloning shares the samples.
@@ -82,26 +89,23 @@ pub(crate) struct Decoded {
     pub(crate) truncated: bool,
 }
 
-/// Initializes GStreamer once (GTK's media streams may have already).
+/// Loads and starts GStreamer once (GTK's media streams may have started
+/// it already); without it, the library missing is named.
 fn init() -> Result<(), String> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    INIT.get_or_init(|| gst::init().map_err(|e| format!("GStreamer did not start: {e}")))
-        .clone()
+    gst::api().map(|_| ())
 }
 
 /// The samples' caps.
-fn caps() -> gst::Caps {
-    gst_audio::AudioCapsBuilder::new_interleaved()
-        .format(gst_audio::AudioFormat::F32le)
-        .rate(RATE as i32)
-        .channels(CHANNELS as i32)
-        .build()
+fn caps_string() -> String {
+    format!("audio/x-raw,format=F32LE,layout=interleaved,rate={RATE},channels={CHANNELS}")
 }
 
-fn element(factory: &str) -> Result<gst::Element, String> {
-    gst::ElementFactory::make(factory)
-        .build()
-        .map_err(|_| format!("the GStreamer element `{factory}` is not installed"))
+fn caps() -> Caps {
+    Caps::parse(&caps_string())
+}
+
+fn element(factory: &str) -> Result<Object, String> {
+    Object::element(factory)
 }
 
 /// Why a sound did not decode.
@@ -136,12 +140,6 @@ fn unsupported(format: Option<&str>) -> Failure {
     ))
 }
 
-/// Whether `error` is GStreamer's for a stream it recognized but has no
-/// plug-in for (as opposed to bytes it cannot read).
-fn is_missing_plugin(error: &gst::glib::Error) -> bool {
-    error.matches(gst::StreamError::CodecNotFound) || error.matches(gst::CoreError::MissingPlugin)
-}
-
 /// The duration of `frames` at [`RATE`].
 fn duration_of(frames: usize) -> Duration {
     Duration::from_secs_f64(frames as f64 / f64::from(RATE))
@@ -168,61 +166,52 @@ pub(crate) fn decode(bytes: Vec<u8>, max: Duration) -> Result<Decoded, Failure> 
             truncated,
         });
     }
-    init()?;
-    let pipeline = gst::Pipeline::new();
-    let src = gst_app::AppSrc::builder()
-        .format(gst::Format::Bytes)
-        .build();
+    // Without GStreamer only WAV files load: anything else is a format
+    // nothing here decodes.
+    init().map_err(Failure::Unsupported)?;
+    let pipeline = Object::pipeline();
+    let src = element("appsrc")?;
+    src.set("format", "bytes");
     let decoder = element("decodebin")?;
     let convert = element("audioconvert")?;
     let resample = element("audioresample")?;
-    let sink = gst_app::AppSink::builder()
-        .caps(&caps())
-        .sync(false)
-        .build();
-    pipeline
-        .add_many([
-            src.upcast_ref::<gst::Element>(),
-            &decoder,
-            &convert,
-            &resample,
-            sink.upcast_ref(),
-        ])
-        .map_err(|e| e.to_string())?;
-    src.link(&decoder).map_err(|e| e.to_string())?;
-    gst::Element::link_many([&convert, &resample, sink.upcast_ref()]).map_err(|e| e.to_string())?;
+    let sink = element("appsink")?;
+    sink.set_sink_caps(&caps());
+    sink.set("sync", "false");
+    for e in [&src, &decoder, &convert, &resample, &sink] {
+        pipeline.add(e)?;
+    }
+    Object::link_many(&[&src, &decoder])?;
+    Object::link_many(&[&convert, &resample, &sink])?;
     // The decoder's pads come once it knows the stream: the first audio one
     // is the sound (a file with video too gives its audio).
     let convert_sink = convert
         .static_pad("sink")
         .ok_or("audioconvert has no sink")?;
-    decoder.connect_pad_added(move |_, pad| {
+    decoder.on_pad_added(move |pad| {
         let audio = pad
             .current_caps()
-            .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("audio/")))
-            .unwrap_or(false);
+            .and_then(|caps| caps.name())
+            .is_some_and(|name| name.starts_with("audio/"));
         if audio && !convert_sink.is_linked() {
-            let _ = pad.link(&convert_sink);
+            let _ = pad.link_pad(&convert_sink);
         }
     });
     // A stream the decoder recognized but has no plug-in for: its caps name
     // the format the app is told about.
     let missing = Arc::new(Mutex::new(None::<String>));
-    decoder.connect("unknown-type", false, {
+    decoder.on_unknown_type({
         let missing = missing.clone();
-        move |values| {
-            let caps = values.get(2).and_then(|v| v.get::<gst::Caps>().ok());
-            let name = caps.and_then(|c| c.structure(0).map(|s| s.name().to_string()));
+        move |name| {
             if let Ok(mut missing) = missing.lock()
                 && missing.is_none()
             {
                 *missing = Some(name.unwrap_or_default());
             }
-            None
         }
     });
     let result = pull(&pipeline, &src, &sink, bytes, max);
-    let _ = pipeline.set_state(gst::State::Null);
+    let _ = pipeline.set_state(gst::STATE_NULL);
     let missing = missing.lock().ok().and_then(|m| m.clone());
     let format = missing.as_deref().filter(|f| !f.is_empty());
     // The bus's missing-plug-in error does not say which format: the
@@ -250,28 +239,25 @@ pub(crate) fn decode(bytes: Vec<u8>, max: Duration) -> Result<Decoded, Failure> 
 /// Runs the decoding `pipeline` and collects its samples: the bytes and
 /// whether they were cut at `max`.
 fn pull(
-    pipeline: &gst::Pipeline,
-    src: &gst_app::AppSrc,
-    sink: &gst_app::AppSink,
+    pipeline: &Object,
+    src: &Object,
+    sink: &Object,
     bytes: Vec<u8>,
     max: Duration,
 ) -> Result<(Vec<u8>, bool), Failure> {
     let limit = (max.as_secs_f64() * f64::from(RATE)).ceil() as usize * FRAME_BYTES;
-    src.push_buffer(gst::Buffer::from_slice(bytes))
+    src.push_buffer(Buffer::wrap(bytes))
         .map_err(|e| format!("the sound cannot be read: {e}"))?;
-    let _ = src.end_of_stream();
+    src.end_of_stream();
     pipeline
-        .set_state(gst::State::Playing)
+        .set_state(gst::STATE_PLAYING)
         .map_err(|_| "the sound cannot be decoded".to_owned())?;
     let bus = pipeline.bus().ok_or("the pipeline has no bus")?;
     let deadline = Instant::now() + DECODE_TIMEOUT;
     let mut out = Vec::new();
     loop {
-        if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
-            if let Some(buffer) = sample.buffer() {
-                let map = buffer.map_readable().map_err(|e| e.to_string())?;
-                out.extend_from_slice(map.as_slice());
-            }
+        if let Some(sample) = sink.try_pull_sample(50_000_000) {
+            sample.append_to(&mut out);
             if out.len() > limit {
                 out.truncate(limit);
                 return Ok((out, true));
@@ -281,14 +267,12 @@ fn pull(
         if sink.is_eos() {
             return Ok((out, false));
         }
-        if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
-            && let gst::MessageView::Error(error) = message.view()
-        {
-            let error = error.error();
-            if is_missing_plugin(&error) {
+        if let Some(message) = bus.pop_error() {
+            let error = message.error();
+            if error.missing_plugin {
                 return Err(unsupported(None));
             }
-            return Err(error.to_string().into());
+            return Err(error.message.into());
         }
         if Instant::now() > deadline {
             return Err("the sound did not decode in time".into());
@@ -325,21 +309,73 @@ fn at_rate(pcm: &Pcm, rate: f32) -> Pcm {
 /// A play: its source and the mixer pad it plays through.
 struct Voice {
     sound: u32,
-    src: gst_app::AppSrc,
-    pad: gst::Pad,
+    src: Object,
+    pad: Object,
     started: Instant,
     /// When its samples will have played.
     until: Instant,
 }
 
-/// The pipeline every sound of an engine plays through.
+/// What the calling thread asks of a [`Mixer`]'s thread.
+enum Command {
+    Play {
+        sound: u32,
+        pcm: Pcm,
+        volume: f32,
+        rate: f32,
+    },
+    Stop(u32),
+    /// Keeps the thread busy, as a call that hangs does.
+    #[cfg(test)]
+    Hold(Duration),
+}
+
+/// The pipeline every sound of an engine plays through, driven from a
+/// thread of its own.
+///
+/// GStreamer state changes can block: with `pipewiresink`, a voice's
+/// removal or the pipeline's teardown sometimes never returns (#5411).
+/// So the caller (the main thread) only sends [`Command`]s: starting the
+/// pipeline, each play and stop, and the teardown when the mixer drops all
+/// run on the mixer's thread, and the caller never waits for them. A
+/// failure there is logged, as the caller logged it before. A call that
+/// stays stuck past [`STUCK`] makes the mixer broken, so the next play
+/// makes a new one rather than queueing behind it.
 pub(crate) struct Mixer {
-    pipeline: gst::Pipeline,
-    mixer: gst::Element,
-    voices: Vec<Voice>,
-    /// Set by the bus when the output failed.
-    broken: Rc<Cell<bool>>,
-    _bus: Option<gst::bus::BusWatchGuard>,
+    commands: mpsc::Sender<Command>,
+    /// Set by the bus, or the thread, when the output failed.
+    broken: Arc<AtomicBool>,
+    busy: Arc<Busy>,
+    _bus: Option<gst::Watch>,
+}
+
+/// When the mixer's thread began its current command, if it is in one.
+struct Busy {
+    since: Instant,
+    /// Milliseconds after `since`, plus one; 0 while idle.
+    at: AtomicU64,
+}
+
+impl Busy {
+    fn enter(&self) {
+        let ms = self.since.elapsed().as_millis() as u64 + 1;
+        self.at.store(ms, Ordering::Relaxed);
+    }
+
+    fn leave(&self) {
+        self.at.store(0, Ordering::Relaxed);
+    }
+
+    /// How long the current command has been running.
+    fn running(&self) -> Duration {
+        match self.at.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            at => self
+                .since
+                .elapsed()
+                .saturating_sub(Duration::from_millis(at - 1)),
+        }
+    }
 }
 
 impl Mixer {
@@ -349,66 +385,58 @@ impl Mixer {
         init()?;
         let output = OUTPUTS
             .iter()
-            .find(|factory| gst::ElementFactory::find(factory).is_some())
+            .find(|factory| gst::has_element(factory))
             .ok_or("no GStreamer audio output is installed")?;
-        let mut mixer = Self::with_sink(output)?;
-        let flag = mixer.broken.clone();
-        mixer._bus = mixer.pipeline.bus().and_then(|bus| {
-            bus.add_watch_local(move |_, message| {
-                if let gst::MessageView::Error(error) = message.view() {
-                    log::warn!("the sound output failed: {}", error.error());
-                    flag.set(true);
-                }
-                gst::glib::ControlFlow::Continue
-            })
-            .ok()
-        });
-        Ok(mixer)
+        Self::with_sink(output, true)
     }
 
-    /// Makes the pipeline, playing into an element of `sink` (tests use
-    /// `fakesink`), unwatched.
-    fn with_sink(sink: &str) -> Result<Mixer, String> {
-        init()?;
-        let pipeline = gst::Pipeline::new();
-        // The silent source keeps the mixer running, live, between plays:
-        // a voice's samples go at the running time they were added at.
-        let silence = gst::ElementFactory::make("audiotestsrc")
-            .property_from_str("wave", "silence")
-            .property("is-live", true)
-            .property("samplesperbuffer", SILENCE_SAMPLES)
-            .build()
-            .map_err(|_| "the GStreamer element `audiotestsrc` is not installed".to_owned())?;
-        let filter = gst::ElementFactory::make("capsfilter")
-            .property("caps", caps())
-            .build()
-            .map_err(|_| "the GStreamer element `capsfilter` is not installed".to_owned())?;
-        let mixer = element("audiomixer")?;
-        let convert = element("audioconvert")?;
-        let resample = element("audioresample")?;
-        let output = element(sink)?;
-        let all = [&silence, &filter, &mixer, &convert, &resample, &output];
-        pipeline.add_many(all).map_err(|e| e.to_string())?;
-        gst::Element::link_many(all).map_err(|e| e.to_string())?;
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| "the sound output did not start".to_owned())?;
+    /// Makes the pipeline into an element of `sink`, its errors watched
+    /// on the main loop when `watch` (tests leave it off: no main loop).
+    fn with_sink(sink: &str, watch: bool) -> Result<Mixer, String> {
+        let pipeline = Pipeline::build(sink)?;
+        let broken = Arc::new(AtomicBool::new(false));
+        let bus = if watch {
+            let flag = broken.clone();
+            pipeline.pipeline.bus().and_then(|bus| {
+                bus.watch_errors(move |error| {
+                    log::warn!("the sound output failed: {}", error.message);
+                    flag.store(true, Ordering::Relaxed);
+                })
+            })
+        } else {
+            None
+        };
+        let (commands, received) = mpsc::channel();
+        let busy = Arc::new(Busy {
+            since: Instant::now(),
+            at: AtomicU64::new(0),
+        });
+        let (flag, thread_busy) = (broken.clone(), busy.clone());
+        std::thread::Builder::new()
+            .name("nsh-sound".into())
+            .spawn(move || run(pipeline, received, &flag, &thread_busy))
+            .map_err(|e| format!("the sound thread did not start: {e}"))?;
         Ok(Mixer {
-            pipeline,
-            mixer,
-            voices: Vec::new(),
-            broken: Rc::default(),
-            _bus: None,
+            commands,
+            broken,
+            busy,
+            _bus: bus,
         })
     }
 
     /// Whether the output failed: the next play makes a new mixer.
     pub(crate) fn is_broken(&self) -> bool {
-        self.broken.get()
+        if self.busy.running() > STUCK {
+            if !self.broken.swap(true, Ordering::Relaxed) {
+                log::warn!("the sound output stopped responding");
+            }
+            return true;
+        }
+        self.broken.load(Ordering::Relaxed)
     }
 
     /// Plays `pcm` (the samples of `sound`) at `volume` and `rate`, over
-    /// what plays.
+    /// what plays. Returns at once.
     pub(crate) fn play(
         &mut self,
         sound: u32,
@@ -416,6 +444,130 @@ impl Mixer {
         volume: f32,
         rate: f32,
     ) -> Result<(), String> {
+        self.send(Command::Play {
+            sound,
+            pcm: pcm.clone(),
+            volume,
+            rate,
+        })
+    }
+
+    /// Stops the plays of `sound`. Returns at once.
+    pub(crate) fn stop(&mut self, sound: u32) {
+        let _ = self.send(Command::Stop(sound));
+    }
+
+    fn send(&self, command: Command) -> Result<(), String> {
+        self.commands.send(command).map_err(|_| {
+            self.broken.store(true, Ordering::Relaxed);
+            "the sound thread ended".to_owned()
+        })
+    }
+}
+
+/// The mixer's thread: starts the pipeline, then runs commands until the
+/// [`Mixer`] drops, and drops the pipeline (its teardown) here.
+fn run(
+    mut pipeline: Pipeline,
+    commands: mpsc::Receiver<Command>,
+    broken: &AtomicBool,
+    busy: &Busy,
+) {
+    busy.enter();
+    let started = pipeline.start();
+    busy.leave();
+    if let Err(e) = started {
+        log::warn!("no sound output: {e}");
+        broken.store(true, Ordering::Relaxed);
+        return;
+    }
+    for command in commands {
+        busy.enter();
+        match command {
+            Command::Play {
+                sound,
+                pcm,
+                volume,
+                rate,
+            } => {
+                if let Err(e) = pipeline.play(sound, &pcm, volume, rate) {
+                    log::warn!("a sound did not play: {e}");
+                }
+            }
+            Command::Stop(sound) => pipeline.stop(sound),
+            #[cfg(test)]
+            Command::Hold(time) => std::thread::sleep(time),
+        }
+        busy.leave();
+    }
+}
+
+/// The pipeline itself, on the mixer's thread.
+struct Pipeline {
+    pipeline: Object,
+    mixer: Object,
+    voices: Vec<Voice>,
+    /// The output element, which tests read from.
+    #[cfg(test)]
+    output: Object,
+}
+
+impl Pipeline {
+    /// Makes the pipeline, playing into an element of `sink` (tests use
+    /// `fakesink`), not started yet.
+    fn build(sink: &str) -> Result<Pipeline, String> {
+        init()?;
+        let pipeline = Object::pipeline();
+        // The silent source keeps the mixer running, live, between plays:
+        // a voice's samples go at the running time they were added at. Its
+        // silence is a sine of no frequency, zeros, rather than the
+        // `silence` wave: that one's buffers are gaps, which an audio sink
+        // drops rather than writes, so it loses its place in the output
+        // and cuts the first tens of milliseconds of the next play (all of
+        // a click).
+        let silence = element("audiotestsrc")?;
+        silence.set("wave", "sine");
+        silence.set("freq", "0");
+        silence.set("is-live", "true");
+        silence.set("samplesperbuffer", &SILENCE_SAMPLES.to_string());
+        let filter = element("capsfilter")?;
+        filter.set("caps", &caps_string());
+        let mixer = element("audiomixer")?;
+        let convert = element("audioconvert")?;
+        let resample = element("audioresample")?;
+        let output = element(sink)?;
+        let all = [&silence, &filter, &mixer, &convert, &resample, &output];
+        for e in all {
+            pipeline.add(e)?;
+        }
+        Object::link_many(&all)?;
+        Ok(Pipeline {
+            pipeline,
+            mixer,
+            voices: Vec::new(),
+            #[cfg(test)]
+            output,
+        })
+    }
+
+    /// Starts it playing (silence until the first voice).
+    fn start(&mut self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::STATE_PLAYING)
+            .map_err(|_| "the sound output did not start".to_owned())
+    }
+
+    /// Made and started, for tests.
+    #[cfg(test)]
+    fn started(sink: &str) -> Pipeline {
+        let mut pipeline = Pipeline::build(sink).unwrap();
+        pipeline.start().unwrap();
+        pipeline
+    }
+
+    /// Plays `pcm` (the samples of `sound`) at `volume` and `rate`, over
+    /// what plays.
+    fn play(&mut self, sound: u32, pcm: &Pcm, volume: f32, rate: f32) -> Result<(), String> {
         self.sweep();
         if self.voices.len() >= MAX_VOICES
             && let Some(oldest) = (0..self.voices.len()).min_by_key(|&i| self.voices[i].started)
@@ -425,25 +577,27 @@ impl Mixer {
         }
         let pcm = at_rate(pcm, rate);
         let length = duration_of(pcm.frames());
-        let src = gst_app::AppSrc::builder()
-            .caps(&caps())
-            .format(gst::Format::Time)
-            .is_live(true)
-            .build();
-        self.pipeline.add(&src).map_err(|e| e.to_string())?;
+        let src = element("appsrc")?;
+        src.set_src_caps(&caps());
+        src.set("format", "time");
+        src.set("is-live", "true");
+        // Its samples are all queued at once: no latency, and no bound on
+        // how long they may wait. By default a live `appsrc` answers a
+        // latency of at most 0, below the silent source's 10 ms, and the
+        // mixer, unable to set its latency, mixes without waiting for the
+        // voice and drops its samples as late.
+        src.set("min-latency", "0");
+        self.pipeline.add(&src)?;
         let pad = self
             .mixer
-            .request_pad_simple("sink_%u")
+            .request_pad("sink_%u")
             .ok_or("the mixer gave no pad")?;
-        pad.set_property("volume", f64::from(volume.clamp(0.0, 1.0)));
+        pad.set("volume", &f64::from(volume.clamp(0.0, 1.0)).to_string());
         let src_pad = src.static_pad("src").ok_or("appsrc has no pad")?;
         // The samples start at 0 in their segment: offset to the running
         // time now, they play from now on (and are not late).
-        let now = self
-            .pipeline
-            .current_running_time()
-            .unwrap_or(gst::ClockTime::ZERO);
-        src_pad.set_offset(now.nseconds() as i64);
+        let now = self.pipeline.running_time().unwrap_or(0);
+        src_pad.set_offset(now as i64);
         let voice = Voice {
             sound,
             src: src.clone(),
@@ -451,20 +605,17 @@ impl Mixer {
             started: Instant::now(),
             until: Instant::now() + length,
         };
-        if let Err(e) = src_pad.link(&pad) {
+        if let Err(e) = src_pad.link_pad(&pad) {
             self.remove(voice);
-            return Err(format!("{e:?}"));
+            return Err(e);
         }
-        let mut buffer = gst::Buffer::from_slice(pcm.0.clone());
-        if let Some(buffer) = buffer.get_mut() {
-            buffer.set_pts(gst::ClockTime::ZERO);
-            buffer.set_duration(gst::ClockTime::from_nseconds(length.as_nanos() as u64));
-        }
-        let pushed = src
-            .sync_state_with_parent()
-            .map_err(|e| e.to_string())
-            .and_then(|()| src.push_buffer(buffer).map_err(|e| e.to_string()))
-            .and_then(|_| src.end_of_stream().map_err(|e| e.to_string()));
+        let mut buffer = Buffer::wrap(Shared(pcm.0.clone()));
+        buffer.set_timing(0, length.as_nanos() as u64);
+        let pushed = src.sync_state_with_parent().and_then(|()| {
+            src.push_buffer(buffer)?;
+            src.end_of_stream();
+            Ok(())
+        });
         if let Err(e) = pushed {
             self.remove(voice);
             return Err(e);
@@ -474,7 +625,7 @@ impl Mixer {
     }
 
     /// Stops the plays of `sound`.
-    pub(crate) fn stop(&mut self, sound: u32) {
+    fn stop(&mut self, sound: u32) {
         let (stopped, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.voices)
             .into_iter()
             .partition(|v| v.sound == sound);
@@ -503,18 +654,27 @@ impl Mixer {
     }
 
     fn remove(&self, voice: Voice) {
-        let _ = voice.src.set_state(gst::State::Null);
+        let _ = voice.src.set_state(gst::STATE_NULL);
         if let Some(src_pad) = voice.src.static_pad("src") {
-            let _ = src_pad.unlink(&voice.pad);
+            src_pad.unlink_pad(&voice.pad);
         }
         self.mixer.release_request_pad(&voice.pad);
-        let _ = self.pipeline.remove(&voice.src);
+        self.pipeline.remove(&voice.src);
     }
 }
 
-impl Drop for Mixer {
+impl Drop for Pipeline {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = self.pipeline.set_state(gst::STATE_NULL);
+    }
+}
+
+/// Samples shared with a buffer.
+struct Shared(Arc<[u8]>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -733,7 +893,7 @@ mod tests {
         // GStreamer's base plug-ins recognize a SID tune (`audio/x-sid`) by
         // its header; its decoder is in gst-plugins-ugly, which CI does not
         // install.
-        if gst::ElementFactory::find("siddec").is_some() {
+        if gst::has_element("siddec") {
             return;
         }
         let mut tune = b"PSID".to_vec();
@@ -745,6 +905,51 @@ mod tests {
             }
             other => panic!("not unsupported: {other:?}"),
         }
+    }
+
+    /// An Ogg Vorbis tone of about `ms`, encoded by GStreamer itself (base
+    /// plug-ins), `None` without an encoder.
+    fn ogg(ms: u32) -> Option<Vec<u8>> {
+        init().ok()?;
+        let pipeline = Object::pipeline();
+        let src = element("audiotestsrc").ok()?;
+        src.set("num-buffers", &(ms / 10).to_string());
+        src.set("samplesperbuffer", "480");
+        let convert = element("audioconvert").ok()?;
+        let encoder = element("vorbisenc").ok()?;
+        let mux = element("oggmux").ok()?;
+        let sink = element("appsink").ok()?;
+        sink.set("sync", "false");
+        let all = [&src, &convert, &encoder, &mux, &sink];
+        for e in all {
+            pipeline.add(e).ok()?;
+        }
+        Object::link_many(&all).ok()?;
+        pipeline.set_state(gst::STATE_PLAYING).ok()?;
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sink.is_eos() && Instant::now() < deadline {
+            if let Some(sample) = sink.try_pull_sample(50_000_000) {
+                sample.append_to(&mut out);
+            }
+        }
+        let _ = pipeline.set_state(gst::STATE_NULL);
+        Some(out)
+    }
+
+    #[test]
+    fn decodes_a_compressed_sound_through_gstreamer() {
+        let Some(bytes) = ogg(500) else {
+            return;
+        };
+        let decoded = decode(bytes, Duration::from_secs(5)).unwrap();
+        // 50 buffers of 480 frames at audiotestsrc's 44.1 kHz.
+        let expected = Duration::from_secs_f64(24_000.0 / 44_100.0);
+        assert!(
+            decoded.duration.abs_diff(expected) < Duration::from_millis(60),
+            "{:?}",
+            decoded.duration
+        );
     }
 
     #[test]
@@ -762,27 +967,90 @@ mod tests {
 
     #[test]
     fn plays_overlap_and_end() {
-        let pcm = decode(tone(100), Duration::from_secs(5)).unwrap().pcm;
-        let mut mixer = Mixer::with_sink("fakesink").unwrap();
-        mixer.play(1, &pcm, 1.0, 1.0).unwrap();
-        mixer.play(1, &pcm, 0.5, 2.0).unwrap();
-        mixer.play(2, &pcm, 1.0, 1.0).unwrap();
+        // Each play first sweeps the voices whose length has passed on the
+        // clock, so sound 1's plays outlast any pause between the calls
+        // (twice as fast, a 100 ms one ended before the next call on a
+        // loaded runner). Sound 2 is the short one that ends on its own.
+        let long = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
+        let short = decode(tone(100), Duration::from_secs(5)).unwrap().pcm;
+        let mut mixer = Pipeline::started("fakesink");
+        mixer.play(1, &long, 1.0, 1.0).unwrap();
+        mixer.play(1, &long, 0.5, 2.0).unwrap();
+        mixer.play(2, &short, 1.0, 1.0).unwrap();
         assert_eq!(mixer.voices(), 3);
         mixer.stop(1);
         assert_eq!(mixer.voices(), 1);
         std::thread::sleep(Duration::from_millis(200));
         mixer.sweep();
         assert_eq!(mixer.voices(), 0);
-        assert!(!mixer.is_broken());
+    }
+
+    /// Between plays the output gets silence, not gaps: an audio sink
+    /// drops a gap and cuts the start of the play after it.
+    #[test]
+    fn the_silence_between_plays_is_not_a_gap() {
+        let mixer = Pipeline::started("appsink");
+        let sample = (0..20)
+            .find_map(|_| mixer.output.try_pull_sample(100_000_000))
+            .expect("the mixer's output");
+        assert!(!sample.is_gap());
     }
 
     #[test]
     fn past_the_voices_the_oldest_stops() {
         let pcm = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
-        let mut mixer = Mixer::with_sink("fakesink").unwrap();
+        let mut mixer = Pipeline::started("fakesink");
         for _ in 0..MAX_VOICES + 3 {
             mixer.play(1, &pcm, 1.0, 1.0).unwrap();
         }
         assert_eq!(mixer.voices(), MAX_VOICES);
+    }
+
+    /// Plays and stops overlapping voices as fast as an app may, through
+    /// each output installed, and drops the mixer: no call blocks the
+    /// caller. With `pipewiresink` the pipeline's own state changes used to
+    /// hang the caller within a few plays, or at the drop (#5411).
+    #[test]
+    fn plays_and_stops_never_block_the_caller() {
+        init().unwrap();
+        let pcm = decode(tone(60), Duration::from_secs(5)).unwrap().pcm;
+        for sink in ["pipewiresink", "pulsesink", "fakesink"] {
+            if !gst::has_element(sink) {
+                continue;
+            }
+            let mut mixer = Mixer::with_sink(sink, false).unwrap();
+            let mut slowest = Duration::ZERO;
+            for i in 0..3000u32 {
+                let at = Instant::now();
+                let _ = mixer.play(i % 3, &pcm, 1.0, 1.0);
+                if i % 2 == 1 {
+                    mixer.stop((i + 1) % 3);
+                }
+                slowest = slowest.max(at.elapsed());
+                if i % 7 == 0 {
+                    std::thread::sleep(Duration::from_millis(u64::from(i % 5)));
+                }
+            }
+            let at = Instant::now();
+            drop(mixer);
+            let dropped = at.elapsed();
+            assert!(
+                slowest < Duration::from_millis(100) && dropped < Duration::from_millis(100),
+                "{sink}: a play or stop took {slowest:?}, the drop {dropped:?}"
+            );
+        }
+    }
+
+    /// A thread stuck in a call makes the mixer broken, so the app makes a
+    /// new one rather than staying silent behind it.
+    #[test]
+    fn a_stuck_thread_breaks_the_mixer() {
+        init().unwrap();
+        let mixer = Mixer::with_sink("fakesink", false).unwrap();
+        mixer.send(Command::Hold(STUCK * 2)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!mixer.is_broken(), "a short call is not stuck");
+        std::thread::sleep(STUCK);
+        assert!(mixer.is_broken());
     }
 }

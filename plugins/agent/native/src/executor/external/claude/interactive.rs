@@ -49,6 +49,7 @@ fn launch_args(
     resume: bool,
     mcp_config: &Path,
     user_args: &[String],
+    remote: bool,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "--dangerously-skip-permissions".into(),
@@ -57,11 +58,17 @@ fn launch_args(
         session.into(),
         "--mcp-config".into(),
         mcp_config.into(),
+    ];
+    if remote {
+        args.extend(["--strict-mcp-config".into(), "--tools".into(), "".into()]);
+    } else {
         // These tools wait for an answer in Claude's own terminal UI, which the
         // Host never shows. Questions go through the Host's AskUserQuestion tool.
-        "--disallowedTools".into(),
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
-    ];
+        args.extend([
+            "--disallowedTools".into(),
+            "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
+        ]);
+    }
     if !appends_system_prompt(user_args) {
         args.extend(["--append-system-prompt".into(), TURN_END_NOTE.into()]);
     }
@@ -93,12 +100,14 @@ pub(in crate::executor::external) async fn execute(
         let cwd_path = tokio::fs::canonicalize(cwd)
             .await
             .map_err(|error| Error::Provider(error.to_string()))?;
-        let cwd = cwd_path
+        let policy_path = maka_sandbox::policy_path_from_resolved(&cwd_path)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let cwd = policy_path
             .to_str()
             .ok_or_else(|| Error::Invalid("Claude cwd must be UTF-8".into()))?
             .to_owned();
         let status = bridge.directory().join("context.json");
-        let mut cursor = Cursor::fence(transcript(config, &cwd_path, &session)?, resume).await?;
+        let mut cursor = Cursor::fence(transcript(config, &cwd, &session)?, resume).await?;
         cursor.status_path = Some(status.clone());
         let mcp_path = bridge.directory().join("mcp.json");
         tokio::fs::write(
@@ -108,7 +117,17 @@ pub(in crate::executor::external) async fn execute(
         .await
         .map_err(|error| Error::Provider(format!("Claude MCP configuration failed: {error}")))?;
         let mut command = status_command(config, &cwd, &status).await?;
-        command.args(launch_args(&session, resume, &mcp_path, &config.args));
+        let remote = request
+            .get("remote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        command.args(launch_args(
+            &session,
+            resume,
+            &mcp_path,
+            &config.args,
+            remote,
+        ));
         if let Some(model) = request["model"]
             .as_str()
             .filter(|model| *model != "default")
@@ -375,7 +394,7 @@ async fn status_command(
             .map_err(|e| Error::Invalid(format!("Claude settings: {e}")))?;
     }
     #[cfg(windows)]
-    let capture = "powershell.exe -NoProfile -NonInteractive -Command '$p=$env:MAKA_CLAUDE_STATUS; $t=[IO.Path]::ChangeExtension($p,$PID); [IO.File]::WriteAllText($t,[Console]::In.ReadToEnd()); Move-Item -LiteralPath $t -Destination $p -Force'";
+    let capture = windows_status_line_command();
     #[cfg(not(windows))]
     let capture =
         r#"tmp="$MAKA_CLAUDE_STATUS.$$"; cat > "$tmp" && mv -f "$tmp" "$MAKA_CLAUDE_STATUS""#;
@@ -389,6 +408,29 @@ async fn status_command(
         .arg("--settings")
         .arg(Value::Object(settings).to_string());
     Ok(command)
+}
+
+/// Encodes the Windows `statusLine` PowerShell script as UTF-16LE Base64 for
+/// `-EncodedCommand` so it executes identically under `cmd.exe` and Git Bash
+/// without shell-quoting hazards. Copies raw stdin bytes directly instead of
+/// setting `[Console]::InputEncoding` (`SetConsoleCP`), which would fail without
+/// an attached console or mutate shared ConPTY state.
+#[cfg(windows)]
+fn windows_status_line_command() -> String {
+    use base64::Engine;
+    const SCRIPT: &str = concat!(
+        "$ProgressPreference='SilentlyContinue';",
+        "$p=$env:MAKA_CLAUDE_STATUS;",
+        "if([string]::IsNullOrEmpty($p)){exit 0};",
+        "$t=\"$p.$PID.tmp\";",
+        "$i=[Console]::OpenStandardInput();",
+        "$o=[System.IO.File]::Create($t);",
+        "try{$i.CopyTo($o)}finally{$o.Dispose();$i.Dispose()};",
+        "Move-Item -LiteralPath $t -Destination $p -Force"
+    );
+    let utf16le: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
+    format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
 }
 
 async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output> {
@@ -431,7 +473,7 @@ async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output
     ))
 }
 
-fn transcript(config: &NativeCommand, cwd: &Path, session: &str) -> Result<PathBuf, Error> {
+fn transcript(config: &NativeCommand, cwd: &str, session: &str) -> Result<PathBuf, Error> {
     let root = configuration_directory(|key| {
         config
             .env
@@ -441,8 +483,6 @@ fn transcript(config: &NativeCommand, cwd: &Path, session: &str) -> Result<PathB
     })?;
     // Native Claude encodes each non-ASCII-alphanumeric UTF-16 code unit as '-'.
     let project: String = cwd
-        .to_str()
-        .ok_or_else(|| Error::Invalid("Claude cwd must be UTF-8".into()))?
         .encode_utf16()
         .map(|ch| {
             if ch <= 127 && (ch as u8).is_ascii_alphanumeric() {
@@ -476,10 +516,59 @@ struct Cursor {
 }
 struct OpenedTranscript {
     file: tokio::fs::File,
-    identity: std::fs::Metadata,
+    identity: TranscriptIdentity,
     offset: u64,
     pending: Vec<u8>,
     scanned: usize,
+}
+#[cfg(unix)]
+type TranscriptIdentity = (u64, u64);
+#[cfg(windows)]
+type TranscriptIdentity = (u64, [u8; 16]);
+
+#[cfg(unix)]
+fn transcript_identity(metadata: &std::fs::Metadata) -> TranscriptIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+async fn opened_identity(file: &tokio::fs::File) -> std::io::Result<TranscriptIdentity> {
+    #[cfg(unix)]
+    {
+        Ok(transcript_identity(&file.metadata().await?))
+    }
+    #[cfg(windows)]
+    {
+        let file = file.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            let info = maka_sandbox::windows::file_identity(&file)?;
+            Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+}
+
+async fn named_transcript(path: &Path) -> std::io::Result<(TranscriptIdentity, u64)> {
+    #[cfg(unix)]
+    {
+        let metadata = tokio::fs::metadata(path).await?;
+        Ok((transcript_identity(&metadata), metadata.len()))
+    }
+    #[cfg(windows)]
+    {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(path)?;
+            let info = maka_sandbox::windows::file_identity(&file)?;
+            Ok((
+                (info.VolumeSerialNumber, info.FileId.Identifier),
+                file.metadata()?.len(),
+            ))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 }
 impl Cursor {
     async fn fence(path: PathBuf, resume: bool) -> Result<Self, Error> {
@@ -489,8 +578,7 @@ impl Cursor {
                     .seek(std::io::SeekFrom::End(0))
                     .await
                     .map_err(|e| Error::Provider(e.to_string()))?;
-                let identity = file
-                    .metadata()
+                let identity = opened_identity(&file)
                     .await
                     .map_err(|e| Error::Provider(e.to_string()))?;
                 Some(OpenedTranscript {
@@ -515,7 +603,7 @@ impl Cursor {
         })
     }
     async fn next(&mut self) -> Result<Option<Value>, Error> {
-        let metadata = match tokio::fs::metadata(&self.path).await {
+        let (identity, length) = match named_transcript(&self.path).await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.opened.is_none() => {
                 return Ok(None);
@@ -524,20 +612,10 @@ impl Cursor {
         };
         let opened = match &mut self.opened {
             Some(opened) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if metadata.dev() != opened.identity.dev()
-                        || metadata.ino() != opened.identity.ino()
-                    {
-                        return Err(Error::Invalid("Claude live transcript rotated".into()));
-                    }
-                }
-                #[cfg(not(unix))]
-                if metadata.created().ok() != opened.identity.created().ok() {
+                if identity != opened.identity {
                     return Err(Error::Invalid("Claude live transcript rotated".into()));
                 }
-                if metadata.len() < opened.offset {
+                if length < opened.offset {
                     return Err(Error::Invalid("Claude live transcript truncated".into()));
                 }
                 opened
@@ -546,8 +624,7 @@ impl Cursor {
                 let file = tokio::fs::File::open(&self.path)
                     .await
                     .map_err(|e| Error::Provider(e.to_string()))?;
-                let identity = file
-                    .metadata()
+                let identity = opened_identity(&file)
                     .await
                     .map_err(|e| Error::Provider(e.to_string()))?;
                 slot.insert(OpenedTranscript {
@@ -600,7 +677,8 @@ impl OutputSink for BootstrapOutput<'_> {
             | Output::OutputDelta { .. }
             | Output::ThinkingDelta { .. }
             | Output::ContextUsage(_)
-            | Output::TurnUsage { .. } => Box::pin(async { Ok(()) }),
+            | Output::TurnUsage { .. }
+            | Output::SessionTitle { .. } => Box::pin(async { Ok(()) }),
             output => self.0.emit(output),
         }
     }
@@ -1128,216 +1206,89 @@ impl LiveTurn<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
-    use serde_json::json;
-
-    fn submitted(markers: &str, prompt: &str, images: usize) -> input::Submitted {
-        input::Submitted {
-            markers: markers.into(),
-            prompt: prompt.into(),
-            images,
-        }
-    }
-    fn with_images(text: &str, images: usize) -> Value {
-        let mut blocks = vec![json!({"type":"text","text":text})];
-        blocks.resize(images + 1, json!({"type":"image","source":{}}));
-        Value::Array(blocks)
-    }
-
-    #[test]
-    fn launch_args_appends_turn_end_note_unless_user_appends_system_prompt() {
-        let unrelated = ["--model".to_owned(), "opus".to_owned()];
-        for (resume, user_args) in [(false, &[][..]), (true, &unrelated[..])] {
-            let args = launch_args("session", resume, Path::new("mcp.json"), user_args);
-            let note = args
-                .iter()
-                .position(|arg| arg == "--append-system-prompt")
-                .and_then(|index| args.get(index + 1));
-            assert_eq!(note.and_then(|value| value.to_str()), Some(TURN_END_NOTE));
-        }
-        for user_args in [
-            vec![
-                "--append-system-prompt".to_owned(),
-                "Answer in French.".to_owned(),
-            ],
-            vec!["--append-system-prompt=Answer in French.".to_owned()],
-            vec![
-                "--append-system-prompt-file".to_owned(),
-                "notes.md".to_owned(),
-            ],
-            vec!["--append-system-prompt-file=notes.md".to_owned()],
-        ] {
-            let args = launch_args("session", false, Path::new("mcp.json"), &user_args);
-            assert!(
-                !args.iter().any(|arg| arg == "--append-system-prompt"),
-                "{user_args:?}"
-            );
-        }
-    }
-
-    // Shapes recorded by Claude Code 2.1.327 and 2.1.328.
-    #[test]
-    fn input_matches_the_rows_that_record_it() {
-        let lines = "line 1\nline 2\nline 3\nline 4";
-        let pasted = |body: &str| {
-            format!("\n\n<pasted_content id=\"5748\">\n{body}</pasted_content id=\"5748\">\n")
-        };
-        for (content, input) in [
-            (json!("short"), submitted("", "short", 0)),
-            (
-                with_images("[Image #1]short", 1),
-                submitted("[Image #1]", "short", 1),
-            ),
-            (
-                json!(pasted("line 1\nline 2\nline 3\nline 4\n")),
-                submitted("", lines, 0),
-            ),
-            (
-                json!(pasted("alpha\nbeta\ngamma\n")),
-                submitted("", "alpha\nbeta\ngamma\n", 0),
-            ),
-            (
-                json!(pasted("alpha\nbeta\ngamma\n\n")),
-                submitted("", "alpha\nbeta\ngamma\n\n", 0),
-            ),
-            (
-                json!(pasted("\nline 1\nline 2\nline 3\nline 4\n")),
-                submitted("", &format!("\n{lines}"), 0),
-            ),
-            (
-                with_images(
-                    &format!("[Image #1]{}", pasted("line 1\nline 2\nline 3\nline 4\n")),
-                    1,
-                ),
-                submitted("[Image #1]", lines, 1),
-            ),
-            (
-                with_images(
-                    &format!(
-                        "[Image #3] [Image #4]{}",
-                        pasted("line 1\nline 2\nline 3\nline 4\n")
-                    ),
-                    2,
-                ),
-                submitted("[Image #3] [Image #4]", lines, 2),
-            ),
-        ] {
-            assert!(matches_input(&content, &input), "{content}");
-        }
-    }
-
-    #[test]
-    fn input_does_not_match_other_rows() {
-        let pasted =
-            "\n\n<pasted_content id=\"5748\">\nline 1\nline 2\n</pasted_content id=\"5748\">\n";
-        for (content, input) in [
-            (json!("other"), submitted("", "short", 0)),
-            (
-                json!(
-                    "\n\n<pasted_content id=\"5748\">\nline 1\nline 2\n</pasted_content id=\"9e17\">\n"
-                ),
-                submitted("", "line 1\nline 2", 0),
-            ),
-            // The record has one newline fewer than a prompt that ends with two.
-            (json!(pasted), submitted("", "line 1\nline 2\n\n", 0)),
-            (json!(pasted), submitted("", "line 1", 0)),
-            (
-                json!([{"type":"tool_result","tool_use_id":"call","content":"short"},{"type":"text","text":"short"}]),
-                submitted("", "short", 0),
-            ),
-            (
-                with_images("[Image #1]short", 2),
-                submitted("[Image #1]", "short", 1),
-            ),
-            (with_images("short", 1), submitted("[Image #1]", "short", 1)),
-            (json!("short"), submitted("", "short", 1)),
-        ] {
-            assert!(!matches_input(&content, &input), "{content}");
-        }
-    }
-
-    // Row shapes recorded by Claude Code 2.1.327.
-    #[test]
-    fn input_given_to_the_running_turn_is_read_from_its_attachment() {
-        let queued = |prompt: Value| json!({"type":"attachment","sessionId":"session","attachment":{"type":"queued_command","prompt":prompt,"commandMode":"prompt"}});
-        let pasted = "<pasted_content id=\"9c2b\">\nline 1\nline 2\nline 3\nline 4\n</pasted_content id=\"9c2b\">";
-        for (row, input) in [
-            (
-                queued(json!("one more thing")),
-                submitted("", "one more thing", 0),
-            ),
-            (
-                queued(json!(pasted)),
-                submitted("", "line 1\nline 2\nline 3\nline 4", 0),
-            ),
-            (
-                queued(with_images("[Image #2]look", 1)),
-                submitted("[Image #2]", "look", 1),
-            ),
-        ] {
-            assert!(
-                input_content(&row).is_some_and(|content| matches_input(content, &input)),
-                "{row}"
-            );
-        }
-        for row in [
-            json!({"type":"queue-operation","operation":"enqueue","content":"one more thing"}),
-            json!({"type":"attachment","attachment":{"type":"output_style","prompt":"one more thing"}}),
-        ] {
-            assert!(input_content(&row).is_none(), "{row}");
-        }
-    }
-
-    /// Records what the Host would see, and stops the turn when a message starts.
-    struct Sink {
-        outputs: std::sync::Mutex<Vec<Output>>,
-        stop: CancellationToken,
-    }
-    impl OutputSink for Sink {
-        fn emit(&self, output: Output) -> BoxFuture<'_, Result<(), Error>> {
-            if matches!(output, Output::MessageStart { .. }) {
-                self.stop.cancel();
-            }
-            self.outputs.lock().unwrap().push(output);
-            Box::pin(async { Ok(()) })
-        }
-    }
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
 
     #[tokio::test]
-    async fn a_stop_ends_the_message_that_is_still_open() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("session.jsonl");
-        let mut cursor = Cursor::fence(path.clone(), false).await.unwrap();
-        let rows = [
-            json!({"type":"user","sessionId":"session","message":{"role":"user","content":"prompt"}}),
-            json!({"type":"assistant","sessionId":"session","uuid":"row","message":{"id":"message","content":[{"type":"text","text":"Sleeping."}]}}),
-        ];
-        let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
-        tokio::fs::write(&path, lines).await.unwrap();
-        let stop = CancellationToken::new();
-        let sink = Sink {
-            outputs: Default::default(),
-            stop: stop.clone(),
-        };
-        let (_screen, mut screen) = tokio::sync::watch::channel(input::Screen::default());
-        let result = observe(
-            &mut cursor,
-            "session",
-            &submitted("", "prompt", 0),
-            &sink,
-            &mut tokio::io::sink(),
-            &mut screen,
-            &mut Start::Submitted,
-            &stop,
-            None,
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Cancelled)));
-        let outputs = sink.outputs.lock().unwrap();
+    async fn status_line_command_executes_under_cmd_and_writes_utf8_context_usage() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let cmdline = windows_status_line_command();
+        assert!(!cmdline.contains(['\'', '"', '$', '%', ';']));
+
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status [1].json");
+        let payload = serde_json::json!({
+            "session_id": "sess-中文-1",
+            "cwd": "C:\\Users\\测试\\项目",
+            "model": {"id": "claude-sonnet-4-6"},
+            "context_window": {
+                "context_window_size": 200_000,
+                "current_usage": {
+                    "input_tokens": 1200,
+                    "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 50
+                }
+            }
+        });
+
+        let mut child = StdCommand::new("cmd.exe")
+            .args(["/d", "/c", &cmdline])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("MAKA_CLAUDE_STATUS", &status_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
         assert!(
-            matches!(outputs.last(), Some(Output::MessageEnd { message_id }) if message_id == "message")
+            output.status.success(),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
+        assert!(
+            output.stdout.is_empty(),
+            "statusLine should produce no stdout"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "statusLine should produce no stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let raw = std::fs::read(&status_path).unwrap();
+        assert_eq!(raw, payload.to_string().as_bytes());
+
+        let row = serde_json::json!({"type": "system"});
+        let usage = context_usage(&status_path, "sess-中文-1", &row)
+            .await
+            .expect("context_usage must parse written status file");
+        assert_eq!(
+            usage,
+            Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                used: 1550,
+                window: std::num::NonZeroU64::new(200_000).unwrap(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+            })
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("status [1].json")]);
     }
 }

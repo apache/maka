@@ -186,7 +186,14 @@ impl Body {
             }
         }
     }
-    fn projection(&mut self, raw: &RawValue) -> Result<(), StoreError> {
+    fn projection(
+        &mut self,
+        raw: &RawValue,
+        output: Option<&RawValue>,
+        resolve_content: &mut dyn FnMut(
+            &maka_agent_facts::durable::ContentRef,
+        ) -> Result<Vec<u8>, StoreError>,
+    ) -> Result<(), StoreError> {
         let [kind, string, value, parts] = fields(raw, ["kind", "text", "value", "parts"])?;
         let kind = required(kind)?;
         let start = self.begin();
@@ -194,6 +201,49 @@ impl Body {
             self.string(required(string)?)?;
         } else if equals(kind, "json")? {
             self.json(required(value)?, start)?;
+        } else if equals(kind, "from_output")? {
+            let [format, value] = fields(required(output)?, ["format", "value"])?;
+            let format = required(format)?;
+            let value = required(value)?;
+            if equals(format, "json")? {
+                self.json(value, start)?;
+            } else if equals(format, "text")? {
+                self.string(value)?;
+            } else if equals(format, "cell")? {
+                let [observation, state] = fields(value, ["observation", "state"])?;
+                let obs: maka_agent_facts::cells::CellObservation = match observation {
+                    Some(obs_raw) if obs_raw.get() != "null" => {
+                        serde_json::from_str(obs_raw.get())?
+                    }
+                    _ => {
+                        let [state_kind, result] = fields(required(state)?, ["kind", "result"])?;
+                        if !equals(required(state_kind)?, "completed")? {
+                            return Err(invalid(
+                                "shared cell projection requires a completed cell",
+                            ));
+                        }
+                        let reference: maka_agent_facts::durable::ContentRef =
+                            serde_json::from_str(required(result)?.get())?;
+                        let bytes = resolve_content(&reference)?;
+                        serde_json::from_slice(&bytes)?
+                    }
+                };
+                let text = maka_agent_facts::tool_output::completed_cell_text_projection(&obs)
+                    .ok_or_else(|| {
+                        invalid("shared cell projection requires a text-only completed cell")
+                    })?;
+                self.bytes.extend_from_slice(text.as_bytes());
+            } else if equals(format, "operation")? {
+                let [receipt] = fields(value, ["receipt"])?;
+                let [outcome] = fields(required(receipt)?, ["outcome"])?;
+                let [result] = fields(required(outcome)?, ["result"])?;
+                let [inner] = fields(required(result)?, ["value"])?;
+                self.json(required(inner)?, start)?;
+            } else {
+                return Err(invalid(
+                    "shared projection requires a returned JSON, text, or cell value",
+                ));
+            }
         } else if equals(kind, "content")? {
             let mut first = true;
             values(required(parts)?, |part| {
@@ -255,13 +305,46 @@ pub(in crate::recall) fn prepared(
     body.end(Field::Arguments, start);
     body.finish(message)
 }
-pub(in crate::recall) fn returned(bytes: &[u8], message: &mut Message) -> Result<(), StoreError> {
+pub(in crate::recall) fn returned(
+    bytes: &[u8],
+    message: &mut Message,
+    resolve_content: &mut dyn FnMut(
+        &maka_agent_facts::durable::ContentRef,
+    ) -> Result<Vec<u8>, StoreError>,
+) -> Result<
+    Option<(
+        maka_agent_facts::cells::CellId,
+        maka_agent_facts::durable::ContentRef,
+    )>,
+    StoreError,
+> {
     let raw: &RawValue = serde_json::from_slice(bytes)?;
-    let [kind, projection, diagnostic] = fields(raw, ["kind", "projection", "diagnostic"])?;
+    let [kind, projection, diagnostic, output] =
+        fields(raw, ["kind", "projection", "diagnostic", "output"])?;
     let kind = required(kind)?;
     let mut body = Body::default();
+    let mut completed_cell = None;
     if equals(kind, "output")? {
-        body.projection(required(projection)?)?;
+        body.projection(required(projection)?, output, resolve_content)?;
+        if let Some(output) = output {
+            let [format, value] = fields(output, ["format", "value"])?;
+            if let (Some(format), Some(value)) = (format, value)
+                && equals(format, "cell")?
+            {
+                let [cell, state] = fields(value, ["cell", "state"])?;
+                if let (Some(cell), Some(state)) = (cell, state) {
+                    let [state_kind, result] = fields(state, ["kind", "result"])?;
+                    if let (Some(state_kind), Some(result)) = (state_kind, result)
+                        && equals(state_kind, "completed")?
+                    {
+                        completed_cell = Some((
+                            serde_json::from_str(cell.get())?,
+                            serde_json::from_str(result.get())?,
+                        ));
+                    }
+                }
+            }
+        }
     } else if equals(kind, "failure")? {
         let start = body.begin();
         body.string(required(diagnostic)?)?;
@@ -269,5 +352,6 @@ pub(in crate::recall) fn returned(bytes: &[u8], message: &mut Message) -> Result
     } else {
         return Err(invalid("unsupported original External return"));
     }
-    body.finish(message)
+    body.finish(message)?;
+    Ok(completed_cell)
 }

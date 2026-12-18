@@ -104,8 +104,8 @@ the value at the field's end, its caret's Cell, the suffix as wide as the widest
 last blank Cell is the band's end). With `controlsRight`, `NumberInput` sets them side by side in a terminal, the
 decrement first.
 
-Tab always moves the focus on in a terminal: a component that takes Tab for itself elsewhere (a `DataTable`'s Tab
-moving its selection, as gpui-component's) leaves it to the focus there and moves with the arrows.
+A component that takes Tab for itself on the desktops keeps it in a terminal: a `DataTable`'s Tab moves its selection,
+as gpui-component's, and Escape (with nothing selected) gives up the keyboard so Tab moves the focus on.
 
 A primary press gives the focus to what it went down on as it comes up (while it is held the view shows the press):
 the focusable view under the pointer, or the nearest one around it (a card around the text pressed), and Tab goes
@@ -465,8 +465,10 @@ draws, in order:
    is open, an icon-only disclosure `▸`, `▾` while open. A disclosure with a label (an `expanded` pressable without
    `hasPopup`: a collapsible's trigger) gets `▸` / `▾` two Cells before its label's first glyph (one when only one is
    free), muted, the accent while focused, unless its label starts with one (`nsh-base`'s accordion and tree rows
-   draw their own); only a popup's trigger stands raised while open. Content counts only when
-   it draws: a wrapper around an icon the terminal leaves out is empty;
+   draw their own); only a popup's trigger stands raised while open. The label is drawn only where the layout
+   reserved its row: the core mounts that decision (`ViewStyle::shows_label`), as it does a border's sides, so the
+   painter never decides it apart from the layout. A control whose content is nothing (an empty press target pinned
+   over a card) has no such row and draws no label over what is under it;
 5. its children, offset by a scroll view's offset (and sticky cells' shifts), clipped to the view's content box
    (inside its border) when it clips, scrolls or has a border; an anchored overlay is clipped only to the surface;
 6. a scroll view's scroll bar (`scrollbar.rs`);
@@ -512,7 +514,8 @@ depends on `TerminalCapabilities::graphics`:
 
 - `Graphics::Blocks` (the default): each Cell is `▀`, its foreground the top pixel and its background the bottom
   one, at the terminal's depth; a transparent half is `▄` / `▀` over the surface, a translucent one mixed into the
-  surface's color (the terminal's background on the page). Below 256 colors the box stays blank.
+  surface's color (the terminal's background on the page). Below 256 colors the box shows the image's label in
+  brackets, dim (`render.rs` `stand_in`).
 - `Graphics::KittyPlaceholders` (24-bit color only): the fitted picture, `cols × cell width` by `rows × cell
   height` pixels (`cell_pixels`, at most 2048 a side), is PNG-encoded and transmitted once as a virtual placement
   (`ESC _ G a=T,U=1,f=100,q=2,i=ID,c=…,r=…`, base64 in 4096-byte chunks). Each Cell of the box is U+10EEEE with its
@@ -523,9 +526,11 @@ depends on `TerminalCapabilities::graphics`:
   placement whose key (picture, Cells, mode, position, tint, Cell pixels) changes, or whose view goes, queues
   `a=d,d=I` for its id.
 
-A control whose content is a picture shows its label until the picture has loaded (`draws`).
+A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot
+draw it (`blank_picture`): the picture's box, which the layout kept, is blank meanwhile.
 
-**Nothing is drawn** for radii other than a border's corners, shadows,
+**Nothing is drawn** for radii other than a border's corners, shadows (a box that casts one, an offset or blurred
+shadow, keeps a blank Cell each side of it; a ring, or a view in a line of text, keeps none),
 outlines and focus rings, opacity, filters, blend modes, backdrop effects, transforms other than translation
 (rounded to Cells), icons, videos, web views and native views without a terminal rendering: the
 terminal cannot show them well, so they are left out rather than imitated (the core gives icon-sized videos,
@@ -963,7 +968,7 @@ this one transition.
 The app's shortcuts and its menus' are matched first, as on the desktops; the raw transition follows, before the
 terminal's defaults (Tab's traversal, Return and Space pressing, Escape going back, scrolling). A transition is
 reported once, on the focused view (or the text view of a focused link): the engine bubbles it to the enabled
-ancestors that listen, in this surface's window — a dialog (`Modal`, `nsh_base::dialog()`) is the keyboard
+ancestors that listen, in this surface's window — a dialog (`Dialog`, `nsh_base::dialog()`) is the keyboard
 boundary, as a window is on the desktops, and so is a sheet (`nsh_base::sheet()`), a dialog on every platform. A
 portaled `Overlay` is mounted in a root view, but its logical parent is the view that declared it: interest and
 capture follow that logical parent (the core's `ViewProps::key_parent`), as the engine's bubbling does, so a
@@ -977,6 +982,9 @@ The rule is matched against the canonical shortcut keystroke (`shift+tab`, `a`),
 vocabulary, and `all` captures keys no shortcut can name too. It is re-read on every transition, so mounting or
 unmounting a rule applies at once. A native control keeps its own keys: while a text field or the Minibuffer has
 the keys, views hear no raw transitions, and a capture around the field cannot intercept what is typed into it.
+
+A terminal sends no time with its input, so a `KeyEvent`'s `timestamp` is when the host read the key, in
+milliseconds on `Pointer::epoch`, the origin its drags' touches count from.
 
 What a `KeyEvent` can say follows the input source. A plain terminal, or a legacy one, sends presses: a press
 is a key down, and the host invents no release, repeat or physical code for it. A release and an auto-repeat

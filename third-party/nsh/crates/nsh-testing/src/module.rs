@@ -195,10 +195,8 @@ fn declare_hook(
 fn milliseconds(ms: Option<f64>) -> Result<Duration, String> {
     match ms {
         None => Ok(TIMEOUT),
-        Some(ms) if ms.is_finite() && ms > 0.0 => Ok(Duration::from_secs_f64(ms / 1000.0)),
-        Some(ms) => Err(format!(
-            "a timeout is a positive number of milliseconds, not {ms}"
-        )),
+        Some(ms) => crate::duration::positive_milliseconds(ms)
+            .ok_or_else(|| format!("a timeout is a positive number of milliseconds, not {ms}")),
     }
 }
 
@@ -257,10 +255,26 @@ impl Testing {
     /// platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming
     /// it): `width` and `height` on iOS and Android, a `platform` the
     /// target is not (a phone's on a desktop, a desktop's on a phone, the
-    /// other phone), `host.handlers`, `modules`, `url`.
+    /// other phone), `host.handlers`, `modules`, `url`, `reservedRegions`,
+    /// `keyboardHeight`.
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(height) = options.keyboard_height
+            && !(height.0.is_finite() && height.0 >= 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): keyboardHeight must be a number of points, 0 or more, got {}",
+                height.0
+            )));
+        }
+        if let Some(scale) = options.font_scale
+            && !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -276,11 +290,14 @@ impl Testing {
             width: options.width,
             height: options.height,
             safe_area: options.safe_area,
+            reserved_regions: options.reserved_regions,
+            keyboard_height: options.keyboard_height,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            font_scale: options.font_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -384,6 +401,16 @@ impl Runner {
     pub(crate) async fn run() {
         crate::run::run_tests().await;
     }
+
+    /// `performance.now()` in the test file: the milliseconds the manual
+    /// clock of the app it opened moved since the app started, as the
+    /// app's `performance.now()` reads; `None` without one.
+    pub(crate) fn performance_now() -> Result<Option<f64>, JsError> {
+        Session::current()
+            .map_err(JsError::Error)?
+            .performance_now()
+            .map_err(step_error)
+    }
 }
 
 /// How `open` starts the app.
@@ -404,6 +431,19 @@ pub struct OpenOptions {
     pub height: Option<Points>,
     /// The safe area insets in points (none).
     pub safe_area: Option<SafeArea>,
+    /// The regions the device reserves (`reservedRegions()`), each a
+    /// `kind` and its `bounds` in points: a fold to lay out around
+    /// (none). Headless only: on a device the system reports its own, so
+    /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
+    pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The height of the software keyboard over the viewport in points (0:
+    /// none), as a phone shows it while an input has the focus
+    /// (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays
+    /// that stay clear of it). With a positive height, `type`, `clear` and
+    /// `submit` preserve `inputModality()`. Headless only: the keyboard is
+    /// the system's own, so with `--target` giving it rejects with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub keyboard_height: Option<Points>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -416,6 +456,10 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user's text size relative to the default (`fontScale()`, 1):
+    /// on a desktop the system's text size setting no longer changes the
+    /// test's layout or screenshots.
+    pub font_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -878,12 +922,7 @@ impl JsValue for Time {
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         let ms = value.as_date().or_else(|| value.as_number());
-        let since = |ms: f64| Duration::from_secs_f64(ms.abs() / 1000.0);
-        let time = match ms {
-            Some(ms) if ms.is_finite() && ms >= 0.0 => std::time::UNIX_EPOCH.checked_add(since(ms)),
-            Some(ms) if ms.is_finite() => std::time::UNIX_EPOCH.checked_sub(since(ms)),
-            _ => None,
-        };
+        let time = ms.and_then(crate::duration::system_time);
         time.map(Time)
             .ok_or_else(|| value.expected("a Date or milliseconds since the Unix epoch"))
     }
@@ -952,10 +991,6 @@ pub enum Platform {
     /// A browser, in the desktop idiom.
     Web,
 }
-
-/// The platform a headless app is opened as.
-#[deprecated(note = "use `Platform`, which has the desktops too")]
-pub type MobilePlatform = Platform;
 
 /// A dialog the app showed (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1046,47 +1081,31 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
     }
 }
 
-/// How the user answers the share sheet (`app.onShare`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
-pub enum ShareAnswerAction {
-    /// The user shares.
-    Shared,
-    /// The user closes the sheet without sharing.
-    #[default]
-    Dismissed,
-}
-
-/// How the user answers every share sheet (`app.onShare`).
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
-#[prop(exact)]
-pub struct ShareAnswer {
-    /// `"shared"` or `"dismissed"`.
-    pub action: ShareAnswerAction,
-    /// The target chosen when shared (`"com.apple.UIKit.activity.Mail"`);
-    /// none: the platform names none.
-    pub target: Option<String>,
-}
-
-/// What the app shared (`Share.show`), as a test reads it.
+/// The work the app's core did since it started (`app.workCounts()`):
+/// counts the app and the test's steps alone decide, the same on every
+/// machine and run. Each only grows; a test compares two readings.
 #[derive(Debug, Clone, PartialEq, JsObject)]
-pub struct SharedContent {
-    /// The title; `null` when none was given.
-    pub title: Option<String>,
-    /// The text; `null` when none was given.
-    pub text: Option<String>,
-    /// The link; `null` when none was given.
-    pub url: Option<String>,
-    /// The files' real paths.
-    pub files: Vec<String>,
+pub struct WorkCounts {
+    /// Ops the app's code sent the core.
+    pub ops: f64,
+    /// Commits that changed what the platform shows.
+    pub commits: f64,
+    /// Mount items those commits sent the platform.
+    pub mount_items: f64,
+    /// Views laid out anew: layouts not taken from a cache.
+    pub layouts: f64,
+    /// Texts measured anew: measurements not taken from a cache.
+    pub text_measures: f64,
 }
 
-impl From<&nsh_core::share::ShareSheet> for SharedContent {
-    fn from(sheet: &nsh_core::share::ShareSheet) -> Self {
-        SharedContent {
-            title: sheet.title.clone(),
-            text: sheet.text.clone(),
-            url: sheet.url.clone(),
-            files: sheet.files.clone(),
+impl From<nsh_core::WorkCounts> for WorkCounts {
+    fn from(counts: nsh_core::WorkCounts) -> Self {
+        WorkCounts {
+            ops: counts.ops as f64,
+            commits: counts.commits as f64,
+            mount_items: counts.mount_items as f64,
+            layouts: counts.layouts as f64,
+            text_measures: counts.text_measures as f64,
         }
     }
 }
@@ -1232,6 +1251,18 @@ pub struct DragBy {
     pub y: Points,
 }
 
+/// How far a mouse wheel turns ([`App::wheel`]), in points, with DOM's
+/// signs: positive `y` moves the content up (`deltaY`), positive `x` left.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+pub struct WheelBy {
+    /// Horizontal turn (`deltaX`).
+    #[prop(default)]
+    pub x: Points,
+    /// Vertical turn (`deltaY`).
+    #[prop(default)]
+    pub y: Points,
+}
+
 /// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
 /// writes it, in milliseconds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
@@ -1249,6 +1280,108 @@ impl DragOptions {
     fn resolve(options: Option<Self>) -> Result<crate::DragOptions, JsError> {
         crate::DragOptions::from_ms(options.and_then(|options| options.hold))
             .map_err(JsError::Range)
+    }
+}
+
+/// A finger of [`App::touch`] and its actions, one per tick: W3C
+/// WebDriver's touch pointer input source.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchPointer {
+    /// The touch's `identifier` while the finger is down; later `touch`
+    /// steps name the finger by it.
+    pub id: u32,
+    /// What it does, the first in the first tick. A finger with fewer
+    /// actions rests in the ticks after its last.
+    pub actions: Vec<TouchAction>,
+}
+
+/// What a finger does in a tick ([`TouchPointer::actions`]).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchAction {
+    /// `"down"` on `target`, `"move"` to `position`, `"up"`, `"cancel"`
+    /// (the system cancels the touch) or `"pause"`.
+    #[prop(rename = "type")]
+    pub kind: TouchActionType,
+    /// What a `"down"` lands on (a selector).
+    pub target: Option<String>,
+    /// Where a `"down"` lands in `target` (its middle when omitted), or
+    /// where a `"move"` goes in the view the finger went down on: points
+    /// from the view's top left corner.
+    pub position: Option<Point<Points>>,
+    /// How long a `"pause"` makes its tick last, in milliseconds (a display
+    /// frame at least).
+    pub duration: Option<f64>,
+}
+
+/// A [`TouchAction`]'s `type`: W3C WebDriver's `pointerDown`,
+/// `pointerMove`, `pointerUp`, `pointerCancel` and `pause`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum TouchActionType {
+    /// The finger goes down.
+    #[default]
+    Down,
+    /// The finger moves.
+    Move,
+    /// The finger lifts.
+    Up,
+    /// The system cancels the finger's touch.
+    Cancel,
+    /// The finger does nothing this tick.
+    Pause,
+}
+
+impl TouchPointer {
+    /// The pointer `self` describes; an action with a field its type does
+    /// not take, or without one it needs, is a `TypeError`.
+    fn resolve(self) -> Result<crate::TouchPointer, JsError> {
+        let id = self.id;
+        let actions = self
+            .actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let wrong = |what: &str| {
+                    JsError::Type(format!(
+                        "touch pointer {id}, action {}: a `{}` {what}",
+                        i + 1,
+                        a.kind.js_name()
+                    ))
+                };
+                let action = match a.kind {
+                    TouchActionType::Down => crate::TouchAction::Down {
+                        target: a.target.clone().ok_or_else(|| wrong("needs a `target`"))?,
+                        position: a.position,
+                    },
+                    TouchActionType::Move => crate::TouchAction::Move {
+                        position: a.position.ok_or_else(|| wrong("needs a `position`"))?,
+                    },
+                    TouchActionType::Up => crate::TouchAction::Up,
+                    TouchActionType::Cancel => crate::TouchAction::Cancel,
+                    TouchActionType::Pause => crate::TouchAction::Pause {
+                        duration: a
+                            .duration
+                            .map(duration)
+                            .transpose()
+                            .map_err(JsError::Range)?,
+                    },
+                };
+                if a.target.is_some() && a.kind != TouchActionType::Down {
+                    return Err(wrong("takes no `target`"));
+                }
+                if a.position.is_some()
+                    && !matches!(a.kind, TouchActionType::Down | TouchActionType::Move)
+                {
+                    return Err(wrong("takes no `position`"));
+                }
+                if a.duration.is_some() && a.kind != TouchActionType::Pause {
+                    return Err(wrong("takes no `duration`"));
+                }
+                Ok(action)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::TouchPointer::new(id, actions))
     }
 }
 
@@ -1323,7 +1456,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1336,14 +1470,109 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(crate::style_protocol::snapshot(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_colors: borders
+                .as_ref()
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
+}
+
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
         }
     }
 }
@@ -1407,6 +1636,10 @@ pub struct AccessibilityNode {
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     #[prop(skip_none)]
     pub pressed: Option<String>,
+    /// The current item in its set: `"true"`, `"page"`, `"step"`,
+    /// `"location"`, `"date"` or `"time"`. Absent when unset.
+    #[prop(skip_none)]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -1433,6 +1666,7 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             checked: n.checked,
             expanded: n.expanded,
             pressed: n.pressed,
+            current: n.current,
             busy: n.busy,
             value: n.value,
             level: n.level,
@@ -1453,15 +1687,23 @@ pub enum WaitState {
 }
 
 impl WaitOptions {
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(crate::headless::WAIT, |ms| {
-            Duration::from_secs_f64(ms.max(0.0) / 1000.0)
-        })
+    fn timeout(&self) -> Result<Duration, JsError> {
+        self.timeout.map_or(Ok(crate::headless::WAIT), wait_time)
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+/// How long a wait lasts when a test gives `ms` milliseconds: a finite
+/// negative number is no time, and one longer than [`crate::duration::LONGEST_WAIT`] (`Infinity`)
+/// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
+fn wait_time(ms: f64) -> Result<Duration, JsError> {
+    crate::duration::milliseconds_or_zero(ms)
+        .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
+}
+
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
@@ -1551,7 +1793,12 @@ impl JsValue for NetworkOption {
              application/json` unless `headers` name one). */\n  body?: unknown;\n  \
              /** The request fails with this message instead: no response (offline, a \
              reset connection). */\n  error?: string;\n  \
-             /** How long the response takes, in milliseconds. */\n  delay?: number;\n}"
+             /** How long the response takes, in milliseconds. */\n  delay?: number;\n  \
+             /** Later parts of the body, sent after `body`, each `delay` milliseconds (on \
+             the app's clock) after the one before. */\n  \
+             parts?: { body: string; delay?: number }[];\n  \
+             /** The body does not end after its last part: the response stays open until \
+             the app aborts the request or the test closes the app. */\n  open?: boolean;\n}"
                 .to_owned()
         });
         let request = <StubRequest as JsValue>::ts_type(types);
@@ -1618,6 +1865,21 @@ fn response_json(response: &StubResponse) -> JsonValue {
     if let Some(error) = &response.error {
         json["error"] = JsonValue::String(error.clone());
     }
+    if !response.parts.is_empty() {
+        json["parts"] = response
+            .parts
+            .iter()
+            .map(|(delay, body)| {
+                serde_json::json!({
+                    "body": String::from_utf8_lossy(body),
+                    "delay": delay.as_millis() as f64,
+                })
+            })
+            .collect();
+    }
+    if response.open {
+        json["open"] = JsonValue::Bool(true);
+    }
     json
 }
 
@@ -1660,11 +1922,16 @@ pub(crate) struct Launch {
     /// What the test gives of the environment: a real platform's host pins
     /// it, defaults included, and keeps its own for what it leaves out.
     pub(crate) safe_area: Option<SafeArea>,
+    /// The regions the device reserves (a headless run's only).
+    pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The software keyboard's height (a headless run's only).
+    pub(crate) keyboard_height: Option<Points>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) font_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.
@@ -1908,12 +2175,20 @@ fn stub_response(value: &JsonValue) -> Result<StubResponse, PropError> {
         Some(JsonValue::String(message)) => Some(message.clone()),
         Some(other) => return Err(PropError::expected("a string", other)),
     };
-    let delay = match map.get("delay") {
-        None | Some(JsonValue::Null) => Duration::ZERO,
-        Some(JsonValue::Number(ms)) => {
-            Duration::from_secs_f64(ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0)
-        }
-        Some(other) => return Err(PropError::expected("a number of milliseconds", other)),
+    let delay = stub_delay(map.get("delay"))?;
+    let parts = match map.get("parts") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Array(parts)) => parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| stub_part(i, part))
+            .collect::<Result<_, _>>()?,
+        Some(other) => return Err(PropError::expected("an array of parts", other)),
+    };
+    let open = match map.get("open") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(open)) => *open,
+        Some(other) => return Err(PropError::expected("a boolean", other)),
     };
     Ok(StubResponse {
         status,
@@ -1921,7 +2196,39 @@ fn stub_response(value: &JsonValue) -> Result<StubResponse, PropError> {
         body,
         error,
         delay,
+        parts,
+        open,
     })
+}
+
+/// Part `i` of a response's body as a test writes it (`{ body, delay }`).
+fn stub_part(i: usize, value: &JsonValue) -> Result<(Duration, Vec<u8>), PropError> {
+    let field = |name: &str, e: PropError| PropError(format!("`parts[{i}]{name}`: {}", e.0));
+    let JsonValue::Object(map) = value else {
+        return Err(field("", PropError::expected("a part object", value)));
+    };
+    let body = match map.get("body") {
+        Some(JsonValue::String(body)) => body.clone().into_bytes(),
+        other => {
+            let got = other.unwrap_or(&JsonValue::Null);
+            return Err(field(".body", PropError::expected("a string", got)));
+        }
+    };
+    let delay = stub_delay(map.get("delay")).map_err(|e| field(".delay", e))?;
+    Ok((delay, body))
+}
+
+/// A response's or part's `delay` as a test writes it, in milliseconds (none: zero).
+fn stub_delay(value: Option<&JsonValue>) -> Result<Duration, PropError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Duration::ZERO),
+        Some(JsonValue::Number(ms)) => {
+            let ms = ms.as_f64().unwrap_or(f64::NAN);
+            crate::duration::milliseconds_or_zero(ms)
+                .ok_or_else(|| PropError(format!("a delay is milliseconds, not {ms}")))
+        }
+        Some(other) => Err(PropError::expected("a number of milliseconds", other)),
+    }
 }
 
 /// The app a test opened (`open`), on a headless engine of its
@@ -2051,6 +2358,30 @@ impl Clock {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.set_system_time(time.0)
     }
+
+    /// Pauses the clock, as Playwright's `clock.pauseAt` does at the
+    /// current time: from now on only `runFor`, `fastForward` and gestures
+    /// (by the time they take) move it. The other steps run what is due
+    /// now and leave the clock where it is; a frame the app asks for waits
+    /// for the next move, and native animations keep their values. Waits
+    /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
+    /// at their timeout. Headless, and on Windows with `--target windows`,
+    /// where the platform's animations are timed by the held clock: they
+    /// stand until `runFor` moves it, so a screenshot after it shows that
+    /// moment. The other real platforms reject it with
+    /// `ERR_NSH_TEST_UNSUPPORTED` for now.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.pause_clock()
+    }
+
+    /// Resumes the clock after `pause()`: steps and waits move it
+    /// again while the app animates. The animations a platform held to
+    /// the clock (Windows) go on from where they stood.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.resume_clock()
+    }
 }
 
 /// A window of an app (`app.window(id)`), on a desktop: what the platform
@@ -2143,11 +2474,8 @@ impl Keyboard {
 
 /// `ms` milliseconds, which a test gives as a number.
 fn duration(ms: f64) -> Result<Duration, String> {
-    if ms.is_finite() && ms >= 0.0 {
-        Ok(Duration::from_secs_f64(ms / 1000.0))
-    } else {
-        Err(format!("a time is milliseconds, zero or more, not {ms}"))
-    }
+    crate::duration::milliseconds(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// What a step on an app that was closed says.
@@ -2160,8 +2488,8 @@ impl App {
     /// `options.position` in it when given: points from its top left
     /// corner, so a press can land on a part another view does not cover
     /// (a sheet's backdrop around its panel). On iOS, a header button of
-    /// `ios.headerRightItems` is pressed too, by `id:<key>` or its label:
-    /// it presses it, or opens its menu.
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
     pub async fn press(
         this: Instance<Self>,
         selector: String,
@@ -2202,6 +2530,17 @@ impl App {
         .await
     }
 
+    /// Turns a mouse wheel over the middle of what `selector` names by `by`
+    /// points (positive `y`: content moves up, as DOM's `deltaY`). The
+    /// nearest view there listening hears `onWheel`, with the modifier keys
+    /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
+    /// the platform's rule picks moves. Headless only for now; elsewhere it
+    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
+        let delta = nsh_core::geometry::point(by.x, by.y);
+        step(&this, move |app| app.wheel(&selector, delta)).await
+    }
+
     /// Drags what `selector` names: a finger lands on its middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
@@ -2234,9 +2573,11 @@ impl App {
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
 
-    /// Drops local files (`file:` URLs, as a file manager drags them) on
-    /// the middle of what `selector` names: it, or the nearest view around
-    /// it listening, hears `onFileDrop`. Desktops, headless, on Linux and
+    /// Drops local files (`file:` URLs, as a file manager drags them) or
+    /// web links (`http:`, `https:`, as a browser drags them) on the middle
+    /// of what `selector` names: it, or the nearest view around it
+    /// listening, hears `onFileDrop`, the links in its `links`; any other
+    /// URL rejects. Desktops, headless, on Linux and
     /// on macOS for now.
     pub async fn drop_files(
         this: Instance<Self>,
@@ -2246,9 +2587,31 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
-    /// Lifts the finger `dragAndHold` left down, where it is.
+    /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
+    /// finger held still: the time the steps between let pass (a `wait`)
+    /// passed for it, so its touch's `timestamp` comes that much after its
+    /// last move, and the gesture ends with no speed.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
+    }
+
+    /// Several fingers at once, as W3C WebDriver's Actions drive touch
+    /// pointers: each pointer is a finger with an action per tick, and a
+    /// tick runs the n-th action of every finger, then a display frame (or
+    /// its longest `pause`) passes. The views listening to touches hear
+    /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
+    /// `pointerType` `"touch"`, with each finger's `id` as its
+    /// `identifier`. Fingers stay down across steps until they lift or are
+    /// cancelled, and the time between steps (a `wait`) passes for them:
+    /// their touches' `timestamp` counts it. Native presses, pans and
+    /// scroll views do not take these touches (`press` and `drag` drive
+    /// those). Headless only for now.
+    pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
+        let pointers = pointers
+            .into_iter()
+            .map(TouchPointer::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        step(&this, move |app| app.touch(&pointers)).await
     }
 
     /// The mouse's secondary button over the middle of what `selector`
@@ -2265,7 +2628,7 @@ impl App {
     /// place of what it composed, without changing its value
     /// (`onCompositionChange`); the input is laid out with it. An empty
     /// `text` ends the composition with nothing committed: end it so before
-    /// the next step on the input. Headless and on macOS for now.
+    /// the next step on the input. Headless, on macOS, Windows, iOS and Android for now.
     pub async fn compose(
         this: Instance<Self>,
         selector: String,
@@ -2313,9 +2676,10 @@ impl App {
     }
 
     /// Lets the app run for `ms` milliseconds (timers and animations): on a
-    /// manual clock, moves it by `ms` (`clock.runFor`).
+    /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
-        let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let time = wait_time(ms)?;
         step(&this, move |app| app.wait(time)).await
     }
 
@@ -2332,7 +2696,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
-        let timeout = options.timeout();
+        let timeout = options.timeout()?;
         match options.state.unwrap_or_default() {
             WaitState::Shown => {
                 step(&this, move |app| app.wait_for_within(&selector, timeout)).await
@@ -2347,14 +2711,15 @@ impl App {
     /// no selector says
     /// (`app.storage().note === "Milk"`). On a manual clock it moves the
     /// clock as `waitFor` does, a display frame between two looks, by the
-    /// timeout at most, and rejects as `waitFor` does.
+    /// timeout at most, and rejects as `waitFor` does; on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait_until(
         this: Instance<Self>,
         condition: Callback<(), bool>,
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
-        let timeout = options.unwrap_or_default().timeout();
-        let deadline = std::time::Instant::now() + timeout;
+        let timeout = options.unwrap_or_default().timeout()?;
+        let started = std::time::Instant::now();
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
         // On a manual clock: how far the wait moved it, which the timeout
@@ -2374,7 +2739,7 @@ impl App {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let texts = on_app(&app, |a| a.texts()).await.map_err(step_error)?;
                 let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
@@ -2384,7 +2749,7 @@ impl App {
                 ))
                 .with_code(failure::TIMED_OUT));
             }
-            if let (Some(moved), Some(clock_left)) = (&mut moved, clock_left)
+            if let Some(clock_left) = clock_left
                 && !clock_left.is_zero()
             {
                 let by = serve(
@@ -2394,7 +2759,9 @@ impl App {
                 .await
                 .and_then(|framed| framed)
                 .map_err(step_error)?;
-                *moved += by;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
                 continue;
             }
             let wait = left.min(Duration::from_millis(50));
@@ -2410,7 +2777,9 @@ impl App {
 
     /// Holds a finger on what `selector` names (or the nearest view around
     /// it that hears long presses or presses) for its `delayLongPress`
-    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`.
+    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`. The finger's
+    /// touches' `timestamp` count the hold: it lifts that long after it
+    /// went down.
     pub async fn long_press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.long_press(&selector)).await
     }
@@ -2458,10 +2827,23 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
+    }
+
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
     }
 
     /// Where layout placed the view `selector` names, in the root's
@@ -2474,7 +2856,7 @@ impl App {
 
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `level`,
+    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.
@@ -2565,6 +2947,33 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
+    }
+
+    /// The work the app's core did since the app opened, every step
+    /// taken so far included: ops applied, commits and their mount items,
+    /// views laid out and texts measured anew. They depend on the app and
+    /// the steps alone, so a test holds a change to them, where a timing
+    /// would vary with the machine:
+    /// `const before = app.workCounts(); await app.press("id:more");`
+    /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
+    /// Headless runs only.
+    pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
+        self.with(|app| Ok(app.work_counts()?.into()))
     }
 
     /// What the app asked of the speaker (`Sound`, `AudioPlayer`), in
@@ -2761,26 +3170,6 @@ impl App {
         step(&this, move |app| app.fail_open_urls(&url)).await
     }
 
-    /// The platform shows a share sheet from now on (`Share.available()`
-    /// resolves `true`), and the user answers every one the app shows
-    /// (`Share.show`) as `answer` says: shared, to its `target` if it names
-    /// one, or dismissed. What the app shares is listed by `shares`. Then
-    /// waits until the app is quiet. Headless only: a real platform shows
-    /// its own sheet.
-    pub async fn on_share(this: Instance<Self>, answer: ShareAnswer) -> Result<(), JsError> {
-        let outcome = match answer.action {
-            ShareAnswerAction::Shared => nsh_core::share::ShareOutcome::shared(answer.target),
-            ShareAnswerAction::Dismissed => nsh_core::share::ShareOutcome::dismissed(),
-        };
-        step(&this, move |app| app.on_share(outcome)).await
-    }
-
-    /// What the app shared (`Share.show`), in order: recorded, never
-    /// shared, and answered as `onShare` says. Headless only.
-    pub fn shares(&self) -> Result<Vec<SharedContent>, JsError> {
-        self.with(|app| Ok(app.shares()?.iter().map(SharedContent::from).collect()))
-    }
-
     /// Moves the app to `state`, as the system does when the user leaves it
     /// (`"background"`), switches to another app or window (`"inactive"`)
     /// and comes back (`"active"`); `lifecycle()` follows. Headless only.
@@ -2820,6 +3209,35 @@ impl App {
     ) -> Result<(), JsError> {
         settings.pins("setLocaleSettings").map_err(JsError::Range)?;
         step(&this, move |app| app.set_locale_settings(settings)).await
+    }
+
+    /// Makes `regions` the ones the device reserves (`[]`: none), as the
+    /// system reports when a display folds or unfolds: each a `kind` and
+    /// its `bounds` in points, as `open`'s `reservedRegions`; the ones
+    /// before are replaced, and `reservedRegions()` follows. Headless only.
+    pub async fn set_reserved_regions(
+        this: Instance<Self>,
+        regions: Vec<nsh_core::platform::ReservedRegion>,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_reserved_regions(regions)).await
+    }
+
+    /// Makes the software keyboard over the viewport `height` points tall,
+    /// or puts it away with `0`, as a phone does while an input takes the
+    /// focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the
+    /// overlays that stay clear of it follow. As with `keyboardHeight`, a
+    /// positive height makes text steps use the software keyboard while
+    /// `keyboard.press` still sends hardware keys. Headless only: on a device the
+    /// keyboard is the system's own. Rejects a negative or a non-finite
+    /// height.
+    pub async fn set_keyboard_height(this: Instance<Self>, height: f64) -> Result<(), JsError> {
+        if !(height.is_finite() && height >= 0.0) {
+            return Err(JsError::Range(format!(
+                "setKeyboardHeight: height must be a number of points, 0 or more, got {height}"
+            )));
+        }
+        let height = Points(height as f32);
+        step(&this, move |app| app.set_keyboard_height(height)).await
     }
 
     /// The text on the clipboard now, `null` when it holds none.
@@ -4086,6 +4504,47 @@ const fails = (f, message) => {{
         assert_eq!(
             stub_response(&json!({ "status": 99999 })).unwrap_err().0,
             "`status`: not a status code: 99999"
+        );
+    }
+
+    #[test]
+    fn parts_and_open_read_as_tests_write_them() {
+        let r = stub_response(&json!({ "body": "a" })).unwrap();
+        assert_eq!((r.parts.len(), r.open), (0, false), "none unless written");
+        let r = stub_response(&json!({
+            "body": "a",
+            "parts": [{ "body": "b", "delay": 100 }, { "body": "c" }],
+            "open": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            r.parts,
+            [
+                (Duration::from_millis(100), b"b".to_vec()),
+                (Duration::ZERO, b"c".to_vec())
+            ]
+        );
+        assert!(r.open);
+        assert_eq!(
+            response_json(&r)["parts"][0],
+            json!({ "body": "b", "delay": 100.0 })
+        );
+        assert_eq!(response_json(&r)["open"], json!(true));
+        assert_eq!(
+            stub_response(&json!({ "parts": [{ "body": "b" }, { "body": 3 }] }))
+                .unwrap_err()
+                .0,
+            "`parts[1].body`: expected a string, got 3"
+        );
+        assert_eq!(
+            stub_response(&json!({ "parts": [{ "body": "b", "delay": "1s" }] }))
+                .unwrap_err()
+                .0,
+            "`parts[0].delay`: expected a number of milliseconds, got \"1s\""
+        );
+        assert_eq!(
+            stub_response(&json!({ "open": 1 })).unwrap_err().0,
+            "expected a boolean, got 1"
         );
     }
 }

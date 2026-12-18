@@ -42,6 +42,8 @@ pub struct ExternalTask {
     pub model_time_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_usage: Option<maka_agent_facts::executor::TurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
     pub closed: Option<ExternalClosure>,
     pub cleanup: OperationCleanup,
     pub cleanup_not_before: Option<UnixMillis>,
@@ -96,6 +98,7 @@ impl RunView {
                         context_usage: None,
                         model_time_ms: None,
                         turn_usage: None,
+                        session_title: None,
                         closed: None,
                         cleanup: OperationCleanup::Unconfirmed,
                         cleanup_not_before: None,
@@ -184,6 +187,9 @@ impl RunView {
                     Output::TurnUsage { usage } => {
                         external.model_time_ms = *model_time_ms;
                         external.turn_usage = Some(usage.clone());
+                    }
+                    Output::SessionTitle { title } => {
+                        external.session_title = Some(title.clone());
                     }
                     _ => {}
                 }

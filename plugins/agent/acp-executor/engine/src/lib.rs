@@ -25,6 +25,7 @@ pub mod install;
 pub mod ports;
 mod projection;
 pub use conversation::Provider;
+pub use driver::remove_materialized_dir;
 pub use projection::Projection as AcpV1Projection;
 pub mod setup;
 mod transport;
@@ -92,6 +93,10 @@ pub enum Error {
     Cancelled,
     #[error("external agent contract: {0}")]
     Invalid(&'static str),
+    #[error("ACP attachment I/O failed: {0}")]
+    AttachmentIo(#[source] std::io::Error),
+    #[error("ACP attachment read failed: {0}")]
+    AttachmentRead(String),
     #[error("ACP rejected the prompt before dispatch: {0}")]
     RejectedBeforePrompt(#[source] Box<Error>),
 }

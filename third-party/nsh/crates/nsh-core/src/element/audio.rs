@@ -159,7 +159,8 @@ pub fn audio_available() -> super::Answer<bool> {
 #[non_exhaustive]
 pub enum SoundSource {
     /// A bundled asset (`asset!(...)`'s `uri`), a relative path, `file:`,
-    /// `data:` or an `http(s)` URL.
+    /// `data:`, an `http(s)` URL or, on Android, a MediaStore item
+    /// (`content://media/…`).
     Url(String),
     /// The encoded bytes of a sound file (WAV, AAC, MP3, ...): one the app
     /// embeds (`include_bytes!`) or makes. Its format is read from the
@@ -210,11 +211,12 @@ impl<const N: usize> From<&'static [u8; N]> for SoundSource {
 }
 
 /// Loads a sound (TS: `Sound.load`), to await in a task: its bytes (read
-/// from a bundled asset, a relative path, `file:`, `data:` or `http(s)`, or
-/// given) decoded by the platform into memory, so [`Sound::play`] starts at
+/// from a bundled asset, a relative path, `file:`, `data:`, `http(s)` or an
+/// Android MediaStore item, or given) decoded by the platform into memory, so [`Sound::play`] starts at
 /// once. Loading a source (or bytes) this engine has loaded already shares
 /// its decoded audio. Fails when the app's capabilities do not grant
-/// `audio` (or `network` for a remote source), past the engine's limits
+/// `audio` (or `network` for a remote source, `mediaLibrary` for a
+/// MediaStore item), past the engine's limits
 /// ([`crate::audio`]'s), when the bytes cannot be read or decoded, and
 /// where nothing plays sound.
 pub async fn load_sound(src: impl Into<SoundSource>) -> Result<Sound, AudioFailure> {
@@ -414,10 +416,11 @@ enum Fetch {
     Data(String),
     /// Bytes the app gave, and the name they go by.
     Bytes(ImageData, String),
-    /// Fetched by the platform from this URL (an `asset:/` URI or an
-    /// `http(s)` URL the core checked): the web, where the browser fetches
-    /// and the image loader has no threads.
-    #[cfg(target_arch = "wasm32")]
+    /// Fetched by the platform from this URL, which the core checked: on
+    /// the web an `asset:/` URI or an `http(s)` URL (the browser fetches,
+    /// and the image loader has no threads); elsewhere an Android
+    /// MediaStore item (`content://media/…`), which only the platform's
+    /// provider reads.
     Url(String),
 }
 
@@ -428,21 +431,24 @@ impl Fetch {
             Fetch::Read(location) => location.key(),
             Fetch::Data(uri) => uri.clone(),
             Fetch::Bytes(_, name) => name.clone(),
-            #[cfg(target_arch = "wasm32")]
             Fetch::Url(url) => url.clone(),
         }
     }
 }
 
 /// Where `uri`'s bytes come from: inline bytes are decoded everywhere,
-/// other sources read by the image loader, or on the web fetched by the
-/// browser.
+/// a MediaStore item read by the platform (Android's provider), other
+/// sources read by the image loader, or on the web fetched by the browser.
 fn locate(uri: &str) -> Option<Fetch> {
     if uri.starts_with("data:") {
         return Some(Fetch::Data(uri.to_owned()));
     }
     #[cfg(target_arch = "wasm32")]
     return Some(Fetch::Url(uri.to_owned()));
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::access::is_media_store(uri) {
+        return Some(Fetch::Url(uri.to_owned()));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     loader::context().resolve(uri).map(Fetch::Read)
 }
@@ -469,7 +475,6 @@ async fn decode(
 ) -> Result<Rc<Buffer>, AudioFailure> {
     let id = crate::audio::ids();
     let fetch_url = match &fetch {
-        #[cfg(target_arch = "wasm32")]
         Fetch::Url(url) => url.clone(),
         _ => String::new(),
     };
@@ -482,7 +487,6 @@ async fn decode(
                 .map_err(|message| AudioFailure::new(AudioError::NotSupported, message))?,
         ),
         Fetch::Bytes(bytes, _) => Some(bytes),
-        #[cfg(target_arch = "wasm32")]
         Fetch::Url(_) => None,
     };
     let command = match (bytes, fetch_url) {

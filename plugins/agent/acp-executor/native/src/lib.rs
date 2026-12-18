@@ -125,18 +125,22 @@ impl Owner {
             issuer: Issuer::default(),
             source: persistence.source().clone(),
         });
-        let processes = Arc::new(processes::Processes::new(
-            calls.clone(),
-            configuration.clone(),
-        ));
+        let data_namespace = maka_plugin_core::storage::Namespace::new(
+            IMPLEMENTATION,
+            maka_plugin_core::scope::Scope::Profile,
+        )
+        .expect("ACP storage namespace");
         let storage = Arc::new(storage::Storage::new(
             store.clone(),
             namespace.clone(),
-            maka_plugin_core::storage::Namespace::new(
-                IMPLEMENTATION,
-                maka_plugin_core::scope::Scope::Profile,
-            )
-            .expect("ACP storage namespace"),
+            data_namespace.clone(),
+        ));
+        let processes = Arc::new(processes::Processes::new(
+            calls.clone(),
+            configuration.clone(),
+            storage.clone(),
+            data_namespace,
+            store.owned_root().map_err(|e| e.to_string())?,
         ));
         let journal = Arc::new(journal::Journal::new(
             storage.clone(),
@@ -321,6 +325,7 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             },
         );
         let retired = authority.0.observation_retired();
+        let execution_cancellation = scope.cancellation.child_token();
         let (result, cancelled) = {
             let execution_future = provider.execute(
                 executor::Request {
@@ -334,7 +339,7 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
                     settings: input.settings,
                 },
                 executor::Context {
-                    cancellation: CancellationToken::new(),
+                    cancellation: execution_cancellation.clone(),
                     output: Arc::new(journal::Output {
                         journal: journal.clone(),
                         key: key.clone(),
@@ -347,10 +352,12 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             tokio::select! {
                 biased;
                 () = retired.cancelled() => {
+                    execution_cancellation.cancel();
                     eprintln!("acp native: stage=provider_select source=Retired");
                     (Err(executor::Error::Unknown), true)
                 },
                 () = origin.scope().cancellation.cancelled() => {
+                    execution_cancellation.cancel();
                     eprintln!("acp native: stage=provider_select source=OriginCancelled");
                     (Err(executor::Error::Unknown), true)
                 },
@@ -421,6 +428,11 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             Ok(physical) => journal.cleanup(&key, physical).await,
             Err(error) => Err(error),
         });
+        if cleanup.is_ok()
+            && let Err(error) = owner.processes.cleanup_staged_attachments(&scope).await
+        {
+            eprintln!("acp native: stage=attachment_cleanup_failed error={error}");
+        }
         // Keep Root custody until callbacks and the original process have settled.
         if let Err(error) = &cleanup {
             ticket.unconfirmed(error.clone(), (origin, scope));
@@ -452,6 +464,9 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
         .await
 }
 impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        self.0.storage.execution_basis()
+    }
     fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

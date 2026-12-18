@@ -18,13 +18,15 @@
  */
 
 import type {
-  AgentNativeRuntime,
   ConnectionVersionBasis,
   ServiceMethods,
   SettingsConnectionDetail,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-export type UsageResult = ServiceMethods['settings']['connectionUsageLimits']['output'];
+export type ExternalUsageResult = ServiceMethods['agent']['externalUsageLimits']['output'];
+export type UsageResult =
+  | ServiceMethods['settings']['connectionUsageLimits']['output']
+  | ExternalUsageResult;
 type UsageReading = { result: UsageResult; refreshFailed: boolean };
 
 export type UsageTarget =
@@ -34,7 +36,7 @@ export type UsageTarget =
       basis?: ConnectionVersionBasis;
       sourceName?: string;
     }
-  | { kind: 'external'; runtime: AgentNativeRuntime };
+  | { kind: 'external'; runtime: string; sourceName?: string };
 
 export type UsageObservation = { reading: UsageReading; sourceName: string };
 
@@ -52,20 +54,18 @@ export interface UsageLimitsHost {
   query(
     endpoint: 'agent',
     method: 'externalUsageLimits',
-    input: { runtime: AgentNativeRuntime },
-  ): Promise<UsageResult>;
+    input: { runtime: string; refresh?: boolean },
+  ): Promise<ExternalUsageResult>;
 }
 
-const EXTERNAL_USAGE_RUNTIME_NAMES: Record<AgentNativeRuntime, string> = {
+const EXTERNAL_USAGE_RUNTIME_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex',
   claude: 'Claude Code',
 };
 
-export function isExternalUsageRuntime(
-  runtime: string | null | undefined,
-): runtime is AgentNativeRuntime {
-  return typeof runtime === 'string' && Object.hasOwn(EXTERNAL_USAGE_RUNTIME_NAMES, runtime);
+export function isExternalUsageRuntime(runtime: string | null | undefined): runtime is string {
+  return typeof runtime === 'string' && runtime.trim().length > 0;
 }
 
 export function usageTargetKey(target: UsageTarget): string {
@@ -82,13 +82,15 @@ type SharedEntry = {
   host: UsageLimitsHost;
   target:
     | { kind: 'connection'; connectionId: string }
-    | { kind: 'external'; runtime: AgentNativeRuntime };
+    | { kind: 'external'; runtime: string; sourceName?: string };
   subscribers: Set<(observation: UsageObservation | null) => void>;
   observation: UsageObservation | null;
+  observationRevision: number | null;
   cachedConnection: { basis: ConnectionVersionBasis; name: string } | null;
   lastKnownRevision: number | null;
   freshUntil: number;
   inFlight: boolean;
+  forceRefresh: boolean;
   generation: number;
   timer: ReturnType<typeof setTimeout> | undefined;
 };
@@ -132,13 +134,22 @@ async function resolveBasis(entry: SharedEntry, connectionId: string, generation
 async function queryEntry(
   entry: SharedEntry,
   generation: number,
-): Promise<{ result: UsageResult; sourceName?: string }> {
+): Promise<{ result: UsageResult; sourceName?: string; revision?: number }> {
   if (entry.target.kind === 'external') {
+    const refresh = entry.forceRefresh;
+    entry.forceRefresh = false;
     return {
-      result: await entry.host.query('agent', 'externalUsageLimits', {
-        runtime: entry.target.runtime,
-      }),
-      sourceName: EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime],
+      result: await entry.host.query(
+        'agent',
+        'externalUsageLimits',
+        refresh
+          ? { runtime: entry.target.runtime, refresh: true }
+          : { runtime: entry.target.runtime },
+      ),
+      sourceName:
+        entry.target.sourceName ??
+        EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+        entry.target.runtime,
     };
   }
 
@@ -153,7 +164,9 @@ async function queryEntry(
 
   const first = await entry.host.query('settings', 'connectionUsageLimits', connection.basis);
   if (entry.generation !== generation) return { result: { kind: 'unavailable' } };
-  if (first.kind !== 'superseded') return { result: first, sourceName: connection.name };
+  if (first.kind !== 'superseded') {
+    return { result: first, sourceName: connection.name, revision: connection.basis.revision };
+  }
 
   entry.cachedConnection = null;
   let resolved: Awaited<ReturnType<typeof resolveBasis>>;
@@ -174,18 +187,19 @@ async function queryEntry(
   }
   if (entry.generation !== generation) return { result: { kind: 'unavailable' } };
   if (retried.kind === 'unavailable') return { result: { kind: 'superseded' } };
-  return { result: retried, sourceName: resolved.name };
+  return { result: retried, sourceName: resolved.name, revision: resolved.basis.revision };
 }
 
-async function fetchEntry(entry: SharedEntry) {
+async function fetchEntry(entry: SharedEntry, isFollowup = false) {
   const generation = entry.generation;
   entry.inFlight = true;
   clearTimer(entry);
 
   let result: UsageResult;
   let sourceName: string | undefined;
+  let revision: number | undefined;
   try {
-    ({ result, sourceName } = await queryEntry(entry, generation));
+    ({ result, sourceName, revision } = await queryEntry(entry, generation));
   } catch {
     result = { kind: 'unavailable' };
   }
@@ -193,22 +207,38 @@ async function fetchEntry(entry: SharedEntry) {
   entry.inFlight = false;
 
   const previous = entry.observation;
-  const observation: UsageObservation =
-    result.kind === 'unavailable' && previous?.reading.result.kind === 'ready'
-      ? {
-          reading: { result: previous.reading.result, refreshFailed: true },
-          sourceName: previous.sourceName,
-        }
-      : {
-          reading: { result, refreshFailed: false },
-          sourceName:
-            sourceName ??
-            (entry.target.kind === 'external'
-              ? EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime]
-              : (previous?.sourceName ?? '')),
-        };
+  const keptPrevious = result.kind === 'unavailable' && previous?.reading.result.kind === 'ready';
+  const observation: UsageObservation = keptPrevious
+    ? {
+        reading: { result: previous.reading.result, refreshFailed: true },
+        sourceName: previous.sourceName,
+      }
+    : {
+        reading: { result, refreshFailed: false },
+        sourceName:
+          sourceName ??
+          (entry.target.kind === 'external'
+            ? (entry.target.sourceName ??
+              EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+              entry.target.runtime)
+            : (previous?.sourceName ?? '')),
+      };
   entry.observation = observation;
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  if (!keptPrevious) entry.observationRevision = revision ?? null;
+  const refreshing =
+    entry.target.kind === 'external' &&
+    result.kind === 'ready' &&
+    'refreshing' in result &&
+    result.refreshing === true;
+  if (refreshing && !isFollowup && entry.subscribers.size > 0) {
+    entry.freshUntil = 0;
+    for (const subscriber of [...entry.subscribers]) subscriber(observation);
+    if (entry.generation === generation && entry.subscribers.size > 0 && !entry.inFlight) {
+      void fetchEntry(entry, true);
+    }
+    return;
+  }
+  entry.freshUntil = refreshing ? 0 : Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
@@ -216,9 +246,14 @@ async function fetchEntry(entry: SharedEntry) {
   }
 }
 
-function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | undefined {
+type HostStore = {
+  entries: Map<string, SharedEntry>;
+  invalidationEpochs: Map<string, number>;
+};
+
+function hostStore(host: object, create: boolean): HostStore | undefined {
   const scope = globalThis as Record<PropertyKey, unknown>;
-  let store = scope[STORE_KEY] as WeakMap<object, Map<string, SharedEntry>> | undefined;
+  let store = scope[STORE_KEY] as WeakMap<object, HostStore> | undefined;
   if (!store) {
     if (!create) return undefined;
     store = new WeakMap();
@@ -226,30 +261,63 @@ function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | 
   }
   const identity = (host as Record<PropertyKey, unknown>)[HOST_IDENTITY];
   const hostKey = identity !== null && typeof identity === 'object' ? identity : host;
-  let entries = store.get(hostKey);
-  if (!entries && create) {
-    entries = new Map();
-    store.set(hostKey, entries);
+  let state = store.get(hostKey);
+  if (!state && create) {
+    state = { entries: new Map(), invalidationEpochs: new Map() };
+    store.set(hostKey, state);
   }
-  return entries;
+  return state;
+}
+
+function invalidationEpoch(host: object, key: string): number {
+  return hostStore(host, false)?.invalidationEpochs.get(key) ?? 0;
+}
+
+export function peekUsageLimits(host: object, target: UsageTarget): UsageObservation | null {
+  const entry = hostStore(host, false)?.entries.get(usageTargetKey(target));
+  if (!entry) return null;
+  if (
+    target.kind === 'connection' &&
+    target.basis &&
+    entry.observationRevision !== target.basis.revision
+  ) {
+    return null;
+  }
+  return entry.observation;
 }
 
 export function invalidateUsageLimits(host: object, target: UsageTarget) {
-  const entries = hostEntries(host, false);
   const key = usageTargetKey(target);
-  const entry = entries?.get(key);
+  const state = hostStore(host, true)!;
+  state.invalidationEpochs.set(key, (state.invalidationEpochs.get(key) ?? 0) + 1);
+  const entry = state.entries.get(key);
   if (!entry) return;
   entry.generation++;
   entry.inFlight = false;
+  entry.forceRefresh = true;
   clearTimer(entry);
   entry.observation = null;
+  entry.observationRevision = null;
   entry.freshUntil = 0;
   if (entry.subscribers.size === 0) {
-    entries!.delete(key);
+    state.entries.delete(key);
     return;
   }
   for (const subscriber of [...entry.subscribers]) subscriber(null);
   void fetchEntry(entry);
+}
+
+export function invalidateExternalUsageLimits(host: object) {
+  const runtimes = new Set(Object.keys(EXTERNAL_USAGE_RUNTIME_NAMES));
+  const store = hostStore(host, false);
+  if (store) {
+    for (const entry of store.entries.values()) {
+      if (entry.target.kind === 'external') runtimes.add(entry.target.runtime);
+    }
+  }
+  for (const runtime of runtimes) {
+    invalidateUsageLimits(host, { kind: 'external', runtime });
+  }
 }
 
 export function watchUsageLimits(
@@ -257,7 +325,7 @@ export function watchUsageLimits(
   target: UsageTarget,
   publish: (observation: UsageObservation | null) => void,
 ): () => void {
-  const entries = hostEntries(host, true)!;
+  const entries = hostStore(host, true)!.entries;
   const now = Date.now();
   const key = usageTargetKey(target);
   for (const [existingKey, existing] of entries) {
@@ -276,20 +344,25 @@ export function watchUsageLimits(
       host,
       target:
         target.kind === 'external'
-          ? { kind: 'external', runtime: target.runtime }
+          ? { kind: 'external', runtime: target.runtime, sourceName: target.sourceName }
           : { kind: 'connection', connectionId: target.connectionId },
       subscribers: new Set(),
       observation: null,
+      observationRevision: null,
       cachedConnection: null,
       lastKnownRevision: null,
       freshUntil: 0,
       inFlight: false,
+      forceRefresh: false,
       generation: 0,
       timer: undefined,
     };
     entries.set(key, entry);
   } else {
     entry.host = host;
+    if (target.kind === 'external' && entry.target.kind === 'external' && target.sourceName) {
+      entry.target.sourceName = target.sourceName;
+    }
   }
 
   if (target.kind === 'connection' && target.basis) {
@@ -303,6 +376,7 @@ export function watchUsageLimits(
       entry.inFlight = false;
       clearTimer(entry);
       entry.observation = null;
+      entry.observationRevision = null;
       entry.freshUntil = 0;
       entry.cachedConnection = { basis: target.basis, name: target.sourceName ?? '' };
       entry.lastKnownRevision = incomingRevision;
@@ -337,5 +411,66 @@ export function watchUsageLimits(
     active = false;
     currentEntry.subscribers.delete(listener);
     if (currentEntry.subscribers.size === 0) clearTimer(currentEntry);
+  };
+}
+
+interface UsageLimitsSubscription {
+  sync(target: UsageTarget | null, active: boolean): void;
+  dispose(): void;
+}
+
+export function createUsageLimitsSubscription(
+  host: UsageLimitsHost,
+  publish: (observation: UsageObservation | null) => void,
+): UsageLimitsSubscription {
+  let activeKey: string | null = null;
+  let activeRevision: number | undefined;
+  let activeEpoch = 0;
+  let stop: (() => void) | undefined;
+  const detach = () => {
+    stop?.();
+    stop = undefined;
+  };
+  return {
+    sync(current, active) {
+      if (!current) {
+        detach();
+        activeKey = null;
+        activeRevision = undefined;
+        activeEpoch = 0;
+        publish(null);
+        return;
+      }
+      const key = usageTargetKey(current);
+      const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
+      const epoch = invalidationEpoch(host, key);
+      const sameTarget = key === activeKey && revision === activeRevision && epoch === activeEpoch;
+      if (!active) {
+        detach();
+        if (!sameTarget) {
+          activeKey = key;
+          activeRevision = revision;
+          activeEpoch = epoch;
+          publish(peekUsageLimits(host, current));
+        }
+        return;
+      }
+      if (sameTarget && stop !== undefined) return;
+      detach();
+      activeKey = key;
+      activeRevision = revision;
+      activeEpoch = epoch;
+      if (!sameTarget) publish(null);
+      stop = watchUsageLimits(host, current, (next) => {
+        activeEpoch = invalidationEpoch(host, key);
+        publish(next);
+      });
+    },
+    dispose() {
+      detach();
+      activeKey = null;
+      activeRevision = undefined;
+      activeEpoch = 0;
+    },
   };
 }

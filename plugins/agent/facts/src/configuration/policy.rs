@@ -22,11 +22,13 @@ mod codec;
 pub mod network_test;
 pub mod network_update;
 mod predictions;
+mod preferences;
 mod settings;
 use crate::execution::SandboxMode;
 use crate::language::LanguagePreference;
 pub use codec::{decode_canonical_snapshot, normalize_mutation};
 pub use predictions::{MessagePredictionSettings, default_prediction_prompt};
+pub use preferences::*;
 use serde::{Deserialize, Serialize};
 pub use settings::*;
 
@@ -57,8 +59,17 @@ pub struct RuntimePolicy {
     pub chat_defaults: ChatDefaults,
     pub shell: ShellPolicy,
     pub external_agents: ExternalAgents,
+    pub decisions: DecisionPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<LanguagePreference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_templates: Vec<PromptTemplate>,
+    #[serde(default, skip_serializing_if = "ImageGenerationPolicy::is_auto")]
+    pub image_generation: ImageGenerationPolicy,
+    #[serde(default, skip_serializing_if = "StorageLifecyclePolicy::is_default")]
+    pub storage_lifecycle: StorageLifecyclePolicy,
+    #[serde(default, skip_serializing_if = "RemoteModelSharingPolicy::is_default")]
+    pub remote_model_sharing: RemoteModelSharingPolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +111,7 @@ impl Default for RuntimePolicy {
             language: None,
             personalization: Personalization::default(),
             memory: MemoryPolicy {
-                enabled: true,
+                enabled: false,
                 agent_read_enabled: false,
             },
             workspace_instructions: EnabledPolicy { enabled: true },
@@ -111,6 +122,11 @@ impl Default for RuntimePolicy {
                 titles: true,
             },
             external_agents: ExternalAgents::default(),
+            decisions: DecisionPolicy::default(),
+            prompt_templates: Vec::new(),
+            image_generation: ImageGenerationPolicy::Auto,
+            storage_lifecycle: StorageLifecyclePolicy::default(),
+            remote_model_sharing: RemoteModelSharingPolicy::default(),
         }
     }
 }
@@ -138,6 +154,11 @@ pub enum RuntimePolicyMutation {
     SetChatDefaults { value: ChatDefaults },
     SetShell { value: ShellPolicy },
     SetExternalAgents { value: ExternalAgents },
+    SetDecisions { value: DecisionPolicy },
+    SetPromptTemplates { value: Vec<PromptTemplate> },
+    SetImageGeneration { value: ImageGenerationPolicy },
+    SetStorageLifecycle { value: StorageLifecyclePolicy },
+    SetRemoteModelSharing { value: RemoteModelSharingPolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -17,10 +17,23 @@
  * under the License.
  */
 
-import { cleanup, effect, openUrl, signal, View, Text, platform, reduceMotion } from 'nsh';
-import { host } from 'maka/host';
+import { SettingsAnchor } from './SettingsAnchor';
+import {
+  cleanup,
+  effect,
+  keymap,
+  openUrl,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   SettingsBody,
   SettingsButton,
@@ -30,21 +43,34 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { Button } from 'nsh/base';
-import { C, captionTextStyle, controlFocusStyle, controlHoverStyle } from './ui';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  fontWeights,
+  interactiveTransition,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+} from './ui';
 import { currentLocale, tr } from './locale';
 
-import type { PluginSettingsOwner } from './pluginSettingsState';
-type Repo = {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-};
+import {
+  formatVersionLabel,
+  formatVersionTransition,
+  groupInstalledVersion,
+  hasAvailableUpdate,
+} from './pluginLifecycle';
+import type {
+  CommunityPluginCategory,
+  CommunityPluginRepo,
+  PluginSettingsOwner,
+} from './pluginSettingsState';
 function SearchPlaceholder() {
-  const bar = { height: 9, borderRadius: 5, backgroundColor: C.line };
+  const bar = { height: 9, borderRadius: 5, backgroundColor: C.pressed };
   return (
     <View role="progressbar" accessibilityLabel={tr('Reading plugins…')}>
       <If
@@ -69,7 +95,14 @@ function SearchPlaceholder() {
               <View style={{ ...bar, width: '32%', maxWidth: 140 }} />
               <View style={{ ...bar, width: '72%', maxWidth: 320 }} />
             </View>
-            <View style={{ width: 52, height: 24, borderRadius: 8, backgroundColor: C.raised }} />
+            <View
+              style={{
+                width: 52,
+                height: 24,
+                borderRadius: radius(8),
+                backgroundColor: C.cardRaised,
+              }}
+            />
           </View>
         }
       >
@@ -80,55 +113,63 @@ function SearchPlaceholder() {
 }
 export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
   const query = props.owner.communityQuery,
-    rows = signal<Repo[]>([]),
-    busy = signal(false),
-    more = signal(false),
-    error = signal('');
-  const category = signal('all');
+    category = props.owner.communityCategory,
+    rows = props.owner.communityRows,
+    busy = props.owner.communityBusy,
+    more = props.owner.communityMore,
+    error = props.owner.communityError;
   const filtered = () => rows().filter((r) => category() === 'all' || category() === r.category);
-  let generation = 0,
-    page = 0;
-  async function load(term: string, next: number, ticket: number, locale = currentLocale()) {
-    busy.set(true);
-    error.set('');
-    try {
-      const found = await host.communityPlugins(term, next, locale);
-      if (ticket !== generation) return;
-      const combined = new Map((next === 1 ? [] : rows()).map((r) => [r.name, r]));
-      for (const repo of found.repositories) combined.set(repo.name, repo);
-      rows.set([...combined.values()]);
-      page = next;
-      more.set(found.more);
-    } catch (e) {
-      if (ticket === generation)
-        error.set(
-          String(e).includes('GitHub rate limit')
-            ? tr('GitHub rate limit reached. Try again later.')
-            : String(e),
-        );
-    } finally {
-      if (ticket === generation) busy.set(false);
-    }
-  }
   effect(() => {
-    const locale = currentLocale(),
-      term = query().trim(),
-      ticket = ++generation;
-    rows.set([]);
-    more.set(false);
-    error.set('');
-    busy.set(true);
-    page = 0;
-    const timer = setTimeout(() => void load(term, 1, ticket, locale), term ? 450 : 0);
-    cleanup(() => {
-      clearTimeout(timer);
-      generation++;
-    });
+    const term = query();
+    const locale = currentLocale();
+    untracked(() => props.owner.syncCommunity(term, locale));
   });
-  const reload = () => void load(query().trim(), 1, ++generation);
+  const terminal = platform.idiom === 'terminal';
+  const categories: readonly { key: CommunityPluginCategory; label: () => string }[] = [
+    { key: 'all', label: () => tr('All plugins') },
+    { key: 'quick', label: () => tr('Quick tools') },
+    { key: 'other', label: () => tr('Other plugins') },
+  ];
+  const categoryBarFocused = signal(false);
+  const categoryNodes = new Map<CommunityPluginCategory, ViewRef>();
+  const focusableCategory = () => rovingTabKey(categories, category());
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const selectCategory = (next: CommunityPluginCategory) => {
+    category.set(next);
+    categoryNodes.get(next)?.focus();
+    queueMicrotask(() => {
+      if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
+    });
+  };
+  effect(() => {
+    if (!categoryBarFocused() || hasOpenModalSurface()) return;
+    const opts = { when: 'notEditing' } as const;
+    for (const [stroke, key] of [
+      ['left', 'ArrowLeft'],
+      ['right', 'ArrowRight'],
+      ['home', 'Home'],
+      ['end', 'End'],
+    ] as const) {
+      cleanup(
+        keymap.bind(
+          stroke,
+          () => {
+            const next = nextSettingsTabKey(categories, category(), key);
+            if (next !== null) selectCategory(next as CommunityPluginCategory);
+          },
+          opts,
+        ),
+      );
+    }
+  });
+  const reload = () => props.owner.reloadCommunity(currentLocale());
+  const loadMore = () => props.owner.loadMoreCommunity(currentLocale());
   return (
     <SettingsBody>
-      <View style={{ gap: platform.idiom === 'terminal' ? 0 : 12 }}>
+      <View style={{ gap: terminal ? 0 : 12 }}>
         <View
           style={{
             flexDirection: 'row',
@@ -138,7 +179,9 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           }}
         >
           <View style={{ flex: 1, minWidth: 0 }}>
-            <SettingsSearch label={tr('Search plugins')} value={query()} change={query.set} />
+            <SettingsAnchor id="search-plugins">
+              <SettingsSearch label={tr('Search plugins')} value={query()} change={query.set} />
+            </SettingsAnchor>
           </View>
           <SettingsButton
             label={tr('Refresh')}
@@ -150,45 +193,71 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           />
         </View>
         <View
+          role="tablist"
+          accessibilityLabel={tr('Categories')}
+          ref={() => {
+            // NSH does not dispatch onFocusOut when a focused subtree unmounts.
+            cleanup(() => categoryBarFocused.set(false));
+          }}
+          onFocusIn={() => categoryBarFocused.set(true)}
+          onFocusOut={() => categoryBarFocused.set(false)}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: settingsInset,
-            columnGap: 20,
+            gap: terminal ? 4 : 6,
             flexWrap: 'wrap',
           }}
         >
-          <Each of={['all', 'quick', 'other']} key={(value) => value}>
-            {(value) => {
-              const selected = () => category() === value();
-              const label = () =>
-                value() === 'all'
-                  ? tr('All plugins')
-                  : value() === 'quick'
-                    ? tr('Quick tools')
-                    : tr('Other plugins');
+          <Each of={categories} key={(item) => item.key}>
+            {(item) => {
+              const selected = () => category() === item().key;
               return (
                 <Button
-                  accessibilityLabel={label()}
-                  selected={selected()}
-                  onPress={() => category.set(value())}
-                  style={{
-                    paddingHorizontal: 0,
-                    paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
-                    borderBottomWidth: platform.idiom === 'terminal' ? 0 : 2,
-                    borderBottomColor: selected() ? C.text : 'transparent',
+                  role="tab"
+                  ref={(node) => {
+                    const key = item().key;
+                    categoryNodes.set(key, node);
+                    cleanup(() => {
+                      if (categoryNodes.get(key) === node) categoryNodes.delete(key);
+                    });
                   }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusable={focusableCategory() === item().key}
+                  accessibilityLabel={item().label()}
+                  selected={selected()}
+                  onPress={() => selectCategory(item().key)}
+                  style={{
+                    minHeight: terminal ? 16 : 28,
+                    paddingHorizontal: terminal ? 4 : 10,
+                    paddingVertical: terminal ? 0 : 4,
+                    borderRadius: terminal ? 0 : radius(PILL),
+                    backgroundColor: selected()
+                      ? terminal
+                        ? C.cardRaised
+                        : stateLayer('selected')
+                      : 'transparent',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    ...interactiveTransition(),
+                  }}
+                  hoverStyle={
+                    terminal
+                      ? { backgroundColor: selected() ? C.cardRaised : C.raised }
+                      : { backgroundColor: stateLayer(selected() ? 'selected' : 'hover') }
+                  }
+                  activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+                  focusVisibleStyle={
+                    terminal && selected() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                  }
                 >
                   <Text
                     style={{
                       ...captionTextStyle,
                       color: selected() ? C.text : C.secondary,
-                      fontWeight: '500',
+                      fontWeight: fontWeights.medium,
                     }}
                   >
-                    {label()}
+                    {item().label()}
                   </Text>
                 </Button>
               );
@@ -196,55 +265,153 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           </Each>
         </View>
         <SettingsSection>
-          <Each of={filtered()} key={(r: Repo) => r.name}>
-            {(r) => (
-              <SettingsRow
-                label={r().title || r().name}
-                description={r().description}
-                trailing={
-                  r().installable ? (
-                    <If
-                      when={props.owner.installingCommunity() === r().name}
-                      else={
-                        <If
-                          when={!!props.owner.communityInstance(r().name, r().id)}
-                          else={
-                            <SettingsButton
-                              label={tr('Install')}
-                              disabled={props.owner.disabled()}
-                              onPress={() => void props.owner.installCommunity(r().name)}
-                            />
-                          }
-                        >
+          <Each of={filtered()} key={(r: CommunityPluginRepo) => r.name}>
+            {(r) => {
+              const installing = () => props.owner.installingCommunity() === r().name;
+              const updating = () =>
+                props.owner.updatingCommunity()?.toLowerCase() === r().name.toLowerCase();
+              const updatableGroup = () =>
+                r().installable ? props.owner.communityGroup(r().name, r().id) : undefined;
+              const installedGroup = () =>
+                r().installable
+                  ? props.owner.marketplaceInstalledGroup(r().name, r().id)
+                  : undefined;
+              const updateAvailable = () => {
+                const group = updatableGroup();
+                return !!group && hasAvailableUpdate(group, r());
+              };
+              const versionTransition = () => {
+                const group = updatableGroup();
+                return group
+                  ? formatVersionTransition(groupInstalledVersion(group), r().version)
+                  : null;
+              };
+              const installedVersionLabel = () => {
+                const group = installedGroup();
+                return group ? formatVersionLabel(groupInstalledVersion(group)) : null;
+              };
+              return (
+                <If
+                  when={r().installable && !installing() && !!installedGroup()}
+                  else={
+                    <SettingsRow
+                      label={r().title || r().name}
+                      description={r().description}
+                      trailing={
+                        r().installable ? (
+                          <If
+                            when={installing()}
+                            else={
+                              <SettingsButton
+                                label={tr('Install')}
+                                disabled={props.owner.disabled()}
+                                onPress={() => void props.owner.installCommunity(r().name)}
+                              />
+                            }
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <LoadingIndicator size={14} label={tr('Installing…')} />
+                              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                                {tr('Installing…')}
+                              </Text>
+                            </View>
+                          </If>
+                        ) : undefined
+                      }
+                      opens={!r().installable}
+                      onPress={
+                        r().installable
+                          ? undefined
+                          : () =>
+                              void openUrl('https://github.com/' + r().name).catch((e) =>
+                                error.set(String(e)),
+                              )
+                      }
+                    />
+                  }
+                >
+                  <If
+                    when={updating() || updateAvailable()}
+                    else={
+                      <SettingsRow
+                        label={r().title || r().name}
+                        description={r().description}
+                        accessibilityLabel={tr('Open plugin {name}', {
+                          name: r().title || r().name,
+                        })}
+                        disabled={props.owner.disabled()}
+                        opens
+                        trailing={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <If when={installedVersionLabel()}>
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                {installedVersionLabel()!}
+                              </Text>
+                            </If>
                             <Icon name="check" color={C.secondary} size={14} />
                             <Text style={{ ...captionTextStyle, color: C.secondary }}>
                               {tr('Installed')}
                             </Text>
                           </View>
+                        }
+                        onPress={() => {
+                          const group = installedGroup();
+                          if (group)
+                            props.owner.open({
+                              request: props.owner.action(),
+                              instance: group.primary.instance,
+                            });
+                        }}
+                      />
+                    }
+                  >
+                    <SettingsRow
+                      label={r().title || r().name}
+                      description={r().description}
+                      status={versionTransition() ?? tr('Update available')}
+                      trailing={
+                        <If
+                          when={updating()}
+                          else={
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <SettingsButton
+                                label={tr('Update')}
+                                tone="primary"
+                                disabled={props.owner.disabled()}
+                                onPress={() => {
+                                  const group = updatableGroup();
+                                  if (group) void props.owner.updateCommunity(r().name, group);
+                                }}
+                              />
+                              <SettingsButton
+                                label={tr('Details')}
+                                tone="quiet"
+                                disabled={props.owner.disabled()}
+                                onPress={() => {
+                                  const group = updatableGroup() ?? installedGroup();
+                                  if (group)
+                                    props.owner.open({
+                                      request: props.owner.action(),
+                                      instance: group.primary.instance,
+                                    });
+                                }}
+                              />
+                            </View>
+                          }
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <LoadingIndicator size={14} label={tr('Updating…')} />
+                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                              {tr('Updating…')}
+                            </Text>
+                          </View>
                         </If>
                       }
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <LoadingIndicator size={14} label={tr('Installing…')} />
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {tr('Installing…')}
-                        </Text>
-                      </View>
-                    </If>
-                  ) : undefined
-                }
-                opens={!r().installable}
-                onPress={
-                  r().installable
-                    ? undefined
-                    : () =>
-                        void openUrl('https://github.com/' + r().name).catch((e) =>
-                          error.set(String(e)),
-                        )
-                }
-              />
-            )}
+                    />
+                  </If>
+                </If>
+              );
+            }}
           </Each>
           <If when={busy()}>
             <SearchPlaceholder />
@@ -256,10 +423,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             <SettingsRow label={tr('No matching plugins.')} tone="muted" />
           </If>
           <If when={more() && !busy()}>
-            <SettingsButton
-              label={tr('Load more')}
-              onPress={() => void load(query().trim(), page + 1, ++generation)}
-            />
+            <SettingsButton label={tr('Load more')} onPress={loadMore} />
           </If>
         </SettingsSection>
       </View>

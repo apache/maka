@@ -22,7 +22,7 @@ when it was written; NSH now ships capabilities and no styled components, and th
   platform's services, applied in order right after the call); an `async fn` takes none and uses the free functions.
 - **Views JS made adopt the owner above them.** A component JS creates among another's JS children is made once its
   host is in the tree, under the owner of where the component above places its children, so context and failures
-  reach it.
+  reach it. A Rust view's content for a nested component (children or a slot's fill) waits and adopts the same way.
 - **The first frame costs more.** "The first render costs about the same" did not hold: 200 Buttons take ~40%
   more core time to mount (1.04ms against 0.75ms; JS is unchanged), the bindings' computations and the props'
   signals that make every later update cost only what it changes (`docs/dev/performance.md`). A binding's first
@@ -225,7 +225,7 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `each`'s row gets its item and its index as signals: a moved row keeps its nodes and updates its index binding.
 - `.when(bool, ..)` and `.children(Option)` stay, with a plain `bool` / `Option`, for choices made once when the view
   is built. A choice that changes is a `when` (structure) or a `.style_when` (style).
-- Lists: `virtual_list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
+- Lists: `list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
   row, its `index: ReadSignal<usize>` changes and only the bindings that read it run. This is how JS's list cells work
   (`list::bind` writes the cell's item and index signals). Today every live cell renders again whenever the owner does.
 
@@ -253,11 +253,12 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `spawn(async move { .. })` runs on the engine thread as today and is owned by the current owner: it is cancelled
   when the owner goes. Async code writes signals directly; `WeakComponent`, `this.update(..)` and `Updated` go.
 - `set_timeout`, `set_interval`, `request_animation_frame`, `timer(..).await`, `next_frame().await`: free functions,
-  owned the same way. Dropping the returned handle still cancels early.
+  owned the same way. Each frame wait has its own answer. A loop reuses a slot delivered on the previous frame
+  once the earlier answer was dropped; an answer still held keeps its own timestamp.
 - `resource(source, fetcher)` (TS: `resource`): a render effect reads the source and spawns the load, whose task the
   next run (or the owner's disposal) drops, cancelling what it awaited; the value, error and state are signals, and
   which load counts is `nsh_core::resource::Runs`, the JS face's too.
-- Platform services (`dialog`, `set_clipboard`, `clipboard_string`, `announce`, `image_size`, ...) become free
+- Platform services (`dialog`, `set_clipboard_text`, `clipboard_text`, `announce`, `image_size`, ...) become free
   functions on the current runtime, as `nsh/*` modules are free functions in TSX. `Context`, `RenderCx` and `AsyncCx`
   go; `ModuleCx` keeps only what a module call needs.
 - `on_back_press(f)`: registered for as long as its owner lives. Listening only while something holds is an effect:
@@ -280,6 +281,10 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
 3. A prop from JS writes the prop's signal in the same way.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
    child components.
+
+A Rust signal write replaces the value in its existing allocation when the graph is its only owner. A write inside
+a `with` read uses separate storage so the reader keeps the value it started with. A shader view's bound attributes
+still resolve together, but setting a uniform edits that member in the resolving attribute set, without copying its siblings.
 
 What leaves the core: `render_components`, `MAX_RENDERS`, `Expanded`, `reconcile_children` / `reconcile_node` /
 `reconcile_raw`, `Attrs::changes`, `ListConfig::changes`, per-render handler tables, `RenderReads` and the scans for

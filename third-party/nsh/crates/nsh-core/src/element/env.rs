@@ -17,6 +17,9 @@ pub struct Environment {
     pub vertical_size_class: Option<crate::platform::SizeClass>,
     /// The edges system UI covers.
     pub safe_area: EdgeInsets,
+    /// The parts of the surface the device reserves
+    /// ([`crate::platform::Environment::reserved_regions`]).
+    pub reserved_regions: crate::platform::ReservedRegions,
     /// Space reserved for system controls in a custom desktop title bar.
     pub title_bar: crate::geometry::Edges<crate::geometry::Points>,
     /// The app's window: its bounds, mode and display (desktops).
@@ -27,6 +30,9 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Dark appearance.
     pub dark: bool,
+    /// The system's accent color, in a shade for each appearance
+    /// ([`crate::platform::Environment::accent_color`]).
+    pub accent_color: Option<super::AdaptiveColor>,
     /// The user's text size relative to the default.
     pub font_scale: f32,
     /// Less motion asked for.
@@ -36,6 +42,9 @@ pub struct Environment {
     /// The platform's screen readers follow active descendants
     /// ([`crate::platform::Environment::reads_active_descendants`]).
     pub reads_active_descendants: bool,
+    /// The system's keyboard cues setting
+    /// ([`crate::platform::Environment::keyboard_cues`]).
+    pub keyboard_cues: Option<bool>,
     /// Right-to-left layout.
     pub rtl: bool,
     /// Device pixels per point.
@@ -61,9 +70,6 @@ pub struct Environment {
     /// Ctrl stands in for Command: labels show Command as Ctrl
     /// ([`crate::platform::Environment::ctrl_for_command`]).
     pub ctrl_for_command: bool,
-    /// The host tracks native focus paths and matches `within`-scoped shortcuts
-    /// ([`crate::platform::Environment::native_focus_scopes`]).
-    pub native_focus_scopes: bool,
     /// The embedding app answers `nsh/host`'s calls
     /// ([`crate::platform::Environment::host`]).
     pub host: bool,
@@ -85,15 +91,9 @@ pub struct Environment {
     /// The platform renders canvas drawings offscreen into images
     /// ([`crate::platform::Environment::canvas_render`]).
     pub canvas_render: bool,
-    /// The platform shows the system's share sheet
-    /// ([`crate::platform::Environment::share`]).
-    pub share: bool,
     /// The platform opens the app's page in the system's settings
     /// ([`crate::platform::Environment::app_settings`]).
     pub app_settings: bool,
-    /// The platform shows web sign-in sessions
-    /// ([`crate::platform::Environment::auth_session`]).
-    pub auth_session: bool,
     /// Links of the schemes the app claims reach it
     /// ([`field@crate::platform::Environment::scheme_links`], resolved: `true`
     /// on every OS but the web unless the platform says otherwise).
@@ -110,6 +110,8 @@ pub struct Environment {
     /// The platform shows the system's tab bar on iOS and Android
     /// ([`crate::platform::Environment::tab_bar`]).
     pub tab_bar: bool,
+    /// Whether the platform provides native Liquid Glass.
+    pub liquid_glass: bool,
     /// The Cell size of a grid surface (a terminal): the core lays out in
     /// its Cells ([`crate::platform::Environment::cell`]); `None` elsewhere.
     pub cell: Option<Size<Points>>,
@@ -145,15 +147,18 @@ impl Default for Environment {
             horizontal_size_class: None,
             vertical_size_class: None,
             safe_area: EdgeInsets::default(),
+            reserved_regions: crate::platform::ReservedRegions::NONE,
             title_bar: crate::geometry::Edges::default(),
             window_state: None,
             keyboard_height: Points(0.0),
             keyboard_duration: 0.0,
             dark: false,
+            accent_color: None,
             font_scale: 1.0,
             reduce_motion: false,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             rtl: false,
             pixel_ratio: 1.0,
             os: Os::default(),
@@ -164,7 +169,6 @@ impl Default for Environment {
             locale_settings: LocaleSettings::default(),
             apple_keyboard: false,
             ctrl_for_command: false,
-            native_focus_scopes: false,
             host: false,
             lifecycle: Lifecycle::Active,
             wake_count: 0,
@@ -172,14 +176,13 @@ impl Default for Environment {
             screen_color: false,
             clipboard_write_result: false,
             canvas_render: false,
-            share: false,
             app_settings: false,
-            auth_session: false,
             scheme_links: true,
             file_requests: false,
             notifications: false,
             audio: false,
             tab_bar: true,
+            liquid_glass: false,
             cell: None,
             web_input: false,
             web_evaluate: false,

@@ -29,9 +29,12 @@ import test from 'node:test';
 import {
   buildCli,
   linuxSystemLibraryRustflags,
+  parseCodesignIdentity,
+  resolveCodesignIdentity,
   rustTarget,
   stageDesktopBundle,
 } from './build-cli.mjs';
+import { setupDevSigning } from './setup-dev-signing.mjs';
 
 const manifest = [
   '[workspace]',
@@ -75,13 +78,21 @@ async function repository(root) {
 
 function mockCodesign(t) {
   const execute = childProcess.execFileSync;
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  delete process.env.MAKA_CODESIGN_IDENTITY;
   t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
-    command === '/usr/bin/codesign' ? Buffer.alloc(0) : execute(command, args, options),
+    command === '/usr/bin/codesign'
+      ? Buffer.alloc(0)
+      : command === '/usr/bin/security'
+        ? ''
+        : execute(command, args, options),
   );
   syncBuiltinESMExports();
   t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
   });
 }
 
@@ -205,8 +216,35 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         ),
         'CFBundleLocalizations',
       );
-      if (process.platform === 'darwin')
+      for (const token of [
+        '<key>NSAppTransportSecurity</key>',
+        '<key>NSAllowsLocalNetworking</key>',
+        '<key>NSAllowsArbitraryLoadsInWebContent</key>',
+        '<key>localhost</key>',
+        '<key>NSIncludesSubdomains</key>',
+        '<key>NSExceptionAllowsInsecureHTTPLoads</key>',
+      ])
+        assert.ok(plist.includes(token), token);
+      if (process.platform === 'darwin') {
         childProcess.execFileSync('plutil', ['-lint', join(contents, 'Info.plist')]);
+        const parsed = JSON.parse(
+          childProcess.execFileSync(
+            'plutil',
+            ['-convert', 'json', '-o', '-', join(contents, 'Info.plist')],
+            { encoding: 'utf8' },
+          ),
+        );
+        assert.deepEqual(parsed.NSAppTransportSecurity, {
+          NSAllowsLocalNetworking: true,
+          NSAllowsArbitraryLoadsInWebContent: true,
+          NSExceptionDomains: {
+            localhost: {
+              NSIncludesSubdomains: true,
+              NSExceptionAllowsInsecureHTTPLoads: true,
+            },
+          },
+        });
+      }
       const icon = await readFile(join(contents, 'Resources/Maka.icns'));
       assert.equal(icon.toString('latin1', 0, 4), 'icns');
       assert.equal(icon.readUInt32BE(4), icon.length);
@@ -218,14 +256,19 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       assert.equal(await readFile(join(host, 'MacOS/maka-host-shell'), 'utf8'), 'host shell bytes');
       if (process.platform !== 'win32')
         assert.equal((await lstat(join(host, 'MacOS/maka-host-shell'))).mode & 0o777, 0o755);
+      const hostIcon = await readFile(join(host, 'Resources/Maka.icns'));
+      assert.deepEqual(hostIcon, icon);
+      assert.deepEqual(await readdir(join(host, 'Resources')), ['Maka.icns']);
       const hostPlist = await readFile(join(host, 'Info.plist'), 'utf8');
       for (const [key, value] of [
         ['CFBundleExecutable', 'maka-host-shell'],
+        ['CFBundleIconFile', 'Maka'],
         ['CFBundleIdentifier', 'org.apache.maka.host'],
         ['CFBundleName', 'Maka Host'],
       ])
         assert.ok(hostPlist.includes(`<key>${key}</key>\n  <string>${value}</string>`), key);
       assert.ok(hostPlist.includes('<key>LSUIElement</key>\n  <true/>'));
+      assert.ok(!hostPlist.includes('NSAppTransportSecurity'));
       assert.ok(!hostPlist.includes('1.2.3'));
       if (process.platform === 'darwin')
         childProcess.execFileSync('plutil', ['-lint', join(host, 'Info.plist')]);
@@ -257,6 +300,27 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       ),
     );
   }
+  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+    await buildCli({ headless: true, profile: 'dist', target, repositoryRoot: root });
+    assert.deepEqual(invocation.args, [
+      'zigbuild',
+      '--locked',
+      '-p',
+      'maka-cli',
+      '-p',
+      'maka-python-runtime',
+      '--no-default-features',
+      '--bin',
+      'maka',
+      '--bin',
+      'maka-python-worker',
+      '--profile',
+      'dist',
+      '--target',
+      target + '.2.28',
+      '--message-format=json',
+    ]);
+  }
   const development = join(root, process.env.CARGO_TARGET_DIR, 'debug');
   await mkdir(development, { recursive: true });
   await writeFile(join(development, 'maka-desktop-shell'), 'shell bytes');
@@ -272,6 +336,10 @@ test('CLI builds use the requested target and artifact path', async (t) => {
     ).binary,
     executable,
   );
+  if (process.platform === 'darwin') {
+    const plist = await readFile(join(development, 'Maka.app/Contents/Info.plist'), 'utf8');
+    assert.match(plist, /<string>org\.apache\.maka\.desktop\.dev<\/string>/u);
+  }
   assert.deepEqual(invocation.args, [
     'build',
     '--locked',
@@ -368,6 +436,7 @@ test('bundles are signed with the configured identity', async (t) => {
   const signed = [];
   const execute = childProcess.execFileSync;
   t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/security') return '';
     if (command !== '/usr/bin/codesign') return execute(command, args, options);
     if (args[0] === '--force') signed.push(args[args.indexOf('--sign') + 1]);
     return Buffer.alloc(0);
@@ -394,9 +463,116 @@ test('bundles are signed with the configured identity', async (t) => {
   assert.deepEqual(signed, ['-', '-', 'Maka Dev', 'Maka Dev']);
 });
 
+test('macOS staging auto-discovers the local dev code-signing identity when unconfigured', {
+  skip: process.platform !== 'darwin',
+}, async (t) => {
+  const signed = [];
+  const execute = childProcess.execFileSync;
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/security') {
+      return '  1) 6B22A1FA78CEC668E01128DE032D6361BB996A06 "Maka Local Dev" (CSSMERR_TP_NOT_TRUSTED)\n';
+    }
+    if (command !== '/usr/bin/codesign') return execute(command, args, options);
+    if (args[0] === '--force') signed.push(args[args.indexOf('--sign') + 1]);
+    return Buffer.alloc(0);
+  });
+  syncBuiltinESMExports();
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
+  });
+  const root = await mkdtemp(join(tmpdir(), 'maka-sign-autodiscover-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const shell = join(root, 'maka-desktop-shell');
+  await writeFile(shell, 'shell');
+  await writeFile(join(root, 'maka-host-shell'), 'host');
+
+  delete process.env.MAKA_CODESIGN_IDENTITY;
+  await stageDesktopBundle(root, shell, join(root, 'Maka.app'));
+  assert.deepEqual(signed, [
+    '6B22A1FA78CEC668E01128DE032D6361BB996A06',
+    '6B22A1FA78CEC668E01128DE032D6361BB996A06',
+  ]);
+});
+
+test('resolveCodesignIdentity prefers env override, then trusted Maka Local Dev, ignoring expired or unrelated certs', () => {
+  const sample = [
+    'Policy: Code Signing',
+    '  Matching identities',
+    '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: Someone"',
+    '  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Maka Local Dev" (CSSMERR_TP_CERT_EXPIRED)',
+    '  3) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "Maka Local Dev" (CSSMERR_TP_NOT_TRUSTED)',
+    '  4) DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD "Maka Local Dev"',
+  ].join('\n');
+  assert.equal(parseCodesignIdentity(sample), 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD');
+  assert.equal(
+    parseCodesignIdentity(sample.split('\n').slice(0, 5).join('\n')),
+    'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+  );
+  assert.equal(parseCodesignIdentity(sample.split('\n').slice(0, 4).join('\n')), null);
+
+  let queried = 0;
+  const exec = () => {
+    queried += 1;
+    return sample;
+  };
+  assert.equal(
+    resolveCodesignIdentity({ env: { MAKA_CODESIGN_IDENTITY: '-' }, platform: 'darwin', exec }),
+    '-',
+  );
+  assert.equal(queried, 0);
+  assert.equal(resolveCodesignIdentity({ env: {}, platform: 'linux', exec }), '-');
+  assert.equal(queried, 0);
+  assert.equal(
+    resolveCodesignIdentity({ env: {}, platform: 'darwin', exec }),
+    'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+  );
+  assert.equal(queried, 1);
+});
+
+test('setupDevSigning creates a reusable code-signing identity using stock macOS openssl', {
+  skip: process.platform !== 'darwin',
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-setup-dev-signing-'));
+  const keychain = join(root, 'test.keychain-db');
+  t.after(async () => {
+    try {
+      childProcess.execFileSync('/usr/bin/security', ['delete-keychain', keychain], {
+        stdio: 'ignore',
+      });
+    } catch {}
+    await rm(root, { recursive: true, force: true });
+  });
+  childProcess.execFileSync('/usr/bin/security', ['create-keychain', '-p', 'testpass', keychain]);
+  childProcess.execFileSync('/usr/bin/security', ['unlock-keychain', '-p', 'testpass', keychain]);
+
+  const first = await setupDevSigning({
+    name: 'Maka Local Dev Test',
+    keychain,
+    trust: false,
+  });
+  assert.match(first, /^[0-9A-Fa-f]{40}$/u);
+  const second = await setupDevSigning({
+    name: 'Maka Local Dev Test',
+    keychain,
+    trust: false,
+  });
+  assert.equal(second, first);
+});
+
 test('the Host app has a valid stable bundle signature', {
   skip: process.platform !== 'darwin',
 }, async (t) => {
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  process.env.MAKA_CODESIGN_IDENTITY = '-';
+  t.after(() => {
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
+  });
   const root = await mkdtemp(join(tmpdir(), 'maka-host-signature-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await repository(root);
@@ -425,6 +601,20 @@ test('the Host app has a valid stable bundle signature', {
   };
   await stageDesktopBundle(root, shell, destination);
   const first = identity();
+  const plist = join(destination, 'Contents', 'Info.plist');
+  assert.match(await readFile(plist, 'utf8'), /<string>org\.apache\.maka\.desktop<\/string>/u);
+  await stageDesktopBundle(root, shell, destination, [], { development: true });
+  assert.match(await readFile(plist, 'utf8'), /<string>Maka Preview<\/string>/u);
+  assert.equal(
+    childProcess.spawnSync('/usr/bin/codesign', [
+      '--verify',
+      '--strict',
+      '-R=identifier "org.apache.maka.desktop.dev"',
+      destination,
+    ]).status,
+    0,
+  );
+  assert.equal(identity(), first);
   await writeFile(join(root, 'Cargo.toml'), manifest.replace('1.2.3-beta.1', '1.2.4'));
   await stageDesktopBundle(root, shell, destination);
   assert.equal(
@@ -434,38 +624,99 @@ test('the Host app has a valid stable bundle signature', {
   );
 });
 
-test('linuxSystemLibraryRustflags exposes host system library dirs for zigbuild', () => {
+test('linuxSystemLibraryRustflags appends host system library dirs only to final link args', () => {
   const shlib = '-C link-arg=-Wl,--allow-shlib-undefined';
   const ubuntuX64 = (dir) => dir === '/usr/lib/x86_64-linux-gnu' || dir === '/usr/lib';
-  assert.deepEqual(linuxSystemLibraryRustflags('x86_64-unknown-linux-gnu', {}, ubuntuX64), {
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-L native=/usr/lib/x86_64-linux-gnu -L native=/usr/lib ${shlib}`,
+  const x64Flags = linuxSystemLibraryRustflags('x86_64-unknown-linux-gnu', {}, ubuntuX64);
+  assert.deepEqual(x64Flags, {
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib/x86_64-linux-gnu -C link-arg=-L/usr/lib ${shlib}`,
   });
+  assert.equal(
+    x64Flags.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS.includes('-L native='),
+    false,
+    'must not pass -L native= ahead of crate OUT_DIRs where host static libs shadow bundled -sys crates',
+  );
   assert.deepEqual(
     linuxSystemLibraryRustflags(
       'x86_64-unknown-linux-gnu',
-      { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-s -L native=/usr/lib' },
+      { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-s -C link-arg=-L/usr/lib' },
       ubuntuX64,
     ),
     {
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-s -L native=/usr/lib -L native=/usr/lib/x86_64-linux-gnu ${shlib}`,
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-s -C link-arg=-L/usr/lib -C link-arg=-L/usr/lib/x86_64-linux-gnu ${shlib}`,
     },
   );
   assert.deepEqual(
     linuxSystemLibraryRustflags(
       'x86_64-unknown-linux-gnu',
-      { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-L native=/usr/lib/x86_64-linux-gnu' },
+      {
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-L/usr/lib/x86_64-linux-gnu',
+      },
       ubuntuX64,
     ),
     {
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-L native=/usr/lib/x86_64-linux-gnu -L native=/usr/lib ${shlib}`,
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib/x86_64-linux-gnu -C link-arg=-L/usr/lib ${shlib}`,
     },
   );
   const ubuntuArm64 = (dir) => dir === '/usr/lib/aarch64-linux-gnu' || dir === '/usr/lib';
   assert.deepEqual(linuxSystemLibraryRustflags('aarch64-unknown-linux-gnu', {}, ubuntuArm64), {
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-L native=/usr/lib/aarch64-linux-gnu -L native=/usr/lib ${shlib}`,
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib/aarch64-linux-gnu -C link-arg=-L/usr/lib ${shlib}`,
   });
   const fedora = (dir) => dir === '/usr/lib64' || dir === '/usr/lib';
   assert.deepEqual(linuxSystemLibraryRustflags('x86_64-unknown-linux-gnu', {}, fedora), {
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-L native=/usr/lib64 -L native=/usr/lib ${shlib}`,
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib64 -C link-arg=-L/usr/lib ${shlib}`,
   });
+});
+
+test('hardened desktop signing grants audio input only to the desktop shell', {
+  skip: process.platform !== 'darwin',
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-microphone-signature-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const names = ['maka-desktop-shell', 'maka-host-shell', 'maka', 'maka-python-worker'];
+  const binary = await readFile('/usr/bin/true');
+  for (const name of names) await writeFile(join(root, name), binary);
+  const destination = join(root, 'Maka.app');
+  const identity = 'Developer ID Application: Test';
+  const execute = childProcess.execFileSync;
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
+  });
+  // Exercise release signing with a real Mach-O and no signing key or timestamp service.
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/codesign' && args.includes(identity)) {
+      assert.ok(args.includes('runtime') && args.includes('--timestamp'));
+      args = args.map((arg) =>
+        arg === identity ? '-' : arg === '--timestamp' ? '--timestamp=none' : arg,
+      );
+    }
+    return execute(command, args, options);
+  });
+  syncBuiltinESMExports();
+  process.env.MAKA_CODESIGN_IDENTITY = identity;
+  const executables = names.slice(2).map((name) => join(root, name));
+  await stageDesktopBundle(root, join(root, names[0]), destination, [], { executables });
+  const macos = join(destination, 'Contents/MacOS');
+  const rights = (path) => {
+    const input = execute('/usr/bin/codesign', ['-d', '--entitlements', '-', '--xml', path], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return input.length
+      ? JSON.parse(execute('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input }))
+      : {};
+  };
+  const jit = 'com.apple.security.cs.allow-jit';
+  const audio = 'com.apple.security.device.audio-input';
+  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true });
+  assert.deepEqual(rights(join(macos, 'maka')), { [jit]: true });
+  assert.deepEqual(rights(join(macos, 'maka-python-worker')), {});
+  assert.deepEqual(
+    rights(join(destination, 'Contents/Helpers/Maka Host.app/Contents/MacOS/maka-host-shell')),
+    {},
+  );
 });

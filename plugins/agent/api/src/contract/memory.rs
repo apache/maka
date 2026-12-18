@@ -27,10 +27,19 @@ pub struct MemoryRead {
     pub scope: MemoryScope,
     pub id: MemoryId,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoriesRead {
     pub scope: MemoryScope,
+    pub after: Option<MemoryId>,
+    pub limit: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemorySectionRead {
+    pub scope: MemoryScope,
+    pub section: MemorySection,
     pub after: Option<MemoryId>,
     pub limit: u32,
 }
@@ -82,7 +91,7 @@ pub struct MemoryEvidencePage {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryResolution {
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub model: crate::contract::ModelSelection,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -92,3 +101,80 @@ pub struct ReconcileMemories {
     pub writes: Vec<MemoryWrite>,
     pub resolution: Option<MemoryResolution>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoadedMemoriesRead {
+    pub session_id: String,
+    pub run_id: maka_agent_facts::durable::RunId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtractMemories {
+    pub session_id: String,
+    pub model: crate::contract::ModelSelection,
+    pub scope: MemoryScope,
+    pub range: MemoryExtractionRange,
+    pub intent: MemoryExtractionIntent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryExtractionRange {
+    /// Exclusive lower bound of the authorized history range.
+    pub after_sequence: u64,
+    /// Inclusive upper bound identifying an exact committed history boundary.
+    pub through_sequence: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryExtractionIntent {
+    Remember { instruction: String },
+    Organize,
+}
+
+/// The Host derives the instruction, model and source range from the calling Run.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RememberConversation {
+    #[serde(default)]
+    pub scope: ConversationMemoryScope,
+    #[serde(default)]
+    pub mode: ConversationMemoryMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationMemoryScope {
+    #[default]
+    Project,
+    Personal,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationMemoryMode {
+    #[default]
+    Remember,
+    Organize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAutomaticMemory {
+    pub session_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryRead {
+    pub session_id: String,
+    pub before_sequence: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestMemoryExtraction {}

@@ -17,16 +17,24 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import {
+  Button,
+  lineWidth,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
-import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
-import { Button } from 'nsh/base';
+import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { windowSize } from 'nsh';
 import type { ViewRef } from 'nsh';
+import { useHost } from './host';
 import { C, captionTextStyle, controlStyle, richTooltipStyle, tooltipTextStyle } from './ui';
 import { Icon } from './Icon';
-import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
 import type {
   AgentToolImageRead,
@@ -53,15 +61,21 @@ export function ImageThumbnail(props: {
   compact?: boolean;
   /** A thumbnail small enough for a one-line row; failures show in its tooltip. */
   mini?: boolean;
+  box?: { width: number; height: number };
   label?: string;
   tooltip?: string;
   preview(image: ImagePreview): void;
 }) {
+  const host = useHost();
   const source = props.source;
   const uri = props.uri;
   const small = props.compact || props.mini;
-  const box = props.mini ? { width: 32, height: 24 } : { width: 64, height: 64 };
+  const box = props.box ?? (props.mini ? { width: 32, height: 24 } : { width: 64, height: 64 });
   const action = Object.freeze({ sessionId: source.read.sessionId, uri });
+  const needsAsyncResolve =
+    typeof host.resolveImageUri === 'function' &&
+    (uri.startsWith('asset:/tool-image/') || uri.startsWith('asset:/attachment-image/'));
+  const resolvedUri = signal<string | null>(needsAsyncResolve ? null : uri);
   const size = signal<{ width: number; height: number } | null>(null);
   const error = createText();
   const attempt = signal(0);
@@ -70,16 +84,26 @@ export function ImageThumbnail(props: {
   cleanup(() => {
     alive = false;
   });
+  if (needsAsyncResolve) {
+    effect(() => {
+      const currentAttempt = attempt();
+      resolvedUri.set(null);
+      void host.resolveImageUri!(uri)
+        .then((next) => {
+          if (alive && attempt() === currentAttempt) resolvedUri.set(next);
+        })
+        .catch((reason) => {
+          if (alive && attempt() === currentAttempt) {
+            size.set(null);
+            error.set(reason instanceof Error ? reason.message : String(reason));
+          }
+        });
+    });
+  }
   const owns = (selected: typeof action) =>
     selected.sessionId === action.sessionId && selected.uri === action.uri;
-  // A mini thumbnail opens the image over the window, leaving the side panels as they are.
-  const viewing = signal(false);
   const preview = (selected: typeof action) => {
     const originalButton = button;
-    if (props.mini) {
-      if (alive && owns(selected) && size()) viewing.set(true);
-      return;
-    }
     if (alive && owns(selected) && size())
       props.preview({
         source,
@@ -136,8 +160,11 @@ export function ImageThumbnail(props: {
               }}
             >
               <View style={{ gap: 4 }}>
-                <If when={size()}>
-                  <Image src={uri} style={[{ ...hoverSize() }, { objectFit: 'contain' }]} />
+                <If when={size() && resolvedUri()}>
+                  <Image
+                    src={resolvedUri()!}
+                    style={[{ ...hoverSize() }, { objectFit: 'contain' }]}
+                  />
                 </If>
                 <Text style={tooltipTextStyle()}>{caption()}</Text>
               </View>
@@ -164,9 +191,9 @@ export function ImageThumbnail(props: {
                 ...box,
                 flexShrink: 0,
                 backgroundColor: C.surface,
-                borderWidth: 1,
+                borderWidth: lineWidth(),
                 borderColor: C.line,
-                borderRadius: props.mini ? 4 : 8,
+                borderRadius: props.mini && !props.box ? radius(4) : radius(8),
                 overflow: 'hidden',
               }
             : {
@@ -177,25 +204,29 @@ export function ImageThumbnail(props: {
                 gap: 8,
               }
         }
-        hoverStyle={small ? { borderColor: C.secondary } : {}}
-        focusStyle={small ? { borderColor: C.accent } : {}}
+        hoverStyle={small ? { borderColor: C.secondary } : quietHoverStyle()}
+        activeStyle={small ? { borderColor: C.text, opacity: 0.9 } : quietActiveStyle()}
+        focusStyle={small ? { borderColor: C.accent } : quietFocusStyle()}
       >
         <If when={!small}>
-          <Text style={{ ...captionTextStyle, color: size() ? C.accent : C.muted }}>
+          <Text style={{ ...captionTextStyle, color: size() ? C.accentText : C.muted }}>
             {size()
               ? tr('Open image · {width} × {height}', {
-                  width: size()!.width,
-                  height: size()!.height,
+                  width: String(size()!.width),
+                  height: String(size()!.height),
                 })
               : error()
                 ? tr('Image unavailable')
                 : tr('Loading image…')}
           </Text>
         </If>
-        <Each of={[attempt()]} key={(value: number) => value}>
-          {() => (
+        <Each
+          of={resolvedUri() ? [{ attempt: attempt(), src: resolvedUri()! }] : []}
+          key={(item) => item.attempt}
+        >
+          {(item) => (
             <Image
-              src={uri}
+              src={item().src}
               onLoad={({ size: dimensions }) => {
                 if (alive) size.set(dimensions);
               }}
@@ -236,15 +267,6 @@ export function ImageThumbnail(props: {
           </View>
         </If>
       </Button>
-      <If when={viewing() && size()}>
-        <ImageViewer
-          image={{ uri, ...size()!, title: tr('Original image') }}
-          close={() => {
-            viewing.set(false);
-            if (alive) button?.focus();
-          }}
-        />
-      </If>
       <If when={!props.mini && error()}>
         <View
           style={{
@@ -262,11 +284,10 @@ export function ImageThumbnail(props: {
           <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{error()}</Text>
           <Button
             onPress={inputAction(retry, action)}
-            style={controlStyle}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.line }}
+            style={controlStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ color: C.accent }}>{tr('Retry image')}</Text>
+            <Text style={{ color: C.accentText }}>{tr('Retry image')}</Text>
           </Button>
         </View>
       </If>

@@ -42,7 +42,7 @@ impl SourceRead {
             .map_err(|_| Failure::Unavailable)?
             .canonical_path()
             .to_owned();
-        let selected = workspace::observed(
+        let selected = workspace::observed_in_roots(
             owner.import_roots.clone(),
             source.location.path(),
             owner.home.as_deref(),
@@ -61,7 +61,11 @@ impl SourceRead {
             use maka_sandbox::filesystem::{Access, Policy, Rule};
             let policy = Policy {
                 default: Access::Read,
-                rules: vec![Rule::subtree(&private, Access::Deny)],
+                rules: vec![Rule::subtree(
+                    maka_sandbox::policy_path_from_resolved(&private)
+                        .map_err(|_| Failure::Unavailable)?,
+                    Access::Deny,
+                )],
                 deny_globs: vec![],
             }
             .compile()
@@ -113,7 +117,7 @@ impl SourceRead {
             .map_err(|_| Failure::Unavailable)?
             .canonical_path()
             .to_owned();
-        let observed = workspace::observed(
+        let observed = workspace::observed_in_roots(
             owner.import_roots.clone(),
             self.source.location.path(),
             owner.home.as_deref(),

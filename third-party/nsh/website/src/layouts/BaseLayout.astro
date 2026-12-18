@@ -2,7 +2,8 @@
 import '@fontsource-variable/figtree/wght.css';
 import '../styles/global.css';
 import 'virtual:nsh-gallery-ui.css';
-import { BASE, SITE_DESCRIPTION, SITE_TITLE, SITE_URL, type Lang } from '../lib/site';
+import { BASE, SITE_DESCRIPTION, SITE_TITLE, SITE_URL, X_HANDLE, type Lang } from '../lib/site';
+import Analytics from '../components/Analytics.astro';
 import { isLatestVersion, siteVersions, latestVersion, versionHref, versionPath } from '../lib/versions';
 
 export interface Props {
@@ -53,11 +54,15 @@ const abs = (route: string) => new URL(`${BASE.replace(/\/$/, '')}${route}`, SIT
         var pref = stored === 'light' || stored === 'dark' ? stored : 'system';
         var media = window.matchMedia('(prefers-color-scheme: dark)');
         var root = document.documentElement;
+        var themeColors = document.querySelectorAll('meta[name="theme-color"]');
+        var darkColor = themeColors[0].content;
+        var lightColor = themeColors[1].content;
         var apply = function () {
           var p = root.dataset.themePref;
           var dark = p === 'dark' || (p === 'system' && media.matches);
           root.classList.toggle('dark', dark);
           root.classList.toggle('light', !dark);
+          themeColors[0].content = themeColors[1].content = dark ? darkColor : lightColor;
         };
         root.dataset.themePref = pref;
         apply();
@@ -82,7 +87,9 @@ const abs = (route: string) => new URL(`${BASE.replace(/\/$/, '')}${route}`, SIT
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content={`${SITE_TITLE}: Build once, native everywhere`} />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content={X_HANDLE} />
     <link rel="alternate" type="text/plain" title="llms.txt" href={`${BASE}llms.txt`} />
+    <Analytics />
 
   </head>
   <body>

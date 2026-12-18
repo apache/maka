@@ -1,5 +1,7 @@
-//! `OtpInput`: a fixed-length numeric one-time code (an SMS code, an
-//! authenticator's), entered into cells, with no look of its own.
+//! `OtpInput`: a fixed-length one-time code (an SMS code, an
+//! authenticator's, digits by default, or letters and digits with
+//! `validationType="alphanumeric"`), entered into cells, with no look of
+//! its own.
 //!
 //! `gpui-base`'s `OtpState` keeps the code and edits it from key presses
 //! (`otp_input.rs`); its styled counterpart draws the cells. Here one native
@@ -12,10 +14,11 @@
 //!   at its end are removed from the code (Backspace removes the last
 //!   digit), the digits it gained are added at the end while the code is
 //!   shorter than `length` (full-width digits as ASCII ones, anything else
-//!   dropped), and text bringing `length` digits or more at once (a paste,
-//!   an autofilled code) replaces the code with its first `length`. The
-//!   caret stays at the end, as in `gpui-base`, so nothing is edited in the
-//!   middle.
+//!   dropped; with `Alphanumeric`, ASCII letters too, full-width ones
+//!   mapped, upper-cased), and text bringing `length` digits or more at
+//!   once (a paste, an autofilled code) replaces the code with its first
+//!   `length`. The caret stays at the end, as in `gpui-base`, so nothing
+//!   is edited in the middle.
 //! - **Edits build on the code as the user typed it**: a controlled
 //!   `value` comes back a JS turn after `onChange`, maybe after the next
 //!   key; the changes the input reported coming back are not set again, a
@@ -54,11 +57,30 @@ const BLINK_PAUSE: Duration = Duration::from_millis(300);
 /// fields show.
 const MASK: &str = "\u{2022}";
 
+/// Which characters an [`OtpInput`] takes (`validationType`, as Radix's
+/// `OneTimePasswordField`), and the software keyboard it shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+pub enum OtpInputValidationType {
+    /// Digits only, on the number pad (`inputmode="numeric"`).
+    #[default]
+    Numeric,
+    /// ASCII letters and digits, on the full keyboard
+    /// (`inputmode="text"`). Letters are upper-cased: the cells show, and
+    /// `onChange` reports, `AB12CD34` for `ab12cd34`, so the app compares
+    /// codes without case.
+    Alphanumeric,
+}
+
 /// The props of [`OtpInput`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct OtpInputProps {
     /// How many digits the code has: one cell each.
     pub length: Prop<u32>,
+    /// Which characters the code takes: digits (the default) or ASCII
+    /// letters and digits, letters upper-cased; full-width ones (an East
+    /// Asian input method's) are taken as ASCII, anything else is dropped.
+    #[prop(default)]
+    pub validation_type: Prop<OtpInputValidationType>,
     /// The code (controlled): the app owns it and sets it in `onChange`.
     /// Shown as it is, unfiltered (as `gpui-base`'s `set_value`). Without
     /// it the input keeps its own code.
@@ -82,6 +104,10 @@ pub struct OtpInputProps {
     /// What screen readers say for the field: what the code is for, and how
     /// many digits it has (the cells are hidden from them).
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The Tailwind classes of each cell: its size, border and text.
     /// `focus:` styles the cell that takes the next digit while the input
     /// has the focus, `data-filled:` the cells that hold a digit (masked or
@@ -135,14 +161,18 @@ pub enum OtpInputEvent {
 /// The methods of an [`OtpInput`]'s ref.
 pub struct OtpInputApi {
     field: ElementRef,
+    disabled: Prop<bool>,
 }
 
 #[methods]
 impl OtpInputApi {
     /// Takes the keyboard focus (showing the software keyboard), as a
-    /// press on the input does (`gpui-base`'s `OtpState::focus`).
+    /// press on the input does (`gpui-base`'s `OtpState::focus`). A disabled
+    /// input stays unfocused.
     pub fn focus(&self) {
-        self.field.focus();
+        if !self.disabled.get_untracked() {
+            self.field.focus();
+        }
     }
 }
 
@@ -270,7 +300,27 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
-    cx.methods(OtpInputApi { field: field_ref });
+    let disabled = props.disabled;
+    cx.methods(OtpInputApi {
+        field: field_ref,
+        disabled,
+    });
+
+    // Turning disabled while focused drops the keyboard focus, hides the
+    // caret and stops blinking immediately so no platform can leave a stale
+    // focus or running blink animation behind.
+    effect(move || {
+        if disabled.get() {
+            untracked(move || {
+                blink.stop();
+                if focused.get() {
+                    focused.set(false);
+                    field_ref.blur();
+                    cx.emit(OtpInputEvent::Blur);
+                }
+            });
+        }
+    });
 
     // A code the app sets (or the own one) is the code edits apply to and
     // the field's text, unless it is a change the user made coming back:
@@ -309,13 +359,29 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             task.cancel();
         }
         let before = field.get_untracked();
-        let (deleted, inserted) = diff(&before, text);
         let shown = typed.get();
+        if disabled.get_untracked() {
+            if shown != before {
+                field.set(shown);
+            } else if shown != text {
+                // The binding's last value is the code already: go through
+                // `text` first, then back in a run of its own, so the field
+                // does not drift from the displayed code.
+                field.set(text.to_owned());
+                let task = spawn(async move {
+                    field.set(typed.get());
+                });
+                correction.replace(Some(task));
+            }
+            return;
+        }
+        let (deleted, inserted) = diff(&before, text);
         let next = edit(
             &shown,
             deleted,
             inserted,
             props.length.get_untracked() as usize,
+            props.validation_type.get_untracked(),
         );
         if next != shown {
             typed.replace(next.clone());
@@ -351,19 +417,19 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             field.set(text.to_owned());
             let task = spawn(async move {
                 field.set(next.clone());
-                field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                if !disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                }
             });
             correction.replace(Some(task));
         }
     };
 
     let (groups, group_class, group_style) = (props.groups, props.group_class, props.group_style);
-    let per_group = computed(move || {
+    let group_of = move |ix: usize| {
         let length = parts.length.get() as usize;
-        length
-            .div_ceil(group_count(length, groups.get() as usize))
-            .max(1)
-    });
+        group_index(ix, length, group_count(length, groups.get() as usize))
+    };
     // A terminal shows its own cursor at the input (`caret(false)`, no
     // width): on the cell that takes the next digit, where it goes.
     let group_frames = signal(Vec::new());
@@ -372,8 +438,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         let cell = parts
             .frames
             .with(|f: &Vec<Bounds<Points>>| f.get(ix).copied())?;
-        let group =
-            group_frames.with(|f: &Vec<Bounds<Points>>| f.get(ix / per_group.get()).copied())?;
+        let group = group_frames.with(|f: &Vec<Bounds<Points>>| f.get(group_of(ix)).copied())?;
         let metrics = text_metrics("", "0");
         let (width, height) = (metrics.width, metrics.height);
         let middle = |size: Points, step: Points| {
@@ -386,10 +451,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     });
     let cells = dynamic(move || {
         let length = parts.length.get() as usize;
-        let per_group = per_group.get();
         let mut rows: Vec<Vec<AnyElement>> = Vec::new();
         for ix in 0..length {
-            if ix % per_group == 0 {
+            if rows.len() <= group_of(ix) {
                 rows.push(Vec::new());
             }
             rows.last_mut().expect("a group").push(parts.cell(ix));
@@ -442,32 +506,57 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .text_color(AdaptiveColor::TRANSPARENT)
                 .selection_color(transparent_black())
                 .caret(false)
-                .keyboard_type(KeyboardType::Number)
+                .keyboard_type(move || match props.validation_type.get() {
+                    OtpInputValidationType::Numeric => KeyboardType::Number,
+                    OtpInputValidationType::Alphanumeric => KeyboardType::Default,
+                })
                 .auto_fill(AutoFill::OneTimeCode)
                 .auto_correct(false)
-                .auto_capitalize(AutoCapitalize::None)
+                // The keyboard's capitals match the cells' upper case.
+                .auto_capitalize(move || match props.validation_type.get() {
+                    OtpInputValidationType::Numeric => AutoCapitalize::None,
+                    OtpInputValidationType::Alphanumeric => AutoCapitalize::Characters,
+                })
                 .masked(props.masked)
-                .disabled(props.disabled)
+                // A disabled field takes no edits either (the platforms' text
+                // fields stay editable under a disabled view).
+                .readonly(disabled)
+                .disabled(disabled)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
                 .on_selection_change(move |selection: &Selection| {
+                    if disabled.get_untracked() {
+                        return;
+                    }
                     // The caret stays at the end: nothing is edited in the
-                    // middle.
+                    // middle. A caret past the end is at the end of an
+                    // edit not reported yet (AppKit tells of the caret
+                    // before the text): taking it back would put the next
+                    // key before this one.
                     let end = utf16_len(&field.get_untracked());
-                    if (selection.start, selection.end) != (end, end) {
+                    let ahead = selection.start == selection.end && selection.start > end;
+                    if !ahead && (selection.start, selection.end) != (end, end) {
                         field_ref.set_selection(end, end);
                     }
                 })
                 .on_focus(move || {
+                    if disabled.get_untracked() {
+                        field_ref.blur();
+                        return;
+                    }
                     focused.set(true);
                     blink.start(BLINK);
                     cx.emit(OtpInputEvent::Focus);
                 })
                 .on_blur(move || {
+                    let was_focused = focused.get_untracked();
                     focused.set(false);
                     blink.stop();
-                    cx.emit(OtpInputEvent::Blur);
+                    if was_focused {
+                        cx.emit(OtpInputEvent::Blur);
+                    }
                 }),
         )
 }
@@ -562,7 +651,12 @@ impl Cells {
                     // blinks natively.
                     Some(
                         when(
-                            move || !self.terminal && self.focused.get() && self.active() == ix,
+                            move || {
+                                !self.terminal
+                                    && self.focused.get()
+                                    && !self.disabled.get()
+                                    && self.active() == ix
+                            },
                             move || {
                                 view()
                                     .app_class(self.caret_class)
@@ -584,6 +678,19 @@ fn group_count(length: usize, requested: usize) -> usize {
     requested.max(1).min(length.max(1))
 }
 
+/// The group cell `ix` of `length` falls in when they are split into `count`
+/// groups as evenly as they go: the first `length % count` groups take one
+/// cell more, so 4 cells in 3 groups are 2 + 1 + 1, never 2 + 2 + 0.
+fn group_index(ix: usize, length: usize, count: usize) -> usize {
+    let count = count.max(1);
+    let (base, extra) = (length / count, length % count);
+    let wide = extra * (base + 1);
+    match ix < wide {
+        true => ix / (base + 1),
+        false => extra + (ix - wide) / base.max(1),
+    }
+}
+
 /// `c` as an ASCII digit: itself, or a full-width digit's (`０`–`９`, an
 /// East Asian input method's) as `gpui-base`'s `to_digit_char` maps them.
 pub(crate) fn digit(c: char) -> Option<char> {
@@ -592,6 +699,24 @@ pub(crate) fn digit(c: char) -> Option<char> {
     }
     let n = (c as u32).checked_sub('０' as u32)?;
     char::from_digit(n, 10)
+}
+
+/// `c` as a character of an alphanumeric code: an ASCII letter (upper-cased)
+/// or digit, a full-width one (`Ａ`, `ａ`, `１`) as the ASCII one.
+pub(crate) fn alphanumeric(c: char) -> Option<char> {
+    let c = match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0)?,
+        c => c,
+    };
+    c.is_ascii_alphanumeric().then(|| c.to_ascii_uppercase())
+}
+
+/// `c` as a character of a code of `validation`, or none if it takes none.
+fn code_char(c: char, validation: OtpInputValidationType) -> Option<char> {
+    match validation {
+        OtpInputValidationType::Numeric => digit(c),
+        OtpInputValidationType::Alphanumeric => alphanumeric(c),
+    }
 }
 
 /// What the field lost at its end (characters) and what it gained, from
@@ -608,11 +733,20 @@ pub(crate) fn diff<'a>(before: &str, after: &'a str) -> (usize, &'a str) {
 }
 
 /// The code after an edit of `shown` that removed `deleted` characters at
-/// its end and inserted `inserted`: its digits appended while the code is
-/// shorter than `length`, or, `length` of them at once, the code replaced
-/// by the first `length`.
-fn edit(shown: &str, deleted: usize, inserted: &str, length: usize) -> String {
-    let digits: Vec<char> = inserted.chars().filter_map(digit).collect();
+/// its end and inserted `inserted`: the characters of it `validation`
+/// takes appended while the code is shorter than `length`, or, `length` of
+/// them at once, the code replaced by the first `length`.
+fn edit(
+    shown: &str,
+    deleted: usize,
+    inserted: &str,
+    length: usize,
+    validation: OtpInputValidationType,
+) -> String {
+    let digits: Vec<char> = inserted
+        .chars()
+        .filter_map(|c| code_char(c, validation))
+        .collect();
     if length > 0 && digits.len() >= length {
         return digits[..length].iter().collect();
     }
@@ -634,7 +768,48 @@ pub(crate) fn utf16_len(text: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{diff, digit, echoed, edit, group_count};
+    use super::{
+        OtpInputValidationType, alphanumeric, diff, digit, echoed, group_count, group_index,
+    };
+
+    fn edit(shown: &str, deleted: usize, inserted: &str, length: usize) -> String {
+        super::edit(
+            shown,
+            deleted,
+            inserted,
+            length,
+            OtpInputValidationType::Numeric,
+        )
+    }
+
+    fn edit_alphanumeric(shown: &str, deleted: usize, inserted: &str, length: usize) -> String {
+        super::edit(
+            shown,
+            deleted,
+            inserted,
+            length,
+            OtpInputValidationType::Alphanumeric,
+        )
+    }
+
+    #[test]
+    fn alphanumeric_codes_take_ascii_letters_and_digits_upper_cased() {
+        assert_eq!(alphanumeric('a'), Some('A'));
+        assert_eq!(alphanumeric('Z'), Some('Z'));
+        assert_eq!(alphanumeric('7'), Some('7'));
+        assert_eq!(alphanumeric('ａ'), Some('A'));
+        assert_eq!(alphanumeric('Ｂ'), Some('B'));
+        assert_eq!(alphanumeric('３'), Some('3'));
+        assert_eq!(alphanumeric('-'), None);
+        assert_eq!(alphanumeric('－'), None);
+        assert_eq!(alphanumeric('é'), None);
+        assert_eq!(alphanumeric('中'), None);
+        assert_eq!(edit_alphanumeric("AB", 0, "c", 8), "ABC");
+        assert_eq!(edit_alphanumeric("AB", 1, "", 8), "A");
+        assert_eq!(edit_alphanumeric("", 0, "ab12-cd34", 8), "AB12CD34");
+        // Numeric codes still drop letters.
+        assert_eq!(edit("", 0, "ab12", 8), "12");
+    }
 
     #[test]
     fn a_reported_code_coming_back_late_is_an_echo() {
@@ -687,6 +862,23 @@ mod tests {
         assert_eq!(diff("1２", "13"), (1, "3"));
         // A secure field typed in again starts over.
         assert_eq!(diff("1234", "5"), (4, "5"));
+    }
+
+    #[test]
+    fn cells_split_evenly_over_the_groups() {
+        let split = |length: usize, groups: usize| {
+            let count = group_count(length, groups);
+            let mut sizes = vec![0; count];
+            for ix in 0..length {
+                sizes[group_index(ix, length, count)] += 1;
+            }
+            sizes
+        };
+        assert_eq!(split(4, 3), vec![2, 1, 1]);
+        assert_eq!(split(5, 4), vec![2, 1, 1, 1]);
+        assert_eq!(split(6, 2), vec![3, 3]);
+        assert_eq!(split(7, 3), vec![3, 2, 2]);
+        assert_eq!(split(6, 6), vec![1; 6]);
     }
 
     #[test]

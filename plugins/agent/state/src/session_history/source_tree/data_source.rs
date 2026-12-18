@@ -22,8 +22,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::RunAt(history.namespace.clone(), cut.clone(), run))
+                    .query_hot(queries::RunAt(history.namespace.clone(), cut.clone(), run))
                     .await
             }
             Self::Snapshot(source) => source.run_source(run).await,
@@ -39,32 +38,22 @@ impl HistoryDataSource {
         &self,
         item: &HistoryItem,
     ) -> Result<Option<String>, StoreError> {
-        self.recovery_failure_for_reader(item, false).await
-    }
-
-    pub async fn recovery_failure_for_reader(
-        &self,
-        item: &HistoryItem,
-        mask_evidence: bool,
-    ) -> Result<Option<String>, StoreError> {
         let recorded = &item.recorded;
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::RecoveryFailureAt(
+                    .query_hot(queries::RecoveryFailureAt(
                         history.namespace.clone(),
                         cut.clone(),
                         recorded.run,
                         recorded.revision,
                         item.sequence,
-                        mask_evidence,
                     ))
                     .await
             }
             Self::Snapshot(source) => {
                 source
-                    .recovery_failure_at(recorded.run, item.sequence, mask_evidence)
+                    .recovery_failure_at(recorded.run, item.sequence)
                     .await
             }
         }
@@ -72,47 +61,45 @@ impl HistoryDataSource {
     pub async fn executor_view(
         &self,
         run: RunId,
-        mask_evidence: bool,
-    ) -> Result<(crate::fold::RunView, ExecutorTranscript), StoreError> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::fold::RunView>,
+            std::sync::Arc<ExecutorTranscript>,
+        ),
+        StoreError,
+    > {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(ExecutorViewAt(
-                        history.clone(),
-                        cut.clone(),
-                        run,
-                        mask_evidence,
-                    ))
+                    .query_hot(ExecutorViewAt(history.clone(), cut.clone(), run))
                     .await
             }
-            Self::Snapshot(snapshot) => snapshot.executor_view(run, mask_evidence).await,
+            Self::Snapshot(snapshot) => snapshot.executor_view(run).await,
         }
     }
     pub async fn terminated(
         &self,
         run: RunId,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<Option<(UnixMillis, Terminal)>, StoreError> {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::TerminatedAt(
+                    .query_hot(queries::TerminatedAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
                     ))
                     .await
             }
-            Self::Snapshot(source) => source.terminated(run).await,
+            Self::Snapshot(source) => source.terminated(run, stop).await,
         }
     }
     pub async fn final_attempt(&self, run: RunId) -> Result<Option<ModelAttemptId>, StoreError> {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::FinalAttemptAt(
+                    .query_hot(queries::FinalAttemptAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -135,8 +122,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::CompletedWorkAt {
+                    .query_hot(queries::CompletedWorkAt {
                         namespace: history.namespace.clone(),
                         cut: cut.clone(),
                         run,
@@ -145,6 +131,28 @@ impl HistoryDataSource {
                     .await
             }
             Self::Snapshot(_) => Ok(None),
+        }
+    }
+    /// Tool results of `run` that produced images, oldest first; live history only.
+    pub async fn image_sources(
+        &self,
+        run: RunId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<HistoryRowAddress>, StoreError> {
+        match self {
+            Self::Live { history, cut } => {
+                history
+                    .query_hot(queries::ImageSourcesAt {
+                        namespace: history.namespace.clone(),
+                        cut: cut.clone(),
+                        run,
+                        after,
+                        limit,
+                    })
+                    .await
+            }
+            Self::Snapshot(_) => Ok(Vec::new()),
         }
     }
     pub async fn reported_model(
@@ -156,8 +164,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ReportedModelAt(
+                    .query_hot(queries::ReportedModelAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -177,8 +184,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ProjectedToolAt(
+                    .query_hot(queries::ProjectedToolAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -198,8 +204,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(queries::ProjectedCellAt(
+                    .query_hot(queries::ProjectedCellAt(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
@@ -214,8 +219,7 @@ impl HistoryDataSource {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(RequestAt(history.namespace.clone(), cut.clone(), run, step))
+                    .query_hot(RequestAt(history.namespace.clone(), cut.clone(), run, step))
                     .await
             }
             Self::Snapshot(source) => source.request(run, step).await,
@@ -288,8 +292,7 @@ impl HistoryDataSource {
             Self::Snapshot(source) => source.tool_positions(id, after, min_admission, limit).await,
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(LiveToolPositions(
+                    .query_hot(LiveToolPositions(
                         history.namespace.clone(),
                         cut.clone(),
                         id.to_owned(),
@@ -345,8 +348,7 @@ impl HistoryDataSource {
             }
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(LivePositions(
+                    .query_hot(LivePositions(
                         history.namespace.clone(),
                         cut.clone(),
                         anchor,
@@ -369,19 +371,29 @@ impl HistoryDataSource {
         summary_run: RunId,
         summary_step: StepId,
         adopted_sequence: u64,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<u64, StoreError> {
-        let query = CompactionDuration(
-            self.clone(),
-            run,
-            summary_run,
-            summary_step,
-            adopted_sequence,
-        );
         match self {
-            Self::Live { history, .. } => history.data.query(query).await,
+            Self::Live { history, .. } => {
+                match history
+                    .query_hot(CompactionDuration(
+                        self.clone(),
+                        run,
+                        summary_run,
+                        summary_step,
+                        adopted_sequence,
+                    ))
+                    .await?
+                {
+                    snapshot::IndexedRead::Ready(elapsed) => Ok(elapsed),
+                    snapshot::IndexedRead::NeedsRebuild(_) => Err(invalid(
+                        "live compaction duration unexpectedly requested snapshot rebuild",
+                    )),
+                }
+            }
             Self::Snapshot(snapshot) => {
                 snapshot
-                    .compaction_duration_ms(run, summary_run, summary_step, adopted_sequence)
+                    .compaction_duration_ms(run, summary_run, summary_step, adopted_sequence, stop)
                     .await
             }
         }
@@ -466,36 +478,44 @@ impl CompactionDuration {
         match &self.0 {
             HistoryDataSource::Live { history, cut } => {
                 sql::validate_cut(c, &history.namespace.owner, &history.namespace.session, cut)?;
+                let namespace_id = crate::namespace::find_owner_id(
+                    c,
+                    &history.namespace.owner,
+                    &history.namespace.session,
+                )?;
                 let index = if live_key == "sequence" {
                     ""
                 } else {
                     "INDEXED BY agent_session_history_run"
                 };
                 let attempt_step = if live_key == "attempt" {
-                    " AND step=(SELECT step FROM agent_attempt_ids WHERE run=?3 AND attempt=?6)"
+                    " AND step=(SELECT step FROM agent_attempt_ids WHERE run=?2 AND attempt=?5)"
                 } else {
                     ""
                 };
-                let found = c
-                    .query_row(
-                        &format!(
-                            "SELECT sequence FROM agent_session_history {index}
-                             WHERE owner=?1 AND session=?2 AND run=?3
-                               AND (kind=?4 OR (?4='step_prepared' AND kind='proactive_summary_prepared'))
-                               AND sequence<=?5 AND {live_key}=?6{attempt_step}
-                             ORDER BY sequence LIMIT 1"
-                        ),
-                        params![
-                            serde_json::to_string(&history.namespace.owner)?,
-                            history.namespace.session,
-                            target_run.to_string(),
-                            kind,
-                            sql::bind_u64(cut.through_sequence)?,
-                            key,
-                        ],
-                        |row| sql::read_u64(row, 0),
-                    )
-                    .optional()?;
+                let found = match namespace_id {
+                    Some(namespace_id) => c
+                        .query_row(
+                            &format!(
+                                "SELECT sequence FROM agent_session_history {index}
+                                 WHERE namespace_id=?1 AND run=?2
+                                   AND (kind=?3 OR (?3='step_prepared' AND kind='proactive_summary_prepared'))
+                                   AND kind NOT IN ('cell','external_task_observed','external_effect')
+                                   AND sequence<=?4 AND {live_key}=?5{attempt_step}
+                                 ORDER BY sequence LIMIT 1"
+                            ),
+                            params![
+                                namespace_id,
+                                target_run.to_string(),
+                                kind,
+                                sql::bind_u64(cut.through_sequence)?,
+                                key,
+                            ],
+                            |row| sql::read_u64(row, 0),
+                        )
+                        .optional()?,
+                    None => None,
+                };
                 let found = found.ok_or_else(|| {
                     invalid("compaction timing original fact is missing from this fixed source cut")
                 })?;
@@ -514,44 +534,67 @@ impl CompactionDuration {
                 let raw = raw.ok_or_else(|| {
                     invalid("compaction timing snapshot index requires its original cold metadata")
                 })?;
-                let maka_agent_facts::history_snapshot::Entry::Fact {
-                    run,
-                    sequence,
-                    admission_sequence,
-                    step,
-                    attempt,
-                    id,
-                    revision,
-                    body,
-                    ..
-                } = serde_json::from_str(&raw)?
-                else {
-                    return Err(invalid("compaction timing snapshot has another entry kind"));
-                };
-                let recorded: RecordedFact = snapshot.metadata_in_snapshot(c, run, &body)?;
-                if run != target_run
-                    || recorded.run != run
-                    || recorded.id != id
-                    || recorded.revision != revision
-                    || recorded.schema_version != SCHEMA_VERSION
-                {
-                    return Err(invalid(
-                        "compaction timing snapshot original fact identity/schema differs",
-                    ));
-                }
-                Ok(HistoryItem {
-                    sequence,
-                    admission_sequence,
-                    scope: HistoryScope { step, attempt },
-                    recorded,
-                })
+                decode_snapshot_fact(c, snapshot, target_run, &raw)
             }
         }
     }
 }
+
+fn decode_snapshot_fact(
+    c: &Connection,
+    snapshot: &Snapshot,
+    target_run: RunId,
+    raw: &str,
+) -> Result<HistoryItem, StoreError> {
+    let maka_agent_facts::history_snapshot::Entry::Fact {
+        run,
+        sequence,
+        admission_sequence,
+        step,
+        attempt,
+        id,
+        revision,
+        body,
+        ..
+    } = serde_json::from_str(raw)?
+    else {
+        return Err(invalid("compaction timing snapshot has another entry kind"));
+    };
+    let recorded: RecordedFact = snapshot.metadata_in_snapshot(c, run, &body)?;
+    if run != target_run
+        || recorded.run != run
+        || recorded.id != id
+        || recorded.revision != revision
+        || recorded.schema_version != SCHEMA_VERSION
+    {
+        return Err(invalid(
+            "compaction timing snapshot original fact identity/schema differs",
+        ));
+    }
+    Ok(HistoryItem {
+        sequence,
+        admission_sequence,
+        scope: HistoryScope { step, attempt },
+        recorded,
+    })
+}
 impl Query for CompactionDuration {
-    type Output = u64;
-    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
+    type Output = snapshot::IndexedRead<u64>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if let HistoryDataSource::Snapshot(snapshot) = &self.0 {
+            match snapshot::metrics_metadata::require_ready(c, snapshot) {
+                Ok(()) => {}
+                Err(snapshot::IndexedReadError::NeedsRebuild(snapshots)) => {
+                    return Ok(snapshot::IndexedRead::NeedsRebuild(snapshots));
+                }
+                Err(snapshot::IndexedReadError::Store(error)) => return Err(error),
+            }
+        }
+        self.compute(c).map(snapshot::IndexedRead::Ready)
+    }
+}
+impl CompactionDuration {
+    fn compute(self, c: &Connection) -> Result<u64, StoreError> {
         use maka_agent_facts::context::ModelPurpose;
         let source = match &self.0 {
             HistoryDataSource::Live { history, cut } => {
@@ -631,16 +674,113 @@ impl Query for CompactionDuration {
             ));
         }
         let crossed: bool=match &self.0 {
-            HistoryDataSource::Live {history,..} => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history WHERE owner=? AND session=? AND run=? AND kind='context_compacted' AND sequence>? AND sequence<?)",params![serde_json::to_string(&history.namespace.owner)?,history.namespace.session,self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
+            HistoryDataSource::Live {history,..} => match crate::namespace::find_owner_id(c, &history.namespace.owner, &history.namespace.session)? {
+                Some(namespace_id) => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>? AND sequence<?)",params![namespace_id,self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
+                None => false,
+            },
             HistoryDataSource::Snapshot(snapshot) => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_entries WHERE snapshot=? AND run=? AND kind='fact' AND fact_kind='context_compacted' AND sequence>? AND sequence<?)",params![snapshot.id().to_string(),self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
         };
         if crossed {
-            return Err(invalid(
-                "compaction timing crossed another adopted checkpoint",
-            ));
+            // Historical runs that re-adopted an earlier Summary after another checkpoint
+            // still have that Summary's own successful closure timestamp; measure the
+            // Summary's actual execution span instead of bricking history reads.
+            let closed = self.successful_closure(
+                c,
+                self.2,
+                self.3,
+                selected_prepared.sequence,
+                adopted.sequence,
+            )?;
+            return duration(prepared.recorded.at, closed.recorded.at);
         }
         // ModelRequested was committed before dispatch; repairs retain that original preparation span.
         duration(prepared.recorded.at, adopted.recorded.at)
+    }
+
+    fn successful_closure(
+        &self,
+        c: &Connection,
+        target_run: RunId,
+        step: StepId,
+        after_sequence: u64,
+        before_sequence: u64,
+    ) -> Result<HistoryItem, StoreError> {
+        use maka_agent_facts::accounting::Outcome;
+        let is_success = |item: &HistoryItem| {
+            matches!(
+                &item.recorded.fact,
+                Fact::ModelClosed {
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    ..
+                }
+            )
+        };
+        match &self.0 {
+            HistoryDataSource::Live { history, cut } => {
+                if let Some(namespace_id) = crate::namespace::find_owner_id(
+                    c,
+                    &history.namespace.owner,
+                    &history.namespace.session,
+                )? {
+                    let mut stmt = c.prepare_cached(
+                        "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
+                         WHERE namespace_id=?1 AND run=?2 AND step=?3 AND kind='model_closed'
+                           AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>?4 AND sequence<?5
+                         ORDER BY sequence DESC",
+                    )?;
+                    let sequences = stmt
+                        .query_map(
+                            params![
+                                namespace_id,
+                                target_run.to_string(),
+                                step.to_string(),
+                                sql::bind_u64(after_sequence)?,
+                                sql::bind_u64(before_sequence)?,
+                            ],
+                            |row| sql::read_u64(row, 0),
+                        )?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for sequence in sequences {
+                        if let Some(item) = sql::item(c, &history.namespace, cut, sequence)?
+                            && is_success(&item)
+                        {
+                            return Ok(item);
+                        }
+                    }
+                }
+            }
+            HistoryDataSource::Snapshot(snapshot) => {
+                let mut stmt = c.prepare_cached(
+                    "SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_step
+                     WHERE snapshot=?1 AND kind='fact' AND run=?2 AND json_extract(entry_json,'$.step')=?3
+                       AND fact_kind='model_closed'
+                       AND sequence>?4 AND sequence<?5
+                     ORDER BY sequence DESC",
+                )?;
+                let raws = stmt
+                    .query_map(
+                        params![
+                            snapshot.id().to_string(),
+                            target_run.to_string(),
+                            step.to_string(),
+                            sql::bind_u64(after_sequence)?,
+                            sql::bind_u64(before_sequence)?,
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for raw in raws {
+                    let item = decode_snapshot_fact(c, snapshot, target_run, &raw)?;
+                    if is_success(&item) {
+                        return Ok(item);
+                    }
+                }
+            }
+        }
+        Err(invalid(
+            "compaction timing crossed another adopted checkpoint",
+        ))
     }
 }
 

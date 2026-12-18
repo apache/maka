@@ -103,8 +103,9 @@ fn candidate_preserves_root_authority_and_drains_on_owner_loss_or_released_idle(
                 .spawn()
                 .unwrap(),
         );
-        let registration = fixture.wait_for_registration();
-        let ready = matches!(end, End::Standalone).then(|| read_ready(&mut fixture));
+        let deadline = Instant::now() + STARTUP_WAIT;
+        let registration = fixture.wait_for_registration_until(deadline);
+        let ready = matches!(end, End::Standalone).then(|| read_ready(&mut fixture, deadline));
         #[cfg(unix)]
         let standalone_socket = ready.as_ref().map(|ready| {
             use std::os::unix::fs::PermissionsExt;
@@ -163,6 +164,22 @@ fn candidate_preserves_root_authority_and_drains_on_owner_loss_or_released_idle(
             assert!(!status.closing);
             assert_eq!(status.epoch.to_string(), registration["hostEpoch"]);
             assert_eq!(status.root_id, fixture.root_id);
+            if matches!(
+                end,
+                End::Retirement | End::Standalone | End::Takeover | End::Successor
+            ) {
+                // Endpoint registration can precede background plugin startup.
+                tokio::time::timeout_at(deadline.into(), async {
+                    while !Client::is_idle(endpoint, client.epoch(), false)
+                        .await
+                        .unwrap()
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("candidate did not become idle after registration");
+            }
             client
         });
 
@@ -368,7 +385,7 @@ async fn verify_takeover(root: &Path, registration: &Value, client: &mut Client)
 
 // One bounded reader owns this exact child's pipe. Timeout kills/reaps that
 // child and joins the reader before reporting failure, never leaving a waiter.
-fn read_ready(fixture: &mut CandidateFixture) -> Value {
+fn read_ready(fixture: &mut CandidateFixture, deadline: Instant) -> Value {
     use std::io::BufRead;
     let stdout = fixture.child.as_mut().unwrap().stdout.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
@@ -379,7 +396,7 @@ fn read_ready(fixture: &mut CandidateFixture) -> Value {
             .map(|_| line);
         let _ = send.send(result);
     });
-    let result = receive.recv_timeout(STARTUP_WAIT);
+    let result = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     if result.is_err() {
         let child = fixture.child.as_mut().unwrap();
         let _ = child.kill();
@@ -420,7 +437,10 @@ impl CandidateFixture {
     }
 
     pub fn wait_for_registration(&mut self) -> Value {
-        let deadline = Instant::now() + STARTUP_WAIT;
+        self.wait_for_registration_until(Instant::now() + STARTUP_WAIT)
+    }
+
+    fn wait_for_registration_until(&mut self, deadline: Instant) -> Value {
         loop {
             if let Ok(bytes) = fs::read(&self.registration) {
                 return serde_json::from_slice(&bytes).unwrap();
@@ -455,7 +475,11 @@ impl CandidateFixture {
             && let Some(epoch) = record["hostEpoch"].as_str()
         {
             // This fixture owns a fresh, random root; the CLI rechecks the live epoch.
+            let temp = tempfile::tempdir().unwrap();
             let _ = Command::new(crate::maka_executable())
+                .env("TMPDIR", temp.path())
+                .env("TEMP", temp.path())
+                .env("TMP", temp.path())
                 .args(["host", "retire", "--root"])
                 .arg(&self.root)
                 .args(["--expected-host-epoch", epoch])
@@ -463,7 +487,7 @@ impl CandidateFixture {
         }
     }
 
-    fn cleanup(&mut self) -> bool {
+    pub(super) fn cleanup(&mut self) -> bool {
         match self.cleanup {
             FixtureCleanup::Confirmed => return true,
             FixtureCleanup::Unconfirmed => return false,

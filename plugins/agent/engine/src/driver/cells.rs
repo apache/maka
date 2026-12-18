@@ -21,7 +21,7 @@ use super::*;
 use maka_agent_facts::cells::{
     CellEvent, CellId, CellNotification, CellNotificationBody, CellReplyState, CellStatus,
 };
-use maka_agent_facts::tool_output::{ReturnedToolResult, ToolOutput};
+use maka_agent_facts::tool_output::{StoredToolResult, ToolOutput};
 impl Engine {
     pub(super) async fn resolve_recovered_cells(
         &self,
@@ -37,7 +37,10 @@ impl Engine {
                 return None;
             }
             view.recovery_cell(cell)
-                .filter(|cell| !cell.has_unsettled_effects())
+                .filter(|cell| {
+                    !cell.has_unsettled_effects()
+                        || (view.stopped && cell.settled_for_cancellation())
+                })
                 .map(|cell| (*id, cell.id))
         }) else {
             return Ok(false);
@@ -65,6 +68,14 @@ impl Engine {
         work: &mut Work,
         cell: CellId,
     ) -> Result<(), RunError> {
+        if let Some((fact, report)) = self
+            .interrupted_host_cell(view, &view.cells[&cell], None)
+            .await?
+        {
+            self.publish(Some(claim), view, vec![fact], vec![report], ports.now())
+                .await?;
+            return Ok(());
+        }
         live.cells_observed.insert(cell);
         let Some(capability) = ports.cells() else {
             return self
@@ -153,9 +164,14 @@ impl Engine {
             .store
             .content(view.run, returned.result.clone())
             .await?;
-        let original: maka_agent_facts::artifact::ToolReturn<ReturnedToolResult> =
+        let original: maka_agent_facts::artifact::ToolReturn<StoredToolResult> =
             serde_json::from_slice(&bytes).map_err(StoreError::from)?;
-        let ToolOutput::Cell(reply) = &original.body.output else {
+        let output = match &original.body {
+            StoredToolResult::Inline(body) => &body.output,
+            StoredToolResult::CellCompleted(body) => &body.output,
+            StoredToolResult::Operation(_) => return Ok(vec![]),
+        };
+        let ToolOutput::Cell(reply) = output else {
             return Ok(vec![]);
         };
         let CellReplyState::Completed { result } = &reply.state else {

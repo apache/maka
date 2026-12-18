@@ -17,29 +17,48 @@
  * under the License.
  */
 
-import { effect, keymap, platform, signal, View, type JSX } from 'nsh';
-import { Dialog } from 'nsh/base';
-import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
+import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
+import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspaceViewInput } from '../../../../packages/plugin-sdk/src/workspace-view.js';
+import type {
+  ConversationSessionHandle,
+  RoomWorkspaceInput,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
+import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
+import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   Workbench,
   canDockBrowser,
   canDockPreview,
   createPreviewDialog,
   createSidebarHover,
+  isCompactViewport,
   sidePaneRoom,
 } from '../../../../products/maka/workbench/app/Workbench';
 import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
+import { WindowDialog } from '../../../../products/maka/workbench/app/ModalDialog';
 import { C, Header } from '../../../../products/maka/workbench/app/ui';
-import { PANEL_INSET } from '../../../../products/maka/workbench/app/chrome';
+import {
+  floatingSidebarDialogTop,
+  PANEL_INSET,
+  topChromeBar,
+} from '../../../../products/maka/workbench/app/chrome';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { createResources } from '../../../workspace/workspace-files/ui/resources';
-import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane';
+import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
+import {
+  bindStageShortcuts,
+  ResourcePane,
+  StageOverlays,
+} from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
-export type RoomSidePaneHandle = {
-  leave(): Promise<boolean>;
-};
+export type RoomSidePaneHandle = Pick<
+  ConversationSessionHandle,
+  'leave' | 'flushDraft' | 'hasUnsavedDraft' | 'refreshSession'
+>;
 
 export type RoomSidePaneFactory = (options: {
   sessionId: () => string;
@@ -48,40 +67,69 @@ export type RoomSidePaneFactory = (options: {
   blocked: () => boolean;
   attach: (handle: RoomSidePaneHandle) => void;
   openSession: (id: string | null) => Promise<boolean>;
-  openSettings: () => void;
+  openSettings: (model?: ModelSelection, page?: string) => void;
   close: () => void;
+  flushSessionDraft?: (sessionId: string) => Promise<boolean>;
+  sessionRemoved?: (sessionId: string) => Promise<boolean>;
+  sessionChanged?: (sessionId: string) => Promise<void>;
 }) => JSX.Element;
 
 export function RoomView(props: {
   host: Host;
+  runtime?: UiRuntime<JSX.Element> | null;
   input: RoomWorkspaceInput<JSX.Element>;
   renderAgentSide?: RoomSidePaneFactory;
+  sideAskMode?: WorkspaceViewInput['selectionAskMode'];
+  deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
 }) {
   const input = props.input;
-  const selected = signal(input.initialSessionId);
+  const selected = input.sessionId;
   const sideAgentId = signal<string | null>(null);
   let sideHandle: RoomSidePaneHandle | null = null;
 
-  const setSideAgent = async (next: string | null): Promise<boolean> => {
+  let sideNavigation = 0;
+  const setSideAgent = async (next: string | null, expectedCurrent?: string): Promise<boolean> => {
     const current = sideAgentId();
+    if (expectedCurrent !== undefined && current !== expectedCurrent) return true;
     if (next === current) return true;
+    const generation = ++sideNavigation;
+    const valid = () => generation === sideNavigation && sideAgentId() === current;
     if (current !== null && sideHandle) {
       try {
-        if (!(await sideHandle.leave())) return false;
+        if (!(await sideHandle.leave(valid))) return false;
       } catch {
         return false;
       }
     }
+    if (expectedCurrent !== undefined && sideAgentId() !== expectedCurrent) return true;
+    if (current && !(await resources.confirmLeaveSession(current, valid))) return false;
+    if (!valid()) return false;
     if (next === null) sideHandle = null;
     sideAgentId.set(next);
     return true;
   };
 
   const resources = createResources(props.host, {
+    runtime: props.runtime,
     sessions: () => [
       ...(selected() === null ? [] : [selected()!]),
       ...(sideAgentId() === null ? [] : [sideAgentId()!]),
     ],
+    selectionAskMode: (id) =>
+      id === sideAgentId()
+        ? (props.sideAskMode?.(id) ?? 'draft')
+        : id === selected()
+          ? 'roomDraft'
+          : 'unavailable',
+    prompt: (sessionId, action) => {
+      const side = sideAgentId();
+      const accepted =
+        sessionId && side && sessionId === side
+          ? (props.deliverSidePrompt?.(sessionId, action) ?? false)
+          : (!sessionId || sessionId === selected()) && rooms.deliverPrompt(action);
+      if (accepted && action.mode === 'insert') resources.setFullscreen(false);
+      return accepted;
+    },
     blocked: () => input.blocked() || !input.visible(),
     directory: () => rooms.directory(),
     report: (reason) => rooms.report(reason),
@@ -90,22 +138,44 @@ export function RoomView(props: {
   const navigationDocked = () => input.sidebarExpanded() && navigationFits();
   const floatingNavigation = signal(false);
   const sidebarHover = createSidebarHover(
-    () => !navigationDocked() && !floatingNavigation() && input.visible() && !input.blocked(),
+    () =>
+      !input.sidebarExpanded() &&
+      navigationFits() &&
+      !floatingNavigation() &&
+      input.active() &&
+      input.visible() &&
+      !input.blocked(),
   );
-  const closeNavigation = () => floatingNavigation.set(false);
+  const closeNavigation = () => {
+    floatingNavigation.set(false);
+    if (isCompactViewport()) input.setSidebarExpanded(false);
+  };
   const toggleNavigation = () => {
-    if (input.blocked() || !input.visible()) return;
-    if (navigationFits()) input.setSidebarExpanded(!navigationDocked());
-    else floatingNavigation.set(!floatingNavigation());
+    if (input.blocked() || !input.active() || !input.visible()) return;
+    sidebarHover?.close();
+    if (navigationFits() || isCompactViewport()) {
+      input.setSidebarExpanded(!input.sidebarExpanded());
+    } else {
+      floatingNavigation.set(!floatingNavigation());
+    }
   };
   const previewDocked = () => resources.shown() && canDockPreview();
+  const preferredSide = () =>
+    previewDocked() &&
+    sideAgentId() &&
+    resources.selectionConversation()?.sessionId === sideAgentId()
+      ? 0
+      : -1;
   const canOpenSideAgent = () =>
     Boolean(props.renderAgentSide) &&
     platform.idiom !== 'terminal' &&
     sidePaneRoom(navigationDocked(), previewDocked()) > 0;
 
+  // Hidden, Rooms only drops its floating navigation: the sidebar it shares with Conversations
+  // is not its to collapse.
   effect(() => {
-    if (navigationFits() || !input.visible()) closeNavigation();
+    if (!input.active() || !input.visible()) floatingNavigation.set(false);
+    else if (navigationFits()) closeNavigation();
   });
 
   const openAgentFromRoom = (id: string) => {
@@ -127,31 +197,51 @@ export function RoomView(props: {
     })();
   };
 
+  const foreground = createWindowForeground();
   const rooms = createRoomWorkspace({
     host: props.host,
-    initial: input.initialSessionId,
+    directory: input.directory,
+    selected,
+    selectRoom: (id) => {
+      if (!input.selectRoom(id)) return false;
+      if (preferredSide() >= 0) resources.selectionConversation()?.dismiss();
+      return true;
+    },
+    confirmLeaveSession: resources.confirmLeaveSession,
     agentSession: input.agentSessionId,
     active: input.active,
-    visible: input.visible,
+    visible: () => input.visible() && (preferredSide() < 0 || canOpenSideAgent()),
+    foreground,
+    activeStageContext: (roomId: string) =>
+      resources.shown() ? resources.activeStageContext(roomId) : null,
     browser: () => ({
       navigationDocked: navigationDocked(),
       previewDocked: previewDocked(),
       expanded: navigationDocked(),
       hidden: !input.visible() || floatingNavigation(),
       toggle: toggleNavigation,
-      sidebarHover: sidebarHover.hover,
+      ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
     }),
     closeNavigation,
     inspecting: () => sideAgentId(),
     openAgent: openAgentFromRoom,
     openSettings: input.openSettings,
     openLink: resources.openLink,
+    openAttachment: resources.openAttachment,
   });
-  effect(() => selected.set(rooms.selected()));
   input.attach({
-    selected: rooms.selected,
     title: rooms.title,
+    overlays: () => (
+      <HostProvider value={props.host}>
+        <StageOverlays resources={resources} visible={input.visible} />
+      </HostProvider>
+    ),
     open: rooms.open,
+    sidebar: {
+      shown: () => navigationDocked() || floatingNavigation(),
+      toggle: toggleNavigation,
+      ...(sidebarHover && { hover: sidebarHover.hover }),
+    },
     async flush() {
       await rooms.flush();
       if (sideAgentId() !== null && sideHandle) {
@@ -161,7 +251,26 @@ export function RoomView(props: {
           // Best-effort flush when leaving the Room workspace.
         }
       }
+      await whenSessionScrollIdle();
     },
+    async leave(current = () => true) {
+      const side = sideAgentId();
+      const room = selected();
+      const valid = () => current() && side === sideAgentId() && room === selected();
+      if (side !== null && sideHandle) {
+        if (!(await sideHandle.leave(valid))) return false;
+      }
+      await rooms.flush();
+      if (side && !(await resources.confirmLeaveSession(side, valid))) return false;
+      if (!valid() || (room !== null && !(await resources.confirmLeaveSession(room, valid))))
+        return false;
+      return valid() && (side === null || !sideHandle?.hasUnsavedDraft?.());
+    },
+    agentPane: () => ({
+      sessionId: sideAgentId,
+      handle: () => sideHandle,
+      close: (expected) => setSideAgent(null, expected),
+    }),
   });
 
   const sidePanes = () => {
@@ -186,38 +295,52 @@ export function RoomView(props: {
             },
             openSettings: input.openSettings,
             close: () => void setSideAgent(null),
+            flushSessionDraft: input.flushSessionDraft,
+            sessionRemoved: input.sessionRemoved,
+            sessionChanged: input.sessionChanged,
           }),
       },
     ];
   };
 
-  const closePreview = () => {
-    const sessionId = resources.sessionId();
-    if (sessionId) resources.close({ sessionId, instance: resources.instance() });
-  };
+  const closePreview = resources.closePreview;
+  bindStageShortcuts(props.runtime ?? undefined, resources, {
+    active: () => input.visible(),
+    sessionId: () => selected() ?? null,
+  });
+
+  const previewFullscreen = () =>
+    platform.idiom !== 'terminal' &&
+    canDockPreview() &&
+    resources.shown() &&
+    resources.fullscreen();
   const previewDialog = createPreviewDialog({
     shown: resources.shown,
-    suppressed: () => resources.imageViewer() !== null,
-    focused: () => {
-      const root = resources.root();
-      return root !== undefined && keymap.focusedWithin(root);
-    },
+    suppressed: () =>
+      !input.visible() || resources.imageViewer() !== null || resources.overlays().length > 0,
+    focused: resources.focused,
     close: closePreview,
   });
   return (
     <HostProvider value={props.host}>
       <Workbench
-        expanded={input.sidebarExpanded}
         sidebarHover={sidebarHover}
+        expanded={input.sidebarExpanded}
+        sidebarWidth={input.sidebarWidth}
+        setSidebarWidth={input.setSidebarWidth}
+        closeDrawer={closeNavigation}
         previewShown={resources.shown}
+        previewFullscreen={previewFullscreen}
+        togglePreviewFullscreen={() => resources.setFullscreen(!resources.fullscreen())}
         previewDialog={previewDialog}
         closePreview={closePreview}
         sides={sidePanes}
-        navigation={(temporary) =>
+        preferredSide={preferredSide}
+        navigation={(peek) =>
           rooms.navigation(
             input.modeSwitch(),
-            temporary ? toggleNavigation : undefined,
-            sidebarHover.suppressUntilExit,
+            peek ? toggleNavigation : undefined,
+            sidebarHover?.hover,
           )
         }
         preview={(docked) => (
@@ -231,14 +354,20 @@ export function RoomView(props: {
       >
         {rooms.content()}
       </Workbench>
-      <If when={input.visible() && !navigationFits() && floatingNavigation()}>
-        <Dialog
+      <If
+        when={input.visible() && !navigationFits() && !isCompactViewport() && floatingNavigation()}
+      >
+        <WindowDialog
           animation="none"
           onOpenChange={closeNavigation}
-          style={{ flex: 1, backgroundColor: C.scrim }}
+          style={{
+            flex: 1,
+            paddingTop: floatingSidebarDialogTop(),
+            backgroundColor: C.scrim,
+          }}
         >
           <View style={{ flex: 1, width: '100%', maxWidth: 320, backgroundColor: C.chrome }}>
-            <View style={{ paddingTop: PANEL_INSET }}>
+            <View style={{ paddingTop: topChromeBar ? 0 : PANEL_INSET }}>
               <Header
                 title={tr('Rooms')}
                 browser={{
@@ -253,10 +382,13 @@ export function RoomView(props: {
             </View>
             {rooms.navigation(input.modeSwitch())}
           </View>
-        </Dialog>
+        </WindowDialog>
       </If>
-      <Each of={resources.imageViewer() ? [resources.imageViewer()!] : []} key={(viewer) => viewer}>
-        {(viewer) => <ImageViewer image={viewer().image} close={viewer().close} />}
+      <Each
+        of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
+        key={(viewer) => viewer}
+      >
+        {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
       </Each>
     </HostProvider>
   );

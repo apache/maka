@@ -25,8 +25,6 @@
 //! has no promised wall-clock cancellation deadline.
 
 mod filesystem;
-#[cfg(test)]
-mod tests;
 
 use base64::{
     Engine,
@@ -48,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 const RAW_LIMIT: usize = 32 * 1024;
 const CURSOR_LIMIT: usize = 512;
+pub const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(transparent)]
@@ -177,9 +176,33 @@ impl Source {
         &self.path
     }
 
-    /// Safely create/open the fixed private file for append-only process capture.
+    /// Safely create/open the fixed private file for append-only process capture,
+    /// rotating an oversize existing file into a single backup first.
     pub fn open_capture(&self) -> io::Result<File> {
-        filesystem::capture(&self.path)
+        self.open_capture_with_limit(MAX_CAPTURE_BYTES)
+    }
+
+    pub fn open_capture_with_limit(&self, max_bytes: u64) -> io::Result<File> {
+        filesystem::capture_with_limit(&self.path, max_bytes)
+    }
+
+    /// Bound the active log and backup in place when oversize (retaining at most
+    /// `max_bytes` of tail in `host.stderr.log.1` and truncating `host.stderr.log`
+    /// without replacing live `O_APPEND` descriptors). Returns `true` if rotated/trimmed.
+    pub fn maintain_with_limit(&self, max_bytes: u64) -> io::Result<bool> {
+        filesystem::maintain_with_limit(&self.path, max_bytes)
+    }
+
+    /// Reclaim space from this Host's active log (in-place truncate so live O_APPEND
+    /// descriptors keep working and readers observe `HostLogReset::Truncated`) and
+    /// remove any rotated backup. Returns `(reclaimed_bytes, cleaned_files)`.
+    pub fn clear(&self) -> io::Result<(u64, u64)> {
+        filesystem::clear(&self.path)
+    }
+
+    /// Measured bytes and non-empty file count of this Host's active and rotated logs.
+    pub fn current_bytes(&self) -> (u64, u64) {
+        filesystem::current_bytes(&self.path)
     }
 
     pub async fn read(&self, request: HostLogRequest) -> io::Result<HostLogPage> {
@@ -323,5 +346,158 @@ fn validate_root(root: &str) -> io::Result<()> {
         Err(invalid(
             "Root ID must contain 64 lowercase hexadecimal characters",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn test_namespaces(base: &Path) -> RootNamespaces {
+        RootNamespaces {
+            ownership: base.join("ownership"),
+            control: base.join("control"),
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_bounds_oversize_active_and_backup_across_repeated_rotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner =
+            RootOwner::create(&dir.path().join("root"), &test_namespaces(dir.path())).unwrap();
+        let source = Source::from_owner(&owner).unwrap();
+        let backup = source.path().with_file_name("host.stderr.log.1");
+
+        // Keep one initial O_APPEND handle open across two consecutive rotations,
+        // matching both macOS maka-host-shell and Windows candidate stderr inheritance.
+        let mut live_handle = source.open_capture_with_limit(128).unwrap();
+        let gen1 = format!("{}END1", "A".repeat(300));
+        live_handle.write_all(gen1.as_bytes()).unwrap();
+
+        let HostLogPage::Data {
+            cursor: cursor_gen1,
+            ..
+        } = source
+            .read(HostLogRequest {
+                position: HostLogPosition::Tail,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected initial log page");
+        };
+
+        assert!(source.maintain_with_limit(128).unwrap());
+        let backup_gen1 = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(backup_gen1.len(), 128);
+        assert_eq!(backup_gen1, &gen1[gen1.len() - 128..]);
+        assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 0);
+
+        let HostLogPage::Data { reset, bytes, .. } = source
+            .read(HostLogRequest {
+                position: HostLogPosition::After {
+                    cursor: cursor_gen1,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected truncated log page");
+        };
+        assert_eq!(reset, Some(HostLogReset::Truncated));
+        assert!(STANDARD.decode(bytes).unwrap().is_empty());
+
+        // Second rotation through the exact same open handle.
+        let gen2 = format!("{}END2", "B".repeat(250));
+        live_handle.write_all(gen2.as_bytes()).unwrap();
+        assert!(source.maintain_with_limit(128).unwrap());
+        let backup_gen2 = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(backup_gen2.len(), 128);
+        assert_eq!(backup_gen2, &gen2[gen2.len() - 128..]);
+        assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 0);
+
+        live_handle.write_all(b"gen3-line\n").unwrap();
+        assert!(!source.maintain_with_limit(128).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(source.path()).unwrap(),
+            "gen3-line\n"
+        );
+
+        // Pre-existing oversize backup (e.g. legacy file) is also bounded.
+        let legacy_backup = format!("{}LEGACY", "Z".repeat(400));
+        std::fs::write(&backup, &legacy_backup).unwrap();
+        assert!(source.maintain_with_limit(128).unwrap());
+        let trimmed = std::fs::read_to_string(&backup).unwrap();
+        assert_eq!(trimmed.len(), 128);
+        assert_eq!(trimmed, &legacy_backup[legacy_backup.len() - 128..]);
+    }
+
+    #[tokio::test]
+    async fn clear_truncates_active_log_and_removes_backup_while_preserving_append_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner =
+            RootOwner::create(&dir.path().join("root"), &test_namespaces(dir.path())).unwrap();
+        let source = Source::from_owner(&owner).unwrap();
+        let backup = source.path().with_file_name("host.stderr.log.1");
+
+        let mut first = source.open_capture_with_limit(64).unwrap();
+        first.write_all(&vec![b'a'; 96]).unwrap();
+        drop(first);
+
+        let mut active_writer = source.open_capture_with_limit(64).unwrap();
+        active_writer.write_all(b"before-clear\n").unwrap();
+        assert!(backup.exists());
+
+        let HostLogPage::Data { cursor, .. } = source
+            .read(HostLogRequest {
+                position: HostLogPosition::Tail,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected log data before clear");
+        };
+
+        let (reclaimed, files) = source.clear().unwrap();
+        // Backup holds bounded tail (64 bytes) plus active bytes.
+        assert_eq!(reclaimed, 64 + b"before-clear\n".len() as u64);
+        assert_eq!(files, 2);
+        assert!(!backup.exists());
+        assert_eq!(source.current_bytes(), (0, 0));
+
+        let HostLogPage::Data {
+            reset,
+            bytes,
+            cursor: after_clear_cursor,
+            ..
+        } = source
+            .read(HostLogRequest {
+                position: HostLogPosition::After { cursor },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected truncated log page");
+        };
+        assert_eq!(reset, Some(HostLogReset::Truncated));
+        assert!(STANDARD.decode(bytes).unwrap().is_empty());
+
+        active_writer.write_all(b"after-clear\n").unwrap();
+        let HostLogPage::Data { bytes, .. } = source
+            .read(HostLogRequest {
+                position: HostLogPosition::After {
+                    cursor: after_clear_cursor,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected appended data after clear");
+        };
+        assert_eq!(
+            String::from_utf8(STANDARD.decode(bytes).unwrap()).unwrap(),
+            "after-clear\n"
+        );
     }
 }

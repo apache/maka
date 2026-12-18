@@ -9,11 +9,13 @@
 //! on the engine thread, between the JS host and the platform backend.
 
 mod byte_size;
+mod chunked_slab;
 pub use byte_size::ByteSize;
 pub mod access;
+pub mod actions;
 pub mod animation;
+mod app_dirs;
 pub mod audio;
-pub mod auth_session;
 pub mod canvas;
 pub mod clipboard;
 pub mod color;
@@ -24,11 +26,12 @@ pub mod desktop;
 mod effects;
 pub mod element;
 pub mod fake;
-mod fenwick;
 pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;
+pub mod flatten;
 pub mod geometry;
+pub mod gpu;
 mod grid;
 pub mod host_channel;
 pub mod i18n;
@@ -62,7 +65,6 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub mod shape;
-pub mod share;
 pub mod single_instance;
 pub mod storage;
 mod style;
@@ -89,8 +91,9 @@ macro_rules! __require_svg {
     () => {
         ::core::compile_error!(
             "this app uses SVG assets, but NSH was built without the `svg` feature: \
-             add \"svg\" to the features of the nsh-platform-* dependency (it is on \
-             by default; `default-features = false` turns it off)"
+             add \"svg\" to the features of the crate's `nsh-core` dependency (a \
+             `nsh-platform-*` dependency has it on by default; `default-features = \
+             false` turns it off)"
         );
     };
 }
@@ -101,6 +104,9 @@ mod text_source;
 pub mod time;
 mod transform;
 pub mod transition;
+/// The URL parser's slot, which a web runtime fills from the browser.
+#[doc(hidden)]
+pub mod url_host;
 pub mod url_scheme;
 pub mod web_resource;
 pub mod websocket;
@@ -109,21 +115,32 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+/// The image header reader's slot (`imagesize`), which a web runtime fills
+/// from a gate of its own.
+#[doc(hidden)]
+pub use image::header as image_header;
+#[doc(hidden)]
+pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
+/// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
+/// of its own.
 #[doc(hidden)]
-pub use text::ApproxPrepared;
+pub use text::woff;
+#[doc(hidden)]
+pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 pub use crate::{
+    app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
-        ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
-        set_part_requester,
+        ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
+        WorkCounts, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
+        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
         MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
         Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
         compose_color_matrices,
@@ -137,20 +154,20 @@ pub use crate::{
         VideoProps, ViewKind, WebProps,
     },
     ops::{
-        AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot, Command,
-        ContextMenuEvent, Dialog, DialogButton, DialogButtonStyle, DialogInput, EditAction,
-        EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic, HapticImpact,
-        HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot, HeaderSystemItem,
-        HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource, KeyboardAppearance,
-        KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment, ListContentStyle,
-        ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton, MouseEvent,
-        NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile, PayloadValue,
-        PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode, ReturnKeyType,
-        RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting,
-        SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
-        SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback,
-        Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent,
-        dialog_default_button,
+        AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
+        CoalescedSample, Command, ContextMenuEvent, DialogButton, DialogButtonStyle, DialogInput,
+        EditAction, EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic,
+        HapticImpact, HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot,
+        HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource,
+        KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
+        ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,
+        MouseEvent, NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile,
+        PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
+        ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
+        ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
+        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
+        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
+        WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -161,17 +178,18 @@ pub use crate::{
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontVariant, GridTemplateValue, LineHeight, ObjectPosition,
-        PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl, StyleError, StyleKey,
-        StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle,
-        TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
-        css_font_families, font_families, for_each_font_family,
+        FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
+        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
+        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
+        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
-        AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, ResolvedTextStyle,
-        SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextLayout, TextLine,
-        TextLink, TextPosition, TextSpan, font_data, font_family, keep_font,
+        AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
+        ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
+        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
+        font_family, keep_font,
     },
     text_source::{ListSourceRows, TextSource, TextSourceKind, TextSourceSegment},
     transform::{

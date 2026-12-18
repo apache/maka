@@ -18,6 +18,7 @@
  */
 
 mod conpty;
+mod foreground;
 
 mod windows_foreground;
 mod windows_restricted;

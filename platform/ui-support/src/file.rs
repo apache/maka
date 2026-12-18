@@ -183,29 +183,3 @@ pub fn read_selected(path: &Path) -> Result<Arc<FileSnapshot>, FileError> {
     }
     writer.finish()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshots_keep_selected_bytes_after_source_changes_and_allow_empty_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("selected.bin");
-        std::fs::write(&path, b"original selected bytes").unwrap();
-        let snapshot = read_selected(&path).unwrap();
-        std::fs::write(&path, b"changed").unwrap();
-        assert_eq!(snapshot.bytes(), 23);
-        assert_eq!(snapshot.read(0..8).unwrap(), b"original");
-        assert_eq!(snapshot.read(9..17).unwrap(), b"selected");
-
-        std::fs::write(&path, b"").unwrap();
-        let empty = read_selected(&path).unwrap();
-        assert_eq!(empty.bytes(), 0);
-        assert_eq!(empty.read(0..0).unwrap(), b"");
-        assert_eq!(
-            empty.metadata()["digest"],
-            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-}

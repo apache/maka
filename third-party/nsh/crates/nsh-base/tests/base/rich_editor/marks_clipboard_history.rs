@@ -24,24 +24,6 @@ fn start_any(doc: Value) -> Headless {
     app
 }
 
-/// [`start`] on a manual clock, which moves only as the test moves it.
-fn start_manual(doc: Value) -> Headless {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(800.0), px(900.0)),
-        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
-            HarnessProps {
-                session: Some(session(doc.clone())),
-            }
-        }))
-    };
-    config.environment.os = Os::Linux;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.wait_for("text:Ready").unwrap();
-    app
-}
-
 /// Focuses the editor, the caret at the document's first position.
 fn focus(app: &mut Headless) {
     app.type_text("id:editor", "").unwrap();
@@ -65,6 +47,90 @@ fn paste(app: &mut Headless, text: &str) {
     let mut paste = PasteEvent::default();
     paste.text = text.into();
     app.paste("id:editor", &paste).unwrap();
+}
+
+#[component]
+fn LimitedFilePaste() -> impl IntoElement {
+    use nsh_base::rich_editor::view::RichEditorPastedFiles;
+    let session = session(paragraphs(&["original"]));
+    let document = session.clone();
+    let result = signal(String::new());
+    view()
+        .child(
+            rich_editor()
+                .test_id("editor")
+                .h(px(100.0))
+                .editor(session)
+                .paste_max_size(2)
+                .on_paste_files(move |files: &RichEditorPastedFiles| {
+                    let read: Vec<_> = files.files.iter().map(|f| (&f.name, &f.data)).collect();
+                    let over: Vec<_> = files
+                        .too_large
+                        .iter()
+                        .map(|f| (&f.name, &f.mime, f.size))
+                        .collect();
+                    let state = document.state();
+                    result.set(format!(
+                        "doc={:?} caret={} read={read:?} over={over:?} uris={:?} text={:?} html={:?}",
+                        doc_text(state.doc()),
+                        state.selection().from(),
+                        files.uris,
+                        files.text,
+                        files.html
+                    ));
+                }),
+        )
+        .child(text(move || result.get()))
+}
+
+#[test]
+fn files_over_the_paste_limit_are_reported_without_inserting_their_text() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("large.pdf");
+    paste.files.push(PastedFile::new(
+        "large.pdf",
+        "application/pdf",
+        vec![1, 2, 3],
+    ));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[] over=[("large.pdf", "application/pdf", 3)] uris=[] text="large.pdf" html="""#,
+    )
+    .unwrap();
+    paste
+        .files
+        .push(PastedFile::new("ok", "text/plain", vec![4, 5]));
+    paste.uris.push("file:///note".into());
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("ok", [4, 5])] over=[("large.pdf", "application/pdf", 3)] uris=["file:///note"] text="large.pdf" html="""#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_pasted_with_files_reaches_the_app() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("A1\tB1");
+    paste.html = "<table><tr><td>A1</td><td>B1</td></tr></table>".into();
+    paste
+        .files
+        .push(PastedFile::new("image.png", "image/png", vec![7]));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("image.png", [7])] over=[] uris=[] text="A1\tB1" html="<table><tr><td>A1</td><td>B1</td></tr></table>""#,
+    )
+    .unwrap();
 }
 
 // Marks.
@@ -398,6 +464,67 @@ fn a_paste_replaces_the_selection() {
     see(&mut app, "Sel 4-4");
 }
 
+/// A paragraph of bold "ab".
+fn bold_ab() -> Value {
+    json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "ab", "marks": [{"type": "bold"}]}
+    ]}]})
+}
+
+#[test]
+fn pasted_text_takes_the_marks_around_it() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 2-2");
+    paste(&mut app, "x");
+    tree(&mut app, r#"doc(paragraph(bold("axb")))"#);
+}
+
+#[test]
+fn pasted_text_takes_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    // Not ProseMirror's, which takes only the marks at the selection: the
+    // bold shown on is the next text's, typed or pasted.
+    tree(&mut app, r#"doc(paragraph("ab", bold("cd")))"#);
+    see(&mut app, "Sel 5-5");
+    typed(&mut app, "e");
+    tree(&mut app, r#"doc(paragraph("ab", bold("cde")))"#);
+}
+
+#[test]
+fn pasted_text_leaves_off_a_mark_turned_off_for_the_next_text() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    tree(&mut app, r#"doc(paragraph(bold("ab"), "cd"))"#);
+}
+
+#[test]
+fn pasted_lines_take_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+i"]);
+    paste(&mut app, "one\ntwo");
+    tree(
+        &mut app,
+        r#"doc(paragraph(italic("one")), paragraph(italic("two")))"#,
+    );
+}
+
+#[test]
+fn pasted_html_keeps_its_own_marks_over_a_chosen_one() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+b"]);
+    paste_html(&mut app, "plain", "<p>plain</p>");
+    tree(&mut app, r#"doc(paragraph("plain"))"#);
+}
+
 #[test]
 fn copy_writes_markdown() {
     let mut app = start_any(json!({"type": "doc", "content": [
@@ -627,7 +754,7 @@ fn typing_elsewhere_starts_a_new_undo_group() {
 
 #[test]
 fn a_pause_starts_a_new_undo_group() {
-    let mut app = start_manual(paragraphs(&[""]));
+    let mut app = start(paragraphs(&[""]));
     typed(&mut app, "ab");
     // Past the history's delay (500 ms) on the engine's clock, which
     // transactions take their time from (`Date.now()` on the web).
@@ -668,4 +795,17 @@ fn new_typing_clears_redo() {
     keys(&mut app, &["mod+shift+z"]);
     app.wait(Duration::from_millis(50)).unwrap();
     tree(&mut app, r#"doc(paragraph("c"))"#);
+}
+
+#[test]
+fn copy_after_coalesced_select_all_keeps_copy_binding_alive() {
+    let mut app = start(paragraphs(&["hello world"]));
+    focus(&mut app);
+    // Queue select-all and copy in one burst without settling between keys so
+    // the copy command still carries the binding id published while empty.
+    app.press_keys(&["mod+a", "mod+c"]).unwrap();
+    let _ = app.wait_until("coalesced copy", Duration::from_secs(2), |s| {
+        s.clipboard().is_some()
+    });
+    assert_eq!(app.screen().clipboard(), Some("hello world"));
 }

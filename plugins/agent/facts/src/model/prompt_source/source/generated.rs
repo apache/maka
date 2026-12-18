@@ -81,15 +81,19 @@ fn content(item: &ContentPart) -> ContentRecipe {
             provider_options: options(provider_options),
         },
         ContentPart::File {
-            data: FileData::Data(data),
+            data,
             media_type,
             provider_options,
         } => {
-            // Explicit generated media already uses base64; decode once at this owned-input boundary.
-            use base64::Engine as _;
-            let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
-                Ok(bytes) => SourceBytes::Inline(Bytes::from(bytes)),
-                Err(_) => SourceBytes::Source(Arc::new(InvalidMedia)),
+            let bytes = match data {
+                FileData::Data(data) => {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(data) {
+                        Ok(bytes) => SourceBytes::Inline(Bytes::from(bytes)),
+                        Err(_) => SourceBytes::Source(Arc::new(InvalidMedia)),
+                    }
+                }
+                FileData::Source(source) => SourceBytes::Source(source.byte_source()),
             };
             ContentRecipe::Media {
                 media: MediaSource {
@@ -154,6 +158,7 @@ fn message_with_mcp(value: &Message, mcp: &mut std::collections::HashSet<String>
             content: parts,
             provider_options,
         } => MessageRecipe::User {
+            is_pinned_memory: false,
             content: Arc::new(GeneratedRecipes::new(parts.iter().map(content).collect())),
             provider_options: options(provider_options),
         },
@@ -311,6 +316,7 @@ impl GeneratedMessages {
                     ),
                 };
                 MessageMetadata {
+                    is_pinned_memory: false,
                     message_index: index,
                     logical_identity: identity.into(),
                     role,

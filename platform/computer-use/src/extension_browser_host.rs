@@ -19,32 +19,73 @@
 
 //! Maka browser extension-host bootstrap, before CLI logging or async startup.
 
-/// Select explicit connector setup or the exact installed extension-host origin.
+/// Select the installed extension-host entrypoint before CLI logging or async
+/// startup. Explicit \`maka browser ...\` commands are parsed by the CLI.
 pub fn bootstrap() -> Option<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("browser")) {
+        return None;
+    }
     #[cfg(feature = "native-desktop")]
     {
-        if let Some(exit) = crate::host_handoff::bootstrap() {
-            return Some(exit);
-        }
         cua_driver_core::browser::extension_process::bootstrap_installed()
     }
     #[cfg(not(feature = "native-desktop"))]
     {
-        let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-        let extension = arguments
-            .first()
-            .and_then(|arg| arg.to_str())
+        let extension = std::env::args_os()
+            .nth(1)
+            .and_then(|arg| arg.into_string().ok())
             .is_some_and(|arg| arg.starts_with("chrome-extension://"));
-        let setup = arguments.first().and_then(|arg| arg.to_str()) == Some("browser")
-            && matches!(
-                arguments.get(1).and_then(|arg| arg.to_str()),
-                Some("install" | "uninstall" | "extension" | "restore")
-            );
-        if extension || setup {
+        if extension {
             eprintln!("Maka browser connector requires a build with native-desktop enabled");
             Some(std::process::ExitCode::FAILURE)
         } else {
             None
         }
+    }
+}
+
+/// Run an explicit \`maka browser ...\` setup command parsed by the CLI.
+pub async fn run_setup(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
+    #[cfg(feature = "native-desktop")]
+    {
+        match tokio::task::spawn_blocking(move || {
+            cua_driver_core::browser::extension_process::bootstrap_setup(&arguments)
+        })
+        .await
+        {
+            Ok(Some(code)) => code,
+            Ok(None) => {
+                eprintln!("Maka browser setup: unsupported command");
+                std::process::ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("Maka browser setup: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(feature = "native-desktop"))]
+    {
+        let _ = arguments;
+        eprintln!("Maka browser connector requires a build with native-desktop enabled");
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// Idempotently register or refresh the current executable path for the
+/// official Chrome Web Store Maka extension across installed Chromium browsers
+/// on a background OS thread without blocking startup.
+pub fn sync_official_registration_in_background() {
+    #[cfg(feature = "native-desktop")]
+    {
+        let _ = std::thread::Builder::new()
+            .name("maka-ext-reg".into())
+            .spawn(|| {
+                if let Err(error) =
+                    cua_driver_core::browser::extension_process::sync_official_registration()
+                {
+                    tracing::debug!(%error, "official browser extension registration sync skipped");
+                }
+            });
     }
 }

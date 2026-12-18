@@ -6,7 +6,10 @@
 // The page's host (`app.host`, nsh.json `web.host`) answers the app's
 // `nsh/host` calls: its `createHost(player)` runs once the player exists,
 // before the app starts, so no call comes earlier. Its pages and dialogs
-// are browser history entries as nsh.json `web.history` says.
+// are browser history entries as nsh.json `web.history` says. A shared
+// runtime (`nsh package --shared-runtime`) links none of the app's parts of
+// `nsh/base`: the side modules the entry needs (`app.entrySides`, requested
+// with the main module by the head's script) load before the app starts.
 //
 // What it starts is in the page (`#nsh-app`, JSON). With nsh.json
 // `web.base` its URLs are absolute paths (or the `--asset-url`'s) and the
@@ -15,7 +18,8 @@
 // route of the app. Without it the URLs are relative to the page. Each is
 // resolved once: the app may move the address to another directory before
 // a chunk's fonts load. The head's script (`prefetch.js`) keyed its
-// requests the same way.
+// requests the same way. Its requests only start the downloads early: when
+// it did not run (its file failed to load), each file is requested here.
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
@@ -23,23 +27,33 @@ for (const urls of [app.assets, app.data, app.chunks]) for (const key in urls) u
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
+// The responses the head's script requested (its `fetches`), if it ran.
+const requested = typeof fetches === "undefined" ? new Map() : fetches;
 let player;
 
+// The page says why the app is not there and offers to load it again (a
+// file that failed to download often loads on a second try); the error
+// itself follows, for whoever reports it.
 function fail(title, detail) {
   status.hidden = false;
   status.className = "failed";
   status.setAttribute("role", "alert");
   const heading = document.createElement("strong");
   heading.textContent = title;
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.textContent = "Reload";
+  reload.addEventListener("click", () => location.reload());
   const pre = document.createElement("pre");
   pre.textContent = detail;
-  status.replaceChildren(heading, pre);
+  status.replaceChildren(heading, reload, pre);
+  reload.focus();
 }
 
-// A response the head's script requested (`fetches`) is taken once.
+// A response the head's script requested is taken once.
 function take(url) {
-  const response = fetches.get(url) ?? fetch(url);
-  fetches.delete(url);
+  const response = requested.get(url) ?? fetch(url);
+  requested.delete(url);
   return response;
 }
 
@@ -50,11 +64,15 @@ async function get(url) {
 }
 
 const path = (uri) => uri.replace(/^asset:\/+/, "");
-// Each font once: before the app starts, or with the chunk that needs it.
+// Each font once, and again after a download fails: before the app starts,
+// or with the chunk that needs it.
 const loads = new Map();
 const loadFont = (font) => {
   if (!loads.has(font)) {
-    loads.set(font, get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer()))));
+    const load = get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer())));
+    loads.set(font, load);
+    // A failed download is forgotten, so the next call starts a new one.
+    load.catch(() => loads.get(font) === load && loads.delete(font));
   }
   return loads.get(font);
 };
@@ -70,6 +88,8 @@ try {
       assets: app.assets,
       data: app.data,
       sides: app.sides,
+      // A side module the head's script requested (the entry's).
+      prefetched: (url) => (requested.has(url) ? take(url) : undefined),
       // nsh.json `web.history`; without it the player's default.
       history: app.history,
       // nsh.json `web.base`: what the app's relative URLs resolve against.
@@ -92,6 +112,11 @@ try {
     ...(app.entryChunks ?? []).flatMap(id => (app.chunkFonts[id] ?? []).map(loadFont)),
   ]);
   player = loaded;
+  // While the page's host starts; awaited before the app runs (the empty
+  // `catch` only keeps a failure before then from being logged as
+  // unhandled).
+  const entrySides = player.loadSides(app.entrySides, app.sides);
+  entrySides.catch(() => {});
   // The side modules not `onDemand`, downloaded behind its first
   // screen. `nsh package` marks every one it writes `onDemand` (each is
   // code only a lazy chunk or a feature's first use needs), so a side
@@ -107,6 +132,7 @@ try {
   // `host.params`.
   const served = document.getElementById("nsh-params");
   const params = served ? JSON.parse(served.textContent) : undefined;
+  await entrySides;
   if (app.rust) player.runRust();
   else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, nativeExports: app.nativeExports, linked: app.linked, params });
   player.preloadSides(app.sides);

@@ -33,7 +33,13 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { command } from './command.mjs';
-import { manifests, suites, taskHelperBinaries, taskHelperConsumers } from './suites.mjs';
+import {
+  iosValidation,
+  manifests,
+  suites,
+  taskHelperBinaries,
+  taskHelperConsumers,
+} from './suites.mjs';
 
 export async function runSuites(ids, execute) {
   const failures = [];
@@ -196,7 +202,7 @@ async function withArchiveResources(listing, resources, create) {
   return await create();
 }
 
-const helperSuites = new Set(['root', 'windows-shell', 'macos-agent-execution', 'desktop']);
+const helperSuites = new Set(['root', 'windows-shell', 'agent-execution', 'desktop']);
 
 function skipsHelperBuild(extra) {
   const separator = extra.indexOf('--');
@@ -259,7 +265,7 @@ export function executor(
   const programFiles = baseEnv.ProgramFiles ?? baseEnv.PROGRAMFILES;
   const run = (exe, args, options = {}) => runCommand(exe, args, { cwd: root, env, ...options });
   const node = (args) => run(process.execPath, args);
-  const cargo = (args, options) => run('cargo', args, options);
+  const cargo = (args, options) => run(env.CARGO || 'cargo', args, options);
   const suiteEnv = (id) => ({
     ...env,
     ...(id === 'windows-shell'
@@ -367,21 +373,47 @@ export function executor(
     );
   };
 
+  async function checkRustFormat() {
+    await cargo(['fmt', '--all', '--', '--check']);
+    await run('rustfmt', ['--check', '--edition', '2024', 'scripts/ci/archive-lock.rs']);
+  }
+
   async function check(id) {
-    if (id === 'format') {
-      await cargo(['fmt', '--all', '--', '--check']);
-      await run('rustfmt', ['--check', '--edition', '2024', 'scripts/ci/archive-lock.rs']);
+    if (id === 'ios') {
+      const packages = iosValidation.packages.flatMap((name) => ['-p', name]);
+      await check('i18n');
+      await node([
+        '--test',
+        iosValidation.scriptTest,
+        ...globSync(iosValidation.appTests, { cwd: root }).sort(),
+      ]);
+      await cargo(['test', '--locked', ...packages]);
+      await cargo(['check', '--locked', ...packages, '--target', iosValidation.simulator]);
+    } else if (id === 'contracts') {
+      await verify('contracts');
+    } else if (id === 'format') {
+      await checkRustFormat();
       await node(['node_modules/@biomejs/biome/bin/biome', 'format', '.']);
+    } else if (id === 'pr') {
+      await checkRustFormat();
+      await node(['scripts/asf-license-headers.mjs', 'check']);
+      await check('migrations');
+      await check('i18n');
+      await check('oracles');
+      await check('comments');
+      await node([
+        '--test',
+        'scripts/ci.test.mjs',
+        ...globSync(['scripts/ci/*.test.mjs'], { cwd: root }).sort(),
+      ]);
     } else if (id === 'tooling-tests') {
       await node([
         '--test',
         ...globSync(
-          [
-            'scripts/**/*.test.mjs',
-            'products/maka/workbench/tests/*.test.mjs',
-            'packages/cli/tests/*.test.mjs',
-          ],
-          { cwd: root },
+          ['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs', iosValidation.appTests],
+          {
+            cwd: root,
+          },
         ).sort(),
       ]);
     } else if (id === 'licenses') {
@@ -393,6 +425,27 @@ export function executor(
       await node(['scripts/rust/migration-lock.mjs', 'check']);
     } else if (id === 'i18n') {
       await node(['scripts/i18n/check.mjs']);
+    } else if (id === 'oracles') {
+      await node(['scripts/ci/oracle-guard.mjs', 'check']);
+    } else if (id === 'comments') {
+      await node(['scripts/ci/comment-hygiene.mjs', 'check']);
+    } else if (id === 'invariants') {
+      const invariantRuns = [
+        ['test', '--locked', '-p', 'maka-provider-protocol', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-event-log', '--test', 'content_invariants'],
+        ['test', '--locked', '-p', 'maka-agent-engine', '--lib', 'reconcile::invariants'],
+        ['test', '--locked', '-p', 'maka-sandbox', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'apply-patch', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-scheduler', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-plugin-core', '--test', 'invariants'],
+      ];
+      for (const args of invariantRuns) {
+        const output = await cargo(args, { capture: true });
+        if (output) process.stdout.write(output);
+        if (!/test result: ok\. [1-9]\d* passed/.test(output ?? '')) {
+          throw new Error(`Invariant suite matched zero tests: cargo ${args.join(' ')}`);
+        }
+      }
     } else {
       throw new Error(`Unknown check: ${id}`);
     }
@@ -413,13 +466,13 @@ export function executor(
         'windows-skills',
         'windows-nsh',
         'macos-host',
-        'macos-agent-execution',
+        'agent-execution',
         'windows-shell',
       ].includes(id)
     ) {
       await nextest(id, true, filter, extra);
       if (
-        ['windows-shell', 'macos-agent-execution', 'desktop'].includes(id) &&
+        ['windows-shell', 'agent-execution', 'desktop'].includes(id) &&
         !skipsHelperBuild(extra)
       ) {
         await buildRuntimeHelpers(id, extra);
@@ -464,6 +517,8 @@ export function executor(
       copyFileSync(join(target, 'debug/maka'), join(target, 'ci/maka-bridge'));
       await nextest(id, true);
     } else if (id === 'native-build') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await node(['scripts/rust/build-cli.mjs']);
       await run(join(target, 'debug/maka'), ['--version']);
       await run(join(target, 'debug/maka'), ['desktop', '--version']);
@@ -472,6 +527,8 @@ export function executor(
       await cargo(['build', '--locked', '-p', 'maka-schema']);
       await cargo(['build', '--locked', '--workspace', '--example', 'ui_types']);
     } else if (id === 'product') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await cargo(['build', '--locked', '-p', 'maka-ui-build', '--bin', 'maka-ui-build']);
     } else if (id === 'termina') {
       await run('rustup', ['target', 'add', 'x86_64-pc-windows-msvc']);
@@ -511,9 +568,11 @@ export function executor(
       });
     } else if (id === 'native') {
       if (process.platform === 'darwin') await nextest(id, true, filter, extra);
-      else if (worker.cacheRole === 'root')
+      else if (worker.cacheRole === 'root') {
+        await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+        await run('rustup', ['component', 'add', 'llvm-tools']);
         await cargo(['build', '--locked', '--workspace', '--bin', 'maka']);
-      else await cargo(['check', ...suites.native.cargoArgs]);
+      } else await cargo(['check', ...suites.native.cargoArgs]);
     } else if (!['tooling', 'windows-ci'].includes(id)) {
       throw new Error(`Unknown suite: ${id}`);
     }
@@ -546,11 +605,19 @@ export function executor(
 
   async function verify(id, filter, extra = []) {
     if (id === 'tooling') {
-      for (const name of ['format', 'tooling-tests', 'licenses', 'migrations', 'i18n'])
+      for (const name of [
+        'format',
+        'tooling-tests',
+        'licenses',
+        'migrations',
+        'i18n',
+        'oracles',
+        'comments',
+      ])
         await check(name);
     } else if (id === 'windows-ci') {
       await node(['--test', 'scripts/ci.test.mjs']);
-    } else if (id === 'macos-agent-execution' || id === 'desktop') {
+    } else if (id === 'agent-execution' || id === 'desktop') {
       await nextest(id, false, filter ?? suites[id].filter, [
         '--no-tests=fail',
         '--test-threads',
@@ -559,30 +626,44 @@ export function executor(
       ]);
     } else if (id === 'macos-host') {
       const tree = await cargo(
-        ['tree', '--locked', '-p', 'maka-cli', '-e', 'normal', '--prefix', 'none'],
-        {
-          capture: true,
-        },
+        [
+          'tree',
+          '--locked',
+          '-p',
+          'maka-cli',
+          '-e',
+          'normal',
+          '--prefix',
+          'depth',
+          '--format',
+          ' {p}',
+        ],
+        { capture: true },
       );
-      // The signed updater also serves headless Hosts. The UI engine and compiler belong to the shell.
-      const ui = tree
-        .split('\n')
-        .map((line) => line.split(' ')[0])
-        .find(
-          (name) =>
-            name !== 'nsh-updater' &&
-            /^(?:nsh-|oxc|quickjs-|syntect$|maka-(?:ui-build|workbench|terminal-shell)$)/u.test(
-              name,
-            ),
-        );
-      if (ui) throw new Error(`macOS maka-cli links a shell dependency: ${ui}`);
-      await nextest(id);
-      await node([
-        '--test',
-        'scripts/rust/build-cli.test.mjs',
-        'scripts/rust/pack-cli.test.mjs',
-        'scripts/rust/run-cli.test.mjs',
+      // The headless Host uses the signed updater and CUA's scripting runtime.
+      const runtimeParents = new Map([
+        ['nsh-package', 'nsh-updater'],
+        ['quickjs-jit', 'cua-driver-core'],
+        ['quickjs-jit-core', 'quickjs-jit'],
+        ['quickjs-jit-sys', 'quickjs-jit-core'],
       ]);
+      const path = [];
+      for (const line of tree.trimEnd().split('\n')) {
+        const [depth, name] = line.split(' ', 2);
+        const parent = path[Number(depth) - 1];
+        path[Number(depth)] = name;
+        if (
+          name === 'nsh-updater' ||
+          (runtimeParents.has(name) && runtimeParents.get(name) === parent)
+        )
+          continue;
+        if (
+          /^(?:nsh-|oxc|quickjs-|syntect$|maka-(?:ui-build|workbench|terminal-shell)$)/u.test(name)
+        )
+          throw new Error(`macOS maka-cli links a shell dependency: ${parent} -> ${name}`);
+      }
+      await nextest(id);
+      await node(['--test', 'scripts/rust/build-cli.test.mjs', 'scripts/rust/run-cli.test.mjs']);
     } else if (id === 'root') {
       await nextest('root', false, filter ?? 'all()', extra);
     } else if (id === 'windows-shell') {
@@ -591,10 +672,10 @@ export function executor(
       await run(join(target, 'ci/maka-bridge'), ['--version']);
       await nextest(id);
     } else if (id === 'macos-nsh') {
-      await runSuites(['unit', 'menu', 'undo'], async (stage) => {
+      await runSuites(['unit', 'menu', 'shader-resize', 'input-queue', 'undo'], async (stage) => {
         if (stage === 'unit')
           await nextest(id, false, filter, ['--no-tests=fail', '-j', '1', ...extra]);
-        else if (stage === 'menu')
+        else if (stage === 'menu' || stage === 'shader-resize' || stage === 'input-queue')
           await cargo(
             [
               'test',
@@ -610,7 +691,16 @@ export function executor(
               '--',
               '--ignored',
             ],
-            { env: { ...suiteEnv(id), NSH_MENU_LABELS_CHECK_ONLY: '1' } },
+            {
+              env: {
+                ...suiteEnv(id),
+                ...(stage === 'menu'
+                  ? { NSH_MENU_LABELS_CHECK_ONLY: '1' }
+                  : stage === 'shader-resize'
+                    ? { NSH_SHADER_CONTENT_CHECK_ONLY: 'resize' }
+                    : { NSH_INPUT_QUEUE_CHECK_ONLY: '1' }),
+              },
+            },
           );
         else {
           const metadata = JSON.parse(
@@ -681,6 +771,7 @@ export function executor(
     } else if (id === 'native' && process.platform === 'darwin') {
       await nextest(id, false, filter, extra);
     } else if (id === 'contracts') {
+      await node(['scripts/ui-button-imports.mjs']);
       await node(['packages/plugin-sdk/scripts/generate.mjs', 'check']);
       await node([
         'node_modules/typescript/bin/tsc',
@@ -747,6 +838,10 @@ export function executor(
             '--test',
             'third-party/nsh/crates/nsh-platform-web/web/nsh.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/local-time.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/touch-browser.test.mjs',
           ]);
       });
     } else if (!['native', 'native-build'].includes(id)) {
@@ -917,19 +1012,14 @@ export function executor(
     await prepareRuntimeHelpers(listing, selected, args);
     const config = readFileSync(join(root, '.config/nextest.toml'), 'utf8');
     const groups = [];
-    for (const [group, shards, name] of [
-      ['native', 3, 'maka-agent-native'],
-      ['cli', 2, 'maka-cli'],
-    ]) {
+    for (const [group, shards, name] of [['cli', 2, 'maka-cli']]) {
       groups.push({
         group,
         shards,
         binaries: selected.filter((suite) => suite['package-name'] === name),
       });
     }
-    const remaining = selected.filter(
-      (binary) => !['maka-agent-native', 'maka-cli'].includes(binary['package-name']),
-    );
+    const remaining = selected.filter((binary) => binary['package-name'] !== 'maka-cli');
     if (remaining.length) {
       groups.push({
         group: 'rest',

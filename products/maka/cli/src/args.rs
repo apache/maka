@@ -19,7 +19,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use maka_host_runtime::HostError;
-use std::{future::Future, net::SocketAddr, path::PathBuf, pin::Pin, process::ExitCode};
+use std::{future::Future, path::PathBuf, pin::Pin, process::ExitCode};
 
 use crate::{candidate, code, serve};
 
@@ -43,11 +43,19 @@ enum Command {
     Desktop(crate::desktop::Args),
     /// Open the NSH terminal shell (connects to or starts the selected Host).
     TerminalShell(crate::terminal_args::Args),
-    /// Execute a single headless Agent prompt to completion.
+    /// Run a headless Agent prompt, or continue, wait on or answer its Session.
     Run(crate::run::Args),
+    /// Run or inspect one bounded Cloud Session activation.
+    #[command(subcommand)]
+    Activation(crate::activation::Command),
     /// Author, inspect and serve plugin applications.
     #[command(subcommand)]
     Application(crate::application::Command),
+    /// Run a self-hosted relay for remote access.
+    Relay(crate::relay::Relay),
+    /// Run or manage a self-hosted Maka Server.
+    #[command(subcommand)]
+    Server(crate::server::ServerCommand),
     /// Manage the native runtime host.
     #[command(subcommand)]
     Host(HostCommand),
@@ -65,17 +73,26 @@ enum Command {
     Sandbox(crate::sandbox::Command),
     /// Check for and install updates on this build's release channel.
     Update(crate::update::Args),
+    /// Register this installation's CLI symlink and shell PATH entry (used by installers).
+    #[cfg(unix)]
+    #[command(hide = true, name = "install-cli-path")]
+    InstallCliPath,
+    /// Manage browser extension connector setup and native host registration.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
 }
 
 #[derive(Subcommand)]
 enum HostCommand {
     /// Download and verify an exact native CLI package without installing or starting it.
     Fetch(crate::distribution::Fetch),
-    /// Prepare one-time remote Desktop pairing or revoke a credential.
+    /// Prepare remote access and manage credentials and native peers.
     #[command(subcommand)]
     Access(crate::access::Access),
     /// Initialize an empty native State Root, or verify its existing identity.
     Init(crate::initialize::Init),
+    /// Enroll a State Root with a self-hosted Maka Server.
+    Join(crate::server::HostJoin),
     /// Install this native executable as the root's managed Host.
     Install(crate::deployment::Install),
     /// Install or reuse native code, activate it, and optionally prepare Desktop pairing.
@@ -88,7 +105,7 @@ enum HostCommand {
     Update(crate::deployment::Update),
     /// Download a verified native release and update at a safe boundary.
     Upgrade(crate::deployment::Upgrade),
-    /// Observe or configure unattended native preview updates.
+    /// Observe or configure unattended native nightly updates.
     UpdatePolicy(crate::deployment::UpdatePolicy),
     #[command(hide = true)]
     AutoUpdate(crate::deployment::AutoUpdate),
@@ -123,12 +140,7 @@ enum HostCommand {
     #[command(hide = true)]
     ServiceRun(crate::deployment::ServiceRun),
     /// Serve a native State Root over a private local endpoint.
-    Serve {
-        #[command(flatten)]
-        root: Root,
-        #[arg(long)]
-        websocket: Option<SocketAddr>,
-    },
+    Serve(serve::Serve),
 }
 
 #[derive(Args)]
@@ -143,11 +155,27 @@ struct Log {
     root: PathBuf,
     #[arg(long)]
     session: String,
+    #[arg(long)]
+    through: Option<u64>,
+    #[arg(long)]
+    after: Option<u64>,
 }
 
 impl Cli {
     pub(super) fn is_terminal_shell(&self) -> bool {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.command,
+            Some(Command::Host(HostCommand::ServiceRun(_)))
+        )
+    }
+
+    pub(super) fn is_relay(&self) -> bool {
+        matches!(self.command, Some(Command::Relay(_)))
     }
 
     pub(super) fn logs_to_stderr(&self) -> bool {
@@ -158,9 +186,12 @@ impl Cli {
             Some(
                 Command::Host(_)
                     | Command::Application(crate::application::Command::Serve(_))
+                    | Command::Relay(_)
+                    | Command::Server(_)
                     | Command::Code(_)
                     | Command::Acp(_)
                     | Command::Run(_)
+                    | Command::Activation(_)
             )
         )
     }
@@ -178,22 +209,28 @@ impl Cli {
             return Err("terminal options cannot be combined with a CLI command".into());
         }
         let finite = matches!(&self.command, Some(Command::Host(command)) if !matches!(command,
-            HostCommand::Candidate(_) | HostCommand::Serve { .. } | HostCommand::ServiceRun(_)
+            HostCommand::Candidate(_) | HostCommand::Serve(_) | HostCommand::ServiceRun(_)
             | HostCommand::Connect(_) | HostCommand::Ensure(_))
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
-            let default = if matches!(
-                &self.command,
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_)))
-            ) {
-                15_000
-            } else {
-                180_000
+            let default = match &self.command {
+                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
+                Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
+                _ => 180_000,
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
             if !self.operation_worker {
-                let settings_stdin = matches!(&self.command, Some(Command::Host(HostCommand::Init(args))) if args.settings_stdin);
-                return crate::operation::observe(timeout, settings_stdin)
+                use crate::operation::Input;
+                let input = match &self.command {
+                    Some(Command::Host(HostCommand::Init(args))) if args.settings_stdin => {
+                        Input::Settings
+                    }
+                    Some(Command::Host(HostCommand::Join(args))) if args.token_stdin => {
+                        Input::JoinToken
+                    }
+                    _ => Input::None,
+                };
+                return crate::operation::observe(timeout, input)
                     .await
                     .map(|()| std::process::ExitCode::SUCCESS);
             }
@@ -235,8 +272,11 @@ impl Cli {
             Command::TerminalShell(args) => {
                 command_exit(async move { args.run().await.map_err(Into::into) })
             }
-            Command::Run(args) => command_exit(args.run()),
+            Command::Run(args) => Box::pin(args.run()),
+            Command::Activation(args) => Box::pin(args.run()),
             Command::Application(args) => command_exit(args.run()),
+            Command::Relay(args) => command_exit(args.run()),
+            Command::Server(args) => command_exit(args.run()),
             Command::Sandbox(args) => Box::pin(args.run(self.timeout_ms)),
             Command::Host(HostCommand::Fetch(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Access(args)) => command_exit(args.run()),
@@ -261,11 +301,8 @@ impl Cli {
                 command_exit(args.run(crate::deployment::ControlAction::Uninstall))
             }
             Command::Host(HostCommand::Init(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Serve { root, websocket }) => command_exit(async move {
-                #[cfg(windows)]
-                crate::windows::own_process_tree()?;
-                serve::run(&root.root, websocket, None).await
-            }),
+            Command::Host(HostCommand::Join(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Serve(args)) => command_exit(args.run()),
             Command::Host(HostCommand::ServiceRun(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Status(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Logs(args)) => command_exit(args.run()),
@@ -298,7 +335,13 @@ impl Cli {
                         .await?
                         .ok_or(maka_event_log::StoreError::SessionNotFound)?;
                     let data = store.data_writer()?;
-                    maka_agent_state::session_history::inspection::read(&data, session.id()).await
+                    maka_agent_state::session_history::inspection::read_page(
+                        &data,
+                        session.id(),
+                        args.through,
+                        args.after,
+                    )
+                    .await
                 }
                 .await;
                 let closed = store.shutdown().await;
@@ -308,7 +351,144 @@ impl Cli {
                 Ok(())
             }),
             Command::Update(args) => command_exit(args.run()),
+            #[cfg(unix)]
+            Command::InstallCliPath => command_exit(async move {
+                let exe = std::env::current_exe()?;
+                let path_env = std::env::var_os("PATH");
+                let report =
+                    maka_updater::cli_path::register_for_installer(&exe, path_env.as_deref())?;
+                let (stdout, stderr) = maka_updater::cli_path::format_installer_summary(&report);
+                if let Some(message) = stdout {
+                    println!("{message}");
+                }
+                if let Some(message) = stderr {
+                    eprintln!("{message}");
+                }
+                Ok(())
+            }),
+            Command::Browser(args) => Box::pin(args.run()),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserProvider {
+    Maka,
+    Chatgpt,
+}
+
+impl BrowserProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maka => "maka",
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserFamilyArg {
+    Chrome,
+    Chromium,
+}
+
+impl BrowserFamilyArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCommand {
+    /// Register the current-user native messaging host for a browser extension.
+    Install {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+        /// Installed Chrome/Chromium extension ID (32-character a-p string; defaults to the official Chrome Web Store ID for maka).
+        #[arg(long)]
+        extension_id: Option<String>,
+        /// Configure on-demand ChatGPT host handoff instead of static registration.
+        #[arg(long)]
+        on_demand: bool,
+        /// Browser family for on-demand ChatGPT handoff (defaults to chrome).
+        #[arg(long, value_enum, requires = "on_demand")]
+        browser: Option<BrowserFamilyArg>,
+    },
+    /// Remove exact current-user native messaging host registrations created by Maka.
+    Uninstall {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+    },
+    /// Export the bundled Maka browser extension source into an empty directory.
+    Extension {
+        /// Absolute path to an empty target directory.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Restore any original browser native messaging host captured by on-demand handoff.
+    Restore,
+}
+
+impl BrowserCommand {
+    fn canonical_args(self) -> Result<Vec<std::ffi::OsString>, HostError> {
+        let mut args: Vec<std::ffi::OsString> = vec!["browser".into()];
+        match self {
+            Self::Install {
+                provider,
+                extension_id,
+                on_demand,
+                browser,
+            } => {
+                if on_demand && provider != Some(BrowserProvider::Chatgpt) {
+                    return Err("--on-demand requires --provider chatgpt".into());
+                }
+                if provider == Some(BrowserProvider::Chatgpt) && extension_id.is_none() {
+                    return Err("--provider chatgpt requires --extension-id".into());
+                }
+                args.push("install".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+                if let Some(extension_id) = extension_id {
+                    args.push("--extension-id".into());
+                    args.push(extension_id.into());
+                }
+                if on_demand {
+                    args.push("--on-demand".into());
+                    if let Some(browser) = browser {
+                        args.push("--browser".into());
+                        args.push(browser.as_str().into());
+                    }
+                }
+            }
+            Self::Uninstall { provider } => {
+                args.push("uninstall".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+            }
+            Self::Extension { output } => {
+                args.push("extension".into());
+                args.push("--output".into());
+                args.push(output.into_os_string());
+            }
+            Self::Restore => {
+                args.push("restore".into());
+            }
+        }
+        Ok(args)
+    }
+
+    async fn run(self) -> Result<ExitCode, HostError> {
+        let args = self.canonical_args()?;
+        Ok(maka_computer_use::extension_browser_host::run_setup(args).await)
     }
 }
 
@@ -324,7 +504,7 @@ fn command_exit(work: impl Future<Output = Result<(), HostError>> + 'static) -> 
 #[cfg(target_os = "macos")]
 impl crate::terminal_args::Args {
     async fn run(self) -> Result<(), String> {
-        self.validate()?;
+        let _ = self.validate()?;
         crate::desktop::exec_shell(
             "__maka-terminal-shell",
             &[
@@ -334,6 +514,7 @@ impl crate::terminal_args::Args {
                     self.session.as_deref().map(std::ffi::OsStr::new),
                 ),
             ],
+            &[("--no-pixels", self.no_pixels)],
         )
         .map_err(|error| error.to_string())
     }

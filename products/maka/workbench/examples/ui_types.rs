@@ -32,36 +32,74 @@ use std::{
 const USAGE: &str = "usage: cargo run -p maka-workbench --example ui_types -- OUTPUT_DIR\n\
 OUTPUT_DIR must not exist; choose a task-private directory outside the checkout";
 const SOURCES: &[&str] = &[
+    "products/maka/ios-shell/app/Entry.tsx",
+    "products/maka/ios-shell/app/native.d.ts",
+    "products/maka/web-nsh/App.tsx",
     "products/maka/workbench/app/Bootstrap.tsx",
     "products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
     "products/maka/workbench/app/App.tsx",
-    "products/maka/workbench/app/ComputerAppControls.tsx",
-    "products/maka/workbench/app/ComputerAppRequest.tsx",
     "products/maka/workbench/app/CapabilityRequest.tsx",
+    "products/maka/workbench/tests/fixtures/current-file-reveal.tsx",
+    "products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/docx-document-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/spreadsheet-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/room-split.tsx",
+    "products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "products/maka/workbench/tests/fixtures/composer-completion.tsx",
     "products/maka/workbench/tests/fixtures/computer-stage.tsx",
+    "products/maka/workbench/tests/fixtures/general-dictation-settings.tsx",
     "products/maka/workbench/tests/fixtures/inline-dictation.tsx",
     "products/maka/workbench/tests/fixtures/messages-dock.tsx",
     "products/maka/workbench/tests/fixtures/discovery.tsx",
+    "products/maka/workbench/tests/fixtures/local-day-clock.tsx",
+    "products/maka/workbench/tests/fixtures/reply-footer-timestamp.tsx",
+    "products/maka/workbench/tests/fixtures/selection-context-copy.tsx",
     "products/maka/workbench/tests/fixtures/stage-quotes.tsx",
     "products/maka/workbench/tests/fixtures/model-select.tsx",
+    "products/maka/workbench/tests/fixtures/permission-settings.tsx",
     "products/maka/workbench/tests/fixtures/models-settings.tsx",
+    "products/maka/workbench/tests/fixtures/connection-models.tsx",
+    "products/maka/workbench/tests/fixtures/channels-settings-hub.tsx",
+    "products/maka/workbench/tests/fixtures/quick-fallbacks.tsx",
+    "products/maka/workbench/tests/fixtures/quick-settings.tsx",
+    "products/maka/workbench/tests/fixtures/quick-tool-registry.tsx",
+    "products/maka/workbench/tests/fixtures/settings-journal.tsx",
     "products/maka/workbench/tests/fixtures/terminal-sidebar.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-project-menu.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
+    "products/maka/workbench/tests/fixtures/subagent-panel-menu.tsx",
     "products/maka/workbench/tests/fixtures/skill-input.tsx",
-    "products/maka/workbench/tests/fixtures/subagent-settings.tsx",
+    "products/maka/workbench/tests/fixtures/skill-input-height.tsx",
+    "products/maka/workbench/tests/fixtures/composer-selection.tsx",
+    "products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
+    "products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",
+    "products/maka/workbench/tests/fixtures/role-select.tsx",
+    "products/maka/workbench/tests/fixtures/role-settings.tsx",
     "products/maka/workbench/tests/fixtures/mermaid-view.tsx",
     "products/maka/workbench/tests/fixtures/spec-view.tsx",
     "products/maka/workbench/tests/fixtures/request-metrics.tsx",
+    "products/maka/workbench/tests/fixtures/room-members.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-sort-segment.tsx",
+    "products/maka/workbench/tests/fixtures/sidebar-relative-time.tsx",
     "products/maka/workbench/tests/fixtures/turn-usage.tsx",
+    "products/maka/workbench/tests/fixtures/tool-image-gallery.tsx",
+    "products/maka/workbench/tests/fixtures/whats-new.tsx",
     "products/maka/terminal-shell/tests/real_host/permission_preview.tsx",
     "plugins/agent/conversations/ui/index.tsx",
     "plugins/agent/composer/ui/index.tsx",
     "plugins/settings/settings/ui.tsx",
     "plugins/application/applications/ui.tsx",
+    "plugins/application/calculator/ui.tsx",
     "plugins/application/dictation/ui.tsx",
     "plugins/application/clipboard-history/ui.tsx",
     "plugins/application/file-search/ui.tsx",
     "plugins/application/quick-library/ui.tsx",
+    "plugins/application/quick-chat/ui/index.tsx",
+    "plugins/application/quick-notes/ui/index.tsx",
+    "plugins/application/quick-qa/ui/index.tsx",
+    "plugins/application/notes/ui/index.tsx",
     "plugins/application/screenshot/ui.tsx",
     "plugins/application/symbols/ui.tsx",
     "plugins/workspace/workspace-files/ui/index.tsx",
@@ -105,6 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .sets()
         .into_iter()
         .map(Into::into)
+        .chain(std::iter::once(nsh_system_controls::registry().into()))
         .chain(std::iter::once(
             maka_workbench::bindings::ui_set_description(),
         ))
@@ -116,6 +155,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "nsh/tokens.d.ts".to_owned(),
         nsh_bundler::tokens_declaration(&tokens),
     ));
+    // Both shells type their message catalogs independently of nsh/i18n.
+    definitions.push((
+        "nsh/translations.d.ts".to_owned(),
+        nsh_bundler::translations_declaration(&Default::default()),
+    ));
 
     let types = output.join(".nsh/types");
     for (name, contents) in definitions {
@@ -125,7 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &output.join(".nsh/tsconfig.json"),
         nsh_bundler::TSCONFIG_BASE.as_bytes(),
     )?;
-    // Keep the base config's generated globals, assets and tokens in `files`.
+    // Keep NSH's generated declarations in `files`.
     let config = serde_json::json!({
         "extends": "./.nsh/tsconfig.json",
         "compilerOptions": {

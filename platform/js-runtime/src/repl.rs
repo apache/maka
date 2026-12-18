@@ -29,7 +29,7 @@ use deno_core::{
     InspectorMsg, InspectorMsgKind, InspectorSessionKind, JsRuntime, JsRuntimeInspector,
     RuntimeOptions, v8,
 };
-use maka_agent_facts::tools::ToolExecutor;
+use maka_agent_facts::tools::{ToolError, ToolExecutor};
 use maka_code_runtime::{ToolScope, complete};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -203,9 +203,10 @@ async fn serve(
             "maka:repl/bootstrap",
             format!(
                 r#"(() => {{
-        const [call, emit] = (() => {{
+        const [call, emit, sleep] = (() => {{
             const opTool = Deno.core.ops.op_maka_tool;
             const opEmit = Deno.core.ops.op_maka_emit;
+            const opSleep = Deno.core.ops.op_maka_sleep;
             const stringify = JSON.stringify;
             const ErrorClass = Error;
             for (const name of ["Deno", "console", "Atomics", "SharedArrayBuffer", "WebAssembly", "__bootstrap"])
@@ -217,6 +218,7 @@ async fn serve(
                     return opTool(name, json);
                 }},
                 opEmit,
+                opSleep,
             ];
         }})();
         {{
@@ -290,6 +292,7 @@ async fn serve(
         let interrupted = CancellationToken::new();
         let interrupt = interrupted.clone();
         let budget = request.context.timeout_budget(request.timeout);
+        runtime.op_state().borrow_mut().put(budget.clone());
         let timeout = budget.clone();
         let monitor = host.spawn(async move {
             tokio::select! {
@@ -377,6 +380,10 @@ async fn serve(
         // This closes the VM producer, including queued operations that have
         // not obtained Host execution custody. Accepted effects retain the
         // Host's original Run cancellation source and their exact futures.
+        runtime
+            .op_state()
+            .borrow_mut()
+            .try_take::<maka_code_runtime::CellTimeoutBudget>();
         scope.cancel();
         finished.cancel();
         monitor
@@ -425,8 +432,19 @@ async fn serve(
         } else {
             Ok(complete(result, scope.calls()))
         };
-        // An abort during native settlement still requires reset.
-        if result.is_err() {
+        // Settled unknown external effects keep a healthy V8 isolate alive so
+        // follow-up calls can inspect UI state without losing bindings. If the
+        // host closed admission for unconfirmed cleanup, the caller retires it.
+        let keep_alive = !poisoned
+            && !owner_stopped
+            && !request.cancellation.is_cancelled()
+            && matches!(
+                &result,
+                Err(CellAbort::Tool(
+                    ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }
+                ))
+            );
+        if result.is_err() && !keep_alive {
             stopped.cancel();
         }
         let _ = request.reply.send(result);

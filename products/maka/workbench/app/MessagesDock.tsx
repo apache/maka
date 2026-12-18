@@ -17,15 +17,15 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
+import { hasOpenModalSurface } from './ModalDialog';
 import type {
   AgentQueueAction,
   AgentQueueMessageResult,
@@ -35,7 +35,16 @@ import type {
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { PendingMessage } from './PendingMessage';
-import { C, bodyTextStyle, captionTextStyle, controlStyle } from './ui';
+import {
+  C,
+  bodyTextStyle,
+  captionTextStyle,
+  controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  PILL,
+} from './ui';
 import { Icon } from './Icon';
 
 type RowAction = {
@@ -59,18 +68,22 @@ function hasContent(edit: Editing): boolean {
 
 function quotePreview(quotes: Review['quotes']): string {
   return quotes
-    .map(({ text }) => (text.length > 240 ? text.slice(0, 240) + '…' : text))
+    .map(({ text, note }) => {
+      const excerpt = text.length > 240 ? text.slice(0, 240) + '…' : text;
+      return note ? `> ${excerpt}\n${note}` : excerpt;
+    })
     .join('\n\n');
 }
-const actionStyle = {
-  ...controlStyle,
-  width: 32,
-  height: 32,
-  paddingHorizontal: 8,
-  alignItems: 'center',
-  justifyContent: 'center',
-  borderRadius: 16,
-} as const;
+const actionStyle = () =>
+  ({
+    ...controlStyle(),
+    width: 32,
+    height: 32,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius(PILL),
+  }) as const;
 
 // Queue content belongs to the existing Host watch. Only an uncommitted inline
 // edit and the current action's receipt/observation fence are local to this view.
@@ -205,15 +218,13 @@ export function createMessagesDock(
   const act = async (request: RowAction) => {
     if (!alive || !connected() || request.sessionId !== queue.sessionId || busy()) return;
     const row = entry(request.messageId);
-    if (!row || request.revision !== revision()) {
-      setError(
-        uiMessage('The queue changed before this action. Select the current row again.'),
-        request.kind === 'promote' ? request.messageId : undefined,
-      );
+    if (!row) {
+      setError(missingMessage(), request.kind === 'promote' ? request.messageId : undefined);
       return;
     }
+    const currentRevision = revision();
     if (request.kind === 'edit') {
-      const result = await read(row.messageId, request.revision);
+      const result = await read(row.messageId, currentRevision);
       if (result && alive) {
         review.set(null);
         composing.set(false);
@@ -226,7 +237,7 @@ export function createMessagesDock(
         });
       }
     } else {
-      await change(request.revision, { kind: request.kind, messageId: row.messageId });
+      await change(currentRevision, { kind: request.kind, messageId: row.messageId });
     }
   };
   const save = async () => {
@@ -321,9 +332,8 @@ export function createMessagesDock(
               accessibilityLabel={tr('Dismiss error')}
               tooltip={textTooltip(() => tr('Dismiss error'))}
               onPress={inputAction(clearError, null)}
-              style={actionStyle}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
-              focusStyle={{ backgroundColor: C.line }}
+              style={actionStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="close" color={C.muted} />
             </Button>
@@ -384,7 +394,7 @@ export function createMessagesDock(
                         gap: 8,
                       }}
                     >
-                      <Icon name="queue" color={C.muted} />
+                      <Icon name="queue" color={C.secondary} />
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.secondary, flex: 1 },
@@ -400,9 +410,8 @@ export function createMessagesDock(
                         tooltip={textTooltip(() => tr('Edit message'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('edit'))}
-                        style={actionStyle}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.line }}
+                        style={actionStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="edit" color={C.muted} />
                       </Button>
@@ -413,9 +422,8 @@ export function createMessagesDock(
                         tooltip={textTooltip(() => tr('Remove message'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('retract'))}
-                        style={actionStyle}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.line }}
+                        style={actionStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="close" color={C.muted} />
                       </Button>
@@ -426,9 +434,8 @@ export function createMessagesDock(
                         tooltip={textTooltip(() => tr('Steer now · use in the current turn'))}
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('promote'))}
-                        style={actionStyle}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.line }}
+                        style={actionStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="send" color={C.muted} />
                       </Button>
@@ -442,20 +449,21 @@ export function createMessagesDock(
         </If>
         <Each of={editing() ? [editing()!] : []} key={(edit) => edit.messageId}>
           {(edit) => {
-            let unbind = () => {};
-            cleanup(() => unbind());
+            const focused = signal(false);
+            effect(() => {
+              if (!focused() || hasOpenModalSurface()) return;
+              return keymap.bind(
+                'escape',
+                () => {
+                  if (!composing()) cancel();
+                },
+                { when: 'always' },
+              );
+            });
             return (
               <Scroll
-                ref={(node) => {
-                  unbind();
-                  unbind = keymap.bind(
-                    'escape',
-                    () => {
-                      if (!composing()) cancel();
-                    },
-                    { when: 'always', within: node },
-                  );
-                }}
+                onFocusIn={() => focused.set(true)}
+                onFocusOut={() => focused.set(false)}
                 style={{ maxHeight: height(), minHeight: 0, flexShrink: 1, flexGrow: 0 }}
               >
                 <View style={{ padding: 12, gap: 8 }}>
@@ -508,7 +516,7 @@ export function createMessagesDock(
                         accessibilityLabel={tr('Keep my queued message edit')}
                         disabled={busy() !== null}
                         onPress={inputAction(resolveReview, false)}
-                        style={controlStyle}
+                        style={controlStyle()}
                       >
                         <Text style={{ color: C.secondary }}>{tr('Keep my edit')}</Text>
                       </Button>
@@ -516,7 +524,7 @@ export function createMessagesDock(
                         accessibilityLabel={tr('Use current queued message')}
                         disabled={busy() !== null}
                         onPress={inputAction(resolveReview, true)}
-                        style={controlStyle}
+                        style={controlStyle()}
                       >
                         <Text style={{ color: C.secondary }}>{tr('Use current message')}</Text>
                       </Button>
@@ -534,18 +542,17 @@ export function createMessagesDock(
                         !hasContent(edit())
                       }
                       onPress={inputAction(save, null)}
-                      style={controlStyle}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ backgroundColor: C.line }}
+                      style={controlStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
-                      <Text style={{ color: C.accent }}>{tr('Save')}</Text>
+                      <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
                     </Button>
                     <If when={entry(edit().messageId) && edit().revision !== revision()}>
                       <Button
                         accessibilityLabel={tr('Review current queued message')}
                         disabled={!connected() || busy() !== null}
                         onPress={inputAction(reviewLatest, null)}
-                        style={controlStyle}
+                        style={controlStyle()}
                       >
                         <Text style={{ color: C.secondary }}>{tr('Review current message')}</Text>
                       </Button>
@@ -554,7 +561,7 @@ export function createMessagesDock(
                       <Button
                         accessibilityLabel={tr('Copy queued message edit')}
                         onPress={inputAction(copyEdit, null)}
-                        style={controlStyle}
+                        style={controlStyle()}
                       >
                         <Text style={{ color: C.secondary }}>
                           {copied() === edit().text ? tr('Edit copied') : tr('Copy edit')}
@@ -565,7 +572,7 @@ export function createMessagesDock(
                       accessibilityLabel={tr('Cancel queued message edit')}
                       disabled={busy() !== null}
                       onPress={inputAction(cancel, null)}
-                      style={controlStyle}
+                      style={controlStyle()}
                     >
                       <Text style={{ color: C.muted }}>{tr('Cancel')}</Text>
                     </Button>

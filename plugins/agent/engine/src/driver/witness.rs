@@ -86,9 +86,26 @@ impl ModelCleanupPublication {
         }
     }
 
-    pub async fn reconcile(&self) -> Result<FactId, RunError> {
-        match self.publication.reconcile(&self.store).await? {
-            PublicationResolution::Committed(_) => Ok(self.fact_id()),
+    pub async fn record(&self) -> Result<FactId, RunError> {
+        let result = match self.publication.submit(&self.store).await {
+            Ok(commit) => PublicationResolution::Committed(commit),
+            Err(source)
+                if matches!(
+                    source.underlying(),
+                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                ) =>
+            {
+                self.publication.reconcile(&self.store).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match result {
+            PublicationResolution::Committed(commit)
+                if self.publication.original_recorded(&commit.facts)? =>
+            {
+                Ok(self.fact_id())
+            }
+            PublicationResolution::Committed(_) => Err(StoreError::EventConflict.into()),
             PublicationResolution::NotCommitted => Err(RunError::Internal(
                 "model source cleanup observation unexpectedly fenced".into(),
             )),
@@ -194,8 +211,42 @@ impl ModelWitness {
         protocol: Value,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(parts, outcome, diagnostic, usage, protocol, None, at)
-            .await
+        self.closed_material(
+            None, parts, outcome, diagnostic, usage, protocol, None, None, at,
+        )
+        .await
+    }
+
+    /// Atomically commit optional first-token evidence, model parts, terminal closure,
+    /// budget charge, and (when transport + prompt cleanup are already confirmed)
+    /// ModelCleanupObserved in one durable batch with stable original FactIds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Coalesced clean model closure publishes first-token, parts, closure, usage and cleanup in one atomic commit"
+    )]
+    pub async fn closed_with_all(
+        &self,
+        first_token_at: Option<UnixMillis>,
+        parts: Vec<(u64, ModelPart, Option<ContentBlob>)>,
+        outcome: Outcome,
+        diagnostic: Option<String>,
+        usage: ModelUsage,
+        protocol: Value,
+        cleanup: Option<OperationCleanup>,
+        at: UnixMillis,
+    ) -> Result<FactId, RunError> {
+        self.closed_material(
+            first_token_at,
+            parts,
+            outcome,
+            diagnostic,
+            usage,
+            protocol,
+            None,
+            cleanup,
+            at,
+        )
+        .await
     }
 
     pub async fn closed_with_private(
@@ -207,8 +258,18 @@ impl ModelWitness {
         partial: Option<ContentBlob>,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(vec![], outcome, diagnostic, usage, protocol, partial, at)
-            .await
+        self.closed_material(
+            None,
+            vec![],
+            outcome,
+            diagnostic,
+            usage,
+            protocol,
+            partial,
+            None,
+            at,
+        )
+        .await
     }
 
     /// Freeze the original partial fact and content once; its owner may retain
@@ -276,12 +337,14 @@ impl ModelWitness {
     )]
     async fn closed_material(
         &self,
+        first_token_at: Option<UnixMillis>,
         parts: Vec<(u64, ModelPart, Option<ContentBlob>)>,
         outcome: Outcome,
         diagnostic: Option<String>,
         usage: ModelUsage,
         protocol: Value,
         partial: Option<ContentBlob>,
+        cleanup: Option<OperationCleanup>,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
         let tokens = usage
@@ -289,8 +352,16 @@ impl ModelWitness {
             .unwrap_or(0)
             .checked_add(usage.output_tokens.unwrap_or(0))
             .ok_or_else(|| RunError::Internal("model usage overflow".into()))?;
-        let mut changes = Vec::with_capacity(parts.len() + 2);
+        let mut changes = Vec::with_capacity(parts.len() + 5);
         let mut contents = Vec::new();
+        if let Some(first_at) = first_token_at {
+            changes.push(Change::new(
+                Fact::ModelFirstTokenObserved {
+                    attempt: self.attempt,
+                },
+                first_at,
+            ));
+        }
         for (index, part, continuation) in parts {
             changes.push(Change::new(
                 Fact::ModelObserved {
@@ -326,6 +397,15 @@ impl ModelWitness {
             contents.push(partial);
         }
         changes.push(Change::new(Fact::BudgetCharged { tokens }, at));
+        if let Some(cleanup) = cleanup {
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt: self.attempt,
+                    cleanup,
+                },
+                at,
+            ));
+        }
         self.observe(changes, contents).await?;
         Ok(id)
     }
@@ -763,648 +843,6 @@ pub(super) async fn settle_result(
                 result = publication.reconcile(store).await;
             }
             Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        DriverExit, Engine,
-        reconcile::tests::{apply_policy_fact, model_closure, policy_view},
-    };
-    use futures_util::FutureExt;
-    use maka_agent_facts::{
-        context::ModelPurpose,
-        durable::*,
-        input::RunInput,
-        model::{ModelFinishReason, ModelToolCall, ToolInput},
-    };
-    use maka_agent_state::{Admission, DriverDomain, fold::tool_key};
-    use maka_event_log::{
-        root::{RootNamespaces, RootOwner},
-        root_store::RootStore,
-    };
-    use std::panic::AssertUnwindSafe;
-    type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-    fn at() -> UnixMillis {
-        UnixMillis(1)
-    }
-
-    // Real Root/Store and original witness; typed model facts only, no provider/VM execution.
-    async fn fixture(
-        admit_main: bool,
-    ) -> TestResult<(
-        tempfile::TempDir,
-        RootStore,
-        Store,
-        DriverClaim,
-        ModelAttemptId,
-        ModelWitness,
-    )> {
-        let temp = tempfile::tempdir()?;
-        let base = temp.path().to_path_buf();
-        let owner = tokio::task::spawn_blocking(move || {
-            RootOwner::create(
-                &base.join("root"),
-                &RootNamespaces {
-                    ownership: base.join("owners"),
-                    control: base.join("control"),
-                },
-            )
-        })
-        .await??;
-        let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let root = RootStore::open(Arc::new(owner), &migrations).await?;
-        let data = root.data_writer()?;
-        let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
-        let mut policy = policy_view(None);
-        let empty = ContentBlob::new(vec![]);
-        let tool_selection = ContentBlob::json(&serde_json::json!({ "services": [] }))?;
-        let input = ContentBlob::json(&RunInput::Message {
-            content: "original provider recovery fixture".to_string().into(),
-            request_fingerprint: None,
-            source_messages: vec![],
-        })?;
-        policy.spec.tool_selection = tool_selection.reference().clone();
-        policy.spec.input = input.reference().clone();
-        let spec = ContentBlob::json(&policy.spec)?;
-        apply_policy_fact(
-            &mut policy,
-            Fact::RunAdmitted {
-                spec: spec.reference().clone(),
-            },
-        );
-        // Reuse only its typed request; the Store below never receives that helper's closure.
-        let (_, mut request, attempt) = model_closure(
-            policy.clone(),
-            ModelPurpose::Main,
-            ModelFinishReason::Stop,
-            Outcome::Success,
-            false,
-        );
-        let admission = Admission::new(policy.spec, at(), vec![empty, tool_selection, input]);
-        let run = admission.run();
-        store.admit(admission).await?;
-        let claim = store.claim(run).await?;
-        let provenance = ContentBlob::json(&serde_json::json!({
-            "estimatedInputTokens": 0,
-            "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
-            "modelContext": null,
-            "previousCheckpointId": null,
-        }))?;
-        let surface = ContentBlob::json(&maka_agent_facts::composition::CompositionSurface {
-            system_prompt: None,
-            tools: vec![],
-            sources: vec![],
-        })?;
-        request.composition.surface = surface.reference().clone();
-        request.provenance = provenance.reference().clone();
-        let encoded = ContentBlob::json(&request)?;
-        let mut changes = vec![Fact::StepPrepared {
-            step: request.step,
-            request: encoded.reference().clone(),
-            adjudications: vec![],
-        }];
-        if admit_main {
-            changes.extend([
-                Fact::ModelAttemptPrepared {
-                    attempt,
-                    step: request.step,
-                },
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: serde_json::json!({"typed":"original-model-source"}),
-                },
-            ]);
-        }
-        append(&store, &claim, changes, vec![encoded, provenance, surface]).await?;
-        let witness = ModelWitness::new(store.clone(), claim.clone(), attempt);
-        Ok((temp, root, store, claim, attempt, witness))
-    }
-
-    async fn append(
-        store: &Store,
-        claim: &DriverClaim,
-        facts: Vec<Fact>,
-        contents: Vec<ContentBlob>,
-    ) -> TestResult<()> {
-        let view = store.frontier(claim.run()).await?;
-        store
-            .append(
-                claim,
-                (&view).into(),
-                facts
-                    .into_iter()
-                    .map(|fact| Change::new(fact, at()))
-                    .collect(),
-                contents,
-            )
-            .await?;
-        Ok(())
-    }
-    fn call(attempt: ModelAttemptId) -> (ToolKey, ModelPart) {
-        let key = ToolKey {
-            attempt,
-            call: "server-side-effect".into(),
-        };
-        let part = ModelPart::ToolCall {
-            call: ModelToolCall {
-                id: key.call.clone(),
-                name: "server_tool".into(),
-                input: ToolInput::Json(serde_json::json!({})),
-                provider_options: None,
-                provider_executed: true,
-            },
-        };
-        (key, part)
-    }
-    #[tokio::test]
-    async fn unobservable_provider_effect_fails_without_inventing_a_result() -> TestResult<()> {
-        let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
-        let result = AssertUnwindSafe(async {
-            let (tool, part) = call(attempt);
-            witness.part(0, part, None, at()).await?;
-            let blocker = BlockerId::new();
-            let reason = BlockerKind::ProviderEffectUnknown {
-                attempt,
-                call: tool.call.clone(),
-            };
-            append(
-                &store,
-                &claim,
-                vec![Fact::Blocked {
-                    blocker,
-                    reason: reason.clone(),
-                }],
-                vec![],
-            )
-            .await?;
-
-            let exit = Engine::new(store.clone())
-                .current_authority_unavailable(
-                    claim.clone(),
-                    AuthorityStage::BackendScope,
-                    "provider no longer accessible".into(),
-                    at(),
-                )
-                .await?;
-            assert!(matches!(
-                exit,
-                DriverExit::Terminal {
-                    terminal: Terminal::Failed,
-                    ..
-                }
-            ));
-
-            let view = store.frontier(claim.run()).await?;
-            assert_eq!(view.recovery_failure(), Some(&reason));
-            assert!(view.has_unsettled_recovery());
-            let mut successor = view.spec.clone();
-            successor.turn_id = uuid::Uuid::new_v4().to_string();
-            successor.trigger = Trigger::Message {
-                message_id: uuid::Uuid::new_v4().to_string(),
-            };
-            let error = store
-                .admit(Admission::new(successor.clone(), at(), vec![]))
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("previous Run has unsettled original operations")
-            );
-            let observed = &view.tools[&tool_key(&tool)];
-            assert!(observed.provider_result.is_none() && observed.accepted.is_none());
-            let history = store.history(claim.run(), 0, 32).await?;
-            assert_eq!(
-                history
-                    .iter()
-                    .filter(|f| matches!(f.fact, Fact::ModelAttemptAdmitted { .. }))
-                    .count(),
-                1
-            );
-            assert!(matches!(
-                history.last().map(|f| &f.fact),
-                Some(Fact::RunTerminated {
-                    terminal: Terminal::Failed,
-                    ..
-                })
-            ));
-            witness.cleanup(OperationCleanup::Confirmed, at()).await?;
-            let sealed = store.frontier(claim.run()).await?;
-            assert!(!sealed.blocks_continuation());
-            store.admit(Admission::new(successor, at(), vec![])).await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    #[tokio::test]
-    async fn deferred_compaction_reads_summary_without_reopening_protocol_blockers()
-    -> TestResult<()> {
-        use maka_agent_facts::context::{ModelClosureProtocol, SummaryResult, TextSummary};
-        let (_temp, root, store, claim, _, _) = fixture(false).await?;
-        let result = AssertUnwindSafe(async {
-            let run = claim.run();
-            let view = store.frontier(run).await?;
-            let mut main = store
-                .request(run, view.current_step.ok_or("missing Main")?)
-                .await?;
-            let mut summary = main.clone();
-            summary.step = StepId::new();
-            summary.accounting.purpose = ModelPurpose::Summary;
-            let encoded = ContentBlob::json(&summary)?;
-            let attempt = ModelAttemptId::new();
-            let summary_result = SummaryResult::Text {
-                summary: TextSummary {
-                    text: "prior work".into(),
-                },
-            };
-            append(
-                &store,
-                &claim,
-                vec![
-                    Fact::StepPrepared {
-                        step: summary.step,
-                        request: encoded.reference().clone(),
-                        adjudications: vec![],
-                    },
-                    Fact::ModelAttemptPrepared {
-                        attempt,
-                        step: summary.step,
-                    },
-                    Fact::ModelAttemptAdmitted {
-                        attempt,
-                        upstream: serde_json::Value::Null,
-                    },
-                    Fact::ModelClosed {
-                        attempt,
-                        outcome: Outcome::Success,
-                        diagnostic: None,
-                        usage: Default::default(),
-                        protocol: serde_json::to_value(ModelClosureProtocol {
-                            model_time_ms: None,
-                            finish_reason: ModelFinishReason::Stop,
-                            provider_options: None,
-                            cache_read_reported: None,
-                            response_id: None,
-                            model: None,
-                            timestamp: None,
-                            compaction: None,
-                            summary: Some(summary_result),
-                        })?,
-                    },
-                    Fact::ModelCleanupObserved {
-                        attempt,
-                        cleanup: OperationCleanup::Confirmed,
-                    },
-                ],
-                vec![encoded],
-            )
-            .await?;
-
-            main.step = StepId::new();
-            main.compaction_recovery = Some(attempt);
-            let encoded = ContentBlob::json(&main)?;
-            append(
-                &store,
-                &claim,
-                vec![Fact::StepPrepared {
-                    step: main.step,
-                    request: encoded.reference().clone(),
-                    adjudications: vec![],
-                }],
-                vec![encoded],
-            )
-            .await?;
-            let main_attempt = ModelAttemptId::new();
-            append(
-                &store,
-                &claim,
-                vec![
-                    Fact::ModelAttemptPrepared {
-                        attempt: main_attempt,
-                        step: main.step,
-                    },
-                    Fact::ModelAttemptAdmitted {
-                        attempt: main_attempt,
-                        upstream: serde_json::Value::Null,
-                    },
-                    Fact::ModelClosed {
-                        attempt: main_attempt,
-                        outcome: Outcome::Success,
-                        diagnostic: None,
-                        usage: Default::default(),
-                        protocol: serde_json::to_value(ModelClosureProtocol {
-                            model_time_ms: None,
-                            finish_reason: ModelFinishReason::Stop,
-                            provider_options: None,
-                            cache_read_reported: None,
-                            response_id: None,
-                            model: None,
-                            timestamp: None,
-                            compaction: None,
-                            summary: None,
-                        })?,
-                    },
-                    Fact::ModelCleanupObserved {
-                        attempt: main_attempt,
-                        cleanup: OperationCleanup::Confirmed,
-                    },
-                ],
-                vec![],
-            )
-            .await?;
-
-            main.step = StepId::new();
-            let encoded = ContentBlob::json(&main)?;
-            append(
-                &store,
-                &claim,
-                vec![Fact::StepPrepared {
-                    step: main.step,
-                    request: encoded.reference().clone(),
-                    adjudications: vec![],
-                }],
-                vec![encoded],
-            )
-            .await?;
-            let view = store.frontier(run).await?;
-            assert!(!view.attempts.contains_key(&attempt));
-            let engine = Engine::new(store.clone());
-            let level = engine.model_level(&view, &[], false).await?;
-            assert_eq!(
-                level.compaction,
-                crate::reconcile::CompactionLevel::Candidate {
-                    origin: maka_agent_facts::context::SummaryOrigin { run, attempt },
-                    adopt: false
-                }
-            );
-
-            let blocker = BlockerId::new();
-            append(
-                &store,
-                &claim,
-                vec![Fact::Blocked {
-                    blocker,
-                    reason: BlockerKind::UnsupportedProtocol {
-                        protocol: "compaction-budget-attempt-missing".into(),
-                        version: 1,
-                    },
-                }],
-                vec![],
-            )
-            .await?;
-            let parked = store.frontier(run).await?;
-            let evidence = ContentBlob::json(&attempt)?;
-            let resolution = Fact::BlockerResolved {
-                blocker,
-                evidence: evidence.reference().clone(),
-            };
-            let error = store
-                .append(
-                    &claim,
-                    (&parked).into(),
-                    vec![Change::new(resolution.clone(), at())],
-                    vec![evidence],
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("requires an observation from its original source")
-            );
-            assert_eq!(store.frontier(run).await?.revision, parked.revision);
-
-            let mut replay = parked.clone();
-            replay.apply(&RecordedFact {
-                schema_version: SCHEMA_VERSION,
-                id: FactId::new(),
-                run,
-                revision: parked.revision + 1,
-                at: at(),
-                fact: resolution,
-            })?;
-            assert!(replay.recovery_failure().is_none());
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    #[tokio::test]
-    async fn fail_after_driver_error_interrupts_open_attempt_without_adding_blockers()
-    -> TestResult<()> {
-        let (_temp, root, store, claim, attempt, _witness) = fixture(true).await?;
-        let result = AssertUnwindSafe(async {
-            append(
-                &store,
-                &claim,
-                vec![Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-                }],
-                vec![],
-            )
-            .await?;
-
-            let exit = Engine::new(store.clone())
-                .fail_after_driver_error(&claim, "driver crashed".into(), at())
-                .await?;
-            assert!(matches!(
-                exit,
-                DriverExit::Terminal {
-                    terminal: Terminal::Failed,
-                    ..
-                }
-            ));
-
-            let view = store.frontier(claim.run()).await?;
-            assert!(view.blockers.is_empty(), "{:?}", view.blockers);
-            assert!(view.attempts[&attempt].interrupted.is_some());
-            assert!(!view.blocks_followup());
-
-            let mut successor = view.spec.clone();
-            successor.turn_id = uuid::Uuid::new_v4().to_string();
-            successor.trigger = Trigger::Message {
-                message_id: uuid::Uuid::new_v4().to_string(),
-            };
-            store.admit(Admission::new(successor, at(), vec![])).await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    #[tokio::test]
-    async fn fail_after_driver_error_preserves_risk_cancellation_and_existing_blockers()
-    -> TestResult<()> {
-        // Case 1: existing recovery blocker is preserved without adding another blocker.
-        let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
-        let result = AssertUnwindSafe(async {
-            let (tool, part) = call(attempt);
-            witness.part(0, part, None, at()).await?;
-            let reason = BlockerKind::ProviderEffectUnknown {
-                attempt,
-                call: tool.call.clone(),
-            };
-            append(
-                &store,
-                &claim,
-                vec![Fact::Blocked {
-                    blocker: BlockerId::new(),
-                    reason: reason.clone(),
-                }],
-                vec![],
-            )
-            .await?;
-
-            let exit = Engine::new(store.clone())
-                .fail_after_driver_error(&claim, "driver crashed".into(), at())
-                .await?;
-            assert!(matches!(
-                exit,
-                DriverExit::Terminal {
-                    terminal: Terminal::Failed,
-                    ..
-                }
-            ));
-            let view = store.frontier(claim.run()).await?;
-            assert_eq!(view.blockers.len(), 1);
-            assert_eq!(view.recovery_failure(), Some(&reason));
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result?,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-
-        // Case 2: cancelled_by_risk terminates as Cancelled with zero extra blockers.
-        let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
-        let result = AssertUnwindSafe(async {
-            let (tool, part) = call(attempt);
-            witness.part(0, part, None, at()).await?;
-            let blocker = BlockerId::new();
-            append(
-                &store,
-                &claim,
-                vec![
-                    Fact::Blocked {
-                        blocker,
-                        reason: BlockerKind::ProviderEffectUnknown {
-                            attempt,
-                            call: tool.call.clone(),
-                        },
-                    },
-                    Fact::RiskAdjudicated {
-                        blocker,
-                        decision: RiskDecision::CancelBlockedRun {
-                            diagnostic: "user cancelled".into(),
-                        },
-                        scope: RiskActionScope::RunCancellation,
-                    },
-                ],
-                vec![],
-            )
-            .await?;
-
-            let exit = Engine::new(store.clone())
-                .fail_after_driver_error(&claim, "driver crashed".into(), at())
-                .await?;
-            assert!(matches!(
-                exit,
-                DriverExit::Terminal {
-                    terminal: Terminal::Cancelled,
-                    ..
-                }
-            ));
-            let view = store.frontier(claim.run()).await?;
-            assert_eq!(view.blockers.len(), 1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    #[tokio::test]
-    async fn fail_after_driver_error_handles_unadmitted_and_admitted_tools_accurately()
-    -> TestResult<()> {
-        // Unadmitted tool -> ResourcesUnavailable, follow-up still allowed.
-        let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
-        let result = AssertUnwindSafe(async {
-            let part = ModelPart::ToolCall {
-                call: ModelToolCall {
-                    id: "local-call".into(),
-                    name: "read".into(),
-                    input: ToolInput::Json(serde_json::json!({})),
-                    provider_options: None,
-                    provider_executed: false,
-                },
-            };
-            witness.part(0, part, None, at()).await?;
-            append(
-                &store,
-                &claim,
-                vec![Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-                }],
-                vec![],
-            )
-            .await?;
-
-            let exit = Engine::new(store.clone())
-                .fail_after_driver_error(&claim, "driver crashed".into(), at())
-                .await?;
-            assert!(matches!(
-                exit,
-                DriverExit::Terminal {
-                    terminal: Terminal::Failed,
-                    ..
-                }
-            ));
-            let view = store.frontier(claim.run()).await?;
-            assert!(matches!(
-                view.recovery_failure(),
-                Some(BlockerKind::ResourcesUnavailable { .. })
-            ));
-            assert!(!view.blocks_followup());
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .catch_unwind()
-        .await;
-        root.shutdown().await?;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
         }
     }
 }

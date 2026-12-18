@@ -95,11 +95,14 @@ destination before following it, whatever the link's text says.
   start and end (`https://docs.example.com/guides/getting-…arch=arm64#verify`); in a window too narrow for the line,
   only the path and query give way, again in their middle.
 - A scheme-relative URL (`//cdn.example.com/lib.js`) shows its host the same way. A path of the app's (`/settings`,
-  `docs/intro`) or an `#anchor` shows as written, with control, bidirectional and invisible characters as
-  percent-escapes. A disabled link shows no hint.
+  `docs/intro`), a Windows path (`C:/docs`) or an `#anchor` shows as written, with control, bidirectional and invisible
+  characters as percent-escapes; a path that names a file shows its percent-escapes decoded
+  (`/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md` as `/docs/My Docs/草稿.md`; an escaped `/`, `\`, `?`, `#` or `:` stays
+  written, as does a `?query` or `#fragment` after the path), so the file's name reads, also when a long path is
+  shortened. A disabled link shows no hint.
 - A link's `title` shows above the destination in the same hint (`<Link href="https://nsh.dev/docs" title="The
-  guide">`). It is optional: without it the hint shows the destination alone. It names the page; the link's content
-  and `accessibilityLabel` are still what it reads as.
+  guide">`). It is optional: without it the hint shows the destination alone, and without `href` the hint still
+  shows the title alone. It names the page; the link's content and `accessibilityLabel` are still what it reads as.
 - Links in text show it the same way: a [TextView](./text-view.md) document's links show their Markdown title
   (`[docs](https://example.com "The guide")`) above the destination.
 - An app's [`tooltip`](./tooltip.md) on a link is a separate overlay of its own, not the link's title. It shows above by

@@ -28,11 +28,3 @@ pub struct BrowserDownloadOptions {
     /// The selected service uses a number or its default; path ignores it.
     pub timeout_ms: Option<Value>,
 }
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum BrowserMediaTarget {
-    Locator { locator: super::LocatorPlan },
-    Coordinates { x: Value, y: Value },
-    DomNode { node_id: String },
-}

@@ -41,6 +41,12 @@ pub(crate) fn finish(
 ) -> Result<output::Finish> {
     let usage: Usage = serde_json::from_value(raw.clone())
         .map_err(|e| Error::invalid(e.to_string(), raw.clone()))?;
+    if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
+        return Err(Error::invalid(
+            "Anthropic usage requires input_tokens and output_tokens.",
+            raw,
+        ));
+    }
     from_usage(
         &usage,
         raw,
@@ -51,6 +57,21 @@ pub(crate) fn finish(
         namespace,
     )
 }
+pub(crate) fn normalized_usage(usage: &Usage) -> Result<output::Usage> {
+    let counts = usage.totals()?;
+    Ok(output::Usage {
+        input: counts.input,
+        uncached_input: counts.uncached_input.map(i128::from),
+        cache_read: counts.cache_read,
+        cache_write: counts.cache_write,
+        output: counts.output,
+        reasoning: counts.reasoning,
+        text: counts
+            .output
+            .zip(counts.reasoning)
+            .map(|(total, reasoning)| i128::from(total) - i128::from(reasoning)),
+    })
+}
 pub(crate) fn from_usage(
     usage: &Usage,
     raw: Value,
@@ -60,7 +81,8 @@ pub(crate) fn from_usage(
     json_answer: bool,
     namespace: Option<&str>,
 ) -> Result<output::Finish> {
-    let counts = usage.totals()?;
+    let reason = reason(end.stop_reason.as_deref(), json_answer);
+    let normalized = normalized_usage(usage)?;
     let iterations = raw["iterations"].as_array().map(|items|items.iter().map(|item| {
         let mut value = json!({"type":item["type"],"inputTokens":item["input_tokens"],"outputTokens":item["output_tokens"]});
         if let Some(model) = item["model"].as_str() { value["model"] = json!(model); }
@@ -104,20 +126,9 @@ pub(crate) fn from_usage(
             .insert(namespace.into(), details);
     }
     Ok(output::Finish {
-        reason: reason(end.stop_reason.as_deref(), json_answer),
+        reason,
         raw_reason: end.stop_reason,
-        usage: Some(output::Usage {
-            input: Some(counts.input),
-            uncached_input: Some(i128::from(counts.uncached_input)),
-            cache_read: usage.cache_read_input_tokens,
-            cache_write: Some(counts.cache_write),
-            output: Some(counts.output),
-            reasoning: counts.reasoning,
-            text: counts
-                .reasoning
-                .map(|r| i128::from(counts.output) - i128::from(r)),
-            raw: Some(raw),
-        }),
+        usage: Some(normalized),
         extensions,
     })
 }

@@ -65,6 +65,44 @@ nsh certify --root keys/root.secret --key keys/release.pub --apps com.example.no
 
 `nsh package` 会把 `"updater"` 和 `build` 写进应用，所以应用信任哪些根密钥、拿哪个构建号和包比较，在构建应用时就已确定。只有用这份配置构建的应用才接收 OTA 更新：请在第一次 OTA 发布前先发布这样一个应用构建。
 
+### 运行时指定的更新源
+
+有些应用只发一个构建，给多个服务器用，用户登录时才选择服务器，应用到那时才知道更新源的地址。整包和 OTA 都要在运行时指定清单时，可配置[共用的运行时更新源](./app-updates.md#运行时指定的更新源)。
+只为 OTA 开启时，在 `packages` 下设置 `"source": "runtime"`。
+
+```json
+{
+  "updater": {
+    "publicKey": "<keys/update.pub 的内容>",
+    "packages": {
+      "roots": ["<keys/root.pub 的内容>"],
+      "source": "runtime"
+    }
+  }
+}
+```
+
+每次检查时传入清单的 URL：
+
+```tsx
+import { checkForPackage, downloadPackage } from "nsh/updater";
+
+const url = new URL("/updates/latest.json", serverOrigin).href;
+if (await checkForPackage({ url })) {
+  await downloadPackage(); // 下载这次检查找到的包
+}
+```
+
+代码能决定的只有这个 URL，密钥仍然来自应用本身：必须配 `publicKey`，清单要用它签名，包要由某个根密钥认证的发布密钥签名。服务器填错了或被人控制，也只能给出通不过这些校验的包。这时 `"github"` 和 `"url"` 可以不写；不写时 `checkForPackage()` 必须传 `url`，`checkForUpdate()` 会 reject，因为没有新应用的来源。
+
+更新源必须是 HTTPS。内网服务器没有 TLS 时，在 `"source"` 旁边加上 `"allowHttp": true`。明文 HTTP 下签名校验照常进行，但网络上的人能看到更新流量，也能拦下它。NSH 限制了他们还能做的事：
+
+- 通过明文 HTTP 提供的签名、多语言说明和包必须与清单同源（协议、主机和端口相同）。内置下载客户端允许重定向到同源、HTTPS 或用于本地测试的回环 HTTP 地址。
+- 构建号不比当前运行代码新的包永远不会提供；已经接受过的构建之前的旧构建，应用也会拒绝（[回滚保护](#回滚保护)）。重放一份旧的、签名有效的清单，什么也拿不到。
+- 带用户名或密码的更新源 URL 会被拒绝。NSH 不给更新请求加任何凭据。
+
+`allowHttp` 只对运行时指定的更新源生效；`"url"`、`"github"` 和 `"channels"` 仍然只能是 HTTPS。
+
 ### CI 密钥
 
 把发布密钥、它的证书和清单密钥存为发布仓库的 secret：
@@ -86,7 +124,8 @@ gh secret set NSH_UPDATE_KEY < keys/update.secret
 ```sh
 mkdir -p dist
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.notes-13.nshpkg
-nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist
+nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/v1.2.1"
 ```
 
 `nsh publish` 以 release 模式构建应用并签名，id、`version` 和 `build` 取自 `nsh.json`（可用 `--app-version` 和 `--build` 覆盖）。`nsh update-manifest` 按应用 id 和 `nsh.json` 中的根密钥校验包，然后写出带 `"package"` 的 `dist/latest.json`，并签名为 `dist/latest.json.sig`：
@@ -100,7 +139,7 @@ nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.m
   "package": {
     "version": "1.2.1",
     "build": 13,
-    "url": "com.example.notes-13.nshpkg",
+    "url": "https://github.com/<owner>/<repo>/releases/download/v1.2.1/com.example.notes-13.nshpkg",
     "sha256": "9f2c…",
     "size": 48213,
     "minRuntime": "0.4.0"
@@ -108,7 +147,7 @@ nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.m
 }
 ```
 
-包的 `url` 是它的文件名，与清单放在一起；`--base-url` 可以放到别处。只有包的版本不传压缩包也不传 `--link`，所以 `checkForUpdate` 在其中找不到新应用。一个版本也可以两者都有：`nsh update-manifest *.tar.gz *.zip --package … --link ios=…`（见[应用更新](./app-updates.md#发布新版本)）。
+包的 `url` 是它的文件名，与清单放在一起；`--base-url` 可以放到别处。在 GitHub 上用这个 Release 自己的 `releases/download/<tag>`，这样发布新版本后地址不会跟着移动。只有包的版本不传压缩包也不传 `--link`，所以 `checkForUpdate` 在其中找不到新应用。一个版本也可以两者都有：`nsh update-manifest *.tar.gz *.zip --package … --link ios=…`（见[应用更新](./app-updates.md#发布新版本)）。
 
 把包、`latest.json` 和 `latest.json.sig` 上传到 GitHub Release：
 
@@ -134,16 +173,13 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write # 创建 release
-    env:
-      # 构建线上应用所用的 nsh，例如 v0.5.0（仓库变量）；为空时用最新版
-      NSH_VERSION: ${{ vars.NSH_VERSION }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # 构建线上应用所用的 nsh，例如 v0.5.0（仓库变量）；为空时用最新版
+          version: ${{ vars.NSH_VERSION }}
 
       - name: Write the keys
         env:
@@ -161,7 +197,8 @@ jobs:
           mkdir -p dist
           PACKAGE="dist/$(jq -r .id nsh.json)-$(jq -r .build nsh.json).nshpkg"
           nsh publish --key "$RUNNER_TEMP/keys/release.secret" --cert "$RUNNER_TEMP/keys/release.cert" -o "$PACKAGE"
-          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist
+          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
 
       - name: Create the release

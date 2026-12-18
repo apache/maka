@@ -4,18 +4,23 @@
 //! component bumps ([`super::Revisions`]), so a change reaches only what
 //! depends on it.
 
-use std::{ops::Range, rc::Rc};
+use std::{
+    hash::{Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+};
 
 use nsh_core::geometry::{Bounds, Point as Pt, Points, Size, px};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
-    EditorDecoration, EditorDiagnostic, EditorDiagnosticSeverity, EditorDiagnosticTag,
-    EditorGutterPlacement, EditorPosition, EditorSearch, EditorSearchResult, EditorSelection,
-    app_highlight,
+    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorDiagnosticSeverity, EditorDiagnosticTag, EditorGutterPlacement, EditorPosition,
+    EditorSearch, EditorSearchResult, EditorSelection, app_highlight,
     buffer::{Buffer, Change},
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
-    display::DisplayMap,
+    display::{DisplayMap, FontRun, Label},
     fold::{self, FoldRange},
     fold_set,
     highlight::{Highlighter, LineEdit, Syntax},
@@ -52,16 +57,78 @@ impl Font {
     }
 }
 
+/// The measures of a text in another font than the editor's
+/// ([`face_font`]).
+pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
+
+/// The font of a decoration's text (`family` and / or `size` set, the
+/// editor's `base` otherwise), as drawn: its size grown by the user's text
+/// size (`scale`) as the editor's is. A row with larger text is taller in
+/// proportion: the editor's row height times the sizes' ratio, in whole
+/// points, never less than the editor's.
+pub(crate) fn face_font(
+    base: &Font,
+    scale: f32,
+    family: Option<&nsh_core::element::SharedString>,
+    size: Option<Points>,
+) -> Font {
+    let size = size.map_or(base.size, |size| size * scale);
+    let line_height = if size > base.size && base.size.0 > 0.0 {
+        Points((base.line_height.0 * size.0 / base.size.0).ceil())
+    } else {
+        base.line_height
+    };
+    Font {
+        family: family.cloned().unwrap_or_else(|| base.family.clone()),
+        size,
+        line_height,
+    }
+}
+
+/// What a label's laid-out width is kept by: its look (its label,
+/// classes and style; 0 without a label) and its font (0: the editor's).
+pub(crate) type LabelKey = (u64, u64);
+
+/// A font a decoration sets on a span, as the app gave it (the core grows
+/// it by the user's text size, as every text's).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpanFont {
+    pub(crate) family: nsh_core::element::SharedString,
+    pub(crate) size: Points,
+}
+
+/// A decoration's font size when it is one (finite, above zero).
+fn valid_size(size: Option<Points>) -> Option<Points> {
+    size.filter(|s| s.0.is_finite() && s.0 > 0.0)
+}
+
 /// A span of a row's text and what styles it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Span {
     pub(crate) text: String,
     pub(crate) token: Option<Token>,
+    /// The font a decoration sets on it; `None`: the editor's.
+    pub(crate) font: Option<SpanFont>,
     /// The decorations over it (indexes into the editor's decorations).
     pub(crate) decorations: Vec<usize>,
     /// The diagnostics over it: their tags (faded, struck through) and
     /// the most serious one's underline.
     pub(crate) tags: SpanTags,
+    /// A replaced range's label, shown in place of `text` (the range's).
+    pub(crate) label: Option<SpanLabel>,
+    /// What an input method is composing, not in the text yet.
+    pub(crate) composition: bool,
+}
+
+/// A replaced range's label in a row: its decoration and its look and
+/// font. A row whose label changes look or font is a new row's content,
+/// so its box is made again rather than kept with the old label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpanLabel {
+    /// Its decoration, an index into the editor's decorations.
+    pub(crate) item: usize,
+    /// Its look and font ([`State::label_key`]).
+    pub(crate) key: LabelKey,
 }
 
 /// The diagnostics over a span: how its text is drawn.
@@ -121,6 +188,9 @@ pub(crate) struct RowContent {
     pub(crate) folded: bool,
     /// The decorations whose line styles cover the row's line.
     pub(crate) line_decorations: Vec<usize>,
+    /// The row's height as the app's values are (the core grows it by the
+    /// user's text size) when larger text makes it taller than a line.
+    pub(crate) line_height: Option<Points>,
 }
 
 /// What the gutter shows for a display row.
@@ -167,6 +237,48 @@ pub(crate) struct RulerMark {
 /// A rectangle to draw, in the coordinates of the rows' box.
 pub(crate) type Rect = Bounds<Points>;
 
+/// A block of the app's in view: the block as the app gave it, and its
+/// place in the rows' box.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShownBlock {
+    pub(crate) block: EditorBlock,
+    pub(crate) top: Points,
+    pub(crate) height: Points,
+}
+
+/// What an input method is composing and where it shows: in the primary
+/// caret's display row, at the caret, before the commit puts it in the
+/// text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Composing {
+    /// The composed text, tabs as spaces.
+    pub(crate) text: String,
+    /// Where it goes in (the primary caret).
+    pub(crate) at: usize,
+    /// The display row it shows in.
+    pub(crate) row: usize,
+    /// Its width in the font its commit will take (the decoration font
+    /// around the caret, else the editor's).
+    pub(crate) width: Points,
+}
+
+impl Composing {
+    /// `rect`, drawn over bytes `span` of display row `row`, where it shows
+    /// while this composes: what follows the caret moves aside by the
+    /// composed text's width, what spans the caret widens by as much.
+    pub(crate) fn shift(&self, row: usize, span: Range<usize>, mut rect: Rect) -> Rect {
+        if row != self.row {
+            return rect;
+        }
+        if span.start >= self.at {
+            rect.origin.x += self.width;
+        } else if span.end > self.at {
+            rect.size.width += self.width;
+        }
+        rect
+    }
+}
+
 /// The editor's state.
 pub(crate) struct State {
     pub(crate) buffer: Buffer,
@@ -179,17 +291,55 @@ pub(crate) struct State {
     pub(crate) language: &'static LanguageConfig,
     pub(crate) options: EditOptions,
     pub(crate) font: Font,
+    /// How much the user's text size grows the app's font sizes
+    /// (`fontScale`; 1 in a terminal).
+    pub(crate) font_scale: f32,
+    /// The measures of the decorations' fonts.
+    measure_font: MeasureFont,
+    /// A decoration sets a font.
+    has_fonts: bool,
     pub(crate) diagnostics: Vec<Mark<EditorDiagnostic>>,
-    /// The longest diagnostic's bytes: a row looks for the diagnostics
-    /// over it among those starting this far before it.
-    tag_reach: usize,
+    /// Which diagnostics are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one.
+    tag_reach: app_highlight::Reach,
     /// The decorations' ranges, each carrying its index in `decoration_items`.
     pub(crate) decorations: Vec<Mark<usize>>,
     /// The decorations as the app gave them (classes and styles by index).
     pub(crate) decoration_items: Vec<EditorDecoration>,
-    /// The longest decoration's bytes: a row looks for the decorations
-    /// over it among those starting this far before it, not among all.
-    decoration_reach: usize,
+    /// Which decorations are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one, not among all.
+    decoration_reach: app_highlight::Reach,
+    /// The decorations with a `label` (replacing decorations), carried
+    /// through edits as `decorations` are, each with its index in
+    /// `decoration_items`.
+    labeled: Vec<Mark<usize>>,
+    /// Which labeled decorations are long.
+    label_reach: app_highlight::Reach,
+    /// Each decoration's label look (its label, classes and style) as a
+    /// key of `label_widths`; 0 without a label.
+    pub(crate) label_keys: Vec<u64>,
+    /// The width each labeled decoration's own box was laid out at, by
+    /// its index in `decoration_items`, with the look and font it was laid
+    /// out in.
+    laid_labels: FxHashMap<usize, (LabelKey, f32)>,
+    /// What a label whose box has not been laid out yet is taken to be,
+    /// by look and font: the width the first box of that look and font
+    /// reported. Never changed by later reports, so boxes of one look that
+    /// disagree (each in its own context) cannot keep laying the rows out
+    /// again: each keeps its own width in `laid_labels`.
+    label_widths: FxHashMap<LabelKey, f32>,
+    /// The labeled decorations a selection touches (indexes into
+    /// `labeled`), as last shown.
+    touched: Vec<usize>,
+    /// The labels shown are worked out again at the next
+    /// [`Self::sync_labels`]: the text, the decorations or a width changed.
+    labels_dirty: bool,
+    /// The editor has the focus: only then does a selection bring a
+    /// replaced range's text back.
+    focused: bool,
+    /// The app's blocks as it gave them (the first of an id), by the index
+    /// the display map's blocks carry.
+    pub(crate) block_items: Vec<EditorBlock>,
     /// The built-in highlighting on (`highlighting`).
     pub(crate) highlighting: bool,
     pub(crate) search: Option<EditorSearch>,
@@ -213,6 +363,20 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The texts reported before `reported` that the app has not passed
+    /// back as `value` yet, oldest first: `onChange` round trips through
+    /// the app, so a busy app passes back a text the user has typed past.
+    /// Such a `value` is an echo, not an edit (taking it would undo the
+    /// newer keystrokes and type them again where the caret went).
+    /// Kept as `(length, hash)` of each text, so a long burst costs no
+    /// copies of the document.
+    pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
+    /// The app has passed a reported text back as `value` (it is
+    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    pub(crate) echoes: bool,
+    /// `reported` is a text `onChange` reported (not the app's `value`)
+    /// that the app has not passed back yet.
+    pub(crate) reported_pending: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
     /// What a search in the selection searches, carried through edits
@@ -229,7 +393,17 @@ impl State {
         measure: Rc<dyn Fn(&str) -> Points>,
     ) -> State {
         let buffer = Buffer::new(text);
+        // Until the view gives the platform's measures: the editor's,
+        // scaled by size.
+        let base_size = font.size.0.max(1.0);
+        let base = measure.clone();
+        let measure_font: MeasureFont = Rc::new(move |font: &Font| {
+            let base = base.clone();
+            let ratio = font.size.0 / base_size;
+            Rc::new(move |text: &str| base(text) * ratio)
+        });
         let mut display = DisplayMap::new(measure, options.tab_size);
+        display.set_line_height(font.line_height);
         display.rebuild(&buffer);
         State {
             buffer,
@@ -247,11 +421,23 @@ impl State {
             language,
             options,
             font,
+            font_scale: 1.0,
+            measure_font,
+            has_fonts: false,
             diagnostics: Vec::new(),
-            tag_reach: 0,
+            tag_reach: app_highlight::Reach::default(),
             decorations: Vec::new(),
             decoration_items: Vec::new(),
-            decoration_reach: 0,
+            decoration_reach: app_highlight::Reach::default(),
+            labeled: Vec::new(),
+            label_reach: app_highlight::Reach::default(),
+            label_keys: Vec::new(),
+            laid_labels: FxHashMap::default(),
+            label_widths: FxHashMap::default(),
+            touched: Vec::new(),
+            labels_dirty: false,
+            focused: false,
+            block_items: Vec::new(),
             highlighting: true,
             search: None,
             matches: Vec::new(),
@@ -264,6 +450,9 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            unechoed: std::collections::VecDeque::new(),
+            echoes: false,
+            reported_pending: false,
             reported_selections: Vec::new(),
             search_scope: None,
         }
@@ -271,6 +460,107 @@ impl State {
 
     pub(crate) fn line_height(&self) -> Points {
         self.font.line_height
+    }
+
+    /// How text in another font is measured (the platform's text engine).
+    pub(crate) fn set_measure_font(&mut self, measure: MeasureFont) {
+        self.measure_font = measure;
+    }
+
+    /// The fonts the decorations set and the stretches of text in them:
+    /// at each byte, the innermost decoration's family and size (the latest
+    /// starting; of those the shortest; of equal ranges the last), each
+    /// falling back to the editor's. None in a terminal, whose text is in
+    /// its Cells.
+    fn font_runs(&self) -> (Vec<Font>, Vec<FontRun>) {
+        let mut fonts: Vec<Font> = Vec::new();
+        let mut runs: Vec<FontRun> = Vec::new();
+        if !self.has_fonts || self.display.cells() {
+            return (fonts, runs);
+        }
+        let items = &self.decoration_items;
+        let marks: Vec<&Mark<usize>> = self
+            .decorations
+            .iter()
+            .filter(|m| !m.range.is_empty())
+            .filter(|m| {
+                items
+                    .get(m.item)
+                    .is_some_and(|d| d.font_family.is_some() || valid_size(d.font_size).is_some())
+            })
+            .collect();
+        let mut cuts: Vec<usize> = marks
+            .iter()
+            .flat_map(|m| [m.range.start, m.range.end])
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        // The marks over the stretch between two cuts (by start, so in
+        // the order `marks` has them): they cover it whole.
+        let mut active: Vec<usize> = Vec::new();
+        let mut next = 0;
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            while next < marks.len() && marks[next].range.start <= start {
+                active.push(next);
+                next += 1;
+            }
+            active.retain(|&i| marks[i].range.end > start);
+            if active.is_empty() {
+                continue;
+            }
+            let innermost = |set: &dyn Fn(&EditorDecoration) -> bool| {
+                active
+                    .iter()
+                    .filter(|&&i| set(&items[marks[i].item]))
+                    .max_by_key(|&&i| {
+                        let r = &marks[i].range;
+                        (r.start, std::cmp::Reverse(r.end), i)
+                    })
+                    .map(|&i| &items[marks[i].item])
+            };
+            let family =
+                innermost(&|d| d.font_family.is_some()).and_then(|d| d.font_family.as_ref());
+            let size = innermost(&|d| valid_size(d.font_size).is_some())
+                .and_then(|d| valid_size(d.font_size));
+            let font = face_font(&self.font, self.font_scale, family, size);
+            if font == self.font {
+                continue;
+            }
+            let face = match fonts.iter().position(|f| *f == font) {
+                Some(face) => face,
+                None => {
+                    fonts.push(font);
+                    fonts.len() - 1
+                }
+            };
+            match runs.last_mut() {
+                Some(last) if last.range.end == start && last.face == face => last.range.end = end,
+                _ => runs.push(FontRun {
+                    range: start..end,
+                    face,
+                }),
+            }
+        }
+        (fonts, runs)
+    }
+
+    /// The decorations' fonts after the decorations or the editor's font
+    /// changed: the lines whose fonts changed are laid out again. Returns
+    /// whether the layout changed.
+    fn update_fonts(&mut self) -> bool {
+        let (fonts, runs) = self.font_runs();
+        let measure = self.measure_font.clone();
+        self.display
+            .set_fonts(&self.buffer, fonts, runs, |font| measure(font))
+    }
+
+    /// The decorations' fonts found again before everything is laid out
+    /// again (a new text, font or text size).
+    fn carry_fonts(&mut self) {
+        let (fonts, runs) = self.font_runs();
+        let measure = self.measure_font.clone();
+        self.display.carry_fonts(fonts, runs, |font| measure(font));
     }
 
     /// Runs `f` on an [`Editing`] of the state with `page_rows` rows a page.
@@ -298,6 +588,23 @@ impl State {
     pub(crate) fn changed(&mut self, changes: &[Change]) {
         if changes.is_empty() {
             return;
+        }
+        self.decoration_reach.adjust(&mut self.decorations, changes);
+        // The fonts' runs move with the text as the decorations do; the
+        // lines the edit touched are laid out again with them.
+        if self.has_fonts {
+            self.display.carry_runs(changes);
+        }
+        // The blocks keep to their lines before the lines are laid out again.
+        if self.display.has_blocks() {
+            self.display.carry_blocks(&self.buffer, changes);
+        }
+        // The labels move with their text before the lines are laid out
+        // again; which show is worked out once the selections are known.
+        if !self.labeled.is_empty() || !self.display.replaced().is_empty() {
+            self.label_reach.adjust(&mut self.labeled, changes);
+            self.display.adjust_replaced(changes);
+            self.labels_dirty = true;
         }
         match self.buffer.last_line_span() {
             Some(span) => {
@@ -327,9 +634,7 @@ impl State {
             }
             None => self.relayout(),
         }
-        self.tag_reach = diagnostics::adjust(&mut self.diagnostics, self.tag_reach, changes);
-        self.decoration_reach =
-            diagnostics::adjust(&mut self.decorations, self.decoration_reach, changes);
+        self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
             diagnostics::adjust(scope, usize::MAX, changes);
         }
@@ -337,6 +642,7 @@ impl State {
         self.find();
         let len = self.buffer.len();
         self.selections.clamp(len);
+        self.sync_labels();
     }
 
     /// Lays everything out and highlights again (a new text, font or
@@ -351,7 +657,17 @@ impl State {
         if let Some(ranges) = &mut self.app_folds {
             *ranges = fold_set::normalize(std::mem::take(ranges), lines);
         }
+        self.display.set_line_height(self.font.line_height);
+        if self.has_fonts {
+            self.carry_fonts();
+        }
         self.display.rebuild(&self.buffer);
+        // Labels not measured yet take the new font's widths (their lines
+        // laid out again over the new rows), until a box of their look
+        // reports again.
+        self.label_widths.clear();
+        self.labels_dirty = true;
+        self.sync_labels();
         if let Some(h) = &mut self.highlighter {
             h.reset(&self.buffer);
         }
@@ -376,7 +692,8 @@ impl State {
 
     // Search.
 
-    /// Finds the search's matches again.
+    /// Finds the search's matches again: after an edit only on the lines it
+    /// changed when no match can hold a line break (`search::find_all`).
     pub(crate) fn find(&mut self) {
         self.matches.clear();
         self.search_error = None;
@@ -385,20 +702,23 @@ impl State {
             return;
         }
         match search::find_all(&self.buffer, search, &mut self.compiled, MATCH_LIMIT) {
-            Ok(matches) => {
-                self.matches = match &self.search_scope {
-                    Some(scope) => search::within(matches, scope.iter().map(|m| &m.range)),
-                    None => matches,
+            Ok(found) => match &self.search_scope {
+                Some(scope) => {
+                    self.matches = search::within(found, scope.iter().map(|m| &m.range));
                 }
-            }
+                None => self.matches.extend_from_slice(found),
+            },
             Err(error) => self.search_error = Some(error),
         }
     }
 
-    /// The match the primary selection is on.
+    /// The match the primary selection is on. The matches are sorted and
+    /// do not overlap, so this is a binary search.
     pub(crate) fn current_match(&self) -> Option<usize> {
         let primary = self.selections.primary().range();
-        self.matches.iter().position(|m| *m == primary)
+        self.matches
+            .binary_search_by(|m| (m.start, m.end).cmp(&(primary.start, primary.end)))
+            .ok()
     }
 
     pub(crate) fn search_result(&self) -> EditorSearchResult {
@@ -417,28 +737,60 @@ impl State {
     // outermost ones.
 
     /// Where folds can start: the app's `foldRanges` when it gives them,
-    /// else the indentation's.
+    /// else the indentation's. Used for whole-file fold operations
+    /// (`foldAll`, `foldLevel`); per-line gutter checks and local fold
+    /// commands use [`Self::can_fold_at`], [`Self::fold_at`], and
+    /// [`Self::fold_for`] without scanning the whole file.
     pub(crate) fn fold_candidates(&mut self) -> &[FoldRange] {
+        if !self.folding {
+            return &[];
+        }
+        if let Some(ranges) = &self.app_folds {
+            return ranges;
+        }
         if self.fold_candidates.is_none() {
-            let ranges = if !self.folding {
-                Vec::new()
-            } else if let Some(ranges) = &self.app_folds {
-                ranges.clone()
-            } else {
-                fold::fold_ranges(&self.buffer, self.options.tab_size)
-            };
+            let ranges = fold::fold_ranges(&self.buffer, self.options.tab_size);
             self.fold_candidates = Some(ranges);
         }
         self.fold_candidates.as_deref().unwrap_or_default()
     }
 
+    /// Whether a fold can start on `line` (O(1) local indentation lookahead
+    /// when using indentation folding; binary search when using `foldRanges`).
+    pub(crate) fn can_fold_at(&self, line: usize) -> bool {
+        if !self.folding {
+            return false;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges.binary_search_by_key(&line, |f| f.start).is_ok(),
+            None => fold::can_fold(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
     /// The fold that can start on `line`.
-    pub(crate) fn fold_at(&mut self, line: usize) -> Option<FoldRange> {
-        let candidates = self.fold_candidates();
-        candidates
-            .binary_search_by_key(&line, |f| f.start)
-            .ok()
-            .map(|i| candidates[i])
+    #[cfg(test)]
+    pub(crate) fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges
+                .binary_search_by_key(&line, |f| f.start)
+                .ok()
+                .map(|i| ranges[i]),
+            None => fold::fold_starting_at(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
+    /// The fold starting on `line`, else the innermost fold containing `line`.
+    fn fold_for(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => fold_set::fold_for(ranges, line),
+            None => fold::fold_for(&self.buffer, line, self.options.tab_size),
+        }
     }
 
     /// The app's fold ranges (`foldRanges`; None: by indentation).
@@ -467,7 +819,7 @@ impl State {
             }
             (None, false) => self.unfold_hiding(line),
             (None, true) => {
-                let Some(range) = fold_set::fold_for(self.fold_candidates(), line) else {
+                let Some(range) = self.fold_for(line) else {
                     return false;
                 };
                 self.add_folds(vec![range])
@@ -479,11 +831,23 @@ impl State {
     /// Folds the fold on `line` (as [`Self::set_fold`] finds it) and every
     /// fold inside it.
     pub(crate) fn fold_recursive(&mut self, line: usize) -> bool {
-        let candidates = self.fold_candidates();
-        let Some(outer) = fold_set::fold_for(candidates, line) else {
+        if !self.folding {
             return false;
+        }
+        let ranges = match &self.app_folds {
+            Some(candidates) => {
+                let Some(outer) = fold_set::fold_for(candidates, line) else {
+                    return false;
+                };
+                fold_set::within(candidates, outer).copied().collect()
+            }
+            None => {
+                let Some(outer) = fold::fold_for(&self.buffer, line, self.options.tab_size) else {
+                    return false;
+                };
+                fold::fold_ranges_in(&self.buffer, outer.start..=outer.end, self.options.tab_size)
+            }
         };
-        let ranges = fold_set::within(candidates, outer).copied().collect();
         self.add_folds(ranges)
     }
 
@@ -493,7 +857,7 @@ impl State {
         let folded = self.folded.iter().find(|f| f.start == line).copied();
         let outer = match folded {
             Some(f) => Some(f),
-            None => fold_set::fold_for(self.fold_candidates(), line),
+            None => self.fold_for(line),
         };
         let Some(outer) = outer else {
             return self.unfold_hiding(line);
@@ -697,9 +1061,7 @@ impl State {
 
     /// The offset at `point` of the rows' box (a press).
     pub(crate) fn offset_at(&self, point: Pt<Points>) -> usize {
-        let lh = self.line_height().0.max(1.0);
-        let rows = self.display.row_count();
-        let row = ((point.y.0 / lh).floor().max(0.0) as usize).min(rows.saturating_sub(1));
+        let row = self.display.row_at_y(point.y);
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         // The layout's x counts a continuation row's indent itself.
@@ -712,20 +1074,24 @@ impl State {
         let layout = self.display.layout(&before);
         // The x counts a continuation row's indent.
         let (row, x) = layout.locate(offset);
-        Pt::new(x, self.line_height() * row as f32)
+        Pt::new(x, self.display.row_top(row))
     }
 
-    /// What follows `offset` on its row, as shown.
-    pub(crate) fn row_after(&self, offset: usize) -> String {
+    /// Where `offset` is drawn ([`Self::caret_point`]) and its row's
+    /// height: the caret's box.
+    pub(crate) fn caret_box(&self, offset: usize) -> (Pt<Points>, Points) {
         let before = self.buffer.snapshot();
-        let (row, _) = self.display.layout(&before).locate(offset);
-        let end = self.display.row(row).range.end;
-        let tab = " ".repeat(self.display.tab_size().max(1) as usize);
-        self.buffer.slice(offset.min(end)..end).replace('\t', &tab)
+        let layout = self.display.layout(&before);
+        let (row, x) = layout.locate(offset);
+        (
+            Pt::new(x, self.display.row_top(row)),
+            self.display.row_height(row),
+        )
     }
 
-    /// How many rows a page moves: the viewport's height in rows, less
-    /// one kept for context.
+    /// How tall a page is in rows of a line's height: the viewport's
+    /// height less a line kept for context. A page moves by that height,
+    /// taller rows and blocks counted.
     pub(crate) fn page_rows(&self, viewport: Points) -> usize {
         ((viewport.0 / self.line_height().0.max(1.0)) as usize)
             .saturating_sub(1)
@@ -734,8 +1100,27 @@ impl State {
 
     // What the view draws.
 
-    /// The content of display row `row`.
-    pub(crate) fn row_content(&self, row: usize) -> RowContent {
+    /// What an input method is composing ([`Composing`]), when it is.
+    pub(crate) fn composing(&self) -> Option<Composing> {
+        let text = self.composition.as_deref()?;
+        let at = self.primary_head();
+        let before = self.buffer.snapshot();
+        let (row, _) = self.display.layout(&before).locate(at);
+        let tab = " ".repeat(self.display.tab_size().max(1) as usize);
+        let text = text.replace('\t', &tab);
+        let width = self.display.inserted_width(at, &text);
+        Some(Composing {
+            text,
+            at,
+            row,
+            width,
+        })
+    }
+
+    /// The content of display row `row`, with what an input method is
+    /// composing when it shows there (`composing`, from
+    /// [`Self::composing`]).
+    pub(crate) fn row_content(&self, row: usize, composing: Option<&Composing>) -> RowContent {
         if row >= self.display.row_count() {
             return RowContent::default();
         }
@@ -756,7 +1141,7 @@ impl State {
         }
         let decorations: Vec<(usize, Range<usize>)> = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             info.range.start,
             info.range.end,
         )
@@ -773,7 +1158,7 @@ impl State {
         }
         let tagged: Vec<(SpanTags, Range<usize>)> = app_highlight::near(
             &self.diagnostics,
-            self.tag_reach,
+            &self.tag_reach,
             info.range.start,
             info.range.end,
         )
@@ -786,13 +1171,88 @@ impl State {
             cuts.push(r.start);
             cuts.push(r.end);
         }
+        // The decorations' fonts, as the display map measures them (the
+        // app's sizes: the core grows them as it grows the editor's).
+        let scale = self.font_scale.max(f32::EPSILON);
+        let fonts: Vec<(Range<usize>, SpanFont)> = self
+            .display
+            .row_fonts(row)
+            .into_iter()
+            .map(|(r, font)| {
+                let font = SpanFont {
+                    family: font.family.clone(),
+                    size: font.size / scale,
+                };
+                (r, font)
+            })
+            .collect();
+        for (r, _) in &fonts {
+            cuts.push(r.start);
+            cuts.push(r.end);
+        }
+        let labels = &row_text.labels;
+        for (r, _) in labels {
+            cuts.push(r.start);
+            cuts.push(r.end);
+        }
+        // A composition the edit that ended it has not cleared yet is not
+        // this text's; one still composing shows at a char's start.
+        let mut composed = composing
+            .filter(|c| c.row == row && self.composition.is_some())
+            .map(|c| self.composed_span(c, &info.range, &decorations, tokens, &fonts, line_start));
+        if let Some((at, _)) = &composed {
+            cuts.push(*at);
+        }
         cuts.retain(|c| *c >= info.range.start && *c <= info.range.end);
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans: Vec<Span> = Vec::new();
+        let mut inline_labels = labels.iter().filter(|(r, _)| r.is_empty()).peekable();
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
             if start >= end {
+                continue;
+            }
+            // The caret composing is never inside a label (one it touches
+            // shows its text), so the composition comes before a label or
+            // after it.
+            if let Some((_, span)) = composed.take_if(|(at, _)| *at <= start) {
+                spans.push(span);
+            }
+            // Empty-range (inline) labels at `start` appear before the text
+            // or replacing label starting there.
+            while let Some((r, item)) = inline_labels.next_if(|(r, _)| r.start <= start) {
+                let font = self.label_font(r.start);
+                let key = self.label_key(*item, font.as_ref());
+                spans.push(Span {
+                    text: String::new(),
+                    token: None,
+                    font,
+                    decorations: Vec::new(),
+                    tags: SpanTags::default(),
+                    label: Some(SpanLabel { item: *item, key }),
+                    composition: false,
+                });
+            }
+            // A replaced range is one span, its label, whatever styles its
+            // text.
+            if let Some((r, item)) = labels
+                .iter()
+                .find(|(r, _)| r.start <= start && end <= r.end)
+            {
+                if start == r.start {
+                    let font = self.label_font(r.start);
+                    let key = self.label_key(*item, font.as_ref());
+                    spans.push(Span {
+                        text: self.buffer.slice(r.clone()),
+                        token: None,
+                        font,
+                        decorations: Vec::new(),
+                        tags: SpanTags::default(),
+                        label: Some(SpanLabel { item: *item, key }),
+                        composition: false,
+                    });
+                }
                 continue;
             }
             let display = row_text.display_range(start..end);
@@ -821,21 +1281,45 @@ impl State {
                 .iter()
                 .filter(|(_, r)| r.start <= start && r.end >= end)
                 .fold(SpanTags::default(), |all, (t, _)| all.union(*t));
+            let font = fonts
+                .iter()
+                .find(|(r, _)| r.start <= start && r.end >= end)
+                .map(|(_, f)| f.clone());
             match spans.last_mut() {
                 Some(last)
-                    if last.token == token
+                    if last.label.is_none()
+                        && !last.composition
+                        && last.token == token
                         && last.decorations == decorations
-                        && last.tags == tags =>
+                        && last.tags == tags
+                        && last.font == font =>
                 {
                     last.text.push_str(&text);
                 }
                 _ => spans.push(Span {
                     text,
                     token,
+                    font,
                     decorations,
                     tags,
+                    label: None,
+                    composition: false,
                 }),
             }
+        }
+        spans.extend(composed.map(|(_, span)| span));
+        for (r, item) in inline_labels {
+            let font = self.label_font(r.start);
+            let key = self.label_key(*item, font.as_ref());
+            spans.push(Span {
+                text: String::new(),
+                token: None,
+                font,
+                decorations: Vec::new(),
+                tags: SpanTags::default(),
+                label: Some(SpanLabel { item: *item, key }),
+                composition: false,
+            });
         }
         let folded = info.first
             && self
@@ -846,14 +1330,16 @@ impl State {
             && self.row_is_last_of_line(row);
         let line_decorations = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             line_start,
             self.buffer.line_end(info.line),
         )
         .map(|(_, m)| m)
         .filter(|m| {
+            // A range ending at the next line's start (after this line's
+            // break) styles this line only, as its gutter and ruler marks.
             let first = self.buffer.line_of(m.range.start);
-            let last = self.buffer.line_of(m.range.end);
+            let last = self.last_line_of(&m.range);
             info.line >= first && info.line <= last
         })
         .map(|m| m.item)
@@ -862,26 +1348,76 @@ impl State {
             d.line_class.is_some() || d.line_style.is_some()
         })
         .collect();
+        let height = self.display.row_height(row);
         RowContent {
             spans,
             folded,
             line_decorations,
+            line_height: (height != self.line_height()).then(|| height / scale),
         }
     }
 
-    /// The diagnostics that can overlap bytes `low..=high`, by start: those
-    /// starting from the longest one's bytes before `low` up to `high`.
+    /// What an input method is composing, as a span of the row whose
+    /// bytes are `range`, with where it goes in. It is styled as the commit
+    /// will be: the edit puts it inside the decorations and tokens around
+    /// the caret (`decorations`, `tokens`), not in those that start or end
+    /// there (`diagnostics::adjust`). The rest of the row keeps its own
+    /// spans, so what follows the caret moves aside as it is.
+    fn composed_span(
+        &self,
+        composing: &Composing,
+        range: &Range<usize>,
+        decorations: &[(usize, Range<usize>)],
+        tokens: &[(Range<usize>, Token)],
+        fonts: &[(Range<usize>, SpanFont)],
+        line_start: usize,
+    ) -> (usize, Span) {
+        let at = self.buffer.clip(composing.at.clamp(range.start, range.end));
+        let inside = |r: &Range<usize>| r.start < at && at < r.end;
+        let over: Vec<(usize, Range<usize>)> = decorations
+            .iter()
+            .filter(|(_, r)| inside(r))
+            .cloned()
+            .collect();
+        let token = app_highlight::token(&over, &self.decorations, &self.decoration_items, at..at)
+            .or_else(|| {
+                tokens
+                    .iter()
+                    .find(|(r, _)| inside(&(line_start + r.start..line_start + r.end)))
+                    .map(|(_, t)| *t)
+            });
+        let font = fonts
+            .iter()
+            .find(|(r, _)| inside(r))
+            .map(|(_, f)| f.clone());
+        let span = Span {
+            text: composing.text.clone(),
+            token,
+            font,
+            decorations: over
+                .iter()
+                .map(|(i, _)| self.decorations[*i].item)
+                .collect(),
+            tags: SpanTags::default(),
+            label: None,
+            composition: true,
+        };
+        (at, span)
+    }
+
+    /// The diagnostics that can overlap bytes `low..=high`, by start
+    /// ([`app_highlight::near`]).
     pub(crate) fn diagnostics_near(
         &self,
         low: usize,
         high: usize,
     ) -> impl Iterator<Item = &Mark<EditorDiagnostic>> {
-        app_highlight::near(&self.diagnostics, self.tag_reach, low, high).map(|(_, mark)| mark)
+        app_highlight::near(&self.diagnostics, &self.tag_reach, low, high).map(|(_, mark)| mark)
     }
 
     /// Sets the diagnostics, resolved.
     pub(crate) fn set_diagnostics(&mut self, marks: Vec<Mark<EditorDiagnostic>>) {
-        self.tag_reach = app_highlight::reach(&marks);
+        self.tag_reach = app_highlight::Reach::of(&marks);
         self.diagnostics = marks;
     }
 
@@ -890,22 +1426,298 @@ impl State {
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
-        self.decoration_reach = app_highlight::reach(&marks);
+    ) -> bool {
+        let had_gutter_marks = self.has_gutter_marks();
+        self.decoration_reach = app_highlight::Reach::of(&marks);
+        // A labeled decoration the app gives again (its range and look)
+        // keeps the width its box was laid out at.
+        let laid: FxHashMap<(usize, usize, u64), (LabelKey, f32)> = self
+            .labeled
+            .iter()
+            .filter_map(|m| {
+                let width = self.laid_labels.get(&m.item)?;
+                let look = *self.label_keys.get(m.item)?;
+                Some(((m.range.start, m.range.end, look), *width))
+            })
+            .collect();
+        self.labeled = marks
+            .iter()
+            .filter(|m| items[m.item].label.is_some())
+            .cloned()
+            .collect();
+        self.label_reach = app_highlight::Reach::of(&self.labeled);
+        self.label_keys = items.iter().map(label_key).collect();
+        self.laid_labels = if laid.is_empty() {
+            FxHashMap::default()
+        } else {
+            self.labeled
+                .iter()
+                .filter_map(|m| {
+                    let look = self.label_keys[m.item];
+                    let width = laid.get(&(m.range.start, m.range.end, look))?;
+                    Some((m.item, *width))
+                })
+                .collect()
+        };
+        // The widths of looks no decoration has any more go.
+        let keys: FxHashSet<u64> = self.label_keys.iter().copied().collect();
+        self.label_widths.retain(|key, _| keys.contains(&key.0));
         self.decorations = marks;
+        let had_fonts = self.has_fonts;
+        self.has_fonts = items
+            .iter()
+            .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
         self.decoration_items = items;
+        let fonts_changed = if self.has_fonts || had_fonts {
+            self.update_fonts()
+        } else {
+            false
+        };
+        // After the fonts: a label is drawn in the font around it.
+        self.labels_dirty = true;
+        let labels_changed = self.sync_labels();
+        let gutter_changed = had_gutter_marks != self.has_gutter_marks();
+        fonts_changed || labels_changed || gutter_changed
+    }
+
+    /// Sets the app's blocks (`blocks`): the first of each id. Whether
+    /// anything changed: the blocks, or the rows' places.
+    pub(crate) fn set_blocks(&mut self, items: Vec<EditorBlock>) -> bool {
+        let mut ids: FxHashSet<nsh_core::element::SharedString> = FxHashSet::default();
+        let items: Vec<EditorBlock> = items
+            .into_iter()
+            .filter(|b| ids.insert(b.id.clone()))
+            .collect();
+        let blocks = items.iter().enumerate().map(|(item, b)| {
+            let above = b.placement == EditorBlockPlacement::Above;
+            (b.line as usize, above, b.height.0, item)
+        });
+        let placed = self.display.set_blocks(&self.buffer, blocks);
+        let changed = items != self.block_items;
+        self.block_items = items;
+        placed || changed
+    }
+
+    /// The blocks beside display rows `rows` (the rows in view): each one
+    /// as the app gave it, with its place in the rows' box.
+    pub(crate) fn shown_blocks(&self, rows: Range<usize>) -> Vec<ShownBlock> {
+        self.display
+            .blocks_in(rows)
+            .into_iter()
+            .filter_map(|placed| {
+                let block = self.block_items.get(placed.item)?;
+                Some(ShownBlock {
+                    block: block.clone(),
+                    top: placed.top,
+                    height: placed.height,
+                })
+            })
+            .collect()
+    }
+
+    // Replacing decorations.
+    //
+    // A labeled decoration on one line shows its label in place of its
+    // text (the display map lays its range out as one unit as wide as the
+    // label) until a selection touches it while the editor has the focus:
+    // then its text shows, and the caret moves and edits through it as
+    // through any text.
+
+    /// The editor took or lost the focus. Whether the rows changed.
+    pub(crate) fn set_focused(&mut self, focused: bool) -> bool {
+        if self.focused == focused {
+            return false;
+        }
+        self.focused = focused;
+        self.sync_labels()
+    }
+
+    /// The box of decoration `item`'s label was laid out `width` wide
+    /// (`key`: its look and font, [`Self::label_key`]). Whether the rows
+    /// changed.
+    ///
+    /// Each decoration's range takes its own box's width: boxes of one
+    /// look can be laid out a little apart (each in its own row's styles),
+    /// and a width shared by every box of a look would follow whichever
+    /// reported last, laying out every row again for each, without end.
+    /// The first box of a look and font also gives the width of those not
+    /// laid out yet ([`Self::label_width`]), once, so each box changes the
+    /// rows at most once for what it reports.
+    pub(crate) fn set_label_width(&mut self, item: usize, key: LabelKey, width: f32) -> bool {
+        if key.0 == 0 || !width.is_finite() || self.label_keys.get(item) != Some(&key.0) {
+            return false;
+        }
+        let first = !self.label_widths.contains_key(&key);
+        if first {
+            self.label_widths.insert(key, width);
+        }
+        let same = self
+            .laid_labels
+            .insert(item, (key, width))
+            .is_some_and(|(k, w)| k == key && (w - width).abs() < 0.01);
+        if same && !first {
+            return false;
+        }
+        self.labels_dirty = true;
+        self.sync_labels()
+    }
+
+    /// Shows the labels of the labeled decorations no selection touches,
+    /// after the selections, the text, the decorations, the focus or a
+    /// label's width changed. Whether the rows changed. A move that
+    /// touches no other label costs a binary search per selection.
+    pub(crate) fn sync_labels(&mut self) -> bool {
+        if self.labeled.is_empty() && self.display.replaced().is_empty() {
+            return false;
+        }
+        let touched = self.touched_labels();
+        if !self.labels_dirty && touched == self.touched {
+            return false;
+        }
+        self.labels_dirty = false;
+        let mut shown = Vec::new();
+        // The end of the last non-empty range kept: another non-empty range
+        // overlapping it is skipped; `last_shown_end` tracks an actively
+        // replaced range so empty-range labels strictly inside it are skipped.
+        let mut last_end = None;
+        let mut last_shown_end = None;
+        for (i, m) in self.labeled.iter().enumerate() {
+            let range = &m.range;
+            if range.is_empty() {
+                // Only decorations declared with an empty range act as inline
+                // labels; a non-empty replacing decoration collapsed to empty
+                // by an edit stays hidden until the app updates decorations.
+                let inline = self
+                    .decoration_items
+                    .get(m.item)
+                    .is_some_and(|d| d.range.start == d.range.end);
+                if !inline || last_shown_end.is_some_and(|end| range.start < end) {
+                    continue;
+                }
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+                continue;
+            }
+            if last_end.is_some_and(|end| range.start < end)
+                || self.buffer.line_of(range.start) != self.buffer.line_of(range.end)
+            {
+                continue;
+            }
+            last_end = Some(range.end);
+            if touched.binary_search(&i).is_err() {
+                last_shown_end = Some(range.end);
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+            }
+        }
+        self.touched = touched;
+        self.display.set_replaced(&self.buffer, shown)
+    }
+
+    /// The labeled decorations (indexes into `labeled`) a selection
+    /// touches, inside or at either end, while the editor has the focus.
+    /// Empty-range labels hide no text and stay shown under a selection.
+    fn touched_labels(&self) -> Vec<usize> {
+        if !self.focused || self.labeled.is_empty() {
+            return Vec::new();
+        }
+        let mut touched = Vec::new();
+        for s in self.selections.all() {
+            let (start, end) = (s.start(), s.end());
+            touched.extend(
+                app_highlight::near(&self.labeled, &self.label_reach, start, end)
+                    .filter(|(_, m)| {
+                        !m.range.is_empty() && m.range.start <= end && m.range.end >= start
+                    })
+                    .map(|(i, _)| i),
+            );
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        touched
+    }
+
+    /// How wide decoration `item`'s label at byte `at` is: as its box was
+    /// laid out in its font, else as the first box of its look and font
+    /// was, else its text in its font.
+    fn label_width(&self, item: usize, at: usize) -> f32 {
+        let font = self.label_font(at);
+        let key = self.label_key(item, font.as_ref());
+        if let Some((laid, width)) = self.laid_labels.get(&item)
+            && *laid == key
+        {
+            return *width;
+        }
+        if let Some(width) = self.label_widths.get(&key) {
+            return *width;
+        }
+        self.decoration_items
+            .get(item)
+            .and_then(|d| d.label.as_ref())
+            .map_or(0.0, |label| self.display.width_at(at, label.as_str()).0)
+    }
+
+    /// The font of a label at byte `at`: the decorations' font around it
+    /// (the app's size, as spans take it); `None`: the editor's.
+    pub(crate) fn label_font(&self, at: usize) -> Option<SpanFont> {
+        let scale = self.font_scale.max(f32::EPSILON);
+        self.display.font_at(at).map(|font| SpanFont {
+            family: font.family.clone(),
+            size: font.size / scale,
+        })
+    }
+
+    /// The key of the width of decoration `item`'s label drawn in `font`:
+    /// its look and its font.
+    pub(crate) fn label_key(&self, item: usize, font: Option<&SpanFont>) -> LabelKey {
+        let look = self.label_keys.get(item).copied().unwrap_or(0);
+        let font = font.map_or(0, |font| {
+            let mut hasher = FxHasher::default();
+            font.family.as_str().hash(&mut hasher);
+            font.size.0.to_bits().hash(&mut hasher);
+            hasher.finish()
+        });
+        (look, font)
     }
 
     fn row_is_last_of_line(&self, row: usize) -> bool {
         row + 1 >= self.display.row_count() || self.display.row(row + 1).first
     }
 
+    /// Whether display row `row` has a fold marker in the gutter (folded or
+    /// foldable), without running selection or diagnostic lookups.
+    pub(crate) fn row_has_fold(&self, row: usize) -> bool {
+        if !self.folding || row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        self.display
+            .folds()
+            .binary_search_by_key(&line, |f| f.start)
+            .is_ok()
+            || self.can_fold_at(line)
+    }
+
     /// What the gutter shows on row `row`.
-    pub(crate) fn gutter_row(&mut self, row: usize) -> GutterRow {
+    pub(crate) fn gutter_row(&self, row: usize) -> GutterRow {
         if row >= self.display.row_count() {
             return GutterRow::default();
         }
-        let info = self.display.row(row).clone();
+        let info = self.display.row(row);
         if !info.first {
             return GutterRow::default();
         }
@@ -924,16 +1736,19 @@ impl State {
             .is_ok();
         let fold = if folded {
             Some(true)
-        } else if self.folding && self.fold_at(line).is_some() {
+        } else if self.can_fold_at(line) {
             Some(false)
         } else {
             None
         };
-        let severity =
+        let severity = if self.diagnostics.is_empty() {
+            None
+        } else {
             diagnostics::line_severities(&self.diagnostics, &self.buffer, line..line + 1)
                 .into_iter()
                 .next()
-                .map(|(_, s)| s);
+                .map(|(_, s)| s)
+        };
         GutterRow {
             number: Some(line + 1),
             active,
@@ -988,7 +1803,7 @@ impl State {
         .max(line + 1);
         let low = self.buffer.line_start(line);
         let high = self.buffer.line_end(end_line - 1);
-        app_highlight::near(&self.decorations, self.decoration_reach, low, high)
+        app_highlight::near(&self.decorations, &self.decoration_reach, low, high)
             .map(|(_, m)| m)
             .filter_map(|m| {
                 let gutter = self.decoration_items[m.item].gutter.as_ref()?;
@@ -1066,12 +1881,12 @@ impl State {
         if range.is_empty() && !newline {
             return out;
         }
-        let lh = self.line_height();
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         let (first_row, _) = layout.locate(range.start);
         let (last_row, _) = layout.locate(range.end);
         let space = self.display.space_width();
+        let composing = self.composing();
         for row in first_row.max(rows.start)..=last_row.min(rows.end.saturating_sub(1)) {
             let info = self.display.row(row);
             let start = range.start.max(info.range.start);
@@ -1088,10 +1903,14 @@ impl State {
                 x1 += space;
             }
             if x1 > x0 {
-                out.push(Bounds::new(
-                    Pt::new(x0, lh * row as f32),
-                    Size::new(x1 - x0, lh),
-                ));
+                let rect = Bounds::new(
+                    Pt::new(x0, self.display.row_top(row)),
+                    Size::new(x1 - x0, self.display.row_height(row)),
+                );
+                out.push(match &composing {
+                    Some(c) => c.shift(row, start..end, rect),
+                    None => rect,
+                });
             }
         }
         out
@@ -1109,17 +1928,21 @@ impl State {
         out
     }
 
-    /// The carets on `rows`: their top left (the caret is 2 points wide and
-    /// a line tall).
-    pub(crate) fn caret_points(&self, rows: Range<usize>) -> Vec<Pt<Points>> {
-        let lh = self.line_height();
+    /// The carets on `rows`: their top left and height (the caret is 2
+    /// points wide and its row tall).
+    pub(crate) fn caret_points(&self, rows: Range<usize>) -> Vec<(Pt<Points>, Points)> {
+        let before = self.buffer.snapshot();
+        let layout = self.display.layout(&before);
         self.selections
             .all()
             .iter()
-            .map(|s| self.caret_point(s.head))
-            .filter(|p| {
-                let row = (p.y.0 / lh.0.max(1.0)).round() as usize;
-                rows.contains(&row)
+            .map(|s| layout.locate(s.head))
+            .filter(|(row, _)| rows.contains(row))
+            .map(|(row, x)| {
+                (
+                    Pt::new(x, self.display.row_top(row)),
+                    self.display.row_height(row),
+                )
             })
             .collect()
     }
@@ -1186,6 +2009,7 @@ impl State {
         rows: Range<usize>,
     ) -> Vec<(Rect, EditorDiagnosticSeverity)> {
         let (start, end) = self.rows_offsets(rows.clone());
+        let composing = self.composing();
         let mut out = Vec::new();
         for mark in self.diagnostics_near(start, end) {
             if mark.range.end < start {
@@ -1199,12 +2023,16 @@ impl State {
                 continue;
             }
             let at = self.caret_point(range.start);
-            let row = (at.y.0 / self.line_height().0.max(1.0)).round() as usize;
+            let row = self.display.row_at_y(at.y);
             if !rows.contains(&row) {
                 continue;
             }
-            let size = Size::new(self.display.space_width(), self.line_height());
-            out.push((Bounds::new(at, size), mark.item.severity));
+            let size = Size::new(self.display.space_width(), self.display.row_height(row));
+            let mut rect = Bounds::new(at, size);
+            if let Some(c) = &composing {
+                rect = c.shift(row, range.clone(), rect);
+            }
+            out.push((rect, mark.item.severity));
         }
         out
     }
@@ -1289,6 +2117,25 @@ impl State {
             out.push((space * (level * tab) as f32, first..rows.end));
         }
         out.retain(|(_, r)| !r.is_empty());
+        // A guide stops at a block and goes on past it: the block is not
+        // text.
+        if self.display.has_blocks() {
+            out = out
+                .into_iter()
+                .flat_map(|(x, rows)| {
+                    let mut pieces = Vec::new();
+                    let mut start = rows.start;
+                    for row in rows.start + 1..rows.end {
+                        if self.display.room_before(row) {
+                            pieces.push((x, start..row));
+                            start = row;
+                        }
+                    }
+                    pieces.push((x, start..rows.end));
+                    pieces
+                })
+                .collect();
+        }
         out
     }
 
@@ -1325,10 +2172,9 @@ impl State {
     /// The size of the rows' box: the widest row (without soft wrap) and
     /// every row's height.
     pub(crate) fn content_size(&self) -> Size<Points> {
-        let lh = self.line_height();
         Size::new(
             self.display.widest_row() + self.display.space_width() * 2.0,
-            lh * self.display.row_count() as f32,
+            self.display.rows_height(),
         )
     }
 
@@ -1349,18 +2195,40 @@ impl State {
     /// each run of spaces or tab is and what shows there, a `·` per space
     /// and a `→` per tab.
     pub(crate) fn whitespace_marks(&self, rows: Range<usize>) -> Vec<(Rect, String)> {
-        let lh = self.line_height();
         let count = self.display.row_count();
+        let composing = self.composing();
         let mut out = Vec::new();
         for row in rows.start.min(count)..rows.end.min(count) {
+            let (top, lh) = (self.display.row_top(row), self.display.row_height(row));
             for ws in self.display.whitespace(&self.buffer, row) {
                 let mark = if ws.tab {
                     "→".to_owned()
                 } else {
                     "·".repeat(ws.count)
                 };
-                let at = Pt::new(ws.x, lh * row as f32);
-                out.push((Bounds::new(at, Size::new(ws.width, lh)), mark));
+                let span = ws.start..ws.start + if ws.tab { 1 } else { ws.count };
+                let rect = Bounds::new(Pt::new(ws.x, top), Size::new(ws.width, lh));
+                match &composing {
+                    // A composition inside a run of spaces splits it: the
+                    // spaces after it move aside.
+                    Some(c) if c.row == row && span.start < c.at && c.at < span.end => {
+                        let before = c.at - span.start;
+                        let width = ws.width * (before as f32 / ws.count as f32);
+                        out.push((
+                            Bounds::new(rect.origin, Size::new(width, lh)),
+                            "·".repeat(before),
+                        ));
+                        out.push((
+                            Bounds::new(
+                                Pt::new(rect.origin.x + width + c.width, rect.origin.y),
+                                Size::new(ws.width - width, lh),
+                            ),
+                            "·".repeat(ws.count - before),
+                        ));
+                    }
+                    Some(c) => out.push((c.shift(row, span, rect), mark)),
+                    None => out.push((rect, mark)),
+                }
             }
         }
         out
@@ -1511,10 +2379,27 @@ mod bench {
     }
 }
 
+/// A labeled decoration's look (its label, classes and style), which
+/// decides its box's width; 0 without a label.
+fn label_key(decoration: &EditorDecoration) -> u64 {
+    let Some(label) = &decoration.label else {
+        return 0;
+    };
+    let mut hasher = FxHasher::default();
+    label.as_str().hash(&mut hasher);
+    decoration
+        .label_class
+        .as_ref()
+        .map(|c| c.as_str())
+        .hash(&mut hasher);
+    format!("{:?}", decoration.label_style).hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::buffer::EditKind;
+    use crate::editor::{buffer::EditKind, commands::Outcome};
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -1732,7 +2617,7 @@ mod tests {
     }
 
     fn spans(st: &State, line: usize) -> Vec<(String, Option<Token>, usize)> {
-        st.row_content(st.display.line_row(line))
+        st.row_content(st.display.line_row(line), st.composing().as_ref())
             .spans
             .into_iter()
             .map(|span| (span.text, span.token, span.decorations.len()))
@@ -1782,6 +2667,238 @@ mod tests {
     }
 
     #[test]
+    fn a_composition_keeps_its_rows_decorations() {
+        use crate::editor::EditorToken;
+        let mut st = state("hello world\nnext\n");
+        let bold = EditorDecoration {
+            class: Some("font-bold".into()),
+            line_class: Some("bg-amber-100".into()),
+            ..decoration(0, 0, 5)
+        };
+        let keyword = EditorDecoration {
+            token: Some(EditorToken::Keyword),
+            ..decoration(1, 0, 4)
+        };
+        decorate(&mut st, vec![bold, keyword]);
+        let composed = |st: &mut State, at: usize| {
+            st.selections = Selections::single(Selection::caret(at));
+            st.composition = Some("ni".to_owned());
+            let row = st.display.line_row(st.buffer.line_of(at));
+            let spans = st
+                .row_content(row, st.composing().as_ref())
+                .spans
+                .into_iter()
+                .map(|s| (s.text, s.token, s.decorations.len(), s.composition))
+                .collect::<Vec<_>>();
+            st.composition = None;
+            spans
+        };
+        let plain = |text: &str, decorations| (text.to_owned(), None, decorations, false);
+        let ni = |token, decorations| ("ni".to_owned(), token, decorations, true);
+        // At the end of the line: the decorations before it stay, and the
+        // composition, after the bold range, is plain.
+        assert_eq!(
+            composed(&mut st, 11),
+            vec![plain("hello", 1), plain(" world", 0), ni(None, 0)]
+        );
+        // Inside a decoration, the composition takes it (as its commit
+        // will) and what follows keeps it.
+        assert_eq!(
+            composed(&mut st, 2),
+            vec![
+                plain("he", 1),
+                ni(None, 1),
+                plain("llo", 1),
+                plain(" world", 0)
+            ]
+        );
+        // At a decoration's start or end, the composition is outside it.
+        assert_eq!(
+            composed(&mut st, 0),
+            vec![ni(None, 0), plain("hello", 1), plain(" world", 0)]
+        );
+        assert_eq!(
+            composed(&mut st, 5),
+            vec![plain("hello", 1), ni(None, 0), plain(" world", 0)]
+        );
+        // The app's token colors a composition inside its range.
+        assert_eq!(
+            composed(&mut st, 14),
+            vec![
+                ("ne".to_owned(), Some(Token::Keyword), 1, false),
+                ni(Some(Token::Keyword), 1),
+                ("xt".to_owned(), Some(Token::Keyword), 1, false),
+            ]
+        );
+        // The row's line style stays; other rows show only their own text.
+        st.selections = Selections::single(Selection::caret(11));
+        st.composition = Some("ni".to_owned());
+        assert_eq!(
+            st.row_content(st.display.line_row(0), st.composing().as_ref())
+                .line_decorations,
+            vec![0]
+        );
+        assert_eq!(
+            spans(&st, 1),
+            vec![("next".to_owned(), Some(Token::Keyword), 1)]
+        );
+    }
+
+    /// A composition read before an edit moved its byte (#4825): two bytes
+    /// replaced by three put its old place inside a char of the new text.
+    #[test]
+    fn a_composition_from_before_an_edit_slices_no_char_apart() {
+        let mut st = state("ab一二三\n");
+        st.selections = Selections::single(Selection::new(0, 2));
+        st.composition = Some("da".to_owned());
+        let stale = st.composing().unwrap();
+        assert_eq!(stale.at, 2);
+        let text = |st: &State| -> String {
+            st.row_content(0, Some(&stale))
+                .spans
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+        // The commit: the composition ends and its text replaces the
+        // selection; the row is read before `composing` catches up.
+        st.composition = None;
+        if let Outcome::Edited(changes) = st.editing(1, |e| e.insert("大")) {
+            st.changed(&changes);
+        }
+        assert_eq!(text(&st), "大一二三");
+        // Still composing (the app set the text meanwhile): its place is
+        // clipped to the char it is in.
+        st.composition = Some("da".to_owned());
+        assert_eq!(text(&st), "da大一二三");
+    }
+
+    #[test]
+    fn a_composition_takes_the_font_its_commit_will() {
+        // The heading's 26 points are twice the editor's 13: 16 points a
+        // char and a row 40 tall.
+        let mut st = state("hello world\nnext\n");
+        let heading = EditorDecoration {
+            font_size: Some(px(26.0)),
+            ..decoration(0, 0, 5)
+        };
+        decorate(&mut st, vec![heading]);
+        let big = Some(SpanFont {
+            family: "monospace".into(),
+            size: px(26.0),
+        });
+        let compose = |st: &mut State, at: usize| {
+            st.selections = Selections::single(Selection::caret(at));
+            st.composition = Some("ni".to_owned());
+        };
+        let fonts = |st: &State| -> Vec<(String, Option<SpanFont>, bool)> {
+            st.row_content(0, st.composing().as_ref())
+                .spans
+                .into_iter()
+                .map(|s| (s.text, s.font, s.composition))
+                .collect()
+        };
+        // Inside the heading: in its font, as wide as it draws there.
+        compose(&mut st, 2);
+        assert_eq!(st.composing().map(|c| c.width), Some(px(32.0)));
+        assert_eq!(
+            fonts(&st),
+            vec![
+                ("he".to_owned(), big.clone(), false),
+                ("ni".to_owned(), big.clone(), true),
+                ("llo".to_owned(), big.clone(), false),
+                (" world".to_owned(), None, false),
+            ]
+        );
+        // What follows moves aside by that width, on the row's own top and
+        // height.
+        let rect = st.range_rects(3..5, 0..2, false)[0];
+        assert_eq!(
+            (rect.origin.x, rect.origin.y, rect.size.height),
+            (px(80.0), px(0.0), px(40.0))
+        );
+        // At the heading's end, outside it: the editor's font.
+        compose(&mut st, 5);
+        assert_eq!(st.composing().map(|c| c.width), Some(px(16.0)));
+        assert_eq!(fonts(&st)[1], ("ni".to_owned(), None, true));
+        // On the row below the tall one, the marks keep that row's place.
+        compose(&mut st, 13);
+        let rect = st.range_rects(14..16, 0..2, false)[0];
+        assert_eq!(
+            (rect.origin.x, rect.origin.y, rect.size.height),
+            (px(32.0), px(40.0), px(20.0))
+        );
+    }
+
+    #[test]
+    fn a_composition_moves_the_marks_after_it_aside() {
+        // Every char is 8 points wide: "ni" is 16.
+        let mut st = state("ab cd ef\na  b\n");
+        let compose = |st: &mut State, anchor: usize, head: usize| {
+            st.selections = Selections::single(Selection {
+                anchor,
+                head,
+                ..Selection::caret(head)
+            });
+            st.composition = Some("ni".to_owned());
+        };
+        let xs = |rects: Vec<Rect>| -> Vec<(f32, f32)> {
+            rects
+                .into_iter()
+                .map(|r| (r.origin.x.0, r.size.width.0))
+                .collect()
+        };
+        compose(&mut st, 3, 3);
+        assert_eq!(
+            st.composing().map(|c| (c.row, c.at, c.width)),
+            Some((0, 3, px(16.0)))
+        );
+        // Before the caret: as it is; after it: aside; across it: wider.
+        assert_eq!(xs(st.range_rects(0..2, 0..2, false)), vec![(0.0, 16.0)]);
+        assert_eq!(xs(st.range_rects(3..5, 0..2, false)), vec![(40.0, 16.0)]);
+        assert_eq!(xs(st.range_rects(0..8, 0..2, false)), vec![(0.0, 80.0)]);
+        // Other rows stay.
+        assert_eq!(xs(st.range_rects(9..10, 0..2, false)), vec![(0.0, 8.0)]);
+        // A selection ending at the caret stays, one starting there (a
+        // reversed one) moves aside.
+        compose(&mut st, 1, 3);
+        assert_eq!(xs(st.selection_rects(0..2)), vec![(8.0, 16.0)]);
+        compose(&mut st, 5, 3);
+        assert_eq!(xs(st.selection_rects(0..2)), vec![(40.0, 16.0)]);
+        // The space before the caret stays, the one after it moves aside.
+        compose(&mut st, 3, 3);
+        let marks = |st: &State| -> Vec<(f32, f32, String)> {
+            st.whitespace_marks(0..2)
+                .into_iter()
+                .map(|(r, mark)| (r.origin.x.0, r.size.width.0, mark))
+                .collect()
+        };
+        let dot = |x: f32, width: f32, mark: &str| (x, width, mark.to_owned());
+        assert_eq!(
+            marks(&st),
+            vec![
+                dot(16.0, 8.0, "·"),
+                dot(56.0, 8.0, "·"),
+                dot(8.0, 16.0, "··")
+            ]
+        );
+        // Inside a run of spaces, the run splits around the composition.
+        compose(&mut st, 11, 11);
+        assert_eq!(
+            marks(&st),
+            vec![
+                dot(16.0, 8.0, "·"),
+                dot(40.0, 8.0, "·"),
+                dot(8.0, 8.0, "·"),
+                dot(32.0, 8.0, "·"),
+            ]
+        );
+        // Without a composition, nothing moves.
+        st.composition = None;
+        assert_eq!(xs(st.range_rects(3..5, 0..2, false)), vec![(24.0, 16.0)]);
+    }
+
+    #[test]
     fn rows_find_their_decorations_among_many() {
         let text: String = (0..2000).map(|i| format!("line {i}\n")).collect();
         let mut st = state(&text);
@@ -1806,12 +2923,34 @@ mod tests {
             vec![("line".to_owned(), None, 1), (" 1200".to_owned(), None, 0)]
         );
         let row = st.display.line_row(1200);
-        assert_eq!(st.row_content(row).line_decorations, vec![2000]);
+        assert_eq!(st.row_content(row, None).line_decorations, vec![2000]);
         let row = st.display.line_row(1600);
-        assert!(st.row_content(row).line_decorations.is_empty());
+        assert!(st.row_content(row, None).line_decorations.is_empty());
         // Edits keep the window right: a line inserted above shifts all.
         insert(&mut st, 0, "\n");
         assert_eq!(spans(&st, 1201)[0], ("line".to_owned(), None, 1));
+    }
+
+    #[test]
+    fn a_whole_line_range_ending_at_the_next_lines_start_styles_that_line_only() {
+        let mut st = state("a\nb\nc\n");
+        let line = |from: (u32, u32), to: (u32, u32)| EditorDecoration {
+            line_class: Some("bg-muted".into()),
+            ..marked(from, to)
+        };
+        // Line 1 with its break, as a whole-line selection reports it; an
+        // empty range at line 2's start is on line 2.
+        decorate(&mut st, vec![line((1, 0), (2, 0)), line((2, 0), (2, 0))]);
+        let lines = |l: usize| {
+            st.row_content(st.display.line_row(l), None)
+                .line_decorations
+        };
+        assert!(lines(0).is_empty());
+        assert_eq!(lines(1), vec![0]);
+        assert_eq!(lines(2), vec![1]);
+        // Its gutter marks agree: line 1 alone.
+        assert_eq!(gutter_places(&st, 1), vec![(0, GutterPlace::Row)]);
+        assert_eq!(gutter_places(&st, 2), vec![(1, GutterPlace::Row)]);
     }
 
     fn marked(from: (u32, u32), to: (u32, u32)) -> EditorDecoration {
@@ -1947,7 +3086,7 @@ mod tests {
     }
 
     fn tag_spans(st: &State, line: usize) -> Vec<(String, bool, bool)> {
-        st.row_content(st.display.line_row(line))
+        st.row_content(st.display.line_row(line), None)
             .spans
             .into_iter()
             .map(|span| (span.text, span.tags.unnecessary, span.tags.deprecated))
@@ -1998,7 +3137,7 @@ mod tests {
         // Tagged hints draw no underline under their text; the others
         // underline it in their severity's color, the most serious on top.
         let severities = |st: &State, line: usize| -> Vec<_> {
-            st.row_content(st.display.line_row(line))
+            st.row_content(st.display.line_row(line), None)
                 .spans
                 .into_iter()
                 .map(|span| span.tags.severity)
@@ -2039,5 +3178,661 @@ mod tests {
                 nsh_core::FamilyName::Named("PingFang SC"),
             ]
         );
+    }
+
+    /// "due @2026-11-25 ok": the date (bytes 4..15) a label.
+    const DUE: &str = "due @2026-11-25 ok\nnext\n";
+
+    fn labeled(line: u32, from: u32, to: u32, label: &'static str) -> EditorDecoration {
+        EditorDecoration {
+            label: Some(label.into()),
+            ..decoration(line, from, to)
+        }
+    }
+
+    fn row_parts(st: &State, line: usize) -> Vec<(String, Option<usize>)> {
+        st.row_content(st.display.line_row(line), None)
+            .spans
+            .into_iter()
+            .map(|span| (span.text, span.label.map(|l| l.item)))
+            .collect()
+    }
+
+    fn replaced(st: &State) -> Vec<Range<usize>> {
+        st.display
+            .replaced()
+            .iter()
+            .map(|m| m.range.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_label_shows_in_place_of_its_range() {
+        let mut st = state(DUE);
+        decorate(&mut st, vec![labeled(0, 4, 15, "Tomorrow")]);
+        // One span for the range, carrying its text, which is not drawn.
+        assert_eq!(
+            row_parts(&st, 0),
+            vec![
+                ("due ".to_owned(), None),
+                ("@2026-11-25".to_owned(), Some(0)),
+                (" ok".to_owned(), None),
+            ]
+        );
+        assert_eq!(st.display.row_text(&st.buffer, 0).text, "due  ok");
+        // One unit as wide as the label in the editor's font (8 points a
+        // char) until its box reports its width; an offset inside it is
+        // at its start.
+        assert_eq!(st.caret_point(4).x, px(32.0));
+        assert_eq!(st.caret_point(8).x, px(32.0));
+        assert_eq!(st.caret_point(15).x, px(96.0));
+        assert_eq!(st.caret_point(16).x, px(104.0));
+        // A press is before or after it, by the nearer half.
+        assert_eq!(st.offset_at(Pt::new(px(60.0), px(5.0))), 4);
+        assert_eq!(st.offset_at(Pt::new(px(70.0), px(5.0))), 15);
+        // The width its box was laid out at, once.
+        let key = st.label_key(0, None);
+        assert!(st.set_label_width(0, key, 80.0));
+        assert!(!st.set_label_width(0, key, 80.0));
+        assert_eq!(st.caret_point(15).x, px(112.0));
+        // The same look elsewhere takes that width at once.
+        decorate(
+            &mut st,
+            vec![labeled(0, 4, 15, "Tomorrow"), labeled(1, 0, 4, "Tomorrow")],
+        );
+        assert_eq!(st.caret_point(st.buffer.line_end(1)).x, px(80.0));
+        // Search, copies and undo read the text: the buffer is untouched.
+        assert_eq!(st.buffer.slice(0..18), "due @2026-11-25 ok");
+        st.set_search(Some(EditorSearch::new("2026")));
+        assert_eq!(st.matches, vec![5..9]);
+    }
+
+    /// Boxes of one look laid out a little apart (each in its own row)
+    /// report their widths again whenever they are laid out: the rows
+    /// settle after one change per box, each range going by its own box.
+    #[test]
+    fn label_boxes_of_one_look_that_disagree_settle() {
+        let mut st = state("- a\n  - b\n    - c\n");
+        let items = || {
+            vec![
+                labeled(0, 0, 2, "•"),
+                labeled(1, 2, 4, "•"),
+                labeled(2, 4, 6, "◦"),
+            ]
+        };
+        decorate(&mut st, items());
+        let (line1, line2) = (st.buffer.line_start(1), st.buffer.line_start(2));
+        // The label's text in the editor's font (8 points) until a box
+        // reports.
+        assert_eq!(st.caret_point(2).x, px(8.0));
+        let key = st.label_key(0, None);
+        assert_eq!(key, st.label_key(1, None));
+        let mut relaid = 0;
+        for _ in 0..10 {
+            relaid += usize::from(st.set_label_width(0, key, 6.0));
+            relaid += usize::from(st.set_label_width(1, key, 6.5));
+        }
+        assert_eq!(relaid, 2, "one change per box");
+        // Each range goes by its own box.
+        assert_eq!(st.caret_point(2).x, px(6.0));
+        assert_eq!(st.caret_point(line1 + 4).x, px(16.0 + 6.5));
+        // Another look is not theirs.
+        assert_eq!(st.caret_point(line2 + 6).x, px(32.0 + 8.0));
+        // The app giving the same decorations again keeps the widths.
+        decorate(&mut st, items());
+        assert_eq!(st.caret_point(2).x, px(6.0));
+        assert_eq!(st.caret_point(line1 + 4).x, px(16.0 + 6.5));
+        assert!(!st.set_label_width(0, key, 6.0));
+        assert!(!st.set_label_width(1, key, 6.5));
+        // A report for a decoration of another look is not this one's.
+        assert!(!st.set_label_width(2, key, 30.0));
+        assert_eq!(st.caret_point(line2 + 6).x, px(32.0 + 8.0));
+    }
+
+    #[test]
+    fn a_selection_touching_a_label_shows_its_text_while_focused() {
+        let mut st = state(DUE);
+        decorate(&mut st, vec![labeled(0, 4, 15, "Tomorrow")]);
+        st.selections = Selections::single(Selection::caret(15));
+        assert!(!st.sync_labels(), "unfocused, the label stays");
+        assert!(st.set_focused(true));
+        assert!(replaced(&st).is_empty());
+        let text: String = row_parts(&st, 0).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(text, "due @2026-11-25 ok");
+        assert_eq!(st.caret_point(15).x, px(120.0));
+        // At its start, inside it, or a selection over it: still the text.
+        for selection in [
+            Selection::caret(4),
+            Selection::caret(9),
+            Selection::new(0, 18),
+        ] {
+            st.selections = Selections::single(selection);
+            assert!(!st.sync_labels());
+            assert!(replaced(&st).is_empty());
+        }
+        // A caret away from it: the label again.
+        st.selections = Selections::single(Selection::caret(17));
+        assert!(st.sync_labels());
+        assert_eq!(replaced(&st), vec![4..15]);
+        // Another caret touching it brings the text back.
+        st.selections = Selections::new(vec![Selection::caret(17), Selection::caret(4)], 1);
+        assert!(st.sync_labels());
+        assert!(replaced(&st).is_empty());
+        // Losing the focus shows the label.
+        assert!(st.set_focused(false));
+        assert_eq!(replaced(&st), vec![4..15]);
+    }
+
+    #[test]
+    fn labels_follow_edits_on_one_line() {
+        let mut st = state(DUE);
+        decorate(&mut st, vec![labeled(0, 4, 15, "Tomorrow")]);
+        st.set_focused(true);
+        st.selections = Selections::single(Selection::caret(20));
+        insert(&mut st, 0, "x");
+        assert_eq!(replaced(&st), vec![5..16]);
+        assert_eq!(st.display.row_text(&st.buffer, 0).text, "xdue  ok");
+        // A line break inside it: no label, its text shows.
+        insert(&mut st, 10, "\n");
+        assert!(replaced(&st).is_empty());
+        assert_eq!(row_parts(&st, 0), vec![("xdue @2026".to_owned(), None)]);
+    }
+
+    #[test]
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
+        let mut st = state(DUE);
+        decorate(
+            &mut st,
+            vec![
+                labeled(0, 4, 15, "A"),
+                labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
+                labeled(0, 16, 16, "C"),
+                labeled(0, 16, 18, "D"),
+                labeled(0, 17, 24, "E"),
+            ],
+        );
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
+        let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
+        assert_eq!(items, vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn labels_wrap_as_one_unit() {
+        let mut st = state("ab @2026-11-25 cd ef");
+        decorate(&mut st, vec![labeled(0, 3, 14, "Tomorrow")]);
+        // 10 chars a row: "ab " (24) and the label (64) fit in 88 points.
+        st.display.set_wrap_width(Some(px(100.0)));
+        st.display.rebuild(&st.buffer);
+        let rows: Vec<Range<usize>> = (0..st.display.row_count())
+            .map(|r| st.display.row(r).range.clone())
+            .collect();
+        assert_eq!(rows, vec![0..15, 15..20]);
+        // Its text shown, it wraps as text does.
+        st.set_focused(true);
+        st.selections = Selections::single(Selection::caret(5));
+        assert!(st.sync_labels());
+        let rows: Vec<Range<usize>> = (0..st.display.row_count())
+            .map(|r| st.display.row(r).range.clone())
+            .collect();
+        assert_eq!(rows, vec![0..3, 3..15, 15..20]);
+    }
+
+    #[test]
+    fn a_composition_goes_before_a_label_or_shows_its_text() {
+        let mut st = state("ab @x cd");
+        decorate(&mut st, vec![labeled(0, 3, 5, "Tomorrow")]);
+        st.set_focused(true);
+        let composed = |st: &mut State, at: usize| {
+            st.selections = Selections::single(Selection::caret(at));
+            st.sync_labels();
+            st.composition = Some("ni".to_owned());
+            let spans = st
+                .row_content(0, st.composing().as_ref())
+                .spans
+                .into_iter()
+                .map(|s| (s.text, s.label.map(|l| l.item), s.composition))
+                .collect::<Vec<_>>();
+            st.composition = None;
+            spans
+        };
+        let plain = |text: &str| (text.to_owned(), None, false);
+        let ni = ("ni".to_owned(), None, true);
+        // Before the label: the label moves aside with the text after the
+        // caret.
+        assert_eq!(
+            composed(&mut st, 1),
+            vec![
+                plain("a"),
+                ni.clone(),
+                plain("b "),
+                ("@x".to_owned(), Some(0), false),
+                plain(" cd")
+            ]
+        );
+        // At the label's start (or end): the caret touches it, so its text
+        // shows, the composition in it as in any text.
+        assert_eq!(
+            composed(&mut st, 3),
+            vec![plain("ab "), ni.clone(), plain("@x cd")]
+        );
+        assert_eq!(composed(&mut st, 5), vec![plain("ab @x"), ni, plain(" cd")]);
+    }
+
+    #[test]
+    fn a_label_in_a_font_run_takes_its_font() {
+        let mut st = state("# Due @x ok\nnext\n");
+        let heading = EditorDecoration {
+            font_size: Some(px(26.0)),
+            ..decoration(0, 0, 11)
+        };
+        decorate(&mut st, vec![heading, labeled(0, 6, 8, "Tomorrow")]);
+        let big = SpanFont {
+            family: "monospace".into(),
+            size: px(26.0),
+        };
+        // One unit in the heading's font (16 points a char) until its box
+        // reports its width; the row as tall as the heading's.
+        assert_eq!(st.caret_point(6).x, px(96.0));
+        assert_eq!(st.caret_point(8).x, px(96.0 + 128.0));
+        assert_eq!(st.display.row_height(0), px(40.0));
+        assert_eq!(st.display.row_top(1), px(40.0));
+        // The label is one span in that font: the run does not cut it.
+        let spans: Vec<(String, Option<usize>, Option<SpanFont>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.label.map(|l| l.item), s.font))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("# Due ".to_owned(), None, Some(big.clone())),
+                ("@x".to_owned(), Some(1), Some(big.clone())),
+                (" ok".to_owned(), None, Some(big.clone())),
+            ]
+        );
+        // Its width is kept by its look and font.
+        assert!(!st.set_label_width(1, st.label_key(1, None), 100.0));
+        assert!(st.set_label_width(1, st.label_key(1, Some(&big)), 100.0));
+        assert_eq!(st.caret_point(8).x, px(196.0));
+        // Touched, its text shows in the heading's font.
+        st.set_focused(true);
+        st.selections = Selections::single(Selection::caret(7));
+        assert!(st.sync_labels());
+        assert_eq!(st.caret_point(8).x, px(128.0));
+    }
+
+    #[test]
+    fn decorations_set_fonts_and_rows_grow_with_their_sizes() {
+        let mut st = state("# Title\nuse `code` here\nend\n");
+        let heading = EditorDecoration {
+            font_size: Some(px(26.0)),
+            ..decoration(0, 0, 7)
+        };
+        let code = EditorDecoration {
+            font_family: Some("Menlo".into()),
+            ..decoration(1, 4, 10)
+        };
+        decorate(&mut st, vec![heading, code]);
+        // Twice the editor's 13 points: a row twice its 20.
+        assert_eq!(st.display.row_height(0), px(40.0));
+        assert_eq!(st.display.row_height(1), px(20.0));
+        let line1 = st.buffer.line_start(1);
+        assert_eq!(st.caret_box(line1), (Pt::new(px(0.0), px(40.0)), px(20.0)));
+        assert_eq!(st.content_size().height, px(100.0));
+        // The heading is measured at its size: 16 points a char.
+        assert_eq!(st.caret_point(7).x, px(112.0));
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(35.0))), 1);
+        assert_eq!(st.offset_at(Pt::new(px(0.0), px(45.0))), line1);
+        // Its row's text is drawn at the app's size, as tall as the row.
+        let content = st.row_content(0, None);
+        let big = Some(SpanFont {
+            family: "monospace".into(),
+            size: px(26.0),
+        });
+        assert_eq!(content.spans.len(), 1);
+        assert_eq!(content.spans[0].font, big);
+        assert_eq!(content.line_height, Some(px(40.0)));
+        // The code is a span in its family.
+        let fonts: Vec<(String, Option<SpanFont>)> = st
+            .row_content(1, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.font))
+            .collect();
+        let menlo = Some(SpanFont {
+            family: "Menlo".into(),
+            size: px(13.0),
+        });
+        assert_eq!(
+            fonts,
+            vec![
+                ("use ".to_owned(), None),
+                ("`code`".to_owned(), menlo),
+                (" here".to_owned(), None),
+            ]
+        );
+        assert_eq!(st.row_content(1, None).line_height, None);
+
+        // Typing in the heading: it stays large, the rows below in place.
+        insert(&mut st, 2, "X");
+        assert_eq!(st.caret_point(8).x, px(128.0));
+        assert_eq!(st.display.row_top(2), px(60.0));
+        // A line above it moves it down a line.
+        insert(&mut st, 0, "intro\n");
+        assert_eq!(st.display.row_top(1), px(20.0));
+        assert_eq!(st.display.row_height(1), px(40.0));
+        assert_eq!(st.display.row_top(2), px(60.0));
+
+        // Without them every row is a line tall again.
+        decorate(&mut st, vec![]);
+        assert_eq!(st.display.row_top(2), px(40.0));
+        assert_eq!(st.row_content(1, None).line_height, None);
+    }
+
+    #[test]
+    fn the_innermost_decoration_sets_each_part_of_the_font() {
+        let mut st = state("aaaaaaaaaa\n");
+        let outer = EditorDecoration {
+            font_family: Some("Georgia".into()),
+            font_size: Some(px(26.0)),
+            ..decoration(0, 0, 10)
+        };
+        let inner = EditorDecoration {
+            font_family: Some("Menlo".into()),
+            ..decoration(0, 2, 4)
+        };
+        // Not a size: the outer one's stays.
+        let invalid = EditorDecoration {
+            font_size: Some(px(-1.0)),
+            ..decoration(0, 3, 4)
+        };
+        decorate(&mut st, vec![inner, outer, invalid]);
+        let fonts: Vec<(String, Option<SpanFont>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.font))
+            .collect();
+        let font = |family: &'static str| {
+            Some(SpanFont {
+                family: family.into(),
+                size: px(26.0),
+            })
+        };
+        assert_eq!(
+            fonts,
+            vec![
+                ("aa".to_owned(), font("Georgia")),
+                ("aa".to_owned(), font("Menlo")),
+                ("aaaaaa".to_owned(), font("Georgia")),
+            ]
+        );
+        assert_eq!(st.display.row_height(0), px(40.0));
+    }
+
+    #[test]
+    fn a_decorations_size_grows_with_the_users_text_size() {
+        let mut st = state("ab\n");
+        // The editor's font as drawn at a text size of 2.
+        st.font = Font {
+            family: "monospace".into(),
+            size: px(26.0),
+            line_height: px(40.0),
+        };
+        st.font_scale = 2.0;
+        st.relayout();
+        decorate(
+            &mut st,
+            vec![EditorDecoration {
+                font_size: Some(px(26.0)),
+                ..decoration(0, 0, 2)
+            }],
+        );
+        // Drawn at 52 points in an 80 point row; the view gives the core
+        // the app's values, which it grows.
+        assert_eq!(st.display.row_height(0), px(80.0));
+        let content = st.row_content(0, None);
+        assert_eq!(content.line_height, Some(px(40.0)));
+        assert_eq!(
+            content.spans[0].font,
+            Some(SpanFont {
+                family: "monospace".into(),
+                size: px(26.0),
+            })
+        );
+    }
+
+    // Blocks.
+
+    fn block(id: &'static str, line: u32, height: f32) -> EditorBlock {
+        EditorBlock::new(id, line, px(height))
+    }
+
+    /// "ab\ncd\nef" with a block 50 tall below line 0.
+    fn blocked() -> State {
+        let mut st = state("ab\ncd\nef");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        st
+    }
+
+    fn run(st: &mut State, command: crate::editor::commands::Command) {
+        st.editing(10, |e| e.run(command));
+    }
+
+    #[test]
+    fn carets_and_selections_pass_a_block_by() {
+        use crate::editor::commands::Command;
+
+        let mut st = blocked();
+        // Down from line 0 lands on line 1, below the block, as across no
+        // row; its caret is a row tall.
+        st.selections = Selections::single(Selection::caret(1));
+        run(&mut st, Command::Down { select: false });
+        assert_eq!(st.primary_head(), 4);
+        assert_eq!(st.caret_box(4), (Pt::new(px(8.0), px(70.0)), px(20.0)));
+        run(&mut st, Command::Up { select: false });
+        assert_eq!(st.primary_head(), 1);
+        // A selection across it marks the rows' text only, and copies the
+        // text alone.
+        st.selections = Selections::single(Selection::new(0, 5));
+        let rects = st.selection_rects(0..3);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            (rects[0].origin.y, rects[0].size.height),
+            (px(0.0), px(20.0))
+        );
+        assert_eq!(
+            (rects[1].origin.y, rects[1].size.height),
+            (px(70.0), px(20.0))
+        );
+        assert_eq!(st.editing(10, |e| e.copy()), ("ab\ncd".to_owned(), false));
+        // The rows' box holds the block's room.
+        assert_eq!(st.content_size().height, px(110.0));
+        // A press in the room is the block's: the state's rows say no
+        // row's text is there.
+        assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_press_in_a_blocks_room_lands_on_the_row_beside_it() {
+        // Line 0 wraps into two rows, with a block 10 tall above it and one
+        // 30 tall below it.
+        let mut st = state("aaaa bbbb cccc\nxy");
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        assert!(st.set_blocks(vec![
+            EditorBlock::above("top", 0, px(10.0)),
+            EditorBlock::below("under", 0, px(30.0)),
+        ]));
+        assert_eq!(st.display.row_top(0), px(10.0));
+        assert_eq!(st.display.row_top(1), px(30.0));
+        assert_eq!(st.display.row_top(2), px(80.0));
+        // Above the line: on its first row, at the pointer's x (two
+        // characters in), as a GPUI Kit spacer's row is.
+        assert!(st.display.in_block_room(px(5.0)));
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(5.0))), 2);
+        // Below it: on its last row, at the pointer's x.
+        assert!(st.display.in_block_room(px(60.0)));
+        let last = st.display.row(1).range.start;
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(60.0))), last + 2);
+        // Past the last row's end: that row's end, not the next line's.
+        assert_eq!(
+            st.offset_at(Pt::new(px(300.0), px(60.0))),
+            st.buffer.line_end(0)
+        );
+    }
+
+    #[test]
+    fn a_page_moves_by_the_viewports_height_blocks_counted() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("a\nb\nc\nd\ne\nf");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        // A viewport 80 tall pages by 60: from line 0 (its text at 0)
+        // into the block's room, so to line 1, the row after it.
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+        st.selections = Selections::single(Selection::caret(0));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 2);
+        // From line 1 (at 70) to 130: line 4.
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 8);
+        // And up by the same height, selecting: from 130 to 70, line 1.
+        st.editing(page, |e| e.run(Command::PageUp { select: true }));
+        assert_eq!(st.selections.primary().range(), 2..8);
+    }
+
+    #[test]
+    fn the_blocks_in_view_are_the_apps_with_their_places() {
+        let mut st = state("ab\ncd\nef");
+        let mut above = block("above", 2, 30.0);
+        above.placement = EditorBlockPlacement::Above;
+        // The second "fig" is left out: one block per id.
+        assert!(st.set_blocks(vec![
+            block("fig", 0, 50.0),
+            above.clone(),
+            block("fig", 1, 10.0),
+        ]));
+        let shown = st.shown_blocks(0..3);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].block, block("fig", 0, 50.0));
+        assert_eq!((shown[0].top, shown[0].height), (px(20.0), px(50.0)));
+        assert_eq!(shown[1].block, above);
+        assert_eq!((shown[1].top, shown[1].height), (px(90.0), px(30.0)));
+        // Rows out of view: none.
+        assert!(st.shown_blocks(1..2).is_empty());
+        // The same blocks again change nothing.
+        assert!(!st.set_blocks(vec![block("fig", 0, 50.0), above]));
+    }
+
+    #[test]
+    fn blocks_follow_their_lines_through_the_states_edits() {
+        let mut st = blocked();
+        // A line typed above line 0 moves the block and the rows below.
+        insert(&mut st, 0, "new\n");
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(40.0));
+        assert_eq!(st.caret_box(st.buffer.line_start(2)).0.y, px(90.0));
+        // The block shows what the app gave, whatever line it moved to.
+        assert_eq!(st.shown_blocks(0..4)[0].block, block("fig", 0, 50.0));
+        // The app's blocks again: back on the line they name.
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(20.0));
+    }
+
+    #[test]
+    fn indent_guides_stop_at_a_block() {
+        let mut st = state("a {\n    b\n    c\n}");
+        // Below "    b": the guide of lines 1 and 2 goes around it.
+        st.set_blocks(vec![block("fig", 1, 30.0)]);
+        let guides = st.indent_guides(0..4);
+        assert_eq!(guides, vec![(px(0.0), 1..2), (px(0.0), 2..3)]);
+    }
+
+    #[test]
+    fn a_fold_hides_its_lines_blocks() {
+        let mut st = state("a {\n    b\n    c\n}\nd");
+        st.set_blocks(vec![block("in", 1, 30.0), block("after", 3, 40.0)]);
+        assert_eq!(st.content_size().height, px(170.0));
+        assert!(st.set_fold(0, Some(true)));
+        let shown = st.shown_blocks(0..st.display.row_count());
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].block.id.as_ref(), "after");
+        assert_eq!(st.content_size().height, px(100.0));
+    }
+
+    #[test]
+    fn rows_content_height_never_measures_widths() {
+        use std::cell::Cell;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+            counted.set(counted.get() + 1);
+            px(text.chars().count() as f32 * 8.0)
+        });
+        let mut st = State::new(
+            "fn main() {\n    let x = 1;\n}\n",
+            &crate::editor::language::PLAIN_TEXT,
+            EditOptions::default(),
+            font,
+            measure,
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height must not call widest_row"
+        );
+        insert(&mut st, 0, "x");
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height after edit must not measure"
+        );
+    }
+
+    #[test]
+    fn gutter_and_local_fold_commands_do_not_scan_the_whole_file() {
+        let mut st = state(TEXT);
+        assert!(st.fold_candidates.is_none());
+
+        // Gutter rendering and fold_hit checks use O(1) local lookahead.
+        for row in 0..st.display.row_count() {
+            let g = st.gutter_row(row);
+            assert_eq!(st.row_has_fold(row), g.fold.is_some());
+        }
+        assert!(st.fold_candidates.is_none());
+        assert_eq!(st.gutter_row(0).fold, Some(false));
+        assert_eq!(st.gutter_row(1).fold, Some(false));
+        assert_eq!(st.gutter_row(2).fold, None);
+
+        // Toggling, recursive fold/unfold, and fold_at stay local too.
+        assert_eq!(st.fold_at(0), Some(FoldRange { start: 0, end: 4 }));
+        assert!(st.set_fold(1, Some(true)));
+        assert_eq!(st.gutter_row(st.display.line_row(1)).fold, Some(true));
+        assert!(st.fold_candidates.is_none());
+        assert!(st.fold_recursive(0));
+        assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+        assert!(st.fold_candidates.is_none());
+        assert!(st.unfold_recursive(0));
+        assert!(st.folded().is_empty());
+        assert!(st.fold_candidates.is_none());
+
+        // After an edit, gutter rendering still never populates fold_candidates.
+        insert(&mut st, 0, "// ");
+        for row in 0..st.display.row_count() {
+            let _ = st.gutter_row(row);
+        }
+        assert!(st.fold_candidates.is_none());
     }
 }

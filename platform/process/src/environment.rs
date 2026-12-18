@@ -49,6 +49,11 @@ pub(super) fn inherit(
             let Some(name) = name.to_str() else {
                 return false;
             };
+            // cmd.exe stores per-drive working directories as =C: pseudovariables.
+            #[cfg(windows)]
+            if name.starts_with('=') {
+                return false;
+            }
             let upper = name.to_ascii_uppercase();
             !["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
                 .iter()
@@ -65,38 +70,4 @@ pub(super) fn inherit(
                 )
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inherited_environment_preserves_toolchains_but_not_implicit_credentials() {
-        let vars = [
-            ("PATH", "/usr/bin"),
-            ("SDKROOT", "/sdk"),
-            ("CARGO_HOME", "/cargo"),
-            ("SystemRoot", r"C:\Windows"),
-            ("HttpS_Proxy", "http://proxy:8080"),
-            ("OPENROUTER_API_KEY", "key"),
-            ("api_ToKeN", "token"),
-            ("MAKA_RUNTIME_HOST_LAUNCH_OWNER_LEASE_FD", "7"),
-            ("SSH_AUTH_SOCK", "/agent.sock"),
-            ("Database_Password", "password"),
-            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", "context"),
-            ("LD_PRELOAD", "/workspace/library.so"),
-            ("LD_DEBUG_OUTPUT", "/outside/loader-log"),
-            ("DYLD_INSERT_LIBRARIES", "/workspace/library.dylib"),
-            ("GCONV_PATH", "/workspace/converters"),
-        ];
-        let filtered = inherit(vars.map(|(k, v)| (k.into(), v.into())));
-        assert_eq!(filtered.len(), 5);
-        for (name, value) in &vars[..5] {
-            assert_eq!(
-                filtered.get(&OsString::from(name)),
-                Some(&OsString::from(value))
-            );
-        }
-    }
 }

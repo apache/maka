@@ -72,50 +72,188 @@ pub struct PromptSettings<'a> {
     pub tool_choice: maka_model::ToolChoiceMode,
 }
 
+pub use crate::history::canonical_prompt::PromptPrefixState;
 pub use crate::history::preparation_io::PreparationIo;
 
 pub struct PromptBuilder {
     builder: crate::history::canonical_prompt::Builder,
     arena: crate::history::capture_arena::CaptureArena,
+    media_capture: Arc<crate::history::canonical_prompt::MediaCapture>,
     resources: maka_model::ModelPreparationResources,
     preparation: Arc<crate::history::preparation::RequestPreparation>,
 }
 impl PromptBuilder {
+    fn initial_staging_bytes() -> usize {
+        2 * crate::history::capture_arena::CaptureArena::metadata_bytes()
+            + crate::history::preparation::RequestPreparation::metadata_bytes()
+            + crate::history::canonical_prompt::Builder::resident_bytes()
+            + PreparedPrompt::overlay_plan_bytes(true, true, 2)
+    }
+
     pub async fn new(
         io: PreparationIo,
         resources: maka_model::ModelPreparationResources,
         cancellation: &CancellationToken,
     ) -> Result<Self, RunError> {
-        let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
-            + crate::history::preparation::RequestPreparation::metadata_bytes();
+        let metadata = Self::initial_staging_bytes();
         let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
+        Self::from_staged(io, resources, cancellation, staged).await
+    }
+
+    /// Try to allocate a prompt builder without blocking on staging admission.
+    /// Optional prefix-seeding paths use this so tight staging budgets never block
+    /// or self-deadlock primary request preparation.
+    pub async fn try_new(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Self>, RunError> {
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let metadata = Self::initial_staging_bytes();
+        let Some(staged) = resources.try_reserve_staging(metadata)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Self::from_staged(io, resources, cancellation, staged).await?,
+        ))
+    }
+
+    async fn from_staged(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+        staged: maka_model::StagedPreparation,
+    ) -> Result<Self, RunError> {
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
-        let arena = crate::history::capture_arena::CaptureArena::new(io, None).await?;
-        let builder = crate::history::canonical_prompt::Builder::new(
+        use crate::history::{canonical_prompt::MediaCapture, capture_arena::CaptureArena};
+        let resident = CaptureArena::reserve_prefix(&preparation, &resources)?;
+        let arena = CaptureArena::new(io.clone(), resident).await?;
+        let media_capture = MediaCapture::new(io, resources.clone(), preparation.clone());
+        let builder = match crate::history::canonical_prompt::Builder::new_external_media(
             arena.clone(),
+            media_capture.clone(),
             resources.clone(),
             preparation.clone(),
             cancellation.clone(),
-        )
-        .await?;
+        ) {
+            Ok(builder) => builder,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
         Ok(Self {
             builder,
             arena,
+            media_capture,
             resources,
             preparation,
         })
     }
+    /// Try to hydrate a prompt builder from a cached prefix without blocking on
+    /// staging admission. Returning `Ok(None)` lets the caller release the optional
+    /// resident cache permit before falling back to ordinary preparation.
+    pub async fn try_from_prefix(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+        prefix: &PromptPrefixState,
+    ) -> Result<Option<Self>, RunError> {
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let metadata = Self::initial_staging_bytes();
+        let Some(staged) = resources.try_reserve_staging(metadata)? else {
+            return Ok(None);
+        };
+        let preparation = crate::history::preparation::RequestPreparation::new(staged);
+        use crate::history::{canonical_prompt::MediaCapture, capture_arena::CaptureArena};
+        let desired = prefix.bytes.len().saturating_add(256 * 1024);
+        let resident = CaptureArena::reserve_prefix_with_min(&preparation, &resources, desired)?;
+        let arena = CaptureArena::new(io.clone(), resident).await?;
+        let media_capture = match &prefix.media {
+            Some(media) => {
+                MediaCapture::from_prefix(io, resources.clone(), preparation.clone(), media).await
+            }
+            None => Ok(MediaCapture::new(
+                io,
+                resources.clone(),
+                preparation.clone(),
+            )),
+        };
+        let media_capture = match media_capture {
+            Ok(media_capture) => media_capture,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
+        let builder = match crate::history::canonical_prompt::Builder::from_prefix(
+            arena.clone(),
+            media_capture.clone(),
+            resources.clone(),
+            preparation.clone(),
+            cancellation.clone(),
+            prefix,
+        )
+        .await
+        {
+            Ok(builder) => builder,
+            Err(error) => {
+                let original = RunError::from(error);
+                let main_close = arena.close().await;
+                let media_close = match media_capture.current_arena() {
+                    Some(media) => media.close().await,
+                    None => Ok(()),
+                };
+                return Err(match main_close.and(media_close) {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
+        Ok(Some(Self {
+            builder,
+            arena,
+            media_capture,
+            resources,
+            preparation,
+        }))
+    }
+    pub async fn prefix_snapshot_bytes(&self) -> Option<usize> {
+        self.builder.prefix_snapshot_bytes().await
+    }
+    pub async fn snapshot_prefix(&self) -> Result<Option<PromptPrefixState>, RunError> {
+        Ok(self.builder.snapshot_prefix().await?)
+    }
+    pub fn has_media(&self) -> bool {
+        self.builder.has_media()
+    }
     pub async fn append(&mut self, message: maka_model::prompt::Message) -> Result<(), RunError> {
         self.builder
-            .append(message)
+            .append(message, false)
             .await
             .map_err(RunError::Preparation)
+    }
+    pub async fn append_pinned_memory(&mut self, text: String) -> Result<(), RunError> {
+        self.builder
+            .append(maka_model::prompt::Message::user(text), true)
+            .await?;
+        Ok(())
     }
     pub async fn append_recipe(
         &mut self,
         recipe: &maka_agent_facts::model::prompt_source::source::MessageRecipe,
     ) -> Result<(), RunError> {
-        self.builder.append_recipe(recipe).await?;
+        self.builder.append_recipe(recipe, None).await?;
         Ok(())
     }
     pub fn has_non_system_messages(&self) -> bool {
@@ -125,27 +263,57 @@ impl PromptBuilder {
         self.builder.needs_continuation_cue()
     }
     pub async fn close(&self) -> std::io::Result<()> {
-        self.arena.close().await
+        let main = self.arena.close().await;
+        let media = match self.media_capture.current_arena() {
+            Some(media) => media.close().await,
+            None => Ok(()),
+        };
+        main?;
+        media
     }
 
     pub async fn finish(self) -> Result<PreparedPrompt, RunError> {
-        let captured = match self.builder.finish_captured().await {
+        self.finish_with_system(None)
+            .await
+            .map(|(prompt, _)| prompt)
+    }
+
+    async fn finish_with_system(
+        self,
+        system: Option<&maka_agent_facts::model::prompt_source::source::MessageRecipe>,
+    ) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+        let (captured, layout) = match self.builder.finish_with_system(system).await {
             Ok(captured) => captured,
             Err(error) => {
                 let original = RunError::from(error);
-                return Err(match self.arena.close().await {
+                let main_close = self.arena.close().await;
+                let media_close = match self.media_capture.current_arena() {
+                    Some(media) => media.close().await,
+                    None => Ok(()),
+                };
+                return Err(match main_close.and(media_close) {
                     Ok(()) => original,
                     Err(close) => preparation_cleanup_error(original, close),
                 });
             }
         };
-        Ok(PreparedPrompt::from_canonical(
+        let snapshot = layout.map(|layout| {
+            SharedSnapshot::new(
+                layout,
+                self.arena.clone(),
+                captured.media_arena.clone(),
+                captured.media_entries,
+            )
+        });
+        let prompt = PreparedPrompt::from_canonical(
             captured.prompt,
             self.arena,
+            captured.media_arena,
             self.resources,
             self.preparation,
             captured.resident_bytes,
-        ))
+        );
+        Ok((prompt, snapshot))
     }
 }
 
@@ -157,7 +325,40 @@ pub async fn prepare_prompt(
     purpose: ModelPurpose,
     instruction: Option<Arc<String>>,
 ) -> Result<PreparedPrompt, RunError> {
-    let mut prompt = builder.finish().await?;
+    let prompt = builder.finish().await?;
+    initialize_prompt(prompt, settings, cancellation, system, purpose, instruction).await
+}
+
+/// Initial and tool-continuation requests keep their capture through publication
+/// and dispatch and reuse it to publish frozen bytes when media is unchanged.
+pub async fn prepare_dispatch_prompt(
+    builder: PromptBuilder,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Arc<String>,
+) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+    let recipe = crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe();
+    let (prompt, snapshot) = builder.finish_with_system(Some(&recipe)).await?;
+    let prompt = initialize_prompt(
+        prompt,
+        settings,
+        cancellation,
+        Some(system),
+        ModelPurpose::Main,
+        None,
+    )
+    .await?;
+    Ok((prompt, snapshot))
+}
+
+async fn initialize_prompt(
+    mut prompt: PreparedPrompt,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Option<Arc<String>>,
+    purpose: ModelPurpose,
+    instruction: Option<Arc<String>>,
+) -> Result<PreparedPrompt, RunError> {
     let result = async {
         prompt
             .initialize_overlays(system, purpose == ModelPurpose::Summary, instruction)
@@ -349,22 +550,50 @@ pub fn prepare_request(
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
 pub use snapshot::{
-    ContentSource, FrozenPrompt, restore_prompt, restore_prompt_from, snapshot_prompt,
+    ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
+    snapshot_prompt,
 };
 mod media_source;
 pub use media_source::MediaSource;
 
-/// Render admitted input data under this execution's current Session artifact authority.
+/// Model input modalities paired with whether `VideoView` is actually bound in this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaProjection {
+    pub modalities: maka_agent_facts::configuration::InputModalities,
+    pub video_view_available: bool,
+}
+
+impl MediaProjection {
+    pub const fn new(
+        modalities: maka_agent_facts::configuration::InputModalities,
+        video_view_available: bool,
+    ) -> Self {
+        Self {
+            modalities,
+            video_view_available,
+        }
+    }
+
+    pub const fn modalities_only(
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> Self {
+        Self {
+            modalities,
+            video_view_available: false,
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Projection keeps media authority, source content, language, model capabilities and preparation resources explicit"
+    reason = "Projection keeps source content, language, model capabilities and preparation resources explicit"
 )]
 pub async fn project_input(
     artifacts: &maka_agent_state::artifacts::ArtifactStore,
     scope: &maka_agent_state::artifacts::SessionScope,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    vision: bool,
+    media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
     resources: &maka_model::ModelPreparationResources,
@@ -377,7 +606,7 @@ pub async fn project_input(
         },
         content,
         language,
-        vision,
+        media_projection,
         steering,
         origin,
         resources,
@@ -394,14 +623,15 @@ pub async fn project_input_from(
     media: MediaSource<'_>,
     content: &maka_agent_facts::input::MessageInput,
     language: Language,
-    vision: bool,
+    media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
-    resources: &maka_model::ModelPreparationResources,
+    _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
+    let modalities = media_projection.modalities;
     use maka_agent_facts::attachment::{AttachmentKind, StorageRef};
-    use maka_model::prompt::{ContentPart, FileData, Message};
+    use maka_model::prompt::{ContentPart, Message};
     let mut message = history::user::project(
         content,
         &history::resources::Resources::native(media.session()),
@@ -412,13 +642,31 @@ pub async fn project_input_from(
     let Message::User { content: parts, .. } = &mut message else {
         unreachable!()
     };
-    let mut remaining = resources.policy().staging_bytes;
     for attachment in content.attachments.iter().flatten().filter(|attachment| {
-        attachment.kind == AttachmentKind::Image
-            || attachment.mime_type.starts_with("audio/")
+        matches!(
+            attachment.kind,
+            AttachmentKind::Image
+                | AttachmentKind::Audio
+                | AttachmentKind::Video
+                | AttachmentKind::Pdf
+        ) || attachment.mime_type.starts_with("audio/")
+            || attachment.mime_type.starts_with("video/")
             || attachment.mime_type == "application/pdf"
     }) {
-        if attachment.kind == AttachmentKind::Image && !vision {
+        if !modalities.allows_mime(&attachment.mime_type) {
+            if attachment.kind != AttachmentKind::Image {
+                let resource_ref = attachment.storage_ref.resource_ref();
+                parts.push(ContentPart::text(
+                    history::images::unsupported_media_notice(
+                        language,
+                        &attachment.mime_type,
+                        Some(&attachment.name),
+                        Some(attachment.bytes),
+                        resource_ref.as_deref(),
+                        media_projection.video_view_available,
+                    ),
+                ));
+            }
             continue;
         }
         let StorageRef::SessionFile {
@@ -443,18 +691,16 @@ pub async fn project_input_from(
             .artifact
             .validate_attachment(attachment)
             .map_err(|error| RunError::InvalidInput(error.into()))?;
-        let data = read_media(
+        let data = stage_media_source(
             &media,
             relative_path.clone(),
             record,
             &attachment.mime_type,
-            attachment.mime_type.starts_with("audio/"),
-            &mut remaining,
             cancellation,
         )
         .await?;
         parts.push(ContentPart::File {
-            data: FileData::Data(data),
+            data,
             media_type: attachment.mime_type.clone(),
             provider_options: None,
         });
@@ -502,7 +748,7 @@ pub async fn project_returned_tool(
     scope: &maka_agent_state::artifacts::ArtifactScope,
     returned: &ReturnedToolResult,
     language: Language,
-    vision: bool,
+    media_projection: MediaProjection,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -513,7 +759,7 @@ pub async fn project_returned_tool(
         },
         returned,
         language,
-        vision,
+        media_projection,
         resources,
         cancellation,
     )
@@ -524,7 +770,7 @@ pub async fn project_returned_tool_from(
     media: MediaSource<'_>,
     returned: &ReturnedToolResult,
     language: Language,
-    vision: bool,
+    media_projection: MediaProjection,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
@@ -533,7 +779,7 @@ pub async fn project_returned_tool_from(
         &returned.projection,
         returned.is_error,
         language,
-        vision,
+        media_projection,
         resources,
         cancellation,
     )
@@ -545,12 +791,13 @@ pub async fn project_durable_projection(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
     is_error: bool,
     language: Language,
-    vision: bool,
-    resources: &maka_model::ModelPreparationResources,
+    media_projection: MediaProjection,
+    _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::ToolOutput, RunError> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
-    use maka_model::prompt::{ContentPart, FileData, ToolOutput};
+    use maka_model::prompt::{ContentPart, ToolOutput};
+    let modalities = media_projection.modalities;
     projection
         .validate(media.session())
         .map_err(|error| RunError::InvalidInput(error.into()))?;
@@ -562,7 +809,6 @@ pub async fn project_durable_projection(
         ),
         DurableToolProjection::Content { parts } => {
             let mut content = Vec::with_capacity(parts.len());
-            let mut remaining = resources.policy().staging_bytes;
             if is_error {
                 content.push(ContentPart::text("Tool reported an error:"));
             }
@@ -571,7 +817,7 @@ pub async fn project_durable_projection(
                     ProjectionPart::Text { text } => content.push(ContentPart::text(text.clone())),
                     ProjectionPart::Artifact { image } => {
                         content.push(image_reference(&image.reference)?);
-                        if !vision {
+                        if !modalities.image {
                             content.push(ContentPart::text(history::images::no_vision(language)));
                             continue;
                         }
@@ -579,13 +825,11 @@ pub async fn project_durable_projection(
                             &media,
                             &image.reference,
                             &image.mime_type,
-                            false,
-                            &mut remaining,
                             cancellation,
                         )
                         .await?;
                         content.push(ContentPart::File {
-                            data: FileData::Data(data),
+                            data,
                             media_type: image.mime_type.clone(),
                             provider_options: image
                                 .detail
@@ -593,18 +837,58 @@ pub async fn project_durable_projection(
                         });
                     }
                     ProjectionPart::Audio { audio } => {
+                        if !modalities.audio {
+                            let uri = audio.reference.resource_ref();
+                            content.push(ContentPart::text(
+                                history::images::unsupported_media_notice(
+                                    language,
+                                    &audio.mime_type,
+                                    None,
+                                    None,
+                                    uri.as_deref(),
+                                    media_projection.video_view_available,
+                                ),
+                            ));
+                            continue;
+                        }
                         let data = projection_media_from(
                             &media,
                             &audio.reference,
                             &audio.mime_type,
-                            true,
-                            &mut remaining,
                             cancellation,
                         )
                         .await?;
                         content.push(ContentPart::File {
-                            data: FileData::Data(data),
+                            data,
                             media_type: audio.mime_type.clone(),
+                            provider_options: None,
+                        });
+                    }
+                    ProjectionPart::Video { video } => {
+                        if !modalities.video {
+                            let uri = video.reference.resource_ref();
+                            content.push(ContentPart::text(
+                                history::images::unsupported_media_notice(
+                                    language,
+                                    &video.mime_type,
+                                    None,
+                                    None,
+                                    uri.as_deref(),
+                                    media_projection.video_view_available,
+                                ),
+                            ));
+                            continue;
+                        }
+                        let data = projection_media_from(
+                            &media,
+                            &video.reference,
+                            &video.mime_type,
+                            cancellation,
+                        )
+                        .await?;
+                        content.push(ContentPart::File {
+                            data,
+                            media_type: video.mime_type.clone(),
                             provider_options: None,
                         });
                     }
@@ -639,10 +923,8 @@ async fn projection_media_from(
     media: &MediaSource<'_>,
     reference: &maka_agent_facts::attachment::StorageRef,
     mime: &str,
-    audio: bool,
-    remaining: &mut usize,
     cancellation: &CancellationToken,
-) -> Result<String, RunError> {
+) -> Result<maka_model::prompt::FileData, RunError> {
     let maka_agent_facts::attachment::StorageRef::SessionFile {
         session_id,
         relative_path,
@@ -661,80 +943,86 @@ async fn projection_media_from(
         .get(relative_path.clone())
         .await?
         .ok_or_else(|| RunError::InvalidInput("tool media unavailable at original cut".into()))?;
-    read_media(
-        media,
-        relative_path.clone(),
-        record,
-        mime,
-        audio,
-        remaining,
-        cancellation,
-    )
-    .await
+    stage_media_source(media, relative_path.clone(), record, mime, cancellation).await
 }
 
-async fn read_media(
+async fn stage_media_source(
     media: &MediaSource<'_>,
     id: String,
     expected: maka_agent_facts::artifact::PublishedArtifact,
     mime: &str,
-    audio: bool,
-    remaining: &mut usize,
     cancellation: &CancellationToken,
-) -> Result<String, RunError> {
-    use base64::Engine as _;
-    let length = usize::try_from(expected.payload.bytes)
-        .map_err(|_| RunError::InvalidInput("media size overflow".into()))?;
-    *remaining = remaining
-        .checked_sub(
-            length
-                .checked_mul(3)
-                .ok_or_else(|| RunError::InvalidInput("media size overflow".into()))?,
-        )
-        .ok_or_else(|| RunError::InvalidInput("media exceeds preparation staging limit".into()))?;
-    let mime = mime.to_owned();
-    let cancellation = cancellation.clone();
-    media
-        .with_content(id, move |record, reader| -> Result<String, RunError> {
-            if cancellation.is_cancelled() {
-                return Err(RunError::Cancelled);
-            }
-            if record != &expected.artifact
-                || record.mime_type.as_deref() != Some(mime.as_str())
-                || record.size_bytes != expected.payload.bytes
-            {
-                return Err(RunError::InvalidInput("media changed after capture".into()));
-            }
-            let mut bytes = vec![0; length];
-            reader.read_exact(&mut bytes)?;
-            if bytes.is_empty()
-                || maka_agent_facts::artifact::content_digest(&bytes) != expected.payload.digest
-            {
-                return Err(RunError::InvalidInput("media digest changed".into()));
-            }
-            if if audio {
-                !maka_agent_facts::tool_output::audio::valid_mime(&mime)
-            } else {
-                maka_agent_facts::attachment::sniff_binary_mime(&bytes) != Some(mime.as_str())
-            } {
-                let reason = "media MIME does not match bytes".into();
-                return Err(if !audio && mime.starts_with("image/") {
-                    RunError::InvalidImage(reason)
-                } else {
-                    RunError::InvalidInput(reason)
-                });
-            }
-            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-        })
+) -> Result<maka_model::prompt::FileData, RunError> {
+    if cancellation.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
+    if expected.payload.bytes == 0 {
+        return Err(RunError::InvalidInput("media payload is empty".into()));
+    }
+    let normalized = maka_agent_facts::attachment::normalize_media_mime(mime);
+    if expected
+        .artifact
+        .mime_type
+        .as_deref()
+        .map(maka_agent_facts::attachment::normalize_media_mime)
+        .as_deref()
+        != Some(normalized.as_str())
+        || expected.artifact.size_bytes != expected.payload.bytes
+    {
+        return Err(RunError::InvalidInput("media changed after capture".into()));
+    }
+    let head_len = u32::try_from(expected.payload.bytes.min(64 * 1024)).unwrap_or(64 * 1024);
+    let head = media
+        .chunk(id.clone(), 0, head_len)
         .await?
-        .ok_or_else(|| RunError::InvalidInput("media unavailable at original cut".into()))?
+        .ok_or_else(|| RunError::InvalidInput("media unavailable at original cut".into()))?;
+    if head.record != expected {
+        return Err(RunError::InvalidInput("media changed after capture".into()));
+    }
+    let sniffed = maka_agent_facts::attachment::sniff_binary_mime(&head.bytes);
+    let mime_ok = if normalized.starts_with("audio/") {
+        maka_agent_facts::tool_output::audio::valid_mime(&normalized)
+            && (sniffed.is_none()
+                || sniffed.is_some_and(|s| s.starts_with("audio/") || s.starts_with("video/")))
+    } else if normalized.starts_with("video/") {
+        maka_agent_facts::tool_output::audio::valid_video_mime(&normalized)
+            && (sniffed.is_none()
+                || sniffed.is_some_and(|s| s.starts_with("video/") || s.starts_with("audio/")))
+    } else {
+        sniffed == Some(normalized.as_str())
+    };
+    if !mime_ok {
+        let reason = "media MIME does not match bytes".into();
+        return Err(if normalized.starts_with("image/") {
+            RunError::InvalidImage(reason)
+        } else {
+            RunError::InvalidInput(reason)
+        });
+    }
+    let source = media
+        .byte_source(id, expected, cancellation.clone())
+        .await?;
+    Ok(maka_model::prompt::FileData::Source(source))
 }
 
 pub fn route_identity(provider: &maka_model::ProviderConfig) -> Result<String, RunError> {
-    // Credential refresh must not change replay identity; the caller reauthorizes transport separately.
-    digest(
-        &serde_json::json!({"adapter":provider.adapter,"kind":provider.kind,"model":provider.model,"baseUrl":provider.base_url,"headers":provider.headers,"imageInput":provider.image_input,"bodyOverlay":provider.body_overlay}),
-    )
+    // Credential refresh and lossless HTTP content coding must not change replay
+    // identity; the caller reauthorizes and encodes transport separately.
+    let mut payload = serde_json::json!({
+        "adapter": provider.adapter,
+        "kind": provider.kind,
+        "model": provider.model,
+        "baseUrl": provider.base_url,
+        "headers": provider.headers,
+        "imageInput": provider.image_input,
+        "bodyOverlay": provider.body_overlay,
+    });
+    if provider.media_transport
+        != maka_agent_facts::configuration::MediaTransportCapabilities::default()
+    {
+        payload["mediaTransport"] = serde_json::json!(provider.media_transport);
+    }
+    digest(&payload)
 }
 
 mod cell_notification;

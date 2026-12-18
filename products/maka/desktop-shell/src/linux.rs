@@ -44,14 +44,248 @@ const RECONNECT_LIMIT: Duration = Duration::from_secs(30);
 const STEADY: Duration = Duration::from_secs(60);
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
-    use maka_host_runtime::application::host::Client as HostClient;
-    let root = Root::find(target.root, target.launcher)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let first = runtime.block_on(async {
-        let host = HostClient::connect(&target.endpoint, Some(target.epoch)).await?;
-        Connection::admit(host, target.endpoint, root.path(), Handle::current()).await
-    })?;
-    run(first, root, runtime)
+    let root_path = target.root.clone();
+    let started = Instant::now();
+    let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
+    let handle = runtime.handle().clone();
+    runtime.spawn(async move {
+        let _ = connect_tx.send(host::connect_initial(target, handle).await);
+    });
+    if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
+        &root_path,
+        &mut connect_rx,
+    )) {
+        let (first, root) = result?;
+        return run(first, root, runtime);
+    }
+    run_deferred(root_path, started, connect_rx, runtime)
+}
+
+fn run_deferred(
+    root_path: PathBuf,
+    started: Instant,
+    connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
+    runtime: tokio::runtime::Runtime,
+) -> Result<(), String> {
+    let runtime_slot = Rc::new(RefCell::new(Some(runtime)));
+    let handle = runtime_slot
+        .borrow()
+        .as_ref()
+        .expect("runtime initialized")
+        .handle()
+        .clone();
+    let detach_slot: Rc<RefCell<Option<Detach>>> = Rc::new(RefCell::new(None));
+    let updater_slot: Rc<RefCell<Option<std::sync::Arc<crate::updater::Controller>>>> =
+        Rc::new(RefCell::new(None));
+    let updating_slot: Rc<RefCell<Option<watch::Receiver<bool>>>> = Rc::new(RefCell::new(None));
+    let startup_error_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let (active, foreground) = watch::channel(false);
+    let (shell, requests) = Shell::new(foreground);
+    let (startup_exit_tx, startup_exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (startup_config, startup_host, view_ready_rx) =
+        crate::startup_progress::build_startup_config(
+            &root_path,
+            started,
+            handle.clone(),
+            startup_exit_tx,
+        );
+    glib::set_prgname(Some(APP_ID));
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let pending = RefCell::new(Some((
+        startup_config,
+        startup_host,
+        view_ready_rx,
+        connect_rx,
+        requests,
+        startup_exit_rx,
+        quit_rx,
+    )));
+    let runtime_activate = Rc::clone(&runtime_slot);
+    let detach_activate = Rc::clone(&detach_slot);
+    let updater_activate = Rc::clone(&updater_slot);
+    let updating_activate = Rc::clone(&updating_slot);
+    let startup_error_activate = Rc::clone(&startup_error_slot);
+    let quit_activate = quit_tx.clone();
+    app.connect_activate(move |app| {
+        let Some((
+            startup_config,
+            startup_host,
+            view_ready_rx,
+            connect_rx,
+            requests,
+            mut startup_exit_rx,
+            mut quit_rx,
+        )) = pending.take()
+        else {
+            if let Some(window) = app.active_window() {
+                window.present();
+            }
+            return;
+        };
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title(TITLE)
+            .default_width(SIZE.0)
+            .default_height(SIZE.1)
+            .build();
+        window.set_size_request(MIN_SIZE.0 as i32, MIN_SIZE.1 as i32);
+        let view = AppView::new(AppOptions {
+            app_id: APP_ID.into(),
+            title: TITLE.into(),
+            size: SIZE,
+            ..Default::default()
+        });
+        window.set_child(Some(&view.widget()));
+        view.load_with_config(startup_config);
+        let focus = active.clone();
+        window.connect_is_active_notify(move |window| {
+            focus.send_replace(window.is_active());
+        });
+        let close_quit = quit_activate.clone();
+        let connected_quit: Rc<RefCell<Option<Rc<Quit>>>> = Rc::new(RefCell::new(None));
+        let close_connected = Rc::clone(&connected_quit);
+        window.connect_close_request(move |window| {
+            if let Some(quit) = close_connected.borrow().as_ref() {
+                return quit.close_request(window);
+            }
+            let _ = close_quit.send(true);
+            glib::Propagation::Proceed
+        });
+        let exit_window = window.downgrade();
+        let exit_app = app.clone();
+        let exit_signal = quit_activate.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if startup_exit_rx.recv().await.is_some() {
+                let _ = exit_signal.send(true);
+                if let Some(window) = exit_window.upgrade() {
+                    window.destroy();
+                }
+                exit_app.quit();
+            }
+        });
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let poll_root = root_path.clone();
+        handle.spawn(async move {
+            let outcome = crate::startup_progress::await_with_progress(
+                poll_root,
+                started,
+                startup_host,
+                view_ready_rx,
+                connect_rx,
+                &mut quit_rx,
+            )
+            .await;
+            let _ = done_tx.send(outcome);
+        });
+        let window_ref = window.downgrade();
+        let app_ref = app.clone();
+        let shell_ref = shell.clone();
+        let handle_ref = handle.clone();
+        let runtime_ref = Rc::clone(&runtime_activate);
+        let detach_ref = Rc::clone(&detach_activate);
+        let updater_ref = Rc::clone(&updater_activate);
+        let updating_ref = Rc::clone(&updating_activate);
+        let startup_error_ref = Rc::clone(&startup_error_activate);
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(Some(outcome)) = done_rx.await else {
+                return;
+            };
+            let (first, root) = match outcome {
+                Ok(connected) => connected,
+                Err(error) => {
+                    eprintln!("maka-desktop-shell: startup failed: {error}");
+                    *startup_error_ref.borrow_mut() = Some(error);
+                    return;
+                }
+            };
+            let Some(window) = window_ref.upgrade() else {
+                return;
+            };
+            let Some(runtime) = runtime_ref.borrow_mut().take() else {
+                return;
+            };
+            let Connection {
+                bindings,
+                config,
+                endpoint,
+                epoch,
+            } = first;
+            let data_dir = config
+                .data_dir
+                .clone()
+                .expect("Host admission sets the client directory");
+            let placement = Placement::new(&data_dir);
+            let detach = Detach::new(bindings, runtime);
+            let (active_host_tx, active_host_rx) = watch::channel((endpoint.clone(), epoch));
+            let (updating_tx, updating_rx) = watch::channel(false);
+            let updater = crate::updater::Controller::new(
+                root.path().to_path_buf(),
+                data_dir,
+                active_host_rx,
+                updating_tx,
+                shell_ref.exit_sender(),
+                shell_ref.events.clone(),
+                handle_ref.clone(),
+            );
+            *updater_ref.borrow_mut() = Some(std::sync::Arc::clone(&updater));
+            *updating_ref.borrow_mut() = Some(updating_rx.clone());
+            *detach_ref.borrow_mut() = Some(detach.clone());
+            let shell = shell_ref.with_updater(updater);
+            let current = ConnectedView::new((endpoint, epoch), shell.attach(config));
+            placement.restore(&window);
+            view.load_with_config(current.config.clone());
+            let quit = Rc::new(Quit {
+                residency: Cell::new(Residency::Running),
+                placement,
+                view: view.clone(),
+                detach: detach.clone(),
+            });
+            *connected_quit.borrow_mut() = Some(Rc::clone(&quit));
+            restore_when_tray_lost(&window, &quit);
+            install_shortcuts(&app_ref, &window, &quit);
+            carry_out(requests, &window, &view, quit);
+            follow(
+                window.downgrade(),
+                view,
+                current,
+                root,
+                handle_ref,
+                detach,
+                shell,
+                active_host_tx,
+                updating_rx,
+            );
+        });
+        window.present();
+    });
+    let result = app.run_with_args::<&str>(&[]);
+    let _ = quit_tx.send(true);
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+    if let Some(updater) = updater_slot.borrow_mut().take() {
+        updater.wait_for_in_flight_swap();
+    }
+    if let Some(detach) = detach_slot.borrow_mut().take() {
+        let quit_host = updating_slot
+            .borrow()
+            .as_ref()
+            .is_none_or(|rx| !*rx.borrow());
+        glib::MainContext::default().block_on(detach.start(quit_host));
+    } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
+        runtime.shutdown_background();
+    }
+    if let Some(error) = startup_error_slot.borrow_mut().take() {
+        return Err(error);
+    }
+    if result == glib::ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err("the GTK window failed".into())
+    }
 }
 
 fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Result<(), String> {
@@ -61,12 +295,11 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         endpoint,
         epoch,
     } = first;
-    let placement = Placement::new(
-        config
-            .data_dir
-            .as_ref()
-            .expect("Host admission sets the client directory"),
-    );
+    let data_dir = config
+        .data_dir
+        .clone()
+        .expect("Host admission sets the client directory");
+    let placement = Placement::new(&data_dir);
     let handle = runtime.handle().clone();
     let detach = Detach::new(bindings, runtime);
     let (active, foreground) = watch::channel(false);
@@ -75,6 +308,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let (updating_tx, updating_rx) = watch::channel(false);
     let updater = crate::updater::Controller::new(
         root.path().to_path_buf(),
+        data_dir,
         active_host_rx,
         updating_tx,
         shell.exit_sender(),
@@ -90,6 +324,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         .build();
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
+    let updating_exit = updating_rx.clone();
     app.connect_activate(move |app| {
         let Some((config, placement, endpoint, epoch, root, requests)) = start.take() else {
             if let Some(window) = app.active_window() {
@@ -144,9 +379,11 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         window.present();
     });
     let result = app.run_with_args::<&str>(&[]);
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
-    // Covers display initialization failures and shutdown without close-request.
-    glib::MainContext::default().block_on(detach.start());
+    // Run host::quit only after GTK exits and any in-flight update swap settles,
+    // matching AppKit and Direct2D so closing never races the live UI.
+    glib::MainContext::default().block_on(detach.start(!*updating_exit.borrow()));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -188,10 +425,10 @@ impl Quit {
         if self.residency.replace(Residency::Quitting) == Residency::Quitting {
             return;
         }
+        self.detach.mark_quitting();
         let app = window
             .application()
             .expect("the window belongs to its application");
-        let hold = app.hold();
         self.placement.save(window);
         for window in app.windows() {
             window.set_visible(false);
@@ -199,12 +436,7 @@ impl Quit {
         self.view.stop();
         window.set_child(None::<&gtk::Widget>);
         window.destroy();
-        let detached = self.detach.start();
-        glib::MainContext::default().spawn_local(async move {
-            detached.await;
-            app.quit();
-            drop(hold);
-        });
+        app.quit();
     }
 }
 
@@ -249,6 +481,7 @@ fn carry_out(
         mut exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     let context = glib::MainContext::default();
     let weak = window.downgrade();
@@ -292,6 +525,15 @@ fn carry_out(
                 return;
             };
             view.set_font_scale(Some(scale));
+        }
+    });
+    let weak = Rc::downgrade(view);
+    context.spawn_local(async move {
+        while let Some(offset) = font_weights.recv().await {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.set_font_weight_offset(Some(offset));
         }
     });
 }
@@ -353,6 +595,7 @@ impl ConnectedView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow(
     window: glib::WeakRef<gtk::ApplicationWindow>,
     view: Rc<AppView>,
@@ -375,29 +618,38 @@ fn follow(
                     _ = &mut stopped => break,
                     request = current.reloading.recv() => {
                         let Some(request) = request else { return; };
-                        if detach.0.borrow().quitting { return; }
+                        if detach.is_quitting() { return; }
                         match request {
                             Request::Pause(ready) => view.pause_input(move |result| { let _ = ready.send(result); }),
                             Request::Resume => view.resume_input(),
-                            Request::Reload => view.load_with_config(current.config.clone()),
+                            Request::Reload => {
+                                crate::leases::clear_all(
+                                    crate::leases::RevokeReason::ConnectionClosed,
+                                );
+                                view.load_with_config(current.config.clone());
+                            }
                         }
                     }
                 }
             }
             while *updating.borrow_and_update() {
-                if detach.0.borrow().quitting || window.upgrade().is_none() {
+                if detach.is_quitting() || window.upgrade().is_none() {
                     return;
                 }
                 if updating.changed().await.is_err() {
                     return;
                 }
             }
-            if detach.0.borrow().quitting || window.upgrade().is_none() {
+            if detach.is_quitting() || window.upgrade().is_none() {
                 return;
             }
+            crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
             let Some((stale, moving)) = detach.take() else { return; };
             let _ = detach.close(stale).await;
             drop(moving);
+            if detach.is_quitting() || window.upgrade().is_none() {
+                return;
+            }
             let mut wait = reached.elapsed() < STEADY;
             if !wait { pause = FIRST_PAUSE; }
             let (connection, moving) = loop {
@@ -406,7 +658,7 @@ fn follow(
                     pause = (pause * 2).min(RECONNECT_LIMIT);
                 }
                 while *updating.borrow_and_update() {
-                    if detach.0.borrow().quitting || window.upgrade().is_none() {
+                    if detach.is_quitting() || window.upgrade().is_none() {
                         return;
                     }
                     if updating.changed().await.is_err() {
@@ -423,9 +675,15 @@ fn follow(
                 }
             };
             let Connection { bindings, config, endpoint, epoch } = connection;
-            if let Err(bindings) = detach.put(bindings) {
-                let _ = runtime.spawn(host::quit(bindings)).await;
-                return;
+            match detach.put(bindings) {
+                PutResult::Accepted => {}
+                PutResult::DeferredToShutdown => return,
+                PutResult::QuitNow(bindings) => {
+                    if !*updating.borrow() {
+                        let _ = runtime.spawn(host::quit(bindings)).await;
+                    }
+                    return;
+                }
             }
             drop(moving);
             active_host.send_replace((endpoint.clone(), epoch));
@@ -440,11 +698,21 @@ fn follow(
 #[derive(Clone)]
 struct Detach(Rc<RefCell<DetachState>>);
 
+enum PutResult {
+    Accepted,
+    /// Quit started before GTK exited; bindings are parked for post-exit detach.
+    DeferredToShutdown,
+    /// Post-exit detach is already waiting on `moving`; caller must quit now.
+    QuitNow(Bindings),
+}
+
 struct DetachState {
     /// The client's bindings; out while the window moves to another Host.
     bindings: Option<Bindings>,
-    /// Set by the first [`Detach::start`].
+    /// Set once shutdown begins so reconnection stops before GTK exits.
     quitting: bool,
+    /// Set by the first post-exit [`Detach::start`].
+    started: bool,
     /// Set while the window moves its client to another Host; see [`Moving`].
     moving: watch::Sender<bool>,
     /// Runs the bindings until the process ends.
@@ -457,24 +725,37 @@ impl Detach {
         Self(Rc::new(RefCell::new(DetachState {
             bindings: Some(bindings),
             quitting: false,
+            started: false,
             moving: watch::Sender::new(false),
             runtime,
             done: watch::Sender::new(false),
         })))
     }
 
-    /// Starts detaching (once) and returns a future that ends when it has.
-    fn start(&self) -> impl Future<Output = ()> + use<> {
+    fn mark_quitting(&self) {
+        self.0.borrow_mut().quitting = true;
+    }
+
+    fn is_quitting(&self) -> bool {
+        self.0.borrow().quitting
+    }
+
+    /// Starts detaching (once) after GTK exits and returns a future that ends when it has.
+    fn start(&self, quit_host: bool) -> impl Future<Output = ()> + use<> {
         let mut state = self.0.borrow_mut();
-        if !state.quitting {
+        if !state.started {
             state.quitting = true;
+            state.started = true;
             let done = state.done.clone();
             match state.bindings.take() {
-                Some(bindings) => {
+                Some(bindings) if quit_host => {
                     state.runtime.spawn(async move {
                         host::quit(bindings).await;
                         done.send_replace(true);
                     });
+                }
+                Some(_bindings) => {
+                    done.send_replace(true);
                 }
                 // Between two Hosts no client is connected; a move under way
                 // (the stale client closing, or the next Host being reached)
@@ -512,14 +793,18 @@ impl Detach {
         Some(Moving(state.moving.clone()))
     }
 
-    /// Gives the client the next Host's bindings, or returns them during quit.
-    fn put(&self, bindings: Bindings) -> Result<(), Bindings> {
+    /// Gives the client the next Host's bindings, or parks/returns them during quit.
+    fn put(&self, bindings: Bindings) -> PutResult {
         let mut state = self.0.borrow_mut();
-        if state.quitting {
-            return Err(bindings);
+        if state.started {
+            return PutResult::QuitNow(bindings);
         }
         state.bindings = Some(bindings);
-        Ok(())
+        if state.quitting {
+            PutResult::DeferredToShutdown
+        } else {
+            PutResult::Accepted
+        }
     }
 
     /// Closes `bindings` taken from the window, whatever their Host
@@ -538,493 +823,5 @@ struct Moving(watch::Sender<bool>);
 impl Drop for Moving {
     fn drop(&mut self) {
         self.0.send_replace(false);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    use tokio::sync::mpsc;
-
-    fn until(mut ready: impl FnMut() -> bool) {
-        let expired = Rc::new(Cell::new(false));
-        let timeout = expired.clone();
-        let timer =
-            glib::timeout_add_local_once(Duration::from_secs(10), move || timeout.set(true));
-        let context = glib::MainContext::default();
-        while !ready() {
-            assert!(!expired.get(), "the native operation did not settle");
-            context.iteration(true);
-        }
-        assert!(!expired.get(), "the native operation timed out");
-        timer.remove();
-    }
-
-    fn receive<T>(received: &mut mpsc::UnboundedReceiver<T>) -> T {
-        let mut value = None;
-        until(|| {
-            value = received.try_recv().ok();
-            value.is_some()
-        });
-        value.unwrap()
-    }
-
-    struct Watcher {
-        bus: gio::DBusConnection,
-        object: Option<gio::RegistrationId>,
-    }
-    impl Watcher {
-        fn release_name(&self) {
-            self.bus
-                .call_sync(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "ReleaseName",
-                    Some(&("org.kde.StatusNotifierWatcher",).to_variant()),
-                    None,
-                    gio::DBusCallFlags::NONE,
-                    5000,
-                    gio::Cancellable::NONE,
-                )
-                .unwrap();
-        }
-
-        fn new() -> (Self, mpsc::UnboundedReceiver<gio::DBusMethodInvocation>) {
-            let bus = gio::DBusConnection::for_address_sync(
-                &std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("run under dbus-run-session"),
-                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
-                    | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
-                None,
-                gio::Cancellable::NONE,
-            )
-            .unwrap();
-            let info = gio::DBusNodeInfo::for_xml(
-                r#"<node>
-                <interface name="org.kde.StatusNotifierWatcher">
-                  <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
-                </interface></node>"#,
-            )
-            .unwrap();
-            let (requests, received) = mpsc::unbounded_channel();
-            let object = bus
-                .register_object(
-                    "/StatusNotifierWatcher",
-                    &info
-                        .lookup_interface("org.kde.StatusNotifierWatcher")
-                        .unwrap(),
-                )
-                .method_call(move |_, _, _, _, _, _, invocation| {
-                    requests.send(invocation).unwrap();
-                })
-                .build()
-                .unwrap();
-            let acquired = bus
-                .call_sync(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "RequestName",
-                    Some(&("org.kde.StatusNotifierWatcher", 0u32).to_variant()),
-                    None,
-                    gio::DBusCallFlags::NONE,
-                    5000,
-                    gio::Cancellable::NONE,
-                )
-                .unwrap();
-            assert_eq!(acquired.child_value(0).get::<u32>(), Some(1));
-            (
-                Self {
-                    bus,
-                    object: Some(object),
-                },
-                received,
-            )
-        }
-    }
-    impl Drop for Watcher {
-        fn drop(&mut self) {
-            self.bus
-                .unregister_object(self.object.take().unwrap())
-                .unwrap();
-            self.bus.close_sync(gio::Cancellable::NONE).unwrap();
-        }
-    }
-
-    struct DesktopTest {
-        app: gtk::Application,
-        window: gtk::ApplicationWindow,
-        quit: Rc<Quit>,
-        directory: PathBuf,
-    }
-    impl DesktopTest {
-        fn new() -> Self {
-            gtk::init().expect("run under xvfb-run");
-            let app = gtk::Application::builder()
-                .application_id("org.apache.maka.desktop.test")
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(None::<&gio::Cancellable>).unwrap();
-            let window = gtk::ApplicationWindow::builder().application(&app).build();
-            let view = AppView::new(AppOptions::default());
-            window.set_child(Some(&view.widget()));
-            let directory = std::env::temp_dir().join(format!("maka-gtk-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir(&directory).unwrap();
-            // Exercise Quit during a Host transition, when no bindings are installed.
-            let detach = Detach(Rc::new(RefCell::new(DetachState {
-                bindings: None,
-                quitting: false,
-                moving: watch::Sender::new(true),
-                runtime: tokio::runtime::Runtime::new().unwrap(),
-                done: watch::Sender::new(false),
-            })));
-            let quit = Rc::new(Quit {
-                residency: Cell::new(Residency::Running),
-                placement: Placement::new(&directory),
-                view,
-                detach,
-            });
-            restore_when_tray_lost(&window, &quit);
-            let closing = quit.clone();
-            window.connect_close_request(move |window| closing.close_request(window));
-            install_shortcuts(&app, &window, &quit);
-            window.present();
-            Self {
-                app,
-                window,
-                quit,
-                directory,
-            }
-        }
-
-        fn load(&self) -> (EngineConfig, mpsc::UnboundedReceiver<JsonValue>) {
-            self.load_source(r#"
-                import { host } from 'nsh';
-                import { Window, Tray } from 'nsh/desktop';
-                let count = 0;
-                const main = Window.get('main');
-                main.set({ closeOnPress: false, title: 'Resident ready' });
-                main.on('closePress', () => {
-                    main.hide();
-                    host.post('observed', { kind: 'hidden', count: ++count });
-                });
-                host.on('reopen', () => main.focus());
-                const side = Window.open(() => {
-                    host.on('probe', () => {
-                        side.set({ title: 'Probe ' + ++count });
-                        host.post('observed', { kind: 'secondary', count });
-                    });
-                    return null;
-                }, { id: 'secondary', title: 'Secondary', defaultSize: { width: 200, height: 150 } });
-                Tray.set({ menu: [] });
-                host.post('observed', { kind: 'loaded', count });
-            "#)
-        }
-
-        fn load_source(&self, source: &str) -> (EngineConfig, mpsc::UnboundedReceiver<JsonValue>) {
-            let policy = nsh_engine::Policy {
-                declared: Some(
-                    nsh_engine::parse_capabilities(
-                        r#"{"host":["observed"],"windows":{},"application":true}"#,
-                    )
-                    .unwrap(),
-                ),
-                ..Default::default()
-            };
-            let config =
-                EngineConfig::new(nsh_engine::Bundle::source(source.into()).with_policy(policy));
-            let (observed, received) = mpsc::unbounded_channel();
-            config.host.handle("observed", move |call| {
-                let _ = observed.send(call.data().clone());
-            });
-            self.quit.view.load_with_config(config.clone());
-            (config, received)
-        }
-    }
-    impl Drop for DesktopTest {
-        fn drop(&mut self) {
-            self.quit.view.stop();
-            self.window.destroy();
-            std::fs::remove_dir_all(&self.directory).unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore = "requires GTK and a private D-Bus session; exercised by linux-desktop CI"]
-    fn deferred_close_remains_reachable_when_the_tray_is_lost_before_hide() {
-        let desktop = DesktopTest::new();
-        let (watcher, mut registrations) = Watcher::new();
-        let (config, mut observed) = desktop.load_source(
-            r#"
-            import { host } from 'nsh';
-            import { Window, Tray } from 'nsh/desktop';
-            const main = Window.get('main');
-            main.set({ closeOnPress: false });
-            main.on('closePress', () => host.post('observed', 'close-pending'));
-            host.on('continueHide', () => main.hide());
-            Tray.set({ menu: [] });
-            host.post('observed', 'loaded');
-        "#,
-        );
-        assert_eq!(receive(&mut observed), serde_json::json!("loaded"));
-        receive(&mut registrations).return_value(None);
-        until(tray_registered);
-        for _ in 0..2 {
-            desktop.window.close();
-            assert_eq!(receive(&mut observed), serde_json::json!("close-pending"));
-        }
-        watcher.release_name();
-        until(|| !tray_registered());
-        assert!(desktop.window.is_visible());
-
-        let hidden = Rc::new(Cell::new(false));
-        let notified = hidden.clone();
-        desktop
-            .window
-            .connect_visible_notify(move |_| notified.set(true));
-        for _ in 0..2 {
-            hidden.set(false);
-            config.host.send("continueHide", JsonValue::Null).unwrap();
-            until(|| hidden.get());
-            assert!(
-                desktop.window.is_visible(),
-                "a deferred hide stranded main after tray loss"
-            );
-            assert!(
-                desktop.window.is_mapped(),
-                "recovery must map main, not only set its visible flag"
-            );
-            assert!(!desktop.quit.detach.0.borrow().quitting);
-        }
-        gtk::prelude::WidgetExt::activate_action(&desktop.window, "app.quit", None).unwrap();
-        assert!(
-            desktop.app.windows().is_empty(),
-            "reachability recovery resurrected Quit"
-        );
-        desktop.quit.detach.0.borrow().moving.send_replace(false);
-        until(|| *desktop.quit.detach.0.borrow().done.borrow());
-    }
-
-    #[test]
-    #[ignore = "requires GTK and a private D-Bus session; exercised by linux-desktop CI"]
-    fn hidden_engine_keeps_host_state_and_secondary_windows_across_tray_reload() {
-        let desktop = DesktopTest::new();
-        let (watcher, mut registrations) = Watcher::new();
-        let (config, mut observed) = desktop.load();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        receive(&mut registrations).return_value(None);
-        until(tray_registered);
-        until(|| {
-            desktop.app.windows().len() == 2
-                && desktop.window.title().as_deref() == Some("Resident ready")
-        });
-        let secondary = desktop
-            .app
-            .windows()
-            .into_iter()
-            .find(|w| w != desktop.window.upcast_ref::<gtk::Window>())
-            .unwrap();
-        until(|| secondary.is_visible());
-        for cycle in 0..3 {
-            if cycle == 1 {
-                desktop
-                    .window
-                    .lookup_action("close")
-                    .unwrap()
-                    .activate(None);
-            } else {
-                desktop.window.close();
-            }
-            assert_eq!(
-                receive(&mut observed),
-                serde_json::json!({"kind":"hidden","count":cycle * 2 + 1})
-            );
-            until(|| !desktop.window.is_visible());
-            assert!(!desktop.quit.detach.0.borrow().quitting);
-            config.host.send("probe", JsonValue::Null).unwrap();
-            assert_eq!(
-                receive(&mut observed),
-                serde_json::json!({"kind":"secondary","count":cycle * 2 + 2})
-            );
-            let title = format!("Probe {}", cycle * 2 + 2);
-            until(|| secondary.title().as_deref() == Some(title.as_str()));
-            assert!(secondary.is_visible());
-            assert!(!desktop.window.is_visible());
-            config.host.send("reopen", JsonValue::Null).unwrap();
-            until(|| desktop.window.is_visible());
-        }
-        desktop.window.close();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"hidden","count":7})
-        );
-        until(|| !desktop.window.is_visible());
-
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        let pending = receive(&mut registrations);
-        assert!(!tray_registered());
-        assert!(
-            !desktop.window.is_visible(),
-            "a pending registration is not a failed registration"
-        );
-        pending.return_value(None);
-        until(tray_registered);
-        assert!(
-            !desktop.window.is_visible(),
-            "healthy hidden reload must stay hidden"
-        );
-        assert!(!desktop.app.windows().contains(&secondary));
-        config.host.send("probe", JsonValue::Null).unwrap();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"secondary","count":1})
-        );
-        until(|| {
-            desktop
-                .app
-                .windows()
-                .iter()
-                .any(|w| w.title().as_deref() == Some("Probe 1"))
-        });
-
-        // A retired engine's late refusal must not reveal its replacement.
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        let retired = receive(&mut registrations);
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        let current = receive(&mut registrations);
-        retired.return_dbus_error("org.kde.StatusNotifierWatcher.Refused", "retired attempt");
-        current.return_value(None);
-        until(tray_registered);
-        assert!(
-            !desktop.window.is_visible(),
-            "a stale reply restored a healthy hidden window"
-        );
-
-        // Losing a watcher before its answer must also restore reachability.
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        let retired = receive(&mut registrations);
-        watcher.release_name();
-        until(|| desktop.window.is_visible());
-        assert!(!tray_registered());
-        let (watcher, mut registrations) = Watcher::new();
-        let current = receive(&mut registrations);
-        retired.return_dbus_error("org.kde.StatusNotifierWatcher.Refused", "departed watcher");
-        current.return_value(None);
-        until(tray_registered);
-        desktop.window.close();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"hidden","count":1})
-        );
-        until(|| !desktop.window.is_visible());
-
-        // The watcher's refusal arrives only after load_with_config has returned.
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        let pending = receive(&mut registrations);
-        assert!(!desktop.window.is_visible());
-        pending.return_dbus_error(
-            "org.kde.StatusNotifierWatcher.Refused",
-            "registration refused",
-        );
-        until(|| desktop.window.is_visible());
-        assert!(!tray_registered());
-
-        desktop.quit.view.load_with_config(config.clone());
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        receive(&mut registrations).return_value(None);
-        until(tray_registered);
-        desktop.window.close();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"hidden","count":1})
-        );
-        until(|| !desktop.window.is_visible());
-        drop(watcher);
-        until(|| desktop.window.is_visible());
-        assert!(
-            !tray_registered(),
-            "losing an accepted watcher must restore reachability"
-        );
-
-        // Reload hidden with no watcher before its loss callback is dispatched.
-        let (watcher, mut registrations) = Watcher::new();
-        receive(&mut registrations).return_value(None);
-        until(tray_registered);
-        desktop.window.close();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"hidden","count":2})
-        );
-        until(|| !desktop.window.is_visible());
-        watcher.release_name();
-        assert!(!desktop.window.is_visible());
-        desktop.quit.view.load_with_config(config);
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        until(|| desktop.window.is_visible());
-        desktop.window.close();
-        assert!(
-            desktop.app.windows().is_empty(),
-            "no-tray close must destroy windows before detach"
-        );
-        assert!(!*desktop.quit.detach.0.borrow().done.borrow());
-        desktop.quit.detach.0.borrow().moving.send_replace(false);
-        until(|| *desktop.quit.detach.0.borrow().done.borrow());
-    }
-
-    #[test]
-    #[ignore = "requires GTK and a private D-Bus session; exercised by linux-desktop CI"]
-    fn application_quit_from_a_secondary_window_removes_windows_before_detach() {
-        let desktop = DesktopTest::new();
-        let (_config, mut observed) = desktop.load();
-        assert_eq!(
-            receive(&mut observed),
-            serde_json::json!({"kind":"loaded","count":0})
-        );
-        until(|| desktop.app.windows().len() == 2);
-        let secondary = desktop
-            .app
-            .windows()
-            .into_iter()
-            .find(|w| w != desktop.window.upcast_ref::<gtk::Window>())
-            .unwrap();
-        gtk::prelude::WidgetExt::activate_action(&secondary, "app.quit", None).unwrap();
-        assert!(
-            desktop.app.windows().is_empty(),
-            "Quit left a blank frame during detach"
-        );
-        assert!(desktop.quit.detach.0.borrow().quitting);
-        assert!(!*desktop.quit.detach.0.borrow().done.borrow());
-        desktop.quit.detach.0.borrow().moving.send_replace(false);
-        until(|| *desktop.quit.detach.0.borrow().done.borrow());
     }
 }

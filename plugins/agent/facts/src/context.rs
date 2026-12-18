@@ -209,8 +209,9 @@ pub struct ContextCheckpoint {
 
 /// Complete semantic compaction material. The capture reference addresses the
 /// original immutable source descriptor, not today's mutable history projection.
+// Unknown fields are ignored so persisted blobs with retired memoryReplay still deserialize.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CompactedContext {
     pub source_capture: crate::durable::ContentRef,
     pub checkpoint: ContextCheckpoint,

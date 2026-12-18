@@ -135,6 +135,21 @@ fn letters_typed_in_quick_succession_make_a_prefix() {
 }
 
 #[test]
+fn space_while_typing_does_not_choose_and_after_a_pause_it_does() {
+    let mut app = start(nsh_testing::windowed_root::<SortMenu>(), 844.0);
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Newest").unwrap();
+    app.press_key("t").unwrap();
+    app.press_key("space").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("chose:none"), "Space chose while typing");
+    app.wait(PAUSE).unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:chose:Title").unwrap();
+}
+
+#[test]
 fn an_items_label_is_what_typeahead_matches() {
     // Zone's label is Archive: `a` reaches it, `z` does not.
     choose(&["a"], "Zone");

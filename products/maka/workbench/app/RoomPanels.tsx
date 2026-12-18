@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { effect, platform, signal, Text, View, type JSX } from 'nsh';
-import { Button, Input, Menu, Popover } from 'nsh/base';
+import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomDeliveryState,
@@ -26,9 +26,12 @@ import type {
   AgentRoomMessage,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
-import { LoadingIndicator, ShimmerText } from './Loading';
+import { delayed } from './delayed';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
+import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
 import {
@@ -36,21 +39,53 @@ import {
   roomAvatarColor,
   roomAvatarInitial,
   roomDeliveryReasonKey,
+  roomAuthorSession,
+  roomMemberId,
+  roomRootLabel,
+  roomSessionId,
   roomResult,
 } from './roomMessage';
 import { motionEnabled, popupMotionProps, useBreathingStyle } from './roomMotion';
 import {
-  C,
+  Button,
+  durations,
+  easeOut,
   bodyTextStyle,
+  C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
   floatingStyle,
+  inputBorderRadius,
   inputTextStyle,
+  layered,
+  lineWidth,
+  PILL,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
 } from './ui';
 
-type PresetSummary = Output<'agent', 'presets'>[number];
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
+
+function roleUnavailableReason(role: RoleSummary): string | null {
+  switch (role.availability.kind) {
+    case 'disabled':
+      return tr('Disabled');
+    case 'backendUnavailable':
+      return tr('Model or runtime unavailable');
+    case 'thinkingLevelUnavailable':
+      return tr('Reasoning effort unavailable');
+    case 'invalidFile':
+      return role.availability.message;
+    default:
+      return null;
+  }
+}
 type SearchMatch = Output<'agent', 'roomSearch'>['items'][number];
 
 /** Only mounted while a member is actively working, keeping idle rooms at 0fps. */
@@ -120,92 +155,145 @@ export function RoomHeaderControls(props: {
   const searchOpen = signal(false);
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
   const shownMembers = () => activeMembers().slice(0, 5);
+  const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  const headerBtnSize = () => (touch || narrow() ? 34 : 26);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-      {/* Overlapping member avatar stack */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
-        <Each of={shownMembers()} key={(m) => m.sessionId}>
-          {(member, index) => {
-            const isWorking = () => member().activity === 'working';
-            const isWaiting = () =>
-              member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-            const isInspected = () => props.inspecting() === member().sessionId;
-            const tip = () => {
-              const status = isWaiting()
-                ? tr('Delivery waiting')
-                : isWorking()
-                  ? tr('Delivery working')
-                  : null;
-              return status ? member().title + ' · ' + status : member().title;
-            };
-            return (
-              <View
-                style={{
-                  position: 'relative',
-                  marginLeft: index() === 0 ? 0 : -6,
-                  zIndex: isInspected() ? 6 : 5 - index(),
-                }}
+      {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
+      <If
+        when={narrow()}
+        else={
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
+            <Each of={shownMembers()} key={roomMemberId}>
+              {(member, index) => {
+                const isWorking = () => member().activity === 'working';
+                const isWaiting = () =>
+                  member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
+                const isInspected = () => props.inspecting() === roomMemberId(member());
+                const title = () =>
+                  member().rootId ? props.name(roomMemberId(member())) : member().title;
+                const tip = () => {
+                  const status = isWaiting()
+                    ? tr('Delivery waiting')
+                    : isWorking()
+                      ? tr('Delivery working')
+                      : null;
+                  return status ? title() + ' · ' + status : title();
+                };
+                return (
+                  <View
+                    style={{
+                      position: 'relative',
+                      marginLeft: index() === 0 ? 0 : -6,
+                      zIndex: isInspected() ? 6 : 5 - index(),
+                    }}
+                  >
+                    <If when={isWorking() && !isInspected()}>
+                      <BreathingMemberRing />
+                    </If>
+                    <Button
+                      accessibilityLabel={title()}
+                      tooltip={textTooltip(tip)}
+                      onPress={() => props.onOpenAgent(roomMemberId(member()))}
+                      style={{
+                        width: 22,
+                        height: 22,
+                        borderRadius: 11,
+                        backgroundColor: roomAvatarColor(roomMemberId(member())),
+                        borderWidth: 2,
+                        borderColor: isInspected() ? C.accent : C.background,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      hoverStyle={{ borderColor: C.accent }}
+                      activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.micro,
+                          fontWeight: fontWeights.semibold,
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        {roomAvatarInitial(member().title)}
+                      </Text>
+                    </Button>
+                    <If when={isWaiting()}>
+                      <BreathingWaitingDot />
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+            <Button
+              accessibilityLabel={tr('Room members')}
+              tooltip={textTooltip(() => tr('Room members'))}
+              onPress={props.onOpenMembers}
+              style={{
+                marginLeft: shownMembers().length > 0 ? -4 : 0,
+                zIndex: 7,
+                minWidth: 22,
+                height: 22,
+                paddingHorizontal: overflowCount() > 0 ? 5 : 0,
+                borderRadius: radius(PILL),
+                backgroundColor: C.surface,
+                borderWidth: 1.5,
+                borderColor: C.background,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              surface="filled"
+              fill={C.surface}
+              focusStyle={quietFocusStyle()}
+            >
+              <If
+                when={overflowCount() > 0}
+                else={<Icon name="plus" size={11} color={C.secondary} />}
               >
-                <If when={isWorking() && !isInspected()}>
-                  <BreathingMemberRing />
-                </If>
-                <Button
-                  accessibilityLabel={member().title}
-                  tooltip={textTooltip(tip)}
-                  onPress={() => props.onOpenAgent(member().sessionId)}
+                <Text
                   style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 11,
-                    backgroundColor: roomAvatarColor(member().sessionId),
-                    borderWidth: 2,
-                    borderColor: isInspected() ? C.accent : C.background,
-                    alignItems: 'center',
-                    justifyContent: 'center',
+                    fontSize: fontSizes.micro,
+                    fontWeight: fontWeights.semibold,
+                    color: C.secondary,
                   }}
-                  hoverStyle={{ borderColor: C.accent }}
-                  focusStyle={controlFocusStyle()}
                 >
-                  <Text style={{ fontSize: 10, fontWeight: '600', color: '#FFFFFF' }}>
-                    {roomAvatarInitial(member().title)}
-                  </Text>
-                </Button>
-                <If when={isWaiting()}>
-                  <BreathingWaitingDot />
-                </If>
-              </View>
-            );
-          }}
-        </Each>
+                  {'+' + String(overflowCount())}
+                </Text>
+              </If>
+            </Button>
+          </View>
+        }
+      >
         <Button
           accessibilityLabel={tr('Room members')}
           tooltip={textTooltip(() => tr('Room members'))}
           onPress={props.onOpenMembers}
           style={{
-            marginLeft: shownMembers().length > 0 ? -4 : 0,
-            zIndex: 7,
-            minWidth: 22,
-            height: 22,
-            paddingHorizontal: overflowCount() > 0 ? 5 : 0,
-            borderRadius: 11,
-            backgroundColor: C.surface,
-            borderWidth: 1.5,
-            borderColor: C.background,
+            ...controlStyle(),
+            minHeight: headerBtnSize(),
+            height: headerBtnSize(),
+            paddingHorizontal: 8,
+            paddingVertical: 0,
+            borderRadius: radius(PILL),
+            flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'center',
+            gap: 4,
+            backgroundColor: C.surface,
           }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={controlFocusStyle()}
+          surface="filled"
+          fill={C.surface}
+          focusStyle={quietFocusStyle()}
         >
-          <If when={overflowCount() > 0} else={<Icon name="plus" size={11} color={C.secondary} />}>
-            <Text style={{ fontSize: 10, fontWeight: '600', color: C.secondary }}>
-              {'+' + String(overflowCount())}
-            </Text>
-          </If>
+          <Icon name="rooms" size={13} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
+            {String(activeMembers().length)}
+          </Text>
         </Button>
-      </View>
+      </If>
 
       {/* Overlay Pinned popover (only when pins exist, with a quiet dot instead of noisy count) */}
       <If when={props.pinned().length > 0}>
@@ -221,7 +309,7 @@ export function RoomHeaderControls(props: {
           margin={10}
           popupClass={
             motionEnabled()
-              ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+              ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
               : undefined
           }
           {...popupMotionProps('down')}
@@ -231,18 +319,25 @@ export function RoomHeaderControls(props: {
               accessibilityLabel={tr('Pinned messages')}
               tooltip={textTooltip(() => tr('Pinned messages'))}
               style={{
-                ...controlStyle,
-                minHeight: 26,
-                height: 26,
-                width: 26,
+                ...controlStyle(),
+                minHeight: headerBtnSize(),
+                height: headerBtnSize(),
+                width: headerBtnSize(),
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
                 position: 'relative',
-                backgroundColor: pinnedOpen() ? C.surface : 'transparent',
+                backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
-              <Icon name="pin" size={13} color={pinnedOpen() ? C.accent : C.muted} />
+              <Icon
+                name="pin"
+                size={13}
+                color={pinnedOpen() ? C.accentText : C.muted}
+                filled={pinnedOpen()}
+              />
               <View
                 accessibilityElementsHidden
                 style={{
@@ -259,8 +354,13 @@ export function RoomHeaderControls(props: {
           }
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="pin" size={12} color={C.accent} />
-            <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.text, flex: 1 }}>
+            <Icon name="pin" size={12} color={C.accentText} />
+            <Text
+              style={{
+                ...sectionHeaderTextStyle(),
+                flex: 1,
+              }}
+            >
               {tr('Pinned messages')}
             </Text>
           </View>
@@ -282,9 +382,8 @@ export function RoomHeaderControls(props: {
                       borderLeftColor: C.accent,
                       paddingLeft: 8,
                       paddingVertical: 4,
-                      borderRadius: 4,
+                      borderRadius: radius(4),
                     }}
-                    hoverStyle={{ backgroundColor: C.surface }}
                   >
                     <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 2 }]}>
                       {formatRoomPreviewText(msg().content.text)}
@@ -293,8 +392,16 @@ export function RoomHeaderControls(props: {
                   <Button
                     accessibilityLabel={tr('Unpin message')}
                     onPress={() => props.onUnpin(msg().id)}
-                    style={{ ...controlStyle, minHeight: 22, width: 22, paddingHorizontal: 0 }}
-                    hoverStyle={{ backgroundColor: C.surface }}
+                    style={{
+                      ...controlStyle(),
+                      minHeight: 22,
+                      height: 22,
+                      width: 22,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
                   >
                     <Icon name="close" size={11} color={C.muted} />
                   </Button>
@@ -318,7 +425,7 @@ export function RoomHeaderControls(props: {
         margin={10}
         popupClass={
           motionEnabled()
-            ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+            ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
             : undefined
         }
         {...popupMotionProps('down')}
@@ -328,17 +435,24 @@ export function RoomHeaderControls(props: {
             accessibilityLabel={tr('Search messages')}
             tooltip={textTooltip(() => tr('Search messages'))}
             style={{
-              ...controlStyle,
-              minHeight: 26,
-              height: 26,
-              width: 26,
+              ...controlStyle(),
+              minHeight: headerBtnSize(),
+              height: headerBtnSize(),
+              width: headerBtnSize(),
               paddingHorizontal: 0,
-              backgroundColor: searchOpen() ? C.surface : 'transparent',
+              paddingVertical: 0,
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            <Icon name="search" size={13} color={searchOpen() ? C.accent : C.muted} />
+            <Icon
+              name="search"
+              size={13}
+              color={searchOpen() ? C.accentText : C.muted}
+              filled={searchOpen()}
+            />
           </Button>
         }
       >
@@ -363,14 +477,16 @@ export function RoomHeaderControls(props: {
             <Button
               accessibilityLabel={tr('Room actions')}
               style={{
-                ...controlStyle,
-                minHeight: 26,
-                height: 26,
-                width: 26,
+                ...controlStyle(),
+                minHeight: headerBtnSize(),
+                height: headerBtnSize(),
+                width: headerBtnSize(),
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="more" size={14} color={C.muted} />
             </Button>
@@ -393,6 +509,7 @@ function RoomSearchPopoverBody(props: {
   const results = signal<SearchMatch[]>([]);
   const loading = signal(false);
   const error = signal('');
+  const showSearchLoading = delayed(loading, LOADING_DELAY_MS);
   let gen = 0;
 
   effect(() => {
@@ -428,20 +545,22 @@ function RoomSearchPopoverBody(props: {
           gap: 6,
           paddingHorizontal: 8,
           height: 30,
-          borderRadius: 8,
+          borderRadius: radius(8),
           backgroundColor: C.surface,
         }}
       >
         <Icon name="search" size={13} color={C.muted} />
         <Input
-          autoFocus={platform.idiom !== 'terminal'}
+          autoFocus={
+            platform.idiom !== 'terminal' && platform.idiom !== 'phone' && platform.idiom !== 'pad'
+          }
           accessibilityLabel={tr('Search messages')}
           placeholder={tr('rooms.search_messages')}
           value={query()}
           onChange={({ value }) => query.set(value)}
           style={{ ...captionTextStyle, color: C.text, flex: 1 }}
         />
-        <If when={loading()}>
+        <If when={showSearchLoading()}>
           <LoadingIndicator size={12} />
         </If>
       </View>
@@ -466,17 +585,19 @@ function RoomSearchPopoverBody(props: {
                   gap: 6,
                   paddingHorizontal: 8,
                   paddingVertical: 5,
-                  borderRadius: 6,
+                  borderRadius: radius(6),
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
               >
-                <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
-                  {(() => {
-                    const author = match().message.author;
-                    return author.kind === 'human'
-                      ? tr('You')
-                      : props.name(author.execution.sessionId);
-                  })()}
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: C.secondary,
+                  }}
+                >
+                  {match().message.author.kind === 'human'
+                    ? tr('You')
+                    : props.name(roomAuthorSession(match().message)!)}
                 </Text>
                 <Text
                   style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
@@ -551,11 +672,12 @@ export function RoomDeliveryStrip(props: {
                   gap: 5,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 999,
+                  borderRadius: radius(PILL),
                   backgroundColor: color() + '16',
                 }}
                 hoverStyle={{ backgroundColor: color() + '24' }}
-                focusStyle={controlFocusStyle()}
+                activeStyle={{ backgroundColor: color() + '34' }}
+                focusStyle={quietFocusStyle()}
               >
                 <View
                   style={{
@@ -565,7 +687,7 @@ export function RoomDeliveryStrip(props: {
                     backgroundColor: color(),
                   }}
                 />
-                <Text style={{ fontSize: 11.5, color: color() }}>
+                <Text style={{ fontSize: fontSizes.small, color: color() }}>
                   {'@' + targetName() + ' · ' + label()}
                 </Text>
               </Button>
@@ -601,20 +723,20 @@ export function RoomWorkingFooter(props: {
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Each of={working().slice(0, 3)} key={(m) => m.sessionId}>
+          <Each of={working().slice(0, 3)} key={roomMemberId}>
             {(member, idx) => {
               const pulse = useBreathingStyle(false);
               return (
                 <Button
-                  accessibilityLabel={member().title}
-                  onPress={() => props.onOpenAgent(member().sessionId)}
+                  accessibilityLabel={member().title || tr('Untitled conversation')}
+                  onPress={() => props.onOpenAgent(roomMemberId(member()))}
                   style={[
                     {
                       marginLeft: idx() === 0 ? 0 : -4,
                       width: 18,
                       height: 18,
                       borderRadius: 9,
-                      backgroundColor: roomAvatarColor(member().sessionId),
+                      backgroundColor: roomAvatarColor(roomMemberId(member())),
                       borderWidth: 1.5,
                       borderColor: C.background,
                       alignItems: 'center',
@@ -623,7 +745,13 @@ export function RoomWorkingFooter(props: {
                     pulse,
                   ]}
                 >
-                  <Text style={{ fontSize: 9, fontWeight: '600', color: '#FFFFFF' }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.micro,
+                      fontWeight: fontWeights.semibold,
+                      color: '#FFFFFF',
+                    }}
+                  >
                     {roomAvatarInitial(member().title)}
                   </Text>
                 </Button>
@@ -631,6 +759,7 @@ export function RoomWorkingFooter(props: {
             }}
           </Each>
         </View>
+        <AgentLoader state={() => 'working'} size={16} surface={() => C.panel} />
         <ShimmerText text={summary()} style={captionTextStyle} />
       </View>
     </If>
@@ -665,14 +794,15 @@ export function RoomEmptySeating(props: {
                   style={{
                     width: 38,
                     height: 38,
-                    borderRadius: 19,
-                    borderWidth: 1,
+                    borderRadius: radius(PILL),
+                    borderWidth: lineWidth(),
                     borderStyle: 'dashed',
                     borderColor: C.line,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.surface, borderColor: C.accent }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover'), borderColor: C.accent }}
+                  activeStyle={{ backgroundColor: stateLayer('press'), borderColor: C.accent }}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
                 </Button>
@@ -680,23 +810,30 @@ export function RoomEmptySeating(props: {
             </Each>
           }
         >
-          <Each of={active().slice(0, 6)} key={(m) => m.sessionId}>
+          <Each of={active().slice(0, 6)} key={roomMemberId}>
             {(member) => (
               <Button
-                accessibilityLabel={member().title}
-                tooltip={textTooltip(() => member().title)}
-                onPress={() => props.onOpenAgent(member().sessionId)}
+                accessibilityLabel={member().title || tr('Untitled conversation')}
+                tooltip={textTooltip(() => member().title || tr('Untitled conversation'))}
+                onPress={() => props.onOpenAgent(roomMemberId(member()))}
                 style={{
                   width: 38,
                   height: 38,
                   borderRadius: 19,
-                  backgroundColor: roomAvatarColor(member().sessionId),
+                  backgroundColor: roomAvatarColor(roomMemberId(member())),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
                 hoverStyle={{ opacity: 0.9 }}
+                activeStyle={{ opacity: 0.78 }}
               >
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#FFFFFF' }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.title,
+                    fontWeight: fontWeights.medium,
+                    color: '#FFFFFF',
+                  }}
+                >
                   {roomAvatarInitial(member().title)}
                 </Text>
               </Button>
@@ -709,11 +846,13 @@ export function RoomEmptySeating(props: {
   );
 }
 
-/** Modal for managing Room roster: add existing sessions, remove members, or spawn from Preset. */
+/** Modal for managing Room roster: add existing sessions, remove members, or add from a Role. */
 export function RoomMembersModal(props: {
   sessionId: string;
   workspacePath: string | undefined;
-  host: Host;
+  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe' | 'rootId'>>;
+  directory?: RoomDirectory;
+  name(id: string): string;
   members(): readonly AgentRoomMember[];
   searchSessions(query: string): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
@@ -721,37 +860,96 @@ export function RoomMembersModal(props: {
   onClose(): void;
 }) {
   const query = signal('');
-  const candidates = signal<AgentSession[]>([]);
-  const presets = signal<PresetSummary[]>([]);
+  const candidateRoot = signal<string | null>(null);
+  const candidates = signal<{ session: AgentSession; rootId?: string }[]>([]);
+  const roots = () => props.directory?.roots() ?? [];
+  const remoteRoots = () =>
+    roots().filter(
+      (root) =>
+        root.rootId !== props.directory?.rootId() &&
+        root.connected &&
+        root.endpoints.includes('agent'),
+    );
+  const selectedRoot = () =>
+    remoteRoots().some((root) => root.rootId === candidateRoot()) ? candidateRoot() : null;
+
+  const roles = signal<RoleSummary[]>([]);
   const useWorktree = signal(false);
   const busy = signal(false);
   const error = signal('');
   let gen = 0;
+  let alive = true;
+  let roleStream: { close(): Promise<void> } | null = null;
 
-  void props.host
-    .query('agent', 'presets', {})
-    .then((list) => presets.set(list))
-    .catch(() => {});
+  cleanup(() => {
+    alive = false;
+    void roleStream?.close().catch(() => {});
+    roleStream = null;
+  });
+
+  void (async () => {
+    try {
+      if (!props.host.subscribe) throw new Error('no subscribe');
+      const stream = await props.host.subscribe('agent', 'watchRoles', {
+        sessionId: props.sessionId,
+      });
+      if (!alive) {
+        await stream.close().catch(() => {});
+        return;
+      }
+      roleStream = stream;
+      for (;;) {
+        const snapshot = await stream.next();
+        if (!alive || snapshot === null) break;
+        roles.set(snapshot.roles.filter((role) => !role.overridden));
+      }
+    } catch {
+      try {
+        const result = await props.host.query('agent', 'roles', { sessionId: props.sessionId });
+        if (alive) roles.set(result.roles.filter((role) => !role.overridden));
+      } catch {
+        // Ignore if role discovery fails.
+      }
+    }
+  })();
 
   effect(() => {
     const q = query();
+    const rootId = selectedRoot();
     const current = ++gen;
-    void props
-      .searchSessions(q)
+    candidates.set([]);
+    const search =
+      rootId && props.directory ? props.directory.searchAgents(rootId, q) : props.searchSessions(q);
+    void search
       .then((list) => {
-        if (current === gen) candidates.set(list);
+        if (current === gen)
+          candidates.set(list.map((session) => ({ session, rootId: rootId ?? undefined })));
       })
-      .catch(() => {});
+      .catch((reason) => {
+        if (current === gen) error.set(reason instanceof Error ? reason.message : String(reason));
+      });
   });
 
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
-  const memberIds = () => new Set(activeMembers().map((m) => m.sessionId));
-  const addableSessions = () =>
-    candidates()
-      .filter((s) => !s.archived && s.kind !== 'room' && !memberIds().has(s.id))
+  const memberLabel = (member: AgentRoomMember) =>
+    member.rootId ? props.name(roomMemberId(member)) : member.title;
+  const addableSessions = () => {
+    const existing = new Set(activeMembers().map(roomMemberId));
+    return candidates()
+      .filter(
+        ({ session, rootId }) =>
+          !session.archived &&
+          session.kind !== 'room' &&
+          !existing.has(roomSessionId(session.id, rootId)),
+      )
       .slice(0, 8);
+  };
 
-  const addMember = async (memberSessionId: string) => {
+  const changeMember = async (
+    kind: 'add' | 'remove',
+    sessionId: string,
+    rootId?: string | null,
+  ) => {
     busy.set(true);
     error.set('');
     try {
@@ -759,7 +957,16 @@ export function RoomMembersModal(props: {
         (
           await props.host.control('roomManage', {
             sessionId: props.sessionId,
-            action: { kind: 'add_members', memberSessionIds: [memberSessionId] },
+            action: rootId
+              ? {
+                  kind: kind === 'add' ? 'add_remote_member' : 'remove_remote_member',
+                  rootId,
+                  sessionId,
+                }
+              : {
+                  kind: kind === 'add' ? 'add_members' : 'remove_members',
+                  memberSessionIds: [sessionId],
+                },
           })
         ).reply,
       );
@@ -771,57 +978,47 @@ export function RoomMembersModal(props: {
     }
   };
 
-  const removeMember = async (memberSessionId: string) => {
-    busy.set(true);
-    error.set('');
-    try {
-      roomResult(
-        (
-          await props.host.control('roomManage', {
-            sessionId: props.sessionId,
-            action: { kind: 'remove_members', memberSessionIds: [memberSessionId] },
-          })
-        ).reply,
-      );
-      await props.onChanged();
-    } catch (reason) {
-      error.set(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      busy.set(false);
-    }
-  };
+  const pendingRoleSessions = new Map<string, string>();
 
-  const spawnPreset = async (preset: PresetSummary) => {
+  const spawnRole = async (role: RoleSummary) => {
     busy.set(true);
     error.set('');
     try {
-      const workspace =
-        useWorktree() && props.workspacePath
-          ? { kind: 'worktree' as const, path: props.workspacePath }
-          : { kind: 'session' as const, sessionId: props.sessionId };
-      const created = roomResult<AgentCreated>(
-        (
-          await props.host.control('create', {
-            kind: 'agent',
-            title: preset.name,
-            labels: [],
-            presetId: preset.id,
-            workspace,
-          })
-        ).reply,
-      );
-      if (created.kind !== 'created') throw new Error(created.kind);
+      let sessionId = pendingRoleSessions.get(role.slug);
+      if (!sessionId) {
+        const workspace =
+          (useWorktree() || role.workspace === 'worktree') && props.workspacePath
+            ? { kind: 'isolated_git' as const, path: props.workspacePath }
+            : { kind: 'session' as const, sessionId: props.sessionId };
+        const created = roomResult<AgentCreated>(
+          (
+            await props.host.control('create', {
+              kind: 'agent',
+              title: role.name,
+              labels: [],
+              role: role.slug,
+              roleLocation: role.location,
+              workspace,
+            })
+          ).reply,
+        );
+        if (created.kind !== 'created') throw new Error(created.reason ?? created.kind);
+        sessionId = created.session.id;
+        pendingRoleSessions.set(role.slug, sessionId);
+      }
       roomResult(
         (
           await props.host.control('roomManage', {
             sessionId: props.sessionId,
             action: {
               kind: 'add_members',
-              memberSessionIds: [created.session.id],
+              memberSessionIds: [sessionId],
             },
           })
         ).reply,
       );
+      pendingRoleSessions.delete(role.slug);
+      rememberUsedRole(role.slug, props.host.rootId);
       await props.onChanged();
     } catch (reason) {
       error.set(reason instanceof Error ? reason.message : String(reason));
@@ -831,13 +1028,13 @@ export function RoomMembersModal(props: {
   };
 
   return (
-    <ModalDialog size="form" onCancel={props.onClose}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
-      <View style={{ gap: 12 }}>
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={activeMembers().length === 0}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
         </If>
-        <Each of={activeMembers()} key={(m) => m.sessionId}>
+        <Each of={activeMembers()} key={roomMemberId}>
           {(member) => (
             <View
               style={{
@@ -846,7 +1043,7 @@ export function RoomMembersModal(props: {
                 gap: 8,
                 paddingHorizontal: 8,
                 paddingVertical: 6,
-                borderRadius: 8,
+                borderRadius: radius(8),
                 backgroundColor: C.raised,
               }}
             >
@@ -855,36 +1052,43 @@ export function RoomMembersModal(props: {
                   width: 24,
                   height: 24,
                   borderRadius: 12,
-                  backgroundColor: roomAvatarColor(member().sessionId),
+                  backgroundColor: roomAvatarColor(roomMemberId(member())),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ fontSize: 11, fontWeight: '600', color: '#FFFFFF' }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    fontWeight: fontWeights.semibold,
+                    color: '#FFFFFF',
+                  }}
+                >
                   {roomAvatarInitial(member().title)}
                 </Text>
               </View>
               <Button
-                accessibilityLabel={member().title}
+                accessibilityLabel={memberLabel(member())}
                 onPress={() => {
                   props.onClose();
-                  props.onOpenAgent(member().sessionId);
+                  props.onOpenAgent(roomMemberId(member()));
                 }}
                 style={{ flex: 1, minWidth: 0 }}
               >
                 <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                  {member().title}
+                  {memberLabel(member())}
                 </Text>
-                <If when={Boolean(member().presetName)}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{member().presetName}</Text>
+                <If when={Boolean(member().roleName)}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{member().roleName}</Text>
                 </If>
               </Button>
               <Button
                 accessibilityLabel={tr('Remove member')}
                 disabled={busy()}
-                onPress={() => void removeMember(member().sessionId)}
-                style={{ ...controlStyle, minHeight: 24 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                onPress={() => void changeMember('remove', member().sessionId, member().rootId)}
+                style={{ ...controlStyle(), minHeight: 24 }}
+                surface="filled"
+                fill={C.raised}
               >
                 <Icon name="close" size={13} color={C.muted} />
               </Button>
@@ -892,53 +1096,112 @@ export function RoomMembersModal(props: {
           )}
         </Each>
 
-        <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
-          <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
-            {tr('Add member')}
-          </Text>
+        <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+          <Text style={sectionHeaderTextStyle()}>{tr('Add member')}</Text>
+          <If when={remoteRoots().length > 0}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <Each of={[null, ...remoteRoots().map((root) => root.rootId)]} key={(id) => id ?? ''}>
+                {(id) => {
+                  const label = () =>
+                    id()
+                      ? roomRootLabel(roots(), id()!)
+                      : roomRootLabel(roots(), props.directory!.rootId());
+                  return (
+                    <Button
+                      accessibilityLabel={label()}
+                      disabled={busy()}
+                      onPress={() => {
+                        error.set('');
+                        candidateRoot.set(id());
+                      }}
+                      style={{
+                        ...controlStyle(),
+                        backgroundColor:
+                          selectedRoot() === id() ? stateLayer('selected') : 'transparent',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: selectedRoot() === id() ? C.accentText : C.text,
+                        }}
+                      >
+                        {label()}
+                      </Text>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
           <Input
             accessibilityLabel={tr('Search sessions…')}
             placeholder={tr('Search sessions…')}
             value={query()}
-            onChange={({ value }) => query.set(value)}
+            onChange={({ value }) => {
+              error.set('');
+              query.set(value);
+            }}
             style={{
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: 8,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 8,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
-          <Each of={addableSessions()} key={(s) => s.id}>
-            {(session) => (
-              <Button
-                accessibilityLabel={session().title}
-                disabled={busy()}
-                onPress={() => void addMember(session().id)}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  borderRadius: 8,
-                }}
-                hoverStyle={{ backgroundColor: C.surface }}
-              >
-                <Icon name="plus" size={13} color={C.accent} />
-                <Text style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}>
-                  {session().title}
-                </Text>
-              </Button>
-            )}
+          <Each
+            of={addableSessions()}
+            key={({ session, rootId }) => roomSessionId(session.id, rootId)}
+          >
+            {(candidate) => {
+              const label = () => {
+                const { session, rootId } = candidate();
+                return rootId
+                  ? session.title + ' · ' + roomRootLabel(roots(), rootId)
+                  : session.title;
+              };
+              return (
+                <Button
+                  accessibilityLabel={label()}
+                  disabled={busy()}
+                  onPress={() =>
+                    void changeMember('add', candidate().session.id, candidate().rootId)
+                  }
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    borderRadius: radius(8),
+                  }}
+                >
+                  <Icon name="plus" size={13} color={C.accentText} />
+                  <Text
+                    style={[{ ...bodyTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+                  >
+                    {label()}
+                  </Text>
+                </Button>
+              );
+            }}
           </Each>
         </View>
 
-        <If when={presets().length > 0}>
-          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
+        <If when={roles().length > 0}>
+          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary, flex: 1 }}>
-                {tr('Spawn from preset')}
+              <Text
+                style={{
+                  ...sectionHeaderTextStyle(),
+                  flex: 1,
+                }}
+              >
+                {tr('Add from role')}
               </Text>
               <Button
                 accessibilityLabel={tr('Use isolated worktree')}
@@ -949,17 +1212,17 @@ export function RoomMembersModal(props: {
                   gap: 4,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 6,
-                  backgroundColor: useWorktree() ? C.surface : 'transparent',
-                  borderWidth: 1,
+                  borderRadius: radius(PILL),
+                  backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
+                  borderWidth: lineWidth(),
                   borderColor: useWorktree() ? C.accent : C.line,
                 }}
               >
-                <Icon name="gitBranch" size={12} color={useWorktree() ? C.accent : C.muted} />
+                <Icon name="gitBranch" size={12} color={useWorktree() ? C.accentText : C.muted} />
                 <Text
                   style={{
                     ...captionTextStyle,
-                    color: useWorktree() ? C.accent : C.muted,
+                    color: useWorktree() ? C.accentText : C.muted,
                   }}
                 >
                   {tr('Use isolated worktree')}
@@ -967,27 +1230,48 @@ export function RoomMembersModal(props: {
               </Button>
             </View>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              <Each of={presets()} key={(p) => p.id}>
-                {(preset) => (
-                  <Button
-                    accessibilityLabel={preset().name}
-                    disabled={busy()}
-                    onPress={() => void spawnPreset(preset())}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 8,
-                      backgroundColor: C.raised,
-                    }}
-                    hoverStyle={{ backgroundColor: C.surface }}
-                  >
-                    <Icon name="plus" size={12} color={C.accent} />
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{preset().name}</Text>
-                  </Button>
-                )}
+              <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
+                {(role) => {
+                  const unavailable = () => roleUnavailableReason(role());
+                  const disabled = () => busy() || unavailable() !== null;
+                  const tip = () => {
+                    const reason = unavailable();
+                    if (reason) return `${role().name} · ${reason}`;
+                    const parts = [
+                      role().backendDisplay?.label ?? tr('Follow default'),
+                      role().permissions === 'read_only'
+                        ? tr('Read-only')
+                        : role().permissions === 'workspace_write'
+                          ? tr('Workspace write')
+                          : null,
+                      role().workspace === 'worktree' ? tr('Worktree') : null,
+                    ].filter(Boolean);
+                    return parts.join(' · ');
+                  };
+                  return (
+                    <Button
+                      accessibilityLabel={role().name}
+                      tooltip={textTooltip(tip)}
+                      disabled={disabled()}
+                      onPress={() => void spawnRole(role())}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: radius(PILL),
+                        backgroundColor: C.raised,
+                        opacity: unavailable() ? 0.5 : 1,
+                      }}
+                      surface="filled"
+                      fill={C.raised}
+                    >
+                      <Icon name="plus" size={12} color={unavailable() ? C.muted : C.accentText} />
+                      <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
+                    </Button>
+                  );
+                }}
               </Each>
             </View>
           </View>
@@ -996,16 +1280,9 @@ export function RoomMembersModal(props: {
         <If when={Boolean(error())}>
           <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
         </If>
-      </View>
+      </Scroll>
       <DialogFooter>
-        <Button
-          accessibilityLabel={tr('Close')}
-          onPress={props.onClose}
-          disabled={busy()}
-          style={controlStyle}
-        >
-          <Text style={{ color: C.secondary }}>{tr('Close')}</Text>
-        </Button>
+        <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
       </DialogFooter>
     </ModalDialog>
   );

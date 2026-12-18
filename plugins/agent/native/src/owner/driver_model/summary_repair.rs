@@ -71,6 +71,7 @@ impl DriverModel {
         request.compaction_recovery = Some(summary);
         request.adjudications.clear();
         Ok(PreparedStep {
+            prompt: None,
             request,
             contents: vec![],
             notifications: vec![],
@@ -130,7 +131,9 @@ impl DriverModel {
         if frozen.accepted != self.source.accepted {
             return Err(unsupported("summary-source-model-changed"));
         }
-        let model = tokio::select! {biased;_=self.cancellation.cancelled()=>return Err(RunError::Cancelled),value=self.source.capture()=>value?};
+        let mut model = tokio::select! {biased;_=self.cancellation.cancelled()=>return Err(RunError::Cancelled),value=self.source.capture()=>value?};
+        let provenance: Value = reader.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let adapter = self.executor.binding(&model.provider)?;
         if !same_adapter(adapter.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
@@ -138,7 +141,8 @@ impl DriverModel {
             return Err(unsupported("summary-source-adapter-changed"));
         }
         let evidence: maka_agent_facts::context::RequestContextEvidence =
-            reader.decode(view.run, &request.provenance).await?;
+            serde_json::from_value(provenance)
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
         let options = reader
             .compaction_options(view.run, evidence.compaction_request.as_ref())
             .await?;
@@ -181,6 +185,9 @@ impl DriverModel {
                     if frozen.instructions.is_some() && matches!(recipe,
                         maka_agent_facts::model::prompt_source::source::MessageRecipe::System { .. })
                     {
+                        continue;
+                    }
+                    if recipe.is_pinned_memory() {
                         continue;
                     }
                     if let Some(recipe) = ReplayTarget::new(&model, operation).recipe(recipe).await? {
@@ -300,7 +307,7 @@ impl DriverModel {
                 &self.cancellation,
             )
             .await?;
-            let (prompt, chunks, layout, cleanup) = snapshot.into_parts();
+            let (prompt, chunks, media, layout, cleanup) = snapshot.into_parts();
             let evidence = self.cleanup.clone();
             self.workers.spawn(async move {
                 if let Err(error) = cleanup.await {
@@ -312,8 +319,10 @@ impl DriverModel {
                 .iter()
                 .map(|chunk| chunk.reference().clone())
                 .collect();
+            frozen.prompt_media = media.iter().map(|blob| blob.reference().clone()).collect();
             frozen.layout = layout;
             contents.extend(chunks);
+            contents.extend(media);
             if !repair {
                 let mut provenance: Value = reader.decode(view.run, &request.provenance).await?;
                 current_context(&mut provenance, &model, settings.operation)?;
@@ -372,6 +381,7 @@ impl DriverModel {
             contents.extend([body, recovery]);
             contents.extend(texts);
             Ok(PreparedStep {
+                prompt: None,
                 request,
                 contents,
                 notifications: vec![],

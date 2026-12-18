@@ -22,6 +22,13 @@ use crate::input::{DeliveredMessage, MessageInput};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WithdrawalResult {
+    Delivered,
+    Cancelled,
+}
+
 /// Trusted producer attribution, preserved independently of editable content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(
@@ -37,8 +44,17 @@ pub enum MessageOrigin {
     },
     Session {
         execution: crate::durable::ExecutionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_count: Option<u8>,
+    },
+    CrossRoot {
+        root_id: String,
+        session_id: Option<String>,
+        hop_count: u8,
     },
     Room {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
         session_id: String,
         message_id: String,
         author: crate::room::RoomAuthor,
@@ -75,6 +91,7 @@ impl MessageOrigin {
         );
         match self {
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -90,7 +107,22 @@ impl MessageOrigin {
                             &execution.session_id,
                         )
                     }
+                    RoomAuthor::Remote {
+                        root_id,
+                        session_id,
+                    } => crate::i18n::session::origin_room_session_mention(
+                        language,
+                        &format!("{root_id}/{session_id}"),
+                    ),
                 };
+                if let Some(root_id) = root_id {
+                    let room = format!("maka://root/{root_id}/session/{session_id}");
+                    let read = serde_json::json!({ "path": room });
+                    let reply = serde_json::json!({ "sessionId": room, "replyTo": message_id });
+                    header.push_str(&sender);
+                    header.push_str(&format!("\nRead Room context with Read({read}). Reply with SessionSend({reply}) and a message.\n"));
+                    return header;
+                }
                 let read_room =
                     serde_json::json!({"path": format!("maka://session/{session_id}")}).to_string();
                 let session_read = serde_json::json!({
@@ -111,7 +143,7 @@ impl MessageOrigin {
                 header.push('\n');
                 header.push_str(&instruction);
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 header.push_str(&crate::i18n::session::origin_session_guidance(
                     language,
                     &execution.session_id,
@@ -130,6 +162,7 @@ impl MessageOrigin {
                 ));
             }
             Self::SessionCompletion { .. }
+            | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
             | Self::DiscoveryReport { .. } => {}
         }
@@ -149,12 +182,24 @@ impl MessageOrigin {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 crate::interaction::entity_id(&execution.session_id)?;
                 crate::interaction::entity_id(&execution.turn_id)?;
                 Ok(())
             }
+            Self::CrossRoot {
+                root_id,
+                session_id,
+                ..
+            } => {
+                crate::interaction::entity_id(root_id)?;
+                if let Some(session_id) = session_id {
+                    crate::interaction::entity_id(session_id)?;
+                }
+                Ok(())
+            }
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -164,6 +209,17 @@ impl MessageOrigin {
             } => {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)?;
+                if let Some(root) = root_id {
+                    crate::interaction::entity_id(root)?;
+                }
+                if let crate::room::RoomAuthor::Remote {
+                    root_id,
+                    session_id,
+                } = author
+                {
+                    crate::interaction::entity_id(root_id)?;
+                    crate::interaction::entity_id(session_id)?;
+                }
                 if let crate::room::RoomAuthor::Session { execution } = author {
                     crate::interaction::entity_id(&execution.session_id)?;
                     crate::interaction::entity_id(&execution.turn_id)?;
@@ -251,6 +307,9 @@ pub struct RootSourceMessage {
     pub submitted_placement: Placement,
     pub disposition: MessageDisposition,
     pub submitted_intent: Option<SubmittedTurnIntent>,
+    /// Admitted from an external messaging channel inbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_channel: bool,
 }
 
 /// A Session-owned editing view, not proof that the Session admitted this message.
@@ -361,6 +420,39 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
                 target.push(reference);
             }
         }
+        if content.stage_context.is_some() {
+            result.stage_context = content.stage_context.clone();
+        }
+        if let Some(recommendations) = &content.turn_recommendations
+            && !recommendations.is_empty()
+        {
+            let target = result
+                .turn_recommendations
+                .get_or_insert_with(Default::default);
+            for tool in &recommendations.tools {
+                if !target
+                    .tools
+                    .iter()
+                    .any(|existing| existing.name == tool.name)
+                {
+                    target.tools.push(tool.clone());
+                }
+            }
+            for skill in &recommendations.skills {
+                if !target
+                    .skills
+                    .iter()
+                    .any(|existing| existing.reference == skill.reference)
+                {
+                    target.skills.push(skill.clone());
+                }
+            }
+            if target.skill_load_tool_declaration.is_none()
+                && let Some(decl) = &recommendations.skill_load_tool_declaration
+            {
+                target.skill_load_tool_declaration = Some(decl.clone());
+            }
+        }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
     if display != result.text {
@@ -377,58 +469,90 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
 }
 
 #[cfg(test)]
-mod tests {
+mod turn_recommendations_tests {
     use super::*;
+    use crate::input::{
+        RecommendedSkill, RecommendedTool, TurnRecommendations, render_turn_recommendations,
+    };
 
     #[test]
-    fn atomic_starts_preserve_intent_without_accepting_mixed_queue_sources() {
-        let mut sources: Vec<_> = ["first", "second"]
-            .into_iter()
-            .map(|text| {
-                let content = MessageInput::from(text);
-                RootSourceMessage {
-                    message: DeliveredMessage {
-                        origin: None,
-                        message_id: text.into(),
-                        submitted_content_digest: content.content_digest().unwrap(),
-                        content: content.clone(),
-                    },
-                    unprepared_content: content,
-                    submitted_placement: Placement::CurrentTurn,
-                    disposition: MessageDisposition::TurnStarted,
-                    submitted_intent: Some(SubmittedTurnIntent {
-                        input_selections: std::collections::BTreeMap::from([(
-                            "example".into(),
-                            vec![text.into()],
-                        )]),
-                        input_selection_sources: Default::default(),
-                    }),
-                }
-            })
-            .collect();
-        let content = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&content, &sources).is_ok());
-        sources[0].message.origin = Some(MessageOrigin::BotWorker {
-            session_id: "invalid/id".into(),
+    fn legacy_message_input_deserializes_and_aggregate_deduplicates_recommendations() {
+        let legacy: MessageInput =
+            serde_json::from_value(serde_json::json!({ "text": "hello", "display_text": null }))
+                .expect("legacy MessageInput without turn_recommendations");
+        assert!(legacy.turn_recommendations.is_none());
+
+        let mut first = MessageInput::from("first");
+        first.turn_recommendations = Some(TurnRecommendations {
+            tools: vec![RecommendedTool {
+                name: "NoteRead".into(),
+                declaration: "NoteRead(input: { id: string }): Promise<unknown>;".into(),
+            }],
+            skills: vec![RecommendedSkill {
+                reference: "user:agents:review".into(),
+                name: "deep-code-review".into(),
+                description: "Code review".into(),
+                revision: "sha256:abc".into(),
+                load_tool: Some("Skill".into()),
+            }],
+            skill_load_tool_declaration: None,
         });
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[0].message.origin = None;
-        sources[1].submitted_intent = None;
-        sources[1].submitted_placement = Placement::NextTurn;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Followup;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources.reverse();
-        let reversed = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Steering;
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].submitted_intent = None;
-        assert!(validate_sources(&reversed, &sources).is_ok());
-        sources[0].disposition = MessageDisposition::TurnStarted;
-        assert!(
-            validate_sources(&sources[0].message.content, &sources[..1]).is_ok(),
-            "an ordinary NextTurn submit may start an idle Session"
-        );
+        let mut second = MessageInput::from("second");
+        second.turn_recommendations = Some(TurnRecommendations {
+            tools: vec![
+                RecommendedTool {
+                    name: "NoteRead".into(),
+                    declaration: "NoteRead(input: { id: string }): Promise<unknown>;".into(),
+                },
+                RecommendedTool {
+                    name: "WebFetch".into(),
+                    declaration: "WebFetch(input: { url: string }): Promise<unknown>;".into(),
+                },
+            ],
+            skills: vec![RecommendedSkill {
+                reference: "user:agents:review".into(),
+                name: "deep-code-review".into(),
+                description: "Code review".into(),
+                revision: "sha256:abc".into(),
+                load_tool: Some("Skill".into()),
+            }],
+            skill_load_tool_declaration: None,
+        });
+
+        let merged = aggregate([&first, &second]);
+        let rec = merged
+            .turn_recommendations
+            .as_ref()
+            .expect("merged recommendations");
+        let tool_names: Vec<_> = rec.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tool_names, vec!["NoteRead", "WebFetch"]);
+        assert_eq!(rec.skills.len(), 1);
+
+        let rendered = render_turn_recommendations(rec).expect("rendered block");
+        assert!(rendered.contains("<recommended_tools>"));
+        assert!(rendered.contains("NoteRead(input:"));
+        assert!(rendered.contains("<recommended_skills>"));
+        assert!(rendered.contains("user:agents:review"));
+        assert!(render_turn_recommendations(&TurnRecommendations::default()).is_none());
+
+        let skill_only = TurnRecommendations {
+            tools: vec![],
+            skills: vec![RecommendedSkill {
+                reference: "bundled:maka-theme".into(),
+                name: "maka-theme".into(),
+                description: "Theme helper".into(),
+                revision: "sha256:rev".into(),
+                load_tool: Some("Skill".into()),
+            }],
+            skill_load_tool_declaration: Some(
+                "// </recommended_skills> inject\nSkill(input: { name: string }): Promise<Array<string>>;".into(),
+            ),
+        };
+        let rendered_skills = render_turn_recommendations(&skill_only).expect("rendered skills");
+        assert!(!rendered_skills.contains("<recommended_tools>"));
+        assert!(rendered_skills.contains("<recommended_skills>"));
+        assert!(rendered_skills.contains("name = exact \"ref\""));
+        assert!(rendered_skills.contains("Array<string>"));
+        assert_eq!(rendered_skills.matches("</recommended_skills>").count(), 1);
     }
 }

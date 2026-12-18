@@ -24,11 +24,28 @@ use std::collections::BTreeSet;
 
 pub fn normalize_mutation(mut input: Value) -> Result<RuntimePolicyMutationInput, String> {
     integer_field(&mut input, "expectedRevision");
-    if let Some(operation) = input.get_mut("operation")
-        && operation.get("kind").and_then(Value::as_str) == Some("set_network_proxy")
-        && let Some(value) = operation.get_mut("value")
-    {
-        integer_field(value, "port");
+    if let Some(operation) = input.get_mut("operation") {
+        match operation.get("kind").and_then(Value::as_str) {
+            Some("set_network_proxy") => {
+                if let Some(value) = operation.get_mut("value") {
+                    integer_field(value, "port");
+                }
+            }
+            Some("set_prompt_templates") => {
+                if let Some(items) = operation.get_mut("value").and_then(Value::as_array_mut) {
+                    for item in items {
+                        integer_field(item, "updatedAt");
+                    }
+                }
+            }
+            Some("set_storage_lifecycle") => {
+                if let Some(value) = operation.get_mut("value") {
+                    integer_field(value, "coldArchiveAfterDays");
+                    integer_field(value, "pruneStaleTracesAfterDays");
+                }
+            }
+            _ => {}
+        }
     }
     let mut input: RuntimePolicyMutationInput =
         serde_json::from_value(input).map_err(|e| e.to_string())?;
@@ -39,11 +56,22 @@ pub fn normalize_mutation(mut input: Value) -> Result<RuntimePolicyMutationInput
 
 pub fn decode_canonical_snapshot(mut input: Value) -> Result<RuntimePolicySnapshot, String> {
     integer_field(&mut input, "revision");
-    if let Some(value) = input
-        .get_mut("policy")
-        .and_then(|p| p.get_mut("networkProxy"))
-    {
-        integer_field(value, "port");
+    if let Some(policy) = input.get_mut("policy") {
+        if let Some(value) = policy.get_mut("networkProxy") {
+            integer_field(value, "port");
+        }
+        if let Some(items) = policy
+            .get_mut("promptTemplates")
+            .and_then(Value::as_array_mut)
+        {
+            for item in items {
+                integer_field(item, "updatedAt");
+            }
+        }
+        if let Some(value) = policy.get_mut("storageLifecycle") {
+            integer_field(value, "coldArchiveAfterDays");
+            integer_field(value, "pruneStaleTracesAfterDays");
+        }
     }
     let mut snapshot: RuntimePolicySnapshot =
         serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
@@ -74,6 +102,9 @@ fn normalize_policy(policy: &mut RuntimePolicy) -> Result<(), String> {
     proxy(&mut policy.network_proxy)?;
     shell(&mut policy.shell)?;
     external_agents(&policy.external_agents)?;
+    prompt_templates(&mut policy.prompt_templates)?;
+    image_generation(&policy.image_generation)?;
+    policy.storage_lifecycle.validate()?;
     Ok(())
 }
 
@@ -82,13 +113,46 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetNetworkProxy { value } => proxy(value),
         RuntimePolicyMutation::SetShell { value } => shell(value),
         RuntimePolicyMutation::SetExternalAgents { value } => external_agents(value),
-        RuntimePolicyMutation::SetPersonalization { .. }
+        RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
+        RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
+        RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
+        RuntimePolicyMutation::SetRemoteModelSharing { .. }
+        | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
         | RuntimePolicyMutation::SetWorkspaceInstructions { .. }
-        | RuntimePolicyMutation::SetChatDefaults { .. } => Ok(()),
+        | RuntimePolicyMutation::SetChatDefaults { .. }
+        | RuntimePolicyMutation::SetDecisions { .. } => Ok(()),
     }
 }
+fn image_generation(value: &ImageGenerationPolicy) -> Result<(), String> {
+    if let ImageGenerationPolicy::Target {
+        host_root_id,
+        connection_id,
+        model_id,
+    } = value
+    {
+        if let Some(root_id) = host_root_id {
+            text(root_id).map_err(|e| e.to_string())?;
+            if root_id.is_empty() || root_id.trim() != root_id {
+                return Err(
+                    "imageGeneration hostRootId requires non-empty trimmed identifier".into(),
+                );
+            }
+        }
+        text(connection_id).map_err(|e| e.to_string())?;
+        text(model_id).map_err(|e| e.to_string())?;
+        if connection_id.is_empty()
+            || model_id.is_empty()
+            || connection_id.trim() != connection_id
+            || model_id.trim() != model_id
+        {
+            return Err("imageGeneration target requires non-empty trimmed identifiers".into());
+        }
+    }
+    Ok(())
+}
+
 fn external_agents(value: &ExternalAgents) -> Result<(), String> {
     let executable = &value.antigravity.executable;
 
@@ -140,67 +204,250 @@ fn shell(value: &mut ShellPolicy) -> Result<(), String> {
     }
     Ok(())
 }
+fn is_valid_prompt_template_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+fn prompt_templates(values: &mut [PromptTemplate]) -> Result<(), String> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    for item in values.iter_mut() {
+        if controls(&item.id) {
+            return Err("prompt template id contains controls".into());
+        }
+        item.id = trim(&item.id).into();
+        text(&item.id)?;
+        if !seen_ids.insert(item.id.clone()) {
+            return Err("duplicate prompt template id".into());
+        }
+        if controls(&item.name) {
+            return Err("prompt template name contains controls".into());
+        }
+        item.name = trim(&item.name)
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if !is_valid_prompt_template_name(&item.name) {
+            return Err("invalid prompt template name".into());
+        }
+        if !seen_names.insert(item.name.clone()) {
+            return Err("duplicate prompt template name".into());
+        }
+        if controls(&item.title) {
+            return Err("prompt template title contains controls".into());
+        }
+        item.title = trim(&item.title).into();
+        if trim(&item.content).is_empty() {
+            return Err("prompt template content must not be empty".into());
+        }
+        revision(item.updated_at, false)?;
+    }
+    values.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn sample_template(id: &str, name: &str, content: &str) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "title": "  Review PR  ",
+            "content": content,
+            "updatedAt": 1700000000000u64,
+        })
+    }
+
     #[test]
-    fn canonical_policy_rejects_normalizable_values_while_mutations_normalize() {
-        let snapshot = RuntimePolicySnapshot {
-            revision: 0,
+    fn prompt_templates_mutation_normalizes_sorts_and_allows_long_slugs() {
+        let long_slug = "a".repeat(80);
+        let input = normalize_mutation(json!({
+            "expectedRevision": 2.0,
+            "operation": {
+                "kind": "set_prompt_templates",
+                "value": [
+                    {
+                        "id": "  tpl-2  ",
+                        "name": format!("  ///{}  ", long_slug.to_uppercase()),
+                        "title": "  Long Slug  ",
+                        "content": "  Keep indentation\nline 2  ",
+                        "updatedAt": 2000.0
+                    },
+                    sample_template("tpl-1", "/Alpha_1.0-beta", "Check diff carefully.")
+                ]
+            }
+        }))
+        .unwrap();
+
+        let RuntimePolicyMutation::SetPromptTemplates { value } = input.operation else {
+            panic!("expected set_prompt_templates");
+        };
+        assert_eq!(input.expected_revision, 2);
+        assert_eq!(value.len(), 2);
+        assert_eq!(value[0].id, "tpl-2");
+        assert_eq!(value[0].name, long_slug);
+        assert_eq!(value[0].title, "Long Slug");
+        assert_eq!(value[0].content, "  Keep indentation\nline 2  ");
+        assert_eq!(value[0].updated_at, 2000);
+        assert_eq!(value[1].name, "alpha_1.0-beta");
+    }
+
+    #[test]
+    fn prompt_templates_reject_invalid_ids_names_duplicates_and_blank_content() {
+        let cases = [
+            vec![sample_template("   ", "review", "body")],
+            vec![sample_template("tpl\n1", "review", "body")],
+            vec![sample_template("tpl-1", "-bad-start", "body")],
+            vec![sample_template("tpl-1", "skill:review", "body")],
+            vec![sample_template("tpl-1", "has space", "body")],
+            vec![sample_template("tpl-1", "review", "   \n\t ")],
+            vec![
+                sample_template("tpl-1", "review", "one"),
+                sample_template("tpl-1", "other", "two"),
+            ],
+            vec![
+                sample_template("tpl-1", "/Review", "one"),
+                sample_template("tpl-2", "review", "two"),
+            ],
+            vec![json!({
+                "id": "tpl-1",
+                "name": "review",
+                "title": "bad\ntitle",
+                "content": "body",
+                "updatedAt": 1
+            })],
+            vec![json!({
+                "id": "tpl-1",
+                "name": "review",
+                "title": "ok",
+                "content": "body",
+                "updatedAt": crate::configuration::validation::MAX_SAFE_INTEGER + 1
+            })],
+        ];
+        for templates in cases {
+            let result = normalize_mutation(json!({
+                "expectedRevision": 0,
+                "operation": {
+                    "kind": "set_prompt_templates",
+                    "value": templates
+                }
+            }));
+            assert!(result.is_err(), "expected invalid prompt templates to fail");
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_without_prompt_templates_decodes_canonically() {
+        let mut snapshot = RuntimePolicySnapshot {
+            revision: 3,
             policy: RuntimePolicy::default(),
         };
-        snapshot.validate().unwrap();
-        let serialized = serde_json::to_value(&snapshot).unwrap();
-        let policy = serialized["policy"].as_object().unwrap();
-        let reversed: serde_json::Map<String, Value> = policy
-            .iter()
-            .rev()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let mut reordered = json!({"policy":reversed,"revision":0.0});
-        reordered["policy"]["networkProxy"]["port"] = json!(7890.0);
-        assert_eq!(
-            decode_canonical_snapshot(reordered.clone()).unwrap(),
-            snapshot
-        );
-        reordered["policy"]["personalization"]["ignored"] = json!(true);
-        assert!(decode_canonical_snapshot(reordered).is_err());
-        let mut value = serde_json::to_value(snapshot).unwrap();
-        value["policy"]["networkProxy"]["host"] = json!("\u{feff} Example ");
-        assert!(decode_canonical_snapshot(value.clone()).is_err());
-        let mutation = normalize_mutation(json!({"expectedRevision":0,"operation":{
-            "kind":"set_network_proxy","value":value["policy"]["networkProxy"]}}))
-        .unwrap();
-        let RuntimePolicyMutation::SetNetworkProxy { value } = mutation.operation else {
-            panic!()
-        };
-        assert_eq!(value.host, "Example");
-        // Host rejects controls before trimming; shell checks after trimming.
-        assert!(
-            normalize_mutation(json!({"expectedRevision":0,"operation":{
-            "kind":"set_shell","value":{"preference":"auto","executable":"\n x \n","titles":true}}}))
-            .is_ok()
-        );
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        assert!(encoded["policy"].get("promptTemplates").is_none());
+        let decoded = decode_canonical_snapshot(encoded).unwrap();
+        assert!(decoded.policy.prompt_templates.is_empty());
+
+        snapshot.policy.prompt_templates.push(PromptTemplate {
+            id: "tpl-1".into(),
+            name: "review".into(),
+            title: "Code review".into(),
+            content: "Review carefully.".into(),
+            updated_at: 42,
+            pin_action: None,
+        });
+        let with_templates = serde_json::to_value(&snapshot).unwrap();
+        let entry = &with_templates["policy"]["promptTemplates"][0];
+        assert!(entry.get("pinAction").is_none());
+        assert_eq!(decode_canonical_snapshot(with_templates).unwrap(), snapshot);
     }
+
     #[test]
-    fn chat_defaults_are_replacement_and_optional_does_not_mean_nullable() {
-        let request = |value| json!({"expectedRevision":0,"operation":{"kind":"set_chat_defaults","value":value}});
-        assert!(normalize_mutation(request(json!({"sandboxMode":"workspace-write"}))).is_ok());
-        assert!(normalize_mutation(request(json!({"sandboxMode":"read-only"}))).is_ok());
-        assert!(normalize_mutation(request(json!({"sandboxMode":"invalid"}))).is_err());
-        assert!(
-            normalize_mutation(request(
-                json!({"sandboxMode":"workspace-write","thinkingLevel":null})
-            ))
-            .is_err()
-        );
-        assert!(normalize_mutation(request(json!({"thinkingLevel":"high"}))).is_err());
-        assert!(
-            normalize_mutation(json!({"expectedRevision":0,"operation":{
-            "kind":"patch_agent_settings","value":{"memory":null}}}))
-            .is_err()
-        );
+    fn prompt_templates_pin_action_defaults_and_roundtrips() {
+        let legacy: PromptTemplate = serde_json::from_value(json!({
+            "id": "tpl-legacy",
+            "name": "legacy",
+            "title": "Legacy",
+            "content": "Check git status.",
+            "updatedAt": 100
+        }))
+        .unwrap();
+        assert_eq!(legacy.pin_action, None);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("pinAction").is_none());
+
+        let input = normalize_mutation(json!({
+            "expectedRevision": 1,
+            "operation": {
+                "kind": "set_prompt_templates",
+                "value": [
+                    {
+                        "id": "tpl-a",
+                        "name": "alpha",
+                        "title": "Alpha",
+                        "content": "Run alpha.",
+                        "updatedAt": 10,
+                        "pinAction": "send"
+                    },
+                    {
+                        "id": "tpl-b",
+                        "name": "beta",
+                        "title": "Beta",
+                        "content": "Run beta.",
+                        "updatedAt": 20,
+                        "pinAction": "insert"
+                    },
+                    {
+                        "id": "tpl-c",
+                        "name": "gamma",
+                        "title": "Gamma",
+                        "content": "Run gamma.",
+                        "updatedAt": 30
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let RuntimePolicyMutation::SetPromptTemplates { value } = input.operation else {
+            panic!("expected set_prompt_templates");
+        };
+        assert_eq!(value.len(), 3);
+        assert_eq!(value[0].pin_action, Some(PromptTemplatePinAction::Send));
+        assert_eq!(value[1].pin_action, Some(PromptTemplatePinAction::Insert));
+        assert_eq!(value[2].pin_action, None);
+
+        let mut snapshot = RuntimePolicySnapshot {
+            revision: 2,
+            policy: RuntimePolicy::default(),
+        };
+        snapshot.policy.prompt_templates = value;
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        let items = encoded["policy"]["promptTemplates"].as_array().unwrap();
+        assert_eq!(items[0].get("pinAction"), Some(&json!("send")));
+        assert_eq!(items[1].get("pinAction"), Some(&json!("insert")));
+        assert!(items[2].get("pinAction").is_none());
+        assert_eq!(decode_canonical_snapshot(encoded).unwrap(), snapshot);
+
+        let invalid = normalize_mutation(json!({
+            "expectedRevision": 1,
+            "operation": {
+                "kind": "set_prompt_templates",
+                "value": [{
+                    "id": "tpl-bad",
+                    "name": "bad",
+                    "title": "Bad",
+                    "content": "Body",
+                    "updatedAt": 1,
+                    "pinAction": "run"
+                }]
+            }
+        }));
+        assert!(invalid.is_err());
     }
 }

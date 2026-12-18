@@ -23,7 +23,10 @@ use futures_util::{FutureExt, future::BoxFuture, stream};
 use maka_agent_engine::{
     ModelSource, RunError,
     cleanup::Evidence,
-    ports::{ModelConnection, ModelObservation, Preparation, PreparedStep, RecoveryEvidence},
+    ports::{
+        AdmittedModelInput, ModelConnection, ModelObservation, Preparation, PreparedStep,
+        RecoveryEvidence,
+    },
     preparation::{self, PromptSettings, RequestSource},
 };
 use maka_agent_facts::{
@@ -32,7 +35,7 @@ use maka_agent_facts::{
     durable::*,
     execution::SystemPrompt,
     input::RunInput,
-    model::{ModelPart, prompt::Message},
+    model::prompt::Message,
 };
 use maka_agent_state::{ContentBlob, Store, fold::RunView, session_history::SessionHistory};
 use maka_event_log::SessionStore;
@@ -53,15 +56,108 @@ mod original;
 mod recovered;
 mod replay;
 mod replay_admission;
+mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
+pub(super) use replay_cache::PromptHandoffs;
 mod summary_repair;
+#[cfg(test)]
+mod tests;
 mod tool_projection;
-use compacted::CoveredPrefix;
+mod wire_prefix;
+pub(super) use compacted::CoveredPrefix;
 use history_source::HistorySource;
 use materialize::FrozenMaterializer;
 
 const PROTOCOL: &str = "maka.native-model-input";
 const VERSION: u32 = 2;
+const REPLAY_BATCH_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+enum ProjectScanBase {
+    Request {
+        sequence: u64,
+        run: RunId,
+        request: Box<RequestSpec>,
+    },
+    Compacted {
+        id: FactId,
+        run: RunId,
+        baseline: ContentRef,
+    },
+    Snapshot {
+        sequence: u64,
+        run: RunId,
+    },
+}
+
+async fn scan_snapshot_base_plan(
+    reader: &HistorySource<'_>,
+) -> Result<
+    (
+        Option<ProjectScanBase>,
+        std::collections::BTreeMap<u64, (RunId, u64)>,
+        Option<u64>,
+    ),
+    RunError,
+> {
+    let mut base = None;
+    let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
+    let mut before = None;
+    let mut min_seen = None;
+    'scan: loop {
+        let (items, next) = reader.previous_page(before, 256).await?;
+        for item in items.into_iter().rev() {
+            min_seen = Some(item.sequence);
+            order
+                .entry(item.admission_sequence)
+                .or_insert((item.recorded.run, item.recorded.revision));
+            match &item.recorded.fact {
+                Fact::RunAdmitted { .. } => {
+                    let source = reader.run_source(item.recorded.run).await?;
+                    if !matches!(source.spec.origin, RunOrigin::Local) {
+                        if !matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            return Err(unsupported("historical-installation-backend"));
+                        }
+                        base = Some(ProjectScanBase::Snapshot {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::StepPrepared {
+                    step,
+                    adjudications,
+                    ..
+                } if !adjudications.is_empty() => {
+                    let request = reader.request(item.recorded.run, *step).await?;
+                    if !request.adjudications.is_empty() {
+                        base = Some(ProjectScanBase::Request {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                            request: Box::new(request),
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::ContextCompacted { baseline } => {
+                    base = Some(ProjectScanBase::Compacted {
+                        id: item.recorded.id,
+                        run: item.recorded.run,
+                        baseline: baseline.clone(),
+                    });
+                    break 'scan;
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = next else {
+            break;
+        };
+        before = Some(next);
+    }
+    Ok((base, order, min_seen))
+}
 
 pub(in crate::owner) fn validate_native_compaction_producer(
     enabled: bool,
@@ -76,6 +172,7 @@ pub(in crate::owner) fn validate_native_compaction_producer(
 }
 
 pub(super) struct DriverModel {
+    pub memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
     pub state: Store,
     pub history: SessionHistory,
     pub log: Arc<SessionStore>,
@@ -84,12 +181,31 @@ pub(super) struct DriverModel {
     pub resources: ModelPreparationResources,
     pub execution: ExecutionIdentity,
     pub cancellation: CancellationToken,
+    pub activation_stop: CancellationToken,
     pub cleanup: Evidence,
     pub workers: TaskTracker,
     pub original_cleanup: original::OriginalModelCleanup,
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
+    pub replay_cache: replay_cache::ReplayCache,
+    pub handoffs: Arc<PromptHandoffs>,
+    pub video_view_enabled: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PrepareStepFor {
+    Publication,
+    Dispatch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayFrozenFields {
+    #[serde(default)]
+    notifications: Vec<FrozenNotification>,
+    #[serde(default)]
+    recovered_cells: Vec<FrozenCellKnowledge>,
 }
 
 #[derive(Default)]
@@ -98,7 +214,62 @@ struct ReplayedTail {
     compaction_request: Option<ToolKey>,
     last_emitted_attempt: Option<ModelAttemptId>,
 }
-type ProjectedHistory = (Option<String>, ReplayedTail);
+struct RestoredPromptPrefix {
+    builder: preparation::PromptBuilder,
+    system: Option<SystemPrompt>,
+    previous_checkpoint_id: Option<String>,
+    covered_through: u64,
+    prev_revision: u64,
+    recorded: recovered::RecordedInputs,
+    last_emitted_attempt: Option<ModelAttemptId>,
+    allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+    last_mcp_tools: LastMcpTools,
+}
+
+struct InheritedHistory {
+    builder: preparation::PromptBuilder,
+    previous_checkpoint_id: Option<String>,
+    last_mcp_tools: LastMcpTools,
+}
+
+type PreloadedContents = Arc<BTreeMap<ContentRef, Arc<[u8]>>>;
+
+struct CompactedTailState {
+    baseline: ContentRef,
+    covered_through: u64,
+    revision: u64,
+    recorded: recovered::RecordedInputs,
+    allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+}
+type LastMcpTools = Option<std::collections::BTreeSet<String>>;
+type ProjectedHistory = (
+    Option<String>,
+    ReplayedTail,
+    LastMcpTools,
+    Option<CompactedTailState>,
+);
+type TailReplayOutcome = (
+    ReplayedTail,
+    recovered::RecordedInputs,
+    std::collections::BTreeSet<ModelAttemptId>,
+);
+
+fn dynamic_context_section(view: &RunView) -> String {
+    format!(
+        "{}\n{}",
+        maka_agent_facts::i18n::session::context_data_heading(view.spec.language),
+        json!({"cwd": view.spec.workspace, "sessionId": view.spec.session_id})
+    )
+}
+
+fn render_system_text(system: Option<&str>, view: &RunView) -> String {
+    let mut rendered = system.unwrap_or_default().to_owned();
+    if !rendered.is_empty() {
+        rendered.push_str("\n\n");
+    }
+    rendered.push_str(&dynamic_context_section(view));
+    rendered
+}
 
 fn native_compaction(
     options: &CompactionOptions,
@@ -106,6 +277,19 @@ fn native_compaction(
 ) -> bool {
     // A checkpoint handed to another backend must be readable without its producer.
     model.provider.capabilities.native_compaction == Some(true) && options.resume_model.is_none()
+}
+
+struct PrefetchedMainStep {
+    current: maka_agent_state::session_history::HistoryCut,
+    cut: maka_agent_state::session_history::HistoryCut,
+    has_risk_adjudication: bool,
+    prev_prefix: Option<(
+        replay_cache::StepPromptPrefix,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+    prev_cut_matches: bool,
+    delta_after: u64,
+    delta_facts: Vec<Arc<RecordedFact>>,
 }
 
 struct ProjectedStepInput<'a> {
@@ -137,6 +321,8 @@ struct FrozenInput {
     prompt: ContentRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompt_chunks: Vec<ContentRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_media: Vec<ContentRef>,
     layout: preparation::FrozenPromptLayout,
     covered_prefix: Option<CoveredPrefix>,
     normalization: Option<maka_model::ProviderKind>,
@@ -164,7 +350,7 @@ struct FrozenSystem {
     sources: Vec<SourceRevision>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FrozenNotification {
     cell: maka_agent_facts::cells::CellId,
@@ -210,12 +396,38 @@ impl FrozenCellKnowledge {
     }
 }
 impl FrozenInput {
+    async fn restore_prompt(
+        &self,
+        io: preparation::PreparationIo,
+        resources: ModelPreparationResources,
+        source: preparation::ContentSource<'_>,
+        run: RunId,
+        cancellation: &CancellationToken,
+    ) -> Result<maka_agent_engine::prepared_prompt::PreparedPrompt, RunError> {
+        preparation::restore_prompt_from(
+            io,
+            resources,
+            source,
+            run,
+            &self.prompt,
+            &self.prompt_chunks,
+            &self.prompt_media,
+            &self.layout,
+            cancellation,
+        )
+        .await
+    }
     fn content_refs(&self) -> Vec<ContentRef> {
         let mut refs = if self.prompt_chunks.is_empty() {
             vec![self.prompt.clone()]
         } else {
             self.prompt_chunks.clone()
         };
+        for reference in &self.prompt_media {
+            if !refs.contains(reference) {
+                refs.push(reference.clone());
+            }
+        }
         for notice in &self.notifications {
             for reference in &notice.dependencies {
                 if !refs.contains(reference) {
@@ -386,6 +598,21 @@ enum PrefixBasis {
     },
 }
 
+pub(super) struct PreparedStepLaunch {
+    step: StepId,
+    request_ref: ContentRef,
+    surface_ref: ContentRef,
+    provenance_ref: ContentRef,
+    recovery_ref: ContentRef,
+    frozen: FrozenInput,
+    recovery: FrozenRecovery,
+    surface: CompositionSurface,
+    provenance: Value,
+    tool_contracts: std::collections::BTreeMap<String, String>,
+    tool_context: maka_agent_facts::tools::ModelToolContext,
+    config: maka_agent_api::session::ResolvedConfiguration,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FrozenRecovery {
@@ -410,6 +637,16 @@ struct ItemContinuation {
 }
 
 impl DriverModel {
+    pub(super) fn media_projection(
+        &self,
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> preparation::MediaProjection {
+        preparation::MediaProjection::new(
+            modalities,
+            self.video_view_enabled && !modalities.video && modalities.image,
+        )
+    }
+
     async fn summary_instruction(
         &self,
         view: &RunView,
@@ -463,6 +700,7 @@ impl DriverModel {
         view: &'a RunView,
         mode: Preparation,
         driver: &'a super::driver::NativeDriver,
+        target: PrepareStepFor,
     ) -> BoxFuture<'a, Result<PreparedStep, RunError>> {
         if self.execution.run_id != view.run || self.log.id() != view.spec.session_id {
             return futures_util::future::ready(Err(RunError::InvalidInput(
@@ -504,16 +742,52 @@ impl DriverModel {
                 let evidence: maka_agent_facts::context::RequestContextEvidence =
                     self.decode(view.run, &request.provenance).await?;
                 if evidence.codex_preflight.is_some() {
-                    self.prepare_main_step(view, Preparation::AfterCompaction { attempt }, driver)
-                        .await
+                    self.prepare_main_step(
+                        view,
+                        Preparation::AfterCompaction { attempt },
+                        driver,
+                        target,
+                    )
+                    .await
                 } else {
                     self.prepare_compacted_main(view, attempt, None, driver)
                         .await
                 }
             }
             .boxed(),
-            mode => self.prepare_main_step(view, mode, driver).boxed(),
+            mode => self.prepare_main_step(view, mode, driver, target).boxed(),
         }
+    }
+
+    async fn cached_run_input(&self, view: &RunView) -> Result<Arc<RunInput>, RunError> {
+        if view.run == self.execution.run_id
+            && let Some((reference, input)) = self.replay_cache.spec_input.lock().unwrap().as_ref()
+            && reference == &view.spec.input
+        {
+            return Ok(input.clone());
+        }
+        let input: Arc<RunInput> = Arc::new(self.decode(view.run, &view.spec.input).await?);
+        if view.run == self.execution.run_id {
+            *self.replay_cache.spec_input.lock().unwrap() =
+                Some((view.spec.input.clone(), input.clone()));
+        }
+        Ok(input)
+    }
+
+    async fn cached_spec_system(&self, view: &RunView) -> Result<Option<SystemPrompt>, RunError> {
+        if view.run == self.execution.run_id
+            && let Some((reference, system)) =
+                self.replay_cache.spec_system.lock().unwrap().as_ref()
+            && reference == &view.spec.system_prompt
+        {
+            return Ok(system.clone());
+        }
+        let system: Option<SystemPrompt> = self.decode(view.run, &view.spec.system_prompt).await?;
+        if view.run == self.execution.run_id {
+            *self.replay_cache.spec_system.lock().unwrap() =
+                Some((view.spec.system_prompt.clone(), system.clone()));
+        }
+        Ok(system)
     }
 
     async fn prepare_main_step(
@@ -521,16 +795,17 @@ impl DriverModel {
         view: &RunView,
         mode: Preparation,
         driver: &super::driver::NativeDriver,
+        target: PrepareStepFor,
     ) -> Result<PreparedStep, RunError> {
-        let input: RunInput = self.decode(view.run, &view.spec.input).await?;
-        if matches!(input, RunInput::HistorySource { .. }) {
+        let input = self.cached_run_input(view).await?;
+        if matches!(input.as_ref(), RunInput::HistorySource { .. }) {
             return Err(unsupported("history-source-is-not-a-model-request"));
         }
         if let Preparation::Prefix { attempt, proof } = &mode {
             self.validate_prefix(view, *attempt, proof).await?;
         }
         let mut summary = matches!(mode, Preparation::Summary)
-            || matches!(input, RunInput::ContextCompact { .. });
+            || matches!(input.as_ref(), RunInput::ContextCompact { .. });
         let model = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => return Err(RunError::Cancelled),
@@ -538,34 +813,99 @@ impl DriverModel {
         };
         let switch = self.switch_plan(view, &mode, &model).await?;
         summary |= switch.is_some();
+        if !summary
+            && view.run == self.execution.run_id
+            && let Some((prev_step, digests)) =
+                self.replay_cache.pending_chunks.lock().unwrap().take()
+            && view.steps.contains_key(&prev_step)
+        {
+            let mut committed = self.replay_cache.committed_chunks.lock().unwrap();
+            for key in digests {
+                if committed.len() >= 2048 {
+                    break;
+                }
+                committed.insert(key);
+            }
+        }
         let previous = switch.as_ref().and_then(|plan| plan.previous.as_ref());
         let source = previous.map_or(self.source.as_ref(), |(source, _)| source);
         let model = previous.map_or(&model, |(_, model)| model);
         let preflight = switch.as_ref().map(|plan| &plan.evidence);
-        let (definitions, catalog) = if summary {
-            (Vec::new(), None)
+        let (definitions, catalog, bound_config) = if summary {
+            (Vec::new(), None, None)
         } else {
             let bound = driver.bind_step_tools(view, model, false).await?;
-            (bound.definitions, Some(bound.catalog))
+            (bound.definitions, Some(bound.catalog), Some(bound.config))
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
-        let cut = if summary {
-            None
-        } else {
-            Some(
-                queue
-                    .steering(view.spec.session_id.clone(), view.run)
-                    .await?,
+        let (cut, notifications, prefetched_step, prefetched_calibration) = if !summary
+            && view.run == self.execution.run_id
+            && !matches!(input.as_ref(), RunInput::Continuation { .. })
+            && view.replans.is_empty()
+        {
+            let candidate_prefix = if preflight.is_none()
+                && !matches!(mode, Preparation::Prefix { .. })
+                && view.terminal.is_none()
+                && view.external.is_none()
+            {
+                self.replay_cache
+                    .prompt_prefix
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .and_then(|cached| cached.take())
+            } else {
+                None
+            };
+            let prev_check = candidate_prefix.as_ref().and_then(|(prev, _)| {
+                (prev.run == view.run
+                    && prev.control_version == view.control_version
+                    && prev.input_ref == view.spec.input
+                    && prev.baseline == view.baseline
+                    && prev.source.current_revision <= view.revision)
+                    .then(|| (prev.source.current.clone(), prev.source.current_revision))
+            });
+            let history = self
+                .state
+                .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
+            let snapshot = history
+                .prepare_step_snapshot(view.run, view.revision, prev_check)
+                .await?;
+            let prefetched = PrefetchedMainStep {
+                current: snapshot.current,
+                cut: snapshot.cut,
+                has_risk_adjudication: snapshot.has_risk_adjudication,
+                prev_prefix: candidate_prefix,
+                prev_cut_matches: snapshot.prev_cut_matches,
+                delta_after: snapshot.delta_after,
+                delta_facts: snapshot.delta_facts.into_iter().map(Arc::new).collect(),
+            };
+            (
+                Some(snapshot.steering),
+                snapshot.notifications,
+                Some(prefetched),
+                snapshot.calibration,
             )
-        };
-        let notifications = if summary {
-            Vec::new()
         } else {
-            self.state
-                .cells()
-                .notifications(view.run, None, 128)
-                .await?
+            let cut = if summary {
+                None
+            } else {
+                Some(
+                    queue
+                        .steering(view.spec.session_id.clone(), view.run)
+                        .await?,
+                )
+            };
+            let notifications = if summary {
+                Vec::new()
+            } else {
+                self.state
+                    .cells()
+                    .notifications(view.run, None, 128)
+                    .await?
+            };
+            (cut, notifications, None, None)
         };
         let prefix_attempt = match &mode {
             Preparation::Prefix { attempt, .. }
@@ -598,6 +938,7 @@ impl DriverModel {
                 summary,
                 prefix_attempt,
                 preflight.is_some(),
+                prefetched_step,
             )
             .await?;
         let reader = &reader;
@@ -672,7 +1013,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.supports_vision,
+                                self.media_projection(model.input_modalities()),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -715,7 +1056,7 @@ impl DriverModel {
                             notification_through,
                             notice,
                             knowledge.as_ref(),
-                            model.supports_vision,
+                            model.input_modalities(),
                             &mut messages,
                         )
                         .await?;
@@ -807,26 +1148,33 @@ impl DriverModel {
             quote: Some(source.quote(model).await?),
         };
         let adapter = self.executor.binding(&model.provider)?;
-        let dynamic_context = vec![format!(
-            "{}\n{}",
-            maka_agent_facts::i18n::session::context_data_heading(view.spec.language),
-            json!({"cwd": view.spec.workspace, "sessionId": view.spec.session_id})
-        )];
-        let mut rendered = system
-            .as_ref()
-            .map(|value| value.text.clone())
-            .unwrap_or_default();
-        for section in &dynamic_context {
-            if !rendered.is_empty() {
-                rendered.push_str("\n\n");
-            }
-            rendered.push_str(section);
-        }
-        let rendered = Arc::new(rendered);
-        let mut prompt = if purpose == ModelPurpose::Summary {
-            Box::pin(messages.finish()).await?
+        let dynamic_context = vec![dynamic_context_section(view)];
+        let rendered = Arc::new(render_system_text(
+            system.as_ref().map(|value| value.text.as_str()),
+            view,
+        ));
+        let mut retain_prompt = matches!(target, PrepareStepFor::Dispatch)
+            && purpose == ModelPurpose::Main
+            && matches!(
+                model.provider.kind,
+                maka_model::ProviderKind::OpenaiChatCompletions
+                    | maka_model::ProviderKind::OpenaiCompatible { .. }
+                    | maka_model::ProviderKind::OpenaiResponses
+                    | maka_model::ProviderKind::OpenResponses(_)
+                    | maka_model::ProviderKind::Anthropic
+            );
+        let (mut prompt, shared_snapshot) = if retain_prompt {
+            Box::pin(preparation::prepare_dispatch_prompt(
+                messages,
+                &settings,
+                &self.cancellation,
+                rendered.clone(),
+            ))
+            .await?
+        } else if purpose == ModelPurpose::Summary {
+            (Box::pin(messages.finish()).await?, None)
         } else {
-            Box::pin(preparation::prepare_prompt(
+            let prompt = Box::pin(preparation::prepare_prompt(
                 messages,
                 &settings,
                 &self.cancellation,
@@ -834,9 +1182,10 @@ impl DriverModel {
                 purpose,
                 None,
             ))
-            .await?
+            .await?;
+            (prompt, None)
         };
-        let continuation = match &input {
+        let continuation = match input.as_ref() {
             RunInput::Continuation { claim, .. } if view.steps.is_empty() => Some(claim),
             _ => None,
         };
@@ -856,6 +1205,189 @@ impl DriverModel {
             } else {
                 None
             };
+            let mut revisions = system
+                .as_ref()
+                .map(|value| value.sources.clone())
+                .unwrap_or_default();
+            revisions.push(adapter.source().clone());
+            revisions.push(model.revision.clone());
+            let frozen_system = system.clone();
+            let surface_value = CompositionSurface {
+                system_prompt: system.map(|value| value.text),
+                tools: definitions.clone(),
+                sources: revisions,
+            };
+            let surface = ContentBlob::json(&surface_value)?;
+            let tool_contracts = match catalog.as_ref() {
+                Some(catalog) => driver.tool_contracts(catalog, &definitions)?,
+                None => std::collections::BTreeMap::new(),
+            };
+            let tool_contracts_blob = (!tool_contracts.is_empty())
+                .then(|| ContentBlob::json(&tool_contracts))
+                .transpose()?;
+            let cached_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache.wire.lock().unwrap().take()
+            } else {
+                None
+            };
+            let inherited_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache
+                    .inherited_wire
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| {
+                        (matches!(mode, Preparation::Initial) && view.run == self.execution.run_id)
+                            .then(|| self.handoffs.take(&view.spec.owner, &view.spec.session_id))
+                            .flatten()
+                            .and_then(|handoff| handoff.wire)
+                    })
+            } else {
+                None
+            };
+            let reusable_wire = if let Some(snapshot) = &shared_snapshot
+                && !summary
+                && preflight.is_none()
+                && compaction_request.is_none()
+                && steering_refs.is_empty()
+                && notification_sources.is_empty()
+                && view.replans.is_empty()
+                && matches!(settings.operation, ModelOperation::Inference)
+            {
+                let scope = wire_prefix::Scope::new(
+                    view,
+                    &source_evidence,
+                    surface.reference(),
+                    tool_contracts_blob.as_ref().map(ContentBlob::reference),
+                    view.baseline.as_ref(),
+                    previous_checkpoint_id.as_deref(),
+                    model,
+                )?;
+                let prior = match (&mode, cached_wire, inherited_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
+                        match cached.take() {
+                            Some((previous, _metadata)) => previous
+                                .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
+                                .await?,
+                            None => None,
+                        }
+                    }
+                    (Preparation::Initial, _, Some(cached)) => match cached.take() {
+                        Some((previous, _metadata)) => {
+                            let encoding = maka_model::WireEncoding::new(
+                                settings.language,
+                                settings.provider,
+                                settings.options,
+                                &definitions,
+                            )?;
+                            previous
+                                .extend(
+                                    &view.spec.owner,
+                                    &view.spec.session_id,
+                                    encoding.codec(),
+                                    snapshot,
+                                )
+                                .await?
+                        }
+                        None => None,
+                    },
+                    _ => None,
+                };
+                let prepared = if matches!(
+                    mode,
+                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                ) {
+                    if let Some(wire) = snapshot
+                        .prepare_chat_wire(
+                            &mut prompt,
+                            &settings,
+                            &definitions,
+                            prior,
+                            &self.cancellation,
+                        )
+                        .await?
+                        && let Some(logical_root) = snapshot.prefix_identity(wire.messages()).await?
+                    {
+                        Some((scope, wire, logical_root))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                match mode {
+                    Preparation::ToolContinuation { .. } => {
+                        let hit = prepared
+                            .as_ref()
+                            .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
+                        let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                        if hit {
+                            stats.wire_hits += 1;
+                        } else {
+                            stats.wire_misses += 1;
+                        }
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                if hit {
+                                    s.wire_hits += 1;
+                                } else {
+                                    s.wire_misses += 1;
+                                }
+                            },
+                        );
+                    }
+                    Preparation::Initial => {
+                        let reused = prepared
+                            .as_ref()
+                            .map_or(0, |(_, wire, _)| wire.reused_messages());
+                        if reused > 0 {
+                            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                            stats.inherited_wire_hits += 1;
+                            stats.inherited_wire_reused_messages = reused;
+                            replay_cache::record_session_prefix_stat(
+                                &self.execution.session_id,
+                                |s| {
+                                    s.inherited_wire_hits += 1;
+                                    s.inherited_wire_reused_messages = reused;
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                prepared
+            } else {
+                drop(cached_wire);
+                drop(inherited_wire);
+                None
+            };
+            let needs_responses_confirm = self
+                .conversation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|conversation| conversation.needs_confirmation());
+            let responses_confirm = if needs_responses_confirm
+                && retain_prompt
+                && preflight.is_none()
+                && compaction_request.is_none()
+                && steering_refs.is_empty()
+                && notification_sources.is_empty()
+                && view.replans.is_empty()
+                && matches!(
+                    model.provider.kind,
+                    maka_model::ProviderKind::OpenaiResponses
+                        | maka_model::ProviderKind::OpenResponses(_)
+                )
+                && let Preparation::ToolContinuation { attempt: prev_id } = mode
+            {
+                self.responses_confirmation_candidate(view, &source_evidence.current, prev_id)
+                    .await?
+            } else {
+                None
+            };
             preparation::prepare_wire(
                 &settings,
                 &mut prompt,
@@ -864,9 +1396,26 @@ impl DriverModel {
                 &self.cancellation,
             )
             .await?;
-            let calibration = if purpose==ModelPurpose::Main {
-                self.calibration(view,&source_evidence,model,previous_checkpoint_id.as_deref()).await?
-            }else{None};
+            let calibration = if purpose == ModelPurpose::Main {
+                match prefetched_calibration {
+                    Some(sample) => self.calibration_from_sample(
+                        sample,
+                        model,
+                        previous_checkpoint_id.as_deref(),
+                    )?,
+                    None => {
+                        self.calibration(
+                            view,
+                            &source_evidence,
+                            model,
+                            previous_checkpoint_id.as_deref(),
+                        )
+                        .await?
+                    }
+                }
+            } else {
+                None
+            };
             let request = preparation::prepare_request(
                 &settings,
                 prompt.clone(),
@@ -875,6 +1424,9 @@ impl DriverModel {
                 purpose,
                 calibration,
             )?;
+            if purpose == ModelPurpose::Main {
+                self.check_pinned_window(model, &request.context_breakdown)?;
+            }
             if let Some(claim) = continuation {
                 if preflight.is_some() {
                     preparation::validate_continuation_source(
@@ -895,20 +1447,28 @@ impl DriverModel {
                 .await?;
                 }
             }
-            let snapshot = preparation::snapshot_prompt(
-                self.preparation_io()?,
-                self.resources.clone(),
-                &request.request.prompt,
-                &self.cancellation,
-            )
-            .await?;
-            let (prompt_content, chunks, layout, cleanup) = snapshot.into_parts();
-            let cleanup_evidence = self.cleanup.clone();
-            self.workers.spawn(async move {
-                if let Err(error) = cleanup.await {
-                    cleanup_evidence.observe(&error);
-                }
-            });
+            let shared_snapshot = shared_snapshot.filter(|_| !prompt.has_rewritten_media());
+            let shared = shared_snapshot.is_some();
+            let (prompt_content, chunks, media, layout, cleanup) = match shared_snapshot {
+                Some(snapshot) => snapshot.freeze(&self.resources, &self.cancellation).await?,
+                None => preparation::snapshot_prompt(
+                    self.preparation_io()?,
+                    self.resources.clone(),
+                    &request.request.prompt,
+                    &self.cancellation,
+                )
+                .await?,
+            }
+            .into_parts();
+            retain_prompt &= shared || media.is_empty();
+            if !shared {
+                let cleanup_evidence = self.cleanup.clone();
+                self.workers.spawn(async move {
+                    if let Err(error) = cleanup.await {
+                        cleanup_evidence.observe(&error);
+                    }
+                });
+            }
             let mut frozen = FrozenInput {
                 continuing: preflight.map(|_| self.source.accepted.clone()),
                 accepted: source.accepted.clone(),
@@ -920,6 +1480,7 @@ impl DriverModel {
                 language: request.request.language,
                 prompt: prompt_content,
                 prompt_chunks: chunks.iter().map(|chunk| chunk.reference().clone()).collect(),
+                prompt_media: media.iter().map(|blob| blob.reference().clone()).collect(),
                 layout,
                 covered_prefix,
                 normalization: request.request.prompt.normalization().cloned(),
@@ -927,13 +1488,13 @@ impl DriverModel {
                 notifications: notification_sources,
                 recovered_cells,
                 instructions: request.request.prompt.instructions().map(str::to_owned),
-                system: system.clone(),
+                system: frozen_system,
                 tool_choice: request.request.tool_choice,
                 instructions_text: None,
                 system_text: None,
             };
             let (body, texts) = frozen.seal()?;
-            let recovery_contract = ContentBlob::json(&FrozenRecovery {
+            let recovery_value = FrozenRecovery {
                 protocol: format!("{PROTOCOL}/recovery"),
                 version: VERSION,
                 request: body.reference().clone(),
@@ -944,54 +1505,39 @@ impl DriverModel {
                     &definitions,
                     frozen.operation,
                 ),
-            })?;
+            };
+            let recovery_contract = ContentBlob::json(&recovery_value)?;
             let capture = ContentBlob::json(&source_evidence)?;
             let projection = ContentBlob::json(&json!({
                 "execution": self.execution, "canonicalRevision": source_evidence.current_revision,
                 "input": view.spec.input, "historicalSourceDigest": source_evidence.cut.digest,
                 "steering": steering_refs,
-                "notifications": &frozen.notifications,
-                "recoveredCells": &frozen.recovered_cells,
+                "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
+                "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
             }))?;
             let mut request_context = model.context.clone();
             if let Some(context) = request_context.as_mut() {
                 context.operation = settings.operation;
             }
-            let tool_contracts = match catalog.as_ref() {
-                Some(catalog) => driver.tool_contracts(catalog, &definitions)?,
-                None => std::collections::BTreeMap::new(),
-            };
             let compaction_request = compaction_request.filter(|key| summary || matches!(mode,
                 Preparation::ToolContinuation { attempt } | Preparation::Notifications { attempt } | Preparation::Steering { attempt } if attempt == key.attempt
             ));
-            let provenance = ContentBlob::json(&json!({
+            let provenance_value = json!({
                 "inputDigest": request.input_digest,
                 "compactionRequest": compaction_request,
                 "resumeModel": summary_options.resume_model,
-                "toolContracts": tool_contracts,
                 "routeIdentity": request.route_identity,
-                "modelInputPolicy": {"vision": model.supports_vision, "imageInput": model.provider.image_input},
+                "requestCompression": model.provider.request_compression,
+                "modelInputPolicy": {"modalities": model.input_modalities(), "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
                 "modelContext": request_context,
                 "codexPreflight": preflight,
                 "previousCheckpointId":previous_checkpoint_id,
                 "steering": steering_evidence,
-                "notifications": &frozen.notifications,
-                "recoveredCells": &frozen.recovered_cells,
-            }))?;
-            let mut revisions = system
-                .as_ref()
-                .map(|value| value.sources.clone())
-                .unwrap_or_default();
-            revisions.push(adapter.source().clone());
-            revisions.push(model.revision.clone());
+            });
+            let provenance = ContentBlob::json(&provenance_value)?;
             let tool_catalog_digest = maka_agent_engine::digest(&definitions)?;
-            let surface = ContentBlob::json(&CompositionSurface {
-                system_prompt: system.map(|value| value.text),
-                tools: definitions,
-                sources: revisions,
-            })?;
             let composition = RequestComposition {
                 surface: surface.reference().clone(),
                 dynamic_context,
@@ -1005,12 +1551,26 @@ impl DriverModel {
                 composition,
                 accounting,
                 summary_repair_of: None,
-                compaction_recovery: match (&mode,view.current_step) {
-                    (_,_) if summary || matches!(mode, Preparation::AfterCompaction { .. }) =>None,
-                    (_,Some(step)) => {
-                        let prior = reader.request(view.run, step).await?;
-                        prior.compaction_recovery.or_else(|| {
-                            if prior.accounting.purpose != ModelPurpose::Summary {
+                compaction_recovery: match (&mode, view.current_step) {
+                    (_, _) if summary || matches!(mode, Preparation::AfterCompaction { .. }) => {
+                        None
+                    }
+                    (_, Some(step)) => {
+                        let cached = (view.run == self.execution.run_id)
+                            .then(|| *self.replay_cache.last_step.lock().unwrap())
+                            .flatten()
+                            .filter(|(cached_step, _, _)| *cached_step == step);
+                        let (prior_purpose, prior_recovery) = match cached {
+                            Some((_, prior_purpose, prior_recovery)) => {
+                                (prior_purpose, prior_recovery)
+                            }
+                            None => {
+                                let prior = reader.request(view.run, step).await?;
+                                (prior.accounting.purpose, prior.compaction_recovery)
+                            }
+                        };
+                        prior_recovery.or_else(|| {
+                            if prior_purpose != ModelPurpose::Summary {
                                 return None;
                             }
                             view.current_attempt.filter(|id| {
@@ -1020,12 +1580,13 @@ impl DriverModel {
                             })
                         })
                     }
-                    (_,None) => None,
+                    (_, None) => None,
                 },
                 source_capture: capture.reference().clone(),
                 source_digest: source_evidence.cut.digest.clone(),
                 effective_source_digest: projection.reference().digest.clone(),
                 provenance: provenance.reference().clone(),
+                tool_contracts: tool_contracts_blob.as_ref().map(|blob| blob.reference().clone()),
                 projection: Some(match &mode {
                     Preparation::Prefix { proof, .. } => proof.clone(),
                     _ => projection.reference().clone(),
@@ -1038,40 +1599,145 @@ impl DriverModel {
                 protocol: PROTOCOL.into(),
                 protocol_version: VERSION,
             };
-            Ok(PreparedStep {
+            let next_wire = reusable_wire
+                .map(|(scope, wire, logical_root)| {
+                    wire_prefix::StepWirePrefix::new(
+                        scope,
+                        wire,
+                        source_evidence,
+                        &spec,
+                        logical_root,
+                    )
+                })
+                .transpose()?;
+            let step_launch = match (summary, matches!(target, PrepareStepFor::Dispatch), bound_config) {
+                (false, true, Some(config)) => Some(Box::new(PreparedStepLaunch {
+                    step: spec.step,
+                    request_ref: spec.request.clone(),
+                    surface_ref: spec.composition.surface.clone(),
+                    provenance_ref: spec.provenance.clone(),
+                    recovery_ref: spec.recovery_contract.clone(),
+                    frozen,
+                    recovery: recovery_value,
+                    surface: surface_value,
+                    provenance: provenance_value,
+                    tool_contracts,
+                    tool_context: model.provider.tool_context(),
+                    config,
+                })),
+                _ => None,
+            };
+            let mut all_chunk_keys: Vec<(String, u64)> =
+                Vec::with_capacity(chunks.len() + 2);
+            all_chunk_keys.push((surface.reference().digest.clone(), surface.reference().bytes));
+            if let Some(blob) = &tool_contracts_blob {
+                all_chunk_keys.push((blob.reference().digest.clone(), blob.reference().bytes));
+            }
+            all_chunk_keys.extend(
+                chunks
+                    .iter()
+                    .map(|chunk| (chunk.reference().digest.clone(), chunk.reference().bytes)),
+            );
+            Ok((PreparedStep {
+                prompt: None,
                 notifications,
                 request: spec,
                 contents: {
                     let mut contents = vec![
                         body,
-                        surface,
                         recovery_contract,
                         capture,
                         provenance,
                         projection,
                     ];
-                    contents.extend(chunks);
+                    if view.run == self.execution.run_id {
+                        let committed = self.replay_cache.committed_chunks.lock().unwrap();
+                        if !committed.contains(&(
+                            surface.reference().digest.clone(),
+                            surface.reference().bytes,
+                        )) {
+                            contents.push(surface);
+                        }
+                        if let Some(blob) = tool_contracts_blob
+                            && !committed.contains(&(
+                                blob.reference().digest.clone(),
+                                blob.reference().bytes,
+                            ))
+                        {
+                            contents.push(blob);
+                        }
+                        contents.extend(chunks.into_iter().filter(|chunk| {
+                            !committed.contains(&(
+                                chunk.reference().digest.clone(),
+                                chunk.reference().bytes,
+                            ))
+                        }));
+                    } else {
+                        contents.push(surface);
+                        if let Some(blob) = tool_contracts_blob {
+                            contents.push(blob);
+                        }
+                        contents.extend(chunks);
+                    }
+                    contents.extend(media);
                     contents.extend(steering_contents);
                     contents.extend(texts);
                     contents
                 },
                 steering,
-            })
+            }, next_wire, step_launch, all_chunk_keys, responses_confirm))
         })
         .await;
-        let prepared = match prompt.close().await {
-            Ok(()) => prepared,
-            Err(close) => Err(match prepared {
-                Ok(_) => self.cleanup.preparation_failed(close),
-                Err(error) => preparation::preparation_cleanup_error(error, close),
-            }),
-        }?;
-        if let Some(catalog) = catalog {
-            driver.install_step_tools(prepared.request.step, catalog)?;
+        let (mut prepared, next_wire, step_launch, all_chunk_keys, responses_confirm) =
+            if retain_prompt && prepared.is_ok() {
+                prepared
+            } else {
+                match prompt.close().await {
+                    Ok(()) => prepared,
+                    Err(close) => Err(match prepared {
+                        Ok(_) => self.cleanup.preparation_failed(close),
+                        Err(error) => preparation::preparation_cleanup_error(error, close),
+                    }),
+                }
+            }?;
+        if let Some(catalog) = catalog
+            && let Err(error) = driver.install_step_tools(prepared.request.step, catalog)
+        {
+            return Err(if retain_prompt && let Err(close) = prompt.close().await {
+                preparation::preparation_cleanup_error(error, close)
+            } else {
+                error
+            });
+        }
+        if retain_prompt {
+            prepared.prompt = Some(Box::new(prompt));
+            if let Some(next_wire) = next_wire {
+                let bytes = next_wire.heap_bytes();
+                let cached = self.resources.retain_idle(next_wire, bytes);
+                *self.replay_cache.wire.lock().unwrap() = cached;
+            }
+        }
+        if !summary {
+            if view.run == self.execution.run_id {
+                *self.replay_cache.last_step.lock().unwrap() = Some((
+                    prepared.request.step,
+                    purpose,
+                    prepared.request.compaction_recovery,
+                ));
+                *self.replay_cache.pending_chunks.lock().unwrap() =
+                    Some((prepared.request.step, all_chunk_keys));
+            }
+            *self.replay_cache.launch.lock().unwrap() = step_launch;
+            *self.replay_cache.responses_confirm.lock().unwrap() = responses_confirm
+                .map(|(response_id, settled)| (prepared.request.step, response_id, settled));
         }
         Ok(prepared)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Main step projection optionally reuses a single-transaction step snapshot"
+    )]
     fn project_step_input<'a>(
         &'a self,
         view: &'a RunView,
@@ -1080,18 +1746,54 @@ impl DriverModel {
         summary: bool,
         prefix_attempt: Option<ModelAttemptId>,
         conversion: bool,
+        prefetched: Option<PrefetchedMainStep>,
     ) -> BoxFuture<'a, Result<ProjectedStepInput<'a>, RunError>> {
         Box::pin(async move {
-            let mut system: Option<SystemPrompt> =
-                self.decode(view.run, &view.spec.system_prompt).await?;
-            if !matches!(input, RunInput::Continuation { .. }) {
-                resolve_input_skills(&self.state, view, input, &mut system).await?;
-            }
             let history = self
                 .state
                 .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
-            let root = history.ancestry_root(view.run).await?;
-            let mut current = history.capture().await?;
+            let (
+                root,
+                mut current,
+                prefetched_cut,
+                prefetched_risk,
+                prefetched_prefix,
+                prefetched_prev_matches,
+                prefetched_delta,
+            ) = if let Some(prefetched) = prefetched {
+                (
+                    view.run,
+                    prefetched.current,
+                    Some(prefetched.cut),
+                    Some(prefetched.has_risk_adjudication),
+                    prefetched.prev_prefix,
+                    prefetched.prev_cut_matches,
+                    Some((prefetched.delta_after, prefetched.delta_facts)),
+                )
+            } else {
+                let root = if view.run == self.execution.run_id
+                    && let Some((cached_run, cached_root)) =
+                        *self.replay_cache.ancestry_root.lock().unwrap()
+                    && cached_run == view.run
+                {
+                    cached_root
+                } else {
+                    let root = history.ancestry_root(view.run).await?;
+                    if view.run == self.execution.run_id {
+                        *self.replay_cache.ancestry_root.lock().unwrap() = Some((view.run, root));
+                    }
+                    root
+                };
+                (
+                    root,
+                    history.capture().await?,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+            };
             let mut summary_view = None;
             let mut summary_request = None;
             if summary && !matches!(input, RunInput::ContextCompact { .. }) {
@@ -1132,7 +1834,10 @@ impl DriverModel {
             }
             let view = summary_view.as_ref().unwrap_or(view);
             let mut source_evidence = RequestSource {
-                cut: history.capture_before(root).await?,
+                cut: match prefetched_cut {
+                    Some(cut) => cut,
+                    None => history.capture_before(root).await?,
+                },
                 current,
                 current_revision: view.revision,
             };
@@ -1141,26 +1846,17 @@ impl DriverModel {
             let summary_options = reader
                 .compaction_options(view.run, summary_request.as_ref())
                 .await?;
-            let target = ReplayTarget::new(
-                model,
-                if summary && native_compaction(&summary_options, model) {
-                    ModelOperation::CodexCompaction
-                } else {
-                    ModelOperation::Inference
-                },
-            );
-
+            let operation = if summary && native_compaction(&summary_options, model) {
+                ModelOperation::CodexCompaction
+            } else {
+                ModelOperation::Inference
+            };
+            let target = ReplayTarget::new(model, operation);
             let target = if conversion {
                 target.converting()
             } else {
                 target
             };
-            let mut messages = preparation::PromptBuilder::new(
-                self.preparation_io()?,
-                self.resources.clone(),
-                &self.cancellation,
-            )
-            .await?;
             let previous_checkpoint_id;
             let mut tail = ReplayedTail::default();
             let mut has_main_attempt = false;
@@ -1179,7 +1875,20 @@ impl DriverModel {
                 }
             }
             let pre_turn_summary = summary && !has_main_attempt;
+            let mut system;
+            let mut messages;
             if pre_turn_summary {
+                drop(prefetched_prefix);
+                system = self.cached_spec_system(view).await?;
+                if !matches!(input, RunInput::Continuation { .. }) {
+                    resolve_input_skills(&self.state, view, input, &mut system).await?;
+                }
+                messages = preparation::PromptBuilder::new(
+                    self.preparation_io()?,
+                    self.resources.clone(),
+                    &self.cancellation,
+                )
+                .await?;
                 let before = history.capture_before(view.run).await?;
                 previous_checkpoint_id = if let Some(baseline) = &view.baseline {
                     if let RunInput::Continuation { claim, .. } = input {
@@ -1208,46 +1917,180 @@ impl DriverModel {
                                 reader,
                                 claim.source.execution.run_id,
                                 view.spec.language,
-                                model.supports_vision,
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                             )
                             .await?
+                            .0
                         }
                         _ => {
                             self.canonical_messages(
                                 target,
                                 &before,
-                                model.supports_vision,
+                                model.input_modalities(),
                                 view.spec.language,
                                 &mut messages,
                             )
                             .await?
+                            .0
                         }
                     }
                 };
                 source_evidence.current = before;
                 source_evidence.current_revision = 0;
             } else if view.baseline.is_some() {
-                if let RunInput::Continuation { claim, .. } = input {
-                    resolve_continuation_skills(
-                        &self.state,
-                        claim.source.execution.run_id,
-                        &mut system,
+                let prompt_prefix_eligible = !summary
+                    && !conversion
+                    && prefix_attempt.is_none()
+                    && !matches!(input, RunInput::Continuation { .. })
+                    && view.run == self.execution.run_id
+                    && view.terminal.is_none()
+                    && view.external.is_none()
+                    && view.replans.is_empty();
+                let target_digest = prompt_prefix_eligible
+                    .then(|| {
+                        maka_agent_engine::digest(&(
+                            target.model,
+                            target.codex,
+                            &model.provider.kind,
+                            operation,
+                            conversion,
+                        ))
+                    })
+                    .transpose()?;
+                let prefetched_slice = prefetched_delta
+                    .as_ref()
+                    .map(|(after, facts)| (*after, facts.as_slice()));
+                let cached_prefix = if prompt_prefix_eligible {
+                    self.take_prompt_prefix(
+                        view,
+                        &source_evidence,
+                        model,
+                        target_digest.as_deref(),
+                        &history,
+                        reader,
+                        prefetched_prefix,
+                        prefetched_prev_matches,
+                        prefetched_slice,
+                    )
+                    .await?
+                } else {
+                    drop(prefetched_prefix);
+                    None
+                };
+                let seed_state = if let Some(prev) = cached_prefix {
+                    system = prev.system;
+                    previous_checkpoint_id = prev.previous_checkpoint_id;
+                    messages = prev.builder;
+                    let mut ignored_system = None;
+                    let (replayed_tail, recorded_after, allowed_attempts) = self
+                        .semantic_tail_from(
+                            target,
+                            reader,
+                            view,
+                            prefix_attempt,
+                            model.input_modalities(),
+                            &mut ignored_system,
+                            &mut messages,
+                            prev.covered_through,
+                            prev.prev_revision,
+                            prev.prev_revision,
+                            prev.recorded,
+                            prev.last_emitted_attempt,
+                            prev.allowed_attempts,
+                            replay::FailureNote::Include,
+                            prefetched_slice,
+                        )
+                        .await?;
+                    tail = replayed_tail;
+                    Some((
+                        prev.covered_through,
+                        recorded_after,
+                        allowed_attempts,
+                        prev.last_mcp_tools,
+                    ))
+                } else {
+                    system = self.cached_spec_system(view).await?;
+                    if !matches!(input, RunInput::Continuation { .. }) {
+                        resolve_input_skills(&self.state, view, input, &mut system).await?;
+                    }
+                    messages = preparation::PromptBuilder::new(
+                        self.preparation_io()?,
+                        self.resources.clone(),
+                        &self.cancellation,
+                    )
+                    .await?;
+                    if !summary {
+                        self.append_pinned(&mut messages).await?;
+                    }
+                    if let RunInput::Continuation { claim, .. } = input {
+                        resolve_continuation_skills(
+                            &self.state,
+                            claim.source.execution.run_id,
+                            &mut system,
+                        )
+                        .await?;
+                    }
+                    let (checkpoint, replayed_tail, last_mcp_tools, compacted_tail) = self
+                        .project_history(
+                            target,
+                            reader,
+                            prefix_attempt,
+                            model.input_modalities(),
+                            view.spec.language,
+                            &mut messages,
+                        )
+                        .await?;
+                    previous_checkpoint_id = checkpoint;
+                    tail = replayed_tail;
+                    compacted_tail.and_then(|compacted| {
+                        (Some(&compacted.baseline) == view.baseline.as_ref()
+                            && compacted.revision == view.revision)
+                            .then_some((
+                                compacted.covered_through,
+                                compacted.recorded,
+                                compacted.allowed_attempts,
+                                last_mcp_tools,
+                            ))
+                    })
+                };
+                if prompt_prefix_eligible
+                    && let Some(target_digest) = target_digest
+                    && let Some((covered_through, recorded_after, allowed_attempts, last_mcp_tools)) =
+                        seed_state
+                {
+                    self.seed_prompt_prefix(
+                        view,
+                        model,
+                        &source_evidence,
+                        covered_through,
+                        target_digest,
+                        system.as_ref(),
+                        previous_checkpoint_id.as_deref(),
+                        &messages,
+                        &tail,
+                        recorded_after,
+                        allowed_attempts,
+                        last_mcp_tools,
                     )
                     .await?;
                 }
-                (previous_checkpoint_id, tail) = self
-                    .project_history(
-                        target,
-                        reader,
-                        prefix_attempt,
-                        model.supports_vision,
-                        view.spec.language,
-                        &mut messages,
-                    )
-                    .await?;
-            } else if let Some((after, request)) = self.latest_replan(reader, view).await? {
+            } else if let Some((after, request)) = if prefetched_risk == Some(false) {
+                None
+            } else {
+                self.latest_replan(reader, view).await?
+            } {
+                drop(prefetched_prefix);
+                messages = preparation::PromptBuilder::new(
+                    self.preparation_io()?,
+                    self.resources.clone(),
+                    &self.cancellation,
+                )
+                .await?;
+                if !summary {
+                    self.append_pinned(&mut messages).await?;
+                }
                 let (source, baseline) =
                     Box::pin(self.request_base(target, reader, view.run, &request, &mut messages))
                         .await?;
@@ -1261,7 +2104,7 @@ impl DriverModel {
                         reader,
                         view,
                         prefix_attempt,
-                        model.supports_vision,
+                        model.input_modalities(),
                         &mut system,
                         &mut messages,
                         after,
@@ -1269,52 +2112,186 @@ impl DriverModel {
                     )
                     .await?;
             } else {
-                previous_checkpoint_id = match input {
-                    RunInput::Continuation { claim, .. } => {
-                        self.inherited_messages(
-                            target,
-                            reader,
-                            claim.source.execution.run_id,
-                            view.spec.language,
-                            model.supports_vision,
-                            &mut system,
-                            &mut messages,
-                        )
-                        .await?
-                    }
-                    _ => {
-                        self.canonical_messages(
-                            target,
-                            &source_evidence.cut,
-                            model.supports_vision,
-                            view.spec.language,
-                            &mut messages,
-                        )
-                        .await?
-                    }
-                };
-                Box::pin(self.project_message_input(
-                    reader,
-                    view,
-                    input,
-                    model.supports_vision,
-                    false,
-                    &mut messages,
-                ))
-                .await?;
-                tail = self
-                    .semantic_tail(
-                        target,
-                        reader,
+                let prompt_prefix_eligible = !summary
+                    && !conversion
+                    && prefix_attempt.is_none()
+                    && !matches!(input, RunInput::Continuation { .. })
+                    && view.run == self.execution.run_id
+                    && view.terminal.is_none()
+                    && view.external.is_none()
+                    && view.replans.is_empty();
+                let target_digest = prompt_prefix_eligible
+                    .then(|| {
+                        maka_agent_engine::digest(&(
+                            target.model,
+                            target.codex,
+                            &model.provider.kind,
+                            operation,
+                            conversion,
+                        ))
+                    })
+                    .transpose()?;
+                let prefetched_slice = prefetched_delta
+                    .as_ref()
+                    .map(|(after, facts)| (*after, facts.as_slice()));
+                let cached_prefix = if prompt_prefix_eligible {
+                    self.take_prompt_prefix(
                         view,
-                        prefix_attempt,
-                        model.supports_vision,
-                        &mut system,
-                        &mut messages,
+                        &source_evidence,
+                        model,
+                        target_digest.as_deref(),
+                        &history,
+                        reader,
+                        prefetched_prefix,
+                        prefetched_prev_matches,
+                        prefetched_slice,
+                    )
+                    .await?
+                } else {
+                    drop(prefetched_prefix);
+                    None
+                };
+                let (replayed_tail, recorded_after, allowed_attempts, last_mcp_tools) =
+                    if let Some(prev) = cached_prefix {
+                        system = prev.system;
+                        previous_checkpoint_id = prev.previous_checkpoint_id;
+                        messages = prev.builder;
+                        let (replayed_tail, recorded_after, allowed_attempts) = self
+                            .semantic_tail_from(
+                                target,
+                                reader,
+                                view,
+                                prefix_attempt,
+                                model.input_modalities(),
+                                &mut system,
+                                &mut messages,
+                                0,
+                                prev.prev_revision,
+                                prev.prev_revision,
+                                prev.recorded,
+                                prev.last_emitted_attempt,
+                                prev.allowed_attempts,
+                                replay::FailureNote::Include,
+                                prefetched_slice,
+                            )
+                            .await?;
+                        (
+                            replayed_tail,
+                            recorded_after,
+                            allowed_attempts,
+                            prev.last_mcp_tools,
+                        )
+                    } else {
+                        system = self.cached_spec_system(view).await?;
+                        if !matches!(input, RunInput::Continuation { .. }) {
+                            resolve_input_skills(&self.state, view, input, &mut system).await?;
+                        }
+                        let inherited = match target_digest.as_deref() {
+                            Some(target_digest) => {
+                                self.inherited_history(
+                                    target,
+                                    view,
+                                    model,
+                                    target_digest,
+                                    &source_evidence.cut,
+                                )
+                                .await?
+                            }
+                            None => None,
+                        };
+                        let (checkpoint, mut last_mcp_tools) = if let Some(inherited) = inherited {
+                            messages = inherited.builder;
+                            (inherited.previous_checkpoint_id, inherited.last_mcp_tools)
+                        } else {
+                            messages = preparation::PromptBuilder::new(
+                                self.preparation_io()?,
+                                self.resources.clone(),
+                                &self.cancellation,
+                            )
+                            .await?;
+                            if !summary {
+                                self.append_pinned(&mut messages).await?;
+                            }
+                            match input {
+                                RunInput::Continuation { claim, .. } => {
+                                    self.inherited_messages(
+                                        target,
+                                        reader,
+                                        claim.source.execution.run_id,
+                                        view.spec.language,
+                                        model.input_modalities(),
+                                        &mut system,
+                                        &mut messages,
+                                    )
+                                    .await?
+                                }
+                                _ => {
+                                    self.canonical_messages(
+                                        target,
+                                        &source_evidence.cut,
+                                        model.input_modalities(),
+                                        view.spec.language,
+                                        &mut messages,
+                                    )
+                                    .await?
+                                }
+                            }
+                        };
+                        previous_checkpoint_id = checkpoint;
+                        Box::pin(self.project_message_input(
+                            reader,
+                            view,
+                            input,
+                            model.input_modalities(),
+                            false,
+                            Some(&mut last_mcp_tools),
+                            &mut messages,
+                        ))
+                        .await?;
+                        let (replayed_tail, recorded_after, allowed_attempts) = self
+                            .semantic_tail_from(
+                                target,
+                                reader,
+                                view,
+                                prefix_attempt,
+                                model.input_modalities(),
+                                &mut system,
+                                &mut messages,
+                                0,
+                                0,
+                                0,
+                                recovered::RecordedInputs::default(),
+                                None,
+                                std::collections::BTreeSet::new(),
+                                replay::FailureNote::Include,
+                                prefetched_slice,
+                            )
+                            .await?;
+                        (
+                            replayed_tail,
+                            recorded_after,
+                            allowed_attempts,
+                            last_mcp_tools,
+                        )
+                    };
+                tail = replayed_tail;
+                if prompt_prefix_eligible && let Some(target_digest) = target_digest {
+                    self.seed_prompt_prefix(
+                        view,
+                        model,
+                        &source_evidence,
                         0,
-                        replay::FailureNote::Include,
+                        target_digest,
+                        system.as_ref(),
+                        previous_checkpoint_id.as_deref(),
+                        &messages,
+                        &tail,
+                        recorded_after,
+                        allowed_attempts,
+                        last_mcp_tools,
                     )
                     .await?;
+                }
             }
             if summary {
                 tail.compaction_request = summary_request;
@@ -1329,6 +2306,426 @@ impl DriverModel {
                 tail,
             })
         })
+    }
+
+    async fn no_base_change_in_delta(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+        prev_revision: u64,
+        own_checkpoint_id: Option<&str>,
+        prefetched: Option<(u64, &[Arc<RecordedFact>])>,
+    ) -> Result<bool, RunError> {
+        if prev_revision >= view.revision {
+            return Ok(true);
+        }
+        let mut base_changed = false;
+        let mut inspect = |facts: &[Arc<RecordedFact>]| -> bool {
+            for fact in facts {
+                match &fact.fact {
+                    Fact::ContextCompacted { .. } => {
+                        if own_checkpoint_id == Some(fact.id.to_string().as_str()) {
+                            // The checkpoint this prefix was seeded for supersedes any earlier
+                            // pre-compaction StepPrepared in the same delta.
+                            base_changed = false;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Fact::StepPrepared { adjudications, .. } if !adjudications.is_empty() => {
+                        base_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        };
+        if let Some((after, facts)) = prefetched
+            && after == prev_revision
+            && facts
+                .last()
+                .is_some_and(|fact| fact.revision == view.revision)
+        {
+            return Ok(inspect(facts) && !base_changed);
+        }
+        let mut after = prev_revision;
+        while after < view.revision {
+            let page = self
+                .replay_history_prefetched(reader, view, after, prefetched)
+                .await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            if !inspect(&page) {
+                return Ok(false);
+            }
+            after = last.revision;
+        }
+        Ok(!base_changed)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Prompt prefix validation checks the exact run frontier, baseline, and snapshot cut"
+    )]
+    async fn take_prompt_prefix(
+        &self,
+        view: &RunView,
+        source_evidence: &RequestSource,
+        model: &maka_agent_engine::PreparedModel,
+        target_digest: Option<&str>,
+        history: &maka_agent_state::session_history::SessionHistory,
+        reader: &HistorySource<'_>,
+        prefetched_prefix: Option<(
+            replay_cache::StepPromptPrefix,
+            tokio::sync::OwnedSemaphorePermit,
+        )>,
+        prefetched_prev_matches: bool,
+        prefetched_slice: Option<(u64, &[Arc<RecordedFact>])>,
+    ) -> Result<Option<RestoredPromptPrefix>, RunError> {
+        let (candidate, verified_from_snapshot) = if prefetched_slice.is_some() {
+            (prefetched_prefix, true)
+        } else {
+            (
+                self.replay_cache
+                    .prompt_prefix
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .and_then(|cached| cached.take()),
+                false,
+            )
+        };
+        let restored = match candidate {
+            Some((prev, prev_permit))
+                if prev.run == view.run
+                    && prev.control_version == view.control_version
+                    && prev.input_ref == view.spec.input
+                    && prev.baseline == view.baseline
+                    && prev.source.cut == source_evidence.cut
+                    && prev.source.current_revision <= source_evidence.current_revision
+                    && prev.source.current.through_sequence
+                        <= source_evidence.current.through_sequence
+                    && prev.input_modalities == model.input_modalities()
+                    && prev.language == view.spec.language
+                    && target_digest == Some(prev.target_digest.as_str())
+                    && (if verified_from_snapshot {
+                        prefetched_prev_matches
+                    } else {
+                        history
+                            .capture_at(prev.source.current.through_sequence)
+                            .await?
+                            == prev.source.current
+                    })
+                    && self
+                        .no_base_change_in_delta(
+                            reader,
+                            view,
+                            prev.source.current_revision,
+                            prev.previous_checkpoint_id.as_deref(),
+                            prefetched_slice,
+                        )
+                        .await? =>
+            {
+                if let Some(builder) = preparation::PromptBuilder::try_from_prefix(
+                    self.preparation_io()?,
+                    self.resources.clone(),
+                    &self.cancellation,
+                    &prev.prompt,
+                )
+                .await?
+                {
+                    // Release the cached prompt bytes and their resident permit now
+                    // that the prefix has been copied into the new builder.
+                    let replay_cache::StepPromptPrefix {
+                        system,
+                        previous_checkpoint_id,
+                        covered_through,
+                        source: prev_source,
+                        recorded,
+                        last_emitted_attempt,
+                        allowed_attempts,
+                        last_mcp_tools,
+                        prompt: prev_prompt,
+                        ..
+                    } = prev;
+                    drop(prev_prompt);
+                    drop(prev_permit);
+                    Some(RestoredPromptPrefix {
+                        builder,
+                        system,
+                        previous_checkpoint_id,
+                        covered_through,
+                        prev_revision: prev_source.current_revision,
+                        recorded,
+                        last_emitted_attempt,
+                        allowed_attempts,
+                        last_mcp_tools,
+                    })
+                } else {
+                    drop(prev);
+                    drop(prev_permit);
+                    None
+                }
+            }
+            _ => None,
+        };
+        #[cfg(test)]
+        {
+            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+            if let Some(restored) = &restored {
+                stats.prompt_hits += 1;
+                stats.last_prompt_start_after = Some(restored.prev_revision);
+                stats.last_prompt_covered_through = Some(restored.covered_through);
+            } else {
+                stats.prompt_misses += 1;
+                stats.last_prompt_start_after = None;
+                stats.last_prompt_covered_through = None;
+            }
+            let hit = restored.is_some();
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                if hit {
+                    s.prompt_hits += 1;
+                } else {
+                    s.prompt_misses += 1;
+                }
+            });
+        }
+        Ok(restored)
+    }
+
+    fn pinned_digest(&self) -> Result<Option<String>, RunError> {
+        match &self.memory {
+            Some(memory) => Ok(Some(maka_agent_engine::digest(
+                &memory.message().map_err(RunError::Json)?,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Keep this Run's last prompt and wire prefixes for the next Run of the session.
+    pub(super) fn hand_off_prompt_prefix(&self) {
+        let prompt = self.replay_cache.prompt_prefix.lock().unwrap().take();
+        let wire = self
+            .replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|cached| {
+                let (step_wire, permit) = cached.take()?;
+                let handoff = step_wire.into_handoff();
+                let bytes = handoff.heap_bytes();
+                self.resources
+                    .retain_idle_with_permit(handoff, bytes, Some(permit))
+            });
+        self.handoffs.put(prompt, wire);
+    }
+
+    /// Rebuild the history before a new Run from the previous Run's last prompt
+    /// prefix plus that Run's remaining facts. The result equals replaying the
+    /// session up to `cut` only when `cut` adds nothing but the previous Run's own
+    /// facts, so any other change falls back to the full replay.
+    async fn inherited_history(
+        &self,
+        target: ReplayTarget<'_>,
+        view: &RunView,
+        model: &maka_agent_engine::PreparedModel,
+        target_digest: &str,
+        cut: &maka_agent_state::session_history::HistoryCut,
+    ) -> Result<Option<InheritedHistory>, RunError> {
+        let Some(handoff) = self.handoffs.take(&view.spec.owner, &view.spec.session_id) else {
+            return Ok(None);
+        };
+        if let Some(wire) = handoff.wire {
+            *self.replay_cache.inherited_wire.lock().unwrap() = Some(wire);
+        }
+        let Some((prev, permit)) = handoff.prompt.and_then(|prefix| prefix.take()) else {
+            return Ok(None);
+        };
+        if prev.run == view.run
+            || !prev.stable_when_sealed
+            || prev.target_digest != target_digest
+            || prev.input_modalities != model.input_modalities()
+            || prev.language != view.spec.language
+            || prev.pinned != self.pinned_digest()?
+            || prev.source.current.through_sequence > cut.through_sequence
+        {
+            return Ok(None);
+        }
+        let reader = HistorySource::live(&self.state, cut);
+        if !self
+            .history
+            .verify_single_run_tail(
+                cut,
+                prev.source.cut.through_sequence,
+                prev.run,
+                &prev.source.current,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let prev_view = reader.view(prev.run).await?;
+        if prev_view.terminal.is_none()
+            || !matches!(prev_view.spec.origin, RunOrigin::Local)
+            || !self
+                .no_base_change_in_delta(
+                    &reader,
+                    &prev_view,
+                    prev.source.current_revision,
+                    prev.previous_checkpoint_id.as_deref(),
+                    None,
+                )
+                .await?
+        {
+            return Ok(None);
+        }
+        let Some(mut builder) = preparation::PromptBuilder::try_from_prefix(
+            self.preparation_io()?,
+            self.resources.clone(),
+            &self.cancellation,
+            &prev.prompt,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let replay_cache::StepPromptPrefix {
+            source,
+            covered_through,
+            previous_checkpoint_id,
+            recorded,
+            last_emitted_attempt,
+            allowed_attempts,
+            last_mcp_tools,
+            prompt,
+            ..
+        } = prev;
+        drop(prompt);
+        drop(permit);
+        self.semantic_tail_from(
+            target,
+            &reader,
+            &prev_view,
+            None,
+            model.input_modalities(),
+            &mut None,
+            &mut builder,
+            covered_through,
+            source.current_revision,
+            source.current_revision,
+            recorded,
+            last_emitted_attempt,
+            allowed_attempts,
+            replay::FailureNote::Include,
+            None,
+        )
+        .await?;
+        #[cfg(test)]
+        {
+            self.replay_cache
+                .prefix_stats
+                .lock()
+                .unwrap()
+                .inherited_hits += 1;
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                s.inherited_hits += 1;
+            });
+        }
+        Ok(Some(InheritedHistory {
+            builder,
+            previous_checkpoint_id,
+            last_mcp_tools,
+        }))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Prompt prefix seeding captures the exact validated frontier and replay state"
+    )]
+    async fn seed_prompt_prefix(
+        &self,
+        view: &RunView,
+        model: &maka_agent_engine::PreparedModel,
+        source_evidence: &RequestSource,
+        covered_through: u64,
+        target_digest: String,
+        system: Option<&SystemPrompt>,
+        previous_checkpoint_id: Option<&str>,
+        messages: &preparation::PromptBuilder,
+        tail: &ReplayedTail,
+        recorded_after: recovered::RecordedInputs,
+        allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        last_mcp_tools: LastMcpTools,
+    ) -> Result<(), RunError> {
+        if tail.compaction_request.is_some()
+            || !recorded_after.unfinished_provider_calls.is_empty()
+            || view.attempts.iter().any(|(id, a)| {
+                allowed_attempts.contains(id)
+                    && a.closed.is_none()
+                    && !(a.interrupted.is_some()
+                        && a.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed)
+            })
+            || !view.tools.values().all(|t| {
+                t.accepted.is_some()
+                    || t.prohibited_before_host.is_some()
+                    || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
+            })
+        {
+            return Ok(());
+        }
+        let Some(prompt_bytes) = messages.prefix_snapshot_bytes().await else {
+            return Ok(());
+        };
+        let pinned = self.pinned_digest()?;
+        let stable_when_sealed = view.tools.values().all(|tool| tool.accepted.is_some())
+            && view
+                .attempts
+                .values()
+                .all(|attempt| attempt.closed.is_some());
+        let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
+            prompt_bytes,
+            source_evidence,
+            &view.spec.input,
+            view.baseline.as_ref(),
+            &target_digest,
+            system,
+            previous_checkpoint_id,
+            &recorded_after,
+            &allowed_attempts,
+            &last_mcp_tools,
+            pinned.as_deref(),
+        );
+        if let Some(reservation) = self
+            .resources
+            .try_reserve_idle::<replay_cache::StepPromptPrefix>(estimated_bytes)
+            && let Some(prompt_state) = messages.snapshot_prefix().await?
+        {
+            let next_prefix = replay_cache::StepPromptPrefix {
+                run: view.run,
+                control_version: view.control_version,
+                source: source_evidence.clone(),
+                input_ref: view.spec.input.clone(),
+                baseline: view.baseline.clone(),
+                covered_through,
+                target_digest,
+                input_modalities: model.input_modalities(),
+                language: view.spec.language,
+                system: system.cloned(),
+                previous_checkpoint_id: previous_checkpoint_id.map(str::to_owned),
+                recorded: recorded_after,
+                allowed_attempts,
+                last_emitted_attempt: tail.last_emitted_attempt,
+                last_mcp_tools,
+                pinned,
+                stable_when_sealed,
+                prompt: prompt_state,
+            };
+            let cached = reservation.commit(next_prefix);
+            *self.replay_cache.prompt_prefix.lock().unwrap() = cached;
+        }
+        Ok(())
     }
 
     pub(super) async fn step_tool_model(
@@ -1350,17 +2747,17 @@ impl DriverModel {
             let source = self.request_source(&frozen)?;
             async move { source.capture().await }
         });
-        let model = original
+        let mut model = original
             .await
             .map_err(|error| RunError::Internal(error.to_string()))??;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         if !same_adapter(binding.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
         {
             return Err(unsupported("frozen-tool-model-route-changed"));
         }
-        let provenance: Value = self.decode(view.run, &request.provenance).await?;
-        validate_model_input_policy(&provenance, &model)?;
         let surface: CompositionSurface =
             self.decode(view.run, &request.composition.surface).await?;
         let recovery: FrozenRecovery = self
@@ -1409,7 +2806,7 @@ impl DriverModel {
         through: u64,
         notification: &maka_agent_state::cells::PendingNotification,
         knowledge: Option<&FrozenCellKnowledge>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<Vec<ContentRef>, RunError> {
         let (message, mut dependencies) = preparation::project_cell_notification_from(
@@ -1422,7 +2819,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            vision,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -1441,7 +2838,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                vision,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )
@@ -1456,13 +2853,81 @@ impl DriverModel {
         Ok(dependencies)
     }
 
+    async fn selected_mcp_servers(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, RunError> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase")]
+        struct McpSelection {
+            #[serde(default)]
+            definitions: Vec<ToolName>,
+            #[serde(default)]
+            internal_bindings: std::collections::BTreeMap<String, Option<String>>,
+        }
+        #[derive(Deserialize)]
+        struct ToolName {
+            name: String,
+        }
+        let selection: McpSelection = reader.decode(view.run, &view.spec.tool_selection).await?;
+        let mut servers: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for definition in selection.definitions {
+            if !definition.name.starts_with("mcp__") {
+                continue;
+            }
+            let Some(Some(generation)) = selection.internal_bindings.get(&definition.name) else {
+                continue;
+            };
+            let Some(server) = generation
+                .strip_prefix("mcp:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .map(|(server, _)| server)
+            else {
+                continue;
+            };
+            servers
+                .entry(server.to_owned())
+                .or_default()
+                .push(definition.name);
+        }
+        for tools in servers.values_mut() {
+            tools.sort();
+        }
+        Ok(servers)
+    }
+
+    async fn selected_mcp_tool_names(
+        &self,
+        reader: &HistorySource<'_>,
+        run: RunId,
+    ) -> Result<LastMcpTools, RunError> {
+        let view = reader.view(run).await?;
+        if !matches!(view.spec.backend, BackendSpec::Model { .. }) {
+            return Ok(None);
+        }
+        let servers = self.selected_mcp_servers(reader, &view).await?;
+        Ok(Some(
+            servers
+                .into_values()
+                .flat_map(|tools| tools.into_iter())
+                .collect(),
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Message projection tracks source history, model capabilities, and predecessor MCP tool selection"
+    )]
     fn project_message_input<'a>(
         &'a self,
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         input: &'a RunInput,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         steering: bool,
+        last_mcp_tools: Option<&'a mut LastMcpTools>,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(), RunError>> {
         Box::pin(async move {
@@ -1471,11 +2936,34 @@ impl DriverModel {
                     "history-source-requires-bound-snapshot-projection",
                 ));
             }
+            let projects_user_message = matches!(
+                input,
+                RunInput::Continuation { .. }
+                    | RunInput::CheckpointHandoff { .. }
+                    | RunInput::Message { .. }
+            );
+            let mcp_section = if !steering
+                && projects_user_message
+                && matches!(view.spec.backend, BackendSpec::Model { .. })
+                && let Some(previous) = last_mcp_tools
+            {
+                let servers = self.selected_mcp_servers(reader, view).await?;
+                let (section, current) = mcp_context_section(&servers, previous.as_ref());
+                *previous = Some(current);
+                section
+            } else {
+                None
+            };
             if matches!(
                 input,
                 RunInput::Continuation { .. } | RunInput::CheckpointHandoff { .. }
             ) {
                 append_continuation_cue(view.spec.language, messages).await?;
+                if let Some(section) = mcp_section {
+                    messages
+                        .append(maka_model::prompt::Message::user(section))
+                        .await?;
+                }
                 return Ok(());
             }
             if let RunInput::Message {
@@ -1489,13 +2977,21 @@ impl DriverModel {
                     session: view.spec.session_id.clone(),
                 };
                 if source_messages.is_empty() {
+                    let projected_content = match mcp_section.as_deref() {
+                        Some(section) => {
+                            let mut cloned = content.clone();
+                            append_mcp_section(&mut cloned, section);
+                            std::borrow::Cow::Owned(cloned)
+                        }
+                        None => std::borrow::Cow::Borrowed(content),
+                    };
                     messages
                         .append(
                             preparation::project_input_from(
                                 reader.media_source(scope.clone().into()),
-                                content,
+                                projected_content.as_ref(),
                                 view.spec.language,
-                                vision,
+                                self.media_projection(modalities),
                                 steering,
                                 None,
                                 &self.resources,
@@ -1505,14 +3001,27 @@ impl DriverModel {
                         )
                         .await?;
                 } else {
-                    for source in source_messages {
+                    let last = source_messages.len().saturating_sub(1);
+                    for (index, source) in source_messages.iter().enumerate() {
+                        let projected_content = if index == last {
+                            match mcp_section.as_deref() {
+                                Some(section) => {
+                                    let mut cloned = source.message.content.clone();
+                                    append_mcp_section(&mut cloned, section);
+                                    std::borrow::Cow::Owned(cloned)
+                                }
+                                None => std::borrow::Cow::Borrowed(&source.message.content),
+                            }
+                        } else {
+                            std::borrow::Cow::Borrowed(&source.message.content)
+                        };
                         messages
                             .append(
                                 preparation::project_input_from(
                                     reader.media_source(scope.clone().into()),
-                                    &source.message.content,
+                                    projected_content.as_ref(),
                                     view.spec.language,
-                                    vision,
+                                    self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -1533,28 +3042,70 @@ impl DriverModel {
         reader: &HistorySource<'_>,
         view: &RunView,
     ) -> Result<Option<(u64, RequestSpec)>, RunError> {
+        if let HistorySource::Live { history, cut, .. } = reader
+            && !history.has_risk_adjudication(cut, view.run).await?
+        {
+            return Ok(None);
+        }
         let mut after = 0;
         let mut latest = None;
-        while after < view.revision {
-            let page = reader.history(view.run, after, 256).await?;
-            if page.is_empty() {
+        loop {
+            let page = self.replay_history(reader, view, after).await?;
+            let Some(last) = page.last() else {
                 break;
-            }
+            };
+            after = last.revision;
             for item in page {
-                if item.revision > view.revision {
-                    break;
-                }
-                after = item.revision;
-                if let Fact::StepPrepared { step, .. } = item.fact {
-                    let request = reader.request(view.run, step).await?;
-                    if !request.adjudications.is_empty() {
-                        latest = Some((after, request));
-                    }
+                if let Fact::StepPrepared {
+                    step,
+                    adjudications,
+                    ..
+                } = &item.fact
+                    && !adjudications.is_empty()
+                {
+                    // Admission binds the request's adjudications to this fact.
+                    latest = Some((item.revision, *step));
                 }
             }
         }
-        Ok(latest)
+        match latest {
+            Some((revision, step)) => Ok(Some((revision, reader.request(view.run, step).await?))),
+            None => Ok(None),
+        }
     }
+    fn decode_replay_frozen_bytes(
+        protocol: &str,
+        protocol_version: u32,
+        bytes: &[u8],
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        if protocol != PROTOCOL || protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields = serde_json::from_slice(bytes)
+            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
+    async fn replay_frozen_fields(
+        &self,
+        reader: &HistorySource<'_>,
+        run: RunId,
+        request: &RequestSpec,
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        if request.protocol != PROTOCOL || request.protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields =
+            reader
+                .decode(run, &request.request)
+                .await
+                .map_err(|error| match error {
+                    RunError::Json(_) => unsupported("frozen-input-manifest-schema"),
+                    other => other,
+                })?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
     async fn frozen_input(
         &self,
         reader: &HistorySource<'_>,
@@ -1587,19 +3138,49 @@ impl DriverModel {
         if request.request_contents != frozen.content_refs() {
             return Err(unsupported("frozen-input-content-dependencies"));
         }
-        let prompt = preparation::restore_prompt_from(
-            self.preparation_io()?,
-            self.resources.clone(),
-            reader.content_source(),
-            run,
-            &frozen.prompt,
-            &frozen.prompt_chunks,
-            &frozen.layout,
-            &self.cancellation,
-        )
-        .await?;
+        let prompt = frozen
+            .restore_prompt(
+                self.preparation_io()?,
+                self.resources.clone(),
+                reader.content_source(),
+                run,
+                &self.cancellation,
+            )
+            .await?;
         Ok(prompt
             .with_frozen_transport(frozen.instructions.as_deref(), frozen.normalization.clone()))
+    }
+    fn check_pinned_window(
+        &self,
+        model: &maka_agent_engine::PreparedModel,
+        budget: &maka_agent_facts::context::PreparedContextBreakdown,
+    ) -> Result<(), RunError> {
+        if let Some(memory) = &self.memory {
+            memory
+                .check_window(
+                    model.context.as_ref().and_then(|context| {
+                        maka_agent_facts::context::effective_input_limit(
+                            context.model_context_window,
+                            context.context_window,
+                        )
+                    }),
+                    budget.fixed_tokens(),
+                )
+                .map_err(RunError::InvalidInput)?;
+        }
+        Ok(())
+    }
+
+    async fn append_pinned(
+        &self,
+        messages: &mut preparation::PromptBuilder,
+    ) -> Result<(), RunError> {
+        if let Some(memory) = &self.memory {
+            messages
+                .append_pinned_memory(memory.message().map_err(RunError::Json)?)
+                .await?;
+        }
+        Ok(())
     }
     async fn append_frozen_base(
         &self,
@@ -1617,6 +3198,9 @@ impl DriverModel {
                 .ok_or_else(|| unsupported("frozen-recipe-source"))?;
             let mut cursor = source.open(0);
             while let Some(recipe) = cursor.next().await? {
+                if recipe.is_pinned_memory() {
+                    continue;
+                }
                 if !matches!(
                     recipe,
                     maka_agent_facts::model::prompt_source::source::MessageRecipe::System { .. }
@@ -1673,6 +3257,7 @@ impl DriverModel {
     pub(super) async fn prepare_continuation(
         &self,
         source_run: RunId,
+        memory: Option<&maka_agent_facts::memory::MemoryProjection>,
         mut system: Option<SystemPrompt>,
     ) -> Result<PreparedContinuation, RunError> {
         let reader = &self.history_reader(source_run).await?;
@@ -1716,12 +3301,17 @@ impl DriverModel {
         )
         .await?;
         if let Err(original) = async {
+            if let Some(memory) = memory {
+                messages
+                    .append_pinned_memory(memory.message().map_err(RunError::Json)?)
+                    .await?;
+            }
             self.inherited_messages(
                 target,
                 reader,
                 source_run,
                 original.spec.language,
-                model.supports_vision,
+                model.input_modalities(),
                 &mut system,
                 &mut messages,
             )
@@ -1810,15 +3400,15 @@ impl DriverModel {
         &'a self,
         target: ReplayTarget<'a>,
         cut: &'a maka_agent_state::session_history::HistoryCut,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
-    ) -> BoxFuture<'a, Result<Option<String>, RunError>> {
+    ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
         Box::pin(async move {
             let reader = HistorySource::live(&self.state, cut);
-            self.project_history(target, &reader, None, vision, language, messages)
+            self.project_history(target, &reader, None, modalities, language, messages)
                 .await
-                .map(|(previous, _)| previous)
+                .map(|(previous, _, last_mcp, _)| (previous, last_mcp))
         })
     }
 
@@ -1827,146 +3417,127 @@ impl DriverModel {
         target: ReplayTarget<'a>,
         reader: &'a HistorySource<'_>,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<ProjectedHistory, RunError>> {
         Box::pin(async move {
-            enum Base {
-                Request {
-                    sequence: u64,
-                    run: RunId,
-                    request: Box<RequestSpec>,
-                },
-                Compacted {
-                    id: FactId,
-                    run: RunId,
-                    baseline: ContentRef,
-                },
-                Snapshot {
-                    sequence: u64,
-                    run: RunId,
-                },
-            }
             struct Frame<'reader, 'source: 'reader> {
                 reader: std::borrow::Cow<'reader, HistorySource<'source>>,
                 covered: u64,
                 order: std::collections::BTreeMap<u64, (RunId, u64)>,
             }
-            let (mut current, mut frames, mut covered, previous_checkpoint_id, mut order) =
-                Box::pin(async {
-                    let mut current = std::borrow::Cow::Borrowed(reader);
-                    let mut frames = Vec::new();
-                    loop {
-                        let reader = current.as_ref();
-                        if let Some(snapshot) = reader.as_snapshot() {
-                            let manifest = snapshot.manifest().await?;
-                            manifest
-                                .validate()
-                                .map_err(|error| RunError::InvalidInput(error.into()))?;
-                            if matches!(
-                                manifest.origin,
-                                maka_agent_facts::history_snapshot::Origin::Imported { .. }
-                            ) {
-                                self.imported_messages(
-                                    target,
-                                    snapshot,
-                                    reader.source_path(),
-                                    vision,
-                                    language,
-                                    messages,
-                                )
-                                .await?;
-                                return Ok((
-                                    current,
-                                    frames,
-                                    None,
-                                    None,
-                                    std::collections::BTreeMap::new(),
-                                ));
-                            }
+            let mut last_mcp_tools = None;
+            let (
+                mut current,
+                mut frames,
+                mut covered,
+                previous_checkpoint_id,
+                mut order,
+                compacted_baseline,
+            ) = Box::pin(async {
+                let mut current = std::borrow::Cow::Borrowed(reader);
+                let mut frames = Vec::new();
+                loop {
+                    let reader = current.as_ref();
+                    if let Some(snapshot) = reader.as_snapshot() {
+                        let manifest = snapshot.manifest().await?;
+                        manifest
+                            .validate()
+                            .map_err(|error| RunError::InvalidInput(error.into()))?;
+                        if matches!(
+                            manifest.origin,
+                            maka_agent_facts::history_snapshot::Origin::Imported { .. }
+                        ) {
+                            self.imported_messages(
+                                target,
+                                snapshot,
+                                reader.source_path(),
+                                modalities,
+                                language,
+                                messages,
+                            )
+                            .await?;
+                            return Ok((
+                                current,
+                                frames,
+                                None,
+                                None,
+                                std::collections::BTreeMap::new(),
+                                None,
+                            ));
                         }
-                        let mut base = None;
-                        let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
-                        let mut before = None;
-                        let mut min_seen = None;
-                        'scan: loop {
-                            let (items, next) = reader.previous_page(before, 256).await?;
-                            for item in items.into_iter().rev() {
-                                min_seen = Some(item.sequence);
-                                order
-                                    .entry(item.admission_sequence)
-                                    .or_insert((item.recorded.run, item.recorded.revision));
-                                match &item.recorded.fact {
-                                    Fact::RunAdmitted { .. } => {
-                                        let source = reader.run_source(item.recorded.run).await?;
-                                        if !matches!(source.spec.origin, RunOrigin::Local) {
-                                            if !matches!(
-                                                source.spec.backend,
-                                                BackendSpec::Historical {}
-                                            ) {
-                                                return Err(unsupported(
-                                                    "historical-installation-backend",
-                                                ));
-                                            }
-                                            base = Some(Base::Snapshot {
-                                                sequence: item.sequence,
-                                                run: item.recorded.run,
-                                            });
-                                            break 'scan;
-                                        }
-                                    }
-                                    Fact::StepPrepared { step, .. } => {
-                                        let request =
-                                            reader.request(item.recorded.run, *step).await?;
-                                        if !request.adjudications.is_empty() {
-                                            base = Some(Base::Request {
-                                                sequence: item.sequence,
-                                                run: item.recorded.run,
-                                                request: Box::new(request),
-                                            });
-                                            break 'scan;
-                                        }
-                                    }
-                                    Fact::ContextCompacted { baseline } => {
-                                        base = Some(Base::Compacted {
-                                            id: item.recorded.id,
-                                            run: item.recorded.run,
-                                            baseline: baseline.clone(),
-                                        });
-                                        break 'scan;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let Some(next) = next else {
-                                break;
-                            };
-                            before = Some(next);
-                        }
-                        let (covered, previous_checkpoint_id) = match base {
-                            None => (None, None),
-                            Some(Base::Request {
+                    }
+                    let (base, mut order, min_seen) = if let Some((history, cut)) = reader.as_live()
+                    {
+                        let plan = history.project_base_plan(cut).await?;
+                        let (base, min_seen) = match plan.base {
+                            maka_agent_state::session_history::ProjectBase::None => (None, None),
+                            maka_agent_state::session_history::ProjectBase::Compacted {
+                                sequence,
+                                id,
+                                run,
+                                baseline,
+                            } => (
+                                Some(ProjectScanBase::Compacted { id, run, baseline }),
+                                Some(sequence),
+                            ),
+                            maka_agent_state::session_history::ProjectBase::Request {
                                 sequence,
                                 run,
                                 request,
-                            }) => {
-                                self.request_base(target, reader, run, &request, messages)
-                                    .await?;
-                                (
-                                    Some(sequence),
-                                    self.request_checkpoint(reader, run, &request).await?,
-                                )
+                            } => (
+                                Some(ProjectScanBase::Request {
+                                    sequence,
+                                    run,
+                                    request,
+                                }),
+                                Some(sequence),
+                            ),
+                            maka_agent_state::session_history::ProjectBase::Snapshot {
+                                sequence,
+                                run,
+                            } => (Some(ProjectScanBase::Snapshot { sequence, run }), Some(sequence)),
+                            maka_agent_state::session_history::ProjectBase::UnsupportedNonLocal {
+                                ..
+                            } => {
+                                return Err(unsupported("historical-installation-backend"));
                             }
-                            Some(Base::Compacted { id, run, baseline }) => {
-                                let capture = self
-                                    .append_compacted(
-                                        reader, run, &baseline, target, language, messages,
-                                    )
-                                    .await?;
-                                let through = capture.current.through_sequence;
-                                // A proactive summary can cover an earlier sequence than the
-                                // ContextCompacted adoption fact; collect any tail items between.
+                        };
+                        (base, plan.order, min_seen)
+                    } else {
+                        scan_snapshot_base_plan(reader).await?
+                    };
+                    let (covered, previous_checkpoint_id, compacted_baseline) = match base {
+                        None => (None, None, None),
+                        Some(ProjectScanBase::Request {
+                            sequence,
+                            run,
+                            request,
+                        }) => {
+                            self.request_base(target, reader, run, &request, messages)
+                                .await?;
+                            last_mcp_tools = self.selected_mcp_tool_names(reader, run).await?;
+                            (
+                                Some(sequence),
+                                self.request_checkpoint(reader, run, &request).await?,
+                                None,
+                            )
+                        }
+                        Some(ProjectScanBase::Compacted { id, run, baseline }) => {
+                            let capture = self
+                                .append_compacted(
+                                    reader, run, &baseline, target, language, messages,
+                                )
+                                .await?;
+                            let through = capture.current.through_sequence;
+                            // A proactive summary can cover an earlier sequence than the
+                            // ContextCompacted adoption fact; collect any tail items between.
+                            if let Some((history, cut)) = reader.as_live() {
+                                if min_seen.is_some_and(|bound| bound > through.saturating_add(1)) {
+                                    order = history.run_order_after(cut, through).await?;
+                                }
+                            } else {
                                 let mut cursor = min_seen;
                                 while let Some(bound) = cursor {
                                     if bound <= through.saturating_add(1) {
@@ -1989,74 +3560,239 @@ impl DriverModel {
                                     }
                                     cursor = next;
                                 }
-                                (Some(through), Some(id.to_string()))
                             }
-                            Some(Base::Snapshot { sequence, run }) => {
-                                let nested = reader.nested(run).await?;
-                                frames.push(Frame {
-                                    reader: current,
-                                    covered: sequence,
-                                    order,
-                                });
-                                current = std::borrow::Cow::Owned(nested);
-                                continue;
-                            }
-                        };
-                        return Ok::<_, RunError>((
-                            current,
-                            frames,
-                            covered,
-                            previous_checkpoint_id,
-                            order,
-                        ));
-                    }
-                })
-                .await?;
+                            let anchor = (frames.is_empty() && run == self.execution.run_id)
+                                .then_some(baseline);
+                            (Some(through), Some(id.to_string()), anchor)
+                        }
+                        Some(ProjectScanBase::Snapshot { sequence, run }) => {
+                            let nested = reader.nested(run).await?;
+                            frames.push(Frame {
+                                reader: current,
+                                covered: sequence,
+                                order,
+                            });
+                            current = std::borrow::Cow::Owned(nested);
+                            continue;
+                        }
+                    };
+                    return Ok::<_, RunError>((
+                        current,
+                        frames,
+                        covered,
+                        previous_checkpoint_id,
+                        order,
+                        compacted_baseline,
+                    ));
+                }
+            })
+            .await?;
             loop {
                 let reader = current.as_ref();
                 let mut tail = ReplayedTail::default();
-                for (admission, (run, through)) in order {
-                    let after = match covered {
-                        Some(covered) if admission <= covered => {
-                            reader.run_revision_through(run, covered).await?
-                        }
-                        _ => 0,
-                    };
-                    if after >= through {
-                        continue;
-                    }
-                    let source = reader.run_source(run).await?;
-                    if matches!(source.spec.backend, BackendSpec::Historical {}) {
-                        continue;
-                    }
-                    let view = reader.view(run).await?;
-                    if !covered.is_some_and(|covered| admission <= covered) {
-                        let input: RunInput = reader.decode(run, &view.spec.input).await?;
-                        self.project_message_input(reader, &view, &input, vision, false, messages)
+                let mut compacted_tail = None;
+                let single_current_run = frames.is_empty()
+                    && compacted_baseline.is_some()
+                    && order.values().all(|(run, _)| *run == self.execution.run_id);
+                if let Some((history, cut)) = reader.as_live() {
+                    const REPLAY_BATCH_RUNS: usize = 16;
+                    let ordered: Vec<(u64, RunId, u64)> = order
+                        .into_iter()
+                        .map(|(admission, (run, through))| (admission, run, through))
+                        .collect();
+                    let mut idx = 0;
+                    while idx < ordered.len() {
+                        let end = (idx + REPLAY_BATCH_RUNS).min(ordered.len());
+                        let mut batch = history
+                            .runs_replay_batch(
+                                cut,
+                                covered,
+                                ordered[idx..end].to_vec(),
+                                REPLAY_BATCH_BUDGET,
+                            )
                             .await?;
+                        idx += batch.consumed.max(1);
+                        let raw_steps: Vec<_> = batch
+                            .entries
+                            .iter_mut()
+                            .map(|entry| std::mem::take(&mut entry.steps))
+                            .collect();
+                        let decoded_steps: Vec<BTreeMap<StepId, replay_cache::ReplayStep>> =
+                            if raw_steps.iter().any(|steps| !steps.is_empty()) {
+                                tokio::task::spawn_blocking(move || {
+                                    raw_steps
+                                        .into_iter()
+                                        .map(|steps| {
+                                            let mut map = BTreeMap::new();
+                                            for (step_id, step_data) in steps {
+                                                map.insert(
+                                                    step_id,
+                                                    Self::decode_batched_step(&step_data)?,
+                                                );
+                                            }
+                                            Ok::<_, RunError>(map)
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()
+                                })
+                                .await
+                                .map_err(|error| {
+                                    RunError::Internal(format!(
+                                        "replay batch decode task failed: {error}"
+                                    ))
+                                })??
+                            } else {
+                                vec![BTreeMap::new(); batch.entries.len()]
+                            };
+                        for (entry, mut step_cache) in batch.entries.into_iter().zip(decoded_steps)
+                        {
+                            let run = entry.run;
+                            let after = entry.after_revision;
+                            let view = entry.view;
+                            if let Some(input_bytes) = entry.input_bytes {
+                                let input: RunInput =
+                                    serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
+                                self.project_message_input(
+                                    reader,
+                                    &view,
+                                    &input,
+                                    modalities,
+                                    false,
+                                    Some(&mut last_mcp_tools),
+                                    messages,
+                                )
+                                .await?;
+                            }
+                            let facts: Vec<Arc<RecordedFact>> =
+                                entry.facts.into_iter().map(Arc::new).collect();
+                            let mut tool_calls = entry.tool_calls;
+                            let preloaded = (!entry.inline_contents.is_empty())
+                                .then(|| Arc::new(entry.inline_contents));
+                            let attempt = (run == self.execution.run_id)
+                                .then_some(prefix_attempt)
+                                .flatten();
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_with_caches(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    Some((0, facts.as_slice())),
+                                    &mut step_cache,
+                                    &mut tool_calls,
+                                    preloaded.as_ref(),
+                                )
+                                .await?;
+                            if single_current_run && run == self.execution.run_id {
+                                tail = knowledge;
+                                compacted_tail = compacted_baseline.as_ref().map(|baseline| {
+                                    CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    }
+                                });
+                            } else if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
+                        }
                     }
-                    let attempt = (run == self.execution.run_id)
-                        .then_some(prefix_attempt)
-                        .flatten();
-                    let knowledge = self
-                        .semantic_tail(
-                            target,
-                            reader,
-                            &view,
-                            attempt,
-                            vision,
-                            &mut None,
-                            messages,
-                            after,
-                            replay::FailureNote::Include,
-                        )
-                        .await?;
-                    if run == self.execution.run_id {
-                        tail = knowledge;
+                } else {
+                    for (admission, (run, through)) in order {
+                        let after = match covered {
+                            Some(covered) if admission <= covered => {
+                                reader.run_revision_through(run, covered).await?
+                            }
+                            _ => 0,
+                        };
+                        if after >= through {
+                            continue;
+                        }
+                        let source = reader.run_source(run).await?;
+                        if matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            continue;
+                        }
+                        let view = reader.view(run).await?;
+                        if !covered.is_some_and(|covered| admission <= covered) {
+                            let input: RunInput = reader.decode(run, &view.spec.input).await?;
+                            self.project_message_input(
+                                reader,
+                                &view,
+                                &input,
+                                modalities,
+                                false,
+                                Some(&mut last_mcp_tools),
+                                messages,
+                            )
+                            .await?;
+                        }
+                        let attempt = (run == self.execution.run_id)
+                            .then_some(prefix_attempt)
+                            .flatten();
+                        if single_current_run && run == self.execution.run_id {
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_from(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    None,
+                                )
+                                .await?;
+                            tail = knowledge;
+                            compacted_tail =
+                                compacted_baseline
+                                    .as_ref()
+                                    .map(|baseline| CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    });
+                        } else {
+                            let knowledge = self
+                                .semantic_tail(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    replay::FailureNote::Include,
+                                )
+                                .await?;
+                            if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
+                        }
                     }
                 }
                 let Some(frame) = frames.pop() else {
-                    return Ok((previous_checkpoint_id, tail));
+                    return Ok((previous_checkpoint_id, tail, last_mcp_tools, compacted_tail));
                 };
                 current = frame.reader;
                 covered = Some(frame.covered);
@@ -2086,10 +3822,10 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         mut source_run: RunId,
         language: maka_agent_facts::language::Language,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
-    ) -> BoxFuture<'a, Result<Option<String>, RunError>> {
+    ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
         Box::pin(async move {
             let mut ancestry = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
@@ -2138,7 +3874,11 @@ impl DriverModel {
                         }
                         after = fact.revision;
                         match fact.fact {
-                            Fact::StepPrepared { step, .. } => {
+                            Fact::StepPrepared {
+                                step,
+                                adjudications,
+                                ..
+                            } if !adjudications.is_empty() => {
                                 let request = reader.request(prior.run, step).await?;
                                 if !request.adjudications.is_empty() {
                                     base = Some(Base::Request { after, request });
@@ -2161,16 +3901,18 @@ impl DriverModel {
             }
             if let Some((index, base)) = selected {
                 let run = ancestry[index].0.run;
-                let (previous, covered, request_after) = match base {
+                let (previous, covered, request_after, mut last_mcp_tools) = match base {
                     Base::Request { after, request } => {
                         let (_, baseline) = self
                             .request_base(target, reader, run, &request, messages)
                             .await?;
                         *system = baseline;
+                        let last_mcp = self.selected_mcp_tool_names(reader, run).await?;
                         (
                             self.request_checkpoint(reader, run, &request).await?,
                             None,
                             Some(after),
+                            last_mcp,
                         )
                     }
                     Base::Compacted { id, baseline } => {
@@ -2194,6 +3936,7 @@ impl DriverModel {
                             Some(id.to_string()),
                             Some(capture.current.through_sequence),
                             None,
+                            None,
                         )
                     }
                 };
@@ -2214,8 +3957,16 @@ impl DriverModel {
                     if !(position == index && request_after.is_some())
                         && !covered.is_some_and(|through| admission <= through)
                     {
-                        self.project_message_input(reader, &prior, &input, vision, false, messages)
-                            .await?;
+                        self.project_message_input(
+                            reader,
+                            &prior,
+                            &input,
+                            modalities,
+                            false,
+                            Some(&mut last_mcp_tools),
+                            messages,
+                        )
+                        .await?;
                     }
                     let _ = self
                         .semantic_tail(
@@ -2223,7 +3974,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             after,
@@ -2231,7 +3982,7 @@ impl DriverModel {
                         )
                         .await?;
                 }
-                Ok(previous)
+                Ok((previous, last_mcp_tools))
             } else {
                 let (root, root_input) = ancestry.last().expect("source ancestry");
                 let history = self
@@ -2245,20 +3996,28 @@ impl DriverModel {
                 ) {
                     inherit_prior_skills(&self.state, &history, cut.clone(), system).await?;
                 }
-                let previous = self
-                    .canonical_messages(target, &cut, vision, language, messages)
+                let (previous, mut last_mcp_tools) = self
+                    .canonical_messages(target, &cut, modalities, language, messages)
                     .await?;
                 for (prior, input) in ancestry.into_iter().rev() {
                     merge_input_skills(system, &input)?;
-                    self.project_message_input(reader, &prior, &input, vision, false, messages)
-                        .await?;
+                    self.project_message_input(
+                        reader,
+                        &prior,
+                        &input,
+                        modalities,
+                        false,
+                        Some(&mut last_mcp_tools),
+                        messages,
+                    )
+                    .await?;
                     let _ = self
                         .semantic_tail(
                             target,
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             0,
@@ -2266,7 +4025,7 @@ impl DriverModel {
                         )
                         .await?;
                 }
-                Ok(previous)
+                Ok((previous, last_mcp_tools))
             }
         })
     }
@@ -2281,30 +4040,160 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         after_revision: u64,
         failure_note: replay::FailureNote,
     ) -> BoxFuture<'a, Result<ReplayedTail, RunError>> {
         Box::pin(async move {
-            #[derive(Deserialize, Default)]
-            struct Readers {
-                #[serde(default)]
-                services: Vec<crate::tools::ServiceSelection>,
+            let (tail, _, _) = self
+                .semantic_tail_from(
+                    target,
+                    reader,
+                    view,
+                    prefix_attempt,
+                    modalities,
+                    system,
+                    messages,
+                    after_revision,
+                    0,
+                    after_revision,
+                    recovered::RecordedInputs::default(),
+                    None,
+                    std::collections::BTreeSet::new(),
+                    failure_note,
+                    None,
+                )
+                .await?;
+            Ok(tail)
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental semantic replay extends an exact prior frontier without re-scanning earlier revisions"
+    )]
+    fn semantic_tail_from<'a>(
+        &'a self,
+        target: ReplayTarget<'a>,
+        reader: &'a HistorySource<'_>,
+        view: &'a RunView,
+        prefix_attempt: Option<ModelAttemptId>,
+        modalities: maka_agent_facts::configuration::InputModalities,
+        system: &'a mut Option<SystemPrompt>,
+        messages: &'a mut preparation::PromptBuilder,
+        covered_through: u64,
+        recorded_after: u64,
+        start_after: u64,
+        base_recorded: recovered::RecordedInputs,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        failure_note: replay::FailureNote,
+        prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
+    ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
+        Box::pin(async move {
+            let mut step_cache = BTreeMap::new();
+            let mut tool_calls = BTreeMap::new();
+            let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
+            let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
+            let has_warm_history =
+                self.live_replay(reader, view.run) && self.replay_cache.has_history();
+            if recorded_after == 0
+                && prefetched.is_none()
+                && !has_warm_history
+                && view.revision > 64
+                && let Some((history, cut)) = reader.as_live()
+            {
+                let mut batch = history
+                    .runs_replay_batch(
+                        cut,
+                        None,
+                        vec![(0, view.run, view.revision)],
+                        REPLAY_BATCH_BUDGET,
+                    )
+                    .await?;
+                if let Some(entry) = batch.entries.pop() {
+                    step_cache = Self::decode_batched_steps(entry.steps).await?;
+                    tool_calls = entry.tool_calls;
+                    if !entry.inline_contents.is_empty() {
+                        preloaded = Some(Arc::new(entry.inline_contents));
+                    }
+                    batch_facts = Some(
+                        entry
+                            .facts
+                            .into_iter()
+                            .take_while(|fact| fact.revision <= view.revision)
+                            .map(Arc::new)
+                            .collect(),
+                    );
+                }
             }
-            let aliases = if view.run != self.execution.run_id {
-                let frozen: Readers = reader.decode(view.run, &view.spec.tool_selection).await?;
-                frozen
-                    .services
-                    .into_iter()
-                    .filter_map(crate::tools::ServiceSelection::history_alias)
-                    .collect()
-            } else {
-                Default::default()
+            let effective_prefetched = match batch_facts.as_deref() {
+                Some(facts) => Some((0, facts)),
+                None => prefetched,
             };
+            self.semantic_tail_with_caches(
+                target,
+                reader,
+                view,
+                prefix_attempt,
+                modalities,
+                system,
+                messages,
+                covered_through,
+                recorded_after,
+                start_after,
+                base_recorded,
+                last_emitted_attempt,
+                allowed_attempts,
+                failure_note,
+                effective_prefetched,
+                &mut step_cache,
+                &mut tool_calls,
+                preloaded.as_ref(),
+            )
+            .await
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental semantic replay extends an exact prior frontier and reuses per-run step and tool-call caches"
+    )]
+    fn semantic_tail_with_caches<'a>(
+        &'a self,
+        target: ReplayTarget<'a>,
+        reader: &'a HistorySource<'_>,
+        view: &'a RunView,
+        prefix_attempt: Option<ModelAttemptId>,
+        modalities: maka_agent_facts::configuration::InputModalities,
+        system: &'a mut Option<SystemPrompt>,
+        messages: &'a mut preparation::PromptBuilder,
+        covered_through: u64,
+        recorded_after: u64,
+        start_after: u64,
+        base_recorded: recovered::RecordedInputs,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        failure_note: replay::FailureNote,
+        prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
+        step_cache: &'a mut BTreeMap<StepId, replay_cache::ReplayStep>,
+        tool_calls: &'a mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
+        preloaded: Option<&'a PreloadedContents>,
+    ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
+        Box::pin(async move {
             let recorded = self
-                .recorded_inputs(reader, view, after_revision, &aliases)
+                .recorded_inputs_from(
+                    reader,
+                    view,
+                    covered_through,
+                    recorded_after,
+                    base_recorded,
+                    prefetched,
+                    step_cache,
+                    tool_calls,
+                )
                 .await?;
             let mut replay = replay::TailReplay::new(
                 self,
@@ -2312,51 +4201,32 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 recorded,
+                step_cache,
+                tool_calls,
+                preloaded,
                 failure_note,
-                aliases,
-            );
-            let mut after = after_revision;
+            )
+            .with_prefix_state(last_emitted_attempt, allowed_attempts);
+            let mut after = start_after;
             loop {
-                let page = reader.history(view.run, after, 256).await?;
+                let page = self
+                    .replay_history_prefetched(reader, view, after, prefetched)
+                    .await?;
                 if page.is_empty() {
                     break;
                 }
-                let restricted = if view.run != self.execution.run_id {
-                    let results = page
-                        .iter()
-                        .take_while(|f| f.revision <= view.revision)
-                        .filter(|f| {
-                            matches!(
-                                f.fact,
-                                Fact::ToolResultAccepted { .. }
-                                    | Fact::ModelObserved {
-                                        part: ModelPart::ToolCall { .. }
-                                            | ModelPart::ToolResult { .. },
-                                        ..
-                                    }
-                            )
-                        })
-                        .map(|f| f.id)
-                        .collect();
-                    self.history.restricted_archives(results).await?
-                } else {
-                    Default::default()
-                };
                 for fact in &page {
-                    if fact.revision > view.revision {
-                        return replay.finish().await;
-                    }
                     after = fact.revision;
-                    if let Some(work) = replay.apply(fact, restricted.get(&fact.id).copied())? {
+                    if let Some(work) = replay.apply(fact)? {
                         work.await?;
                     }
                 }
             }
-            replay.finish().await
+            replay.finish_with_state().await
         })
     }
 
@@ -2371,12 +4241,13 @@ impl DriverModel {
         through: u64,
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
-        vision: bool,
-        language: maka_agent_facts::language::Language,
+        modalities: maka_agent_facts::configuration::InputModalities,
+        inline_return: Option<&[u8]>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
         use maka_model::prompt::ToolOutput;
         use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        let language = view.spec.language;
         let evidence = match evidence {
             AcceptedToolResult::ObservedOperation { reply } => AcceptedToolResult::Operation {
                 reply: reader.operation_reply(view.run, &reply).await?,
@@ -2391,7 +4262,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, vision, language)
+                self.returned_projection(reader, view, through, &result, inline_return, modalities)
                     .await?
             }
             AcceptedToolResult::Operation {
@@ -2437,7 +4308,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    vision,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -2464,7 +4335,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    vision,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -2516,49 +4387,6 @@ impl DriverModel {
         })
     }
 
-    async fn returned_projection(
-        &self,
-        reader: &HistorySource<'_>,
-        view: &RunView,
-        through: u64,
-        result: &ContentRef,
-        vision: bool,
-        language: maka_agent_facts::language::Language,
-    ) -> Result<maka_model::prompt::ToolOutput, RunError> {
-        let returned: maka_agent_facts::artifact::ToolReturn<
-            maka_agent_facts::tool_output::StoredToolResult,
-        > = reader.decode(view.run, result).await?;
-        returned
-            .validate()
-            .map_err(|_| unsupported("tool-return-envelope-version"))?;
-        use maka_agent_facts::tool_output::StoredToolResult;
-        let body = match returned.body {
-            StoredToolResult::Inline(body) => *body,
-            StoredToolResult::Operation(body) => {
-                let reply = reader.operation_reply(view.run, &body.operation).await?;
-                body.resolve(reply)
-                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
-            }
-        };
-        preparation::project_returned_tool_from(
-            reader.media_source(
-                maka_agent_state::artifacts::ArtifactScope {
-                    owner: view.spec.owner.clone(),
-                    session: view.spec.session_id.clone(),
-                    run: view.run,
-                    through,
-                }
-                .into(),
-            ),
-            &body,
-            language,
-            vision,
-            &self.resources,
-            &self.cancellation,
-        )
-        .await
-    }
-
     pub(super) fn validate_transport_selection(
         &self,
         view: &RunView,
@@ -2596,12 +4424,67 @@ impl DriverModel {
         Ok(())
     }
 
+    async fn responses_confirmation_candidate(
+        &self,
+        view: &RunView,
+        cut: &maka_agent_facts::history_snapshot::HistoryCut,
+        prev_id: ModelAttemptId,
+    ) -> Result<Option<(String, Vec<String>)>, RunError> {
+        let Some(prev) = view.attempts.get(&prev_id) else {
+            return Ok(None);
+        };
+        if !prev.has_tools
+            || prev.recovery.is_some()
+            || prev.retry.is_some()
+            || view.model_steered(prev_id)
+            || view.retry_pending.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(closed) = prev.closed.as_ref() else {
+            return Ok(None);
+        };
+        if closed.outcome != maka_agent_facts::accounting::Outcome::Success {
+            return Ok(None);
+        }
+        let Ok(protocol) = serde_json::from_value::<maka_agent_facts::context::ModelClosureProtocol>(
+            closed.protocol.clone(),
+        ) else {
+            return Ok(None);
+        };
+        if protocol.summary.is_some() || protocol.compaction.is_some() {
+            return Ok(None);
+        }
+        let Some(response_id) = protocol
+            .response_id
+            .or_else(|| {
+                protocol
+                    .provider_options
+                    .as_ref()
+                    .and_then(|opts| opts.get("openai"))
+                    .and_then(|openai| openai.get("responseId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let reader = HistorySource::live(&self.state, cut);
+        let Some(settled) = self
+            .settled_local_tools_for_attempt(&reader, view, prev_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((response_id, settled)))
+    }
+
     pub(super) async fn start_model(
         &self,
         view: &RunView,
         attempt: ModelAttemptId,
-        request: RequestSpec,
-        bytes: Vec<u8>,
+        input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
         driver: &super::driver::NativeDriver,
     ) -> Result<ModelConnection, RunError> {
@@ -2613,10 +4496,73 @@ impl DriverModel {
         let work = self.original_cleanup.work(attempt, &self.cancellation);
         let _activation = work.activate()?;
         self.original_cleanup.own(attempt, witness.clone());
+        let cached = if input.request.accounting.purpose == ModelPurpose::Main {
+            let hit = self
+                .replay_cache
+                .launch
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|launch| {
+                    launch.step == input.request.step
+                        && launch.request_ref == input.request.request
+                        && launch.surface_ref == input.request.composition.surface
+                        && launch.provenance_ref == input.request.provenance
+                        && launch.recovery_ref == input.request.recovery_contract
+                });
+            #[cfg(test)]
+            if hit.is_some() {
+                self.replay_cache
+                    .prefix_stats
+                    .lock()
+                    .unwrap()
+                    .fast_launch_hits += 1;
+            }
+            hit
+        } else {
+            None
+        };
         let result = async {
-            driver.catalog_for_request(view, &request).await?;
-            self.start_admitted_model(attempt, request, bytes, witness, &driver.access, &work)
-                .await
+            let fast_launch = match (cached, driver.installed_step_tools(input.request.step)) {
+                (Some(launch), Some(bound_catalog)) => {
+                    let current = maka_agent_authority::permissions::Access::live_configuration(
+                        driver.access.as_ref(),
+                    )
+                    .await?;
+                    let live_model = self.source.capture().await?;
+                    if launch.config == current
+                        && launch.tool_context == live_model.provider.tool_context()
+                    {
+                        driver
+                            .validate_cached_step_catalog(
+                                &input.request,
+                                &launch.surface,
+                                &launch.tool_contracts,
+                                &bound_catalog,
+                                &current,
+                            )
+                            .await?;
+                        Some((launch, live_model))
+                    } else {
+                        driver.catalog_for_request(view, &input.request).await?;
+                        None
+                    }
+                }
+                _ => {
+                    driver.catalog_for_request(view, &input.request).await?;
+                    None
+                }
+            };
+            self.start_admitted_model(
+                view,
+                attempt,
+                input,
+                witness,
+                &driver.access,
+                &work,
+                fast_launch,
+            )
+            .await
         }
         .await;
         let error = match result {
@@ -2647,15 +4593,22 @@ impl DriverModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_admitted_model(
         &self,
+        caller_view: &RunView,
         attempt: ModelAttemptId,
-        request: RequestSpec,
-        bytes: Vec<u8>,
+        input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
         access: &Arc<super::access::RunAccess>,
         work: &original::ModelWork,
+        fast_launch: Option<(Box<PreparedStepLaunch>, maka_agent_engine::PreparedModel)>,
     ) -> Result<Option<ModelConnection>, RunError> {
+        let AdmittedModelInput {
+            request,
+            bytes,
+            prompt,
+        } = input;
         let run = self.execution.run_id;
         if request.protocol != PROTOCOL || request.protocol_version != VERSION {
             return Err(unsupported(&request.protocol));
@@ -2667,16 +4620,42 @@ impl DriverModel {
                 "frozen model input changed".into(),
             ));
         }
-        let frozen: FrozenInput = serde_json::from_slice(&bytes)
-            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
-        let frozen = hydrate_frozen_input(frozen, |reference| async move {
-            self.decode(run, &reference).await
-        })
-        .await?;
+        let (frozen, recovery, surface, provenance, live_model, owned_view) = match fast_launch {
+            Some((launch, live_model)) => {
+                let PreparedStepLaunch {
+                    frozen,
+                    recovery,
+                    surface,
+                    provenance,
+                    ..
+                } = *launch;
+                (
+                    frozen,
+                    recovery,
+                    surface,
+                    provenance,
+                    Some(live_model),
+                    None,
+                )
+            }
+            None => {
+                let frozen: FrozenInput = serde_json::from_slice(&bytes)
+                    .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
+                let frozen = hydrate_frozen_input(frozen, |reference| async move {
+                    self.decode(run, &reference).await
+                })
+                .await?;
+                let recovery: FrozenRecovery = self
+                    .protocol_data(run, &request.recovery_contract, "recovery-contract-schema")
+                    .await?;
+                let surface: CompositionSurface =
+                    self.decode(run, &request.composition.surface).await?;
+                let provenance: Value = self.decode(run, &request.provenance).await?;
+                let view = self.state.frontier(run).await?;
+                (frozen, recovery, surface, provenance, None, Some(view))
+            }
+        };
         let source = self.request_source(&frozen)?;
-        let recovery: FrozenRecovery = self
-            .protocol_data(run, &request.recovery_contract, "recovery-contract-schema")
-            .await?;
         if recovery.protocol != format!("{PROTOCOL}/recovery")
             || recovery.version != VERSION
             || recovery.request != request.request
@@ -2684,8 +4663,6 @@ impl DriverModel {
         {
             return Err(unsupported("admitted-recovery-contract"));
         }
-        let surface: CompositionSurface = self.decode(run, &request.composition.surface).await?;
-        let provenance: Value = self.decode(run, &request.provenance).await?;
         let context_evidence: maka_agent_facts::context::RequestContextEvidence =
             serde_json::from_value(provenance.clone()).map_err(RunError::Json)?;
         let expected_breakdown: maka_agent_facts::context::PreparedContextBreakdown =
@@ -2699,7 +4676,7 @@ impl DriverModel {
         if request.request_contents != frozen.content_refs() {
             return Err(unsupported("frozen-input-content-dependencies"));
         }
-        let view = self.state.frontier(run).await?;
+        let view = owned_view.as_ref().unwrap_or(caller_view);
         if view
             .attempts
             .get(&attempt)
@@ -2713,6 +4690,7 @@ impl DriverModel {
             work.cancellation.cancel();
             return Ok(None);
         }
+        let progress = access.progress.get().cloned();
         let history = self
             .state
             .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
@@ -2720,12 +4698,24 @@ impl DriverModel {
         let io = self.preparation_io()?;
         let resources = self.resources.clone();
         let access = access.clone();
+        let memory = self.memory.clone();
         let contract_ref = request.recovery_contract.clone();
         let can_replay_without_output = recovery.contract.is_some();
         let prefix_request = request.request.clone();
         let prefix_adapter = frozen.adapter.clone();
         let executor = self.executor.clone();
         let conversation = self.conversation.clone();
+        let confirm_candidate = if request.accounting.purpose == ModelPurpose::Main {
+            self.replay_cache
+                .responses_confirm
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(step, _, _)| *step == request.step)
+                .map(|(_, response_id, settled)| (response_id, settled))
+        } else {
+            None
+        };
         let retry_phase = view.retry_phase;
         let proactive = view.proactive_summary == Some(attempt);
         let cancellation = work.cancellation.clone();
@@ -2755,17 +4745,23 @@ impl DriverModel {
                 sender: preview.clone(),
                 scope: attempt_binding.clone(),
             };
+            let authorization_failure = Arc::new(std::sync::Mutex::new(None));
             let mut stream_opened = false;
             let mut late_cleanup = None;
             let mut private_cut = None;
+            let mut pending_first_token: Option<UnixMillis> = None;
+            let mut cleanup_already_published = false;
             let mut materialization: Option<maka_agent_engine::prepared_prompt::PreparedPrompt> =
                 None;
             let result = async {
                 if cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
                 }
-                let prepared = source.capture().await?;
-                validate_model_input_policy(&provenance, &prepared)?;
+                let mut prepared = match live_model {
+                    Some(prepared) => prepared,
+                    None => source.capture().await?,
+                };
+                validate_model_input_policy(&provenance, &mut prepared)?;
                 let binding = executor.binding(&prepared.provider)?;
                 if !same_adapter(binding.source(), &frozen.adapter) {
                     return Err(unsupported("model-adapter-changed"));
@@ -2782,6 +4778,7 @@ impl DriverModel {
                     return Err(unsupported("admitted-recovery-contract-changed"));
                 }
                 let observation = ObservationProtocol {
+                    progress,
                     run,
                     attempt,
                     contract_ref,
@@ -2816,11 +4813,13 @@ impl DriverModel {
                     executor: executor.clone(),
                     provenance,
                     recovery,
-                    authorization_failure: std::sync::Mutex::new(None),
+                    authorization_failure: authorization_failure.clone(),
                     provider: prepared.provider,
                     budget: expected_breakdown,
+                    memory,
+                    tool_digest_checked: std::sync::OnceLock::new(),
                 });
-                let (prompt, input) = factory.build(&cancellation).await?;
+                let (prompt, input) = factory.build(&cancellation, prompt).await?;
                 let source = maka_agent_ports::model::RequestSource {
                     cleanup: prompt.cleanup(),
                     frozen: factory,
@@ -2850,6 +4849,15 @@ impl DriverModel {
                 } else {
                     None
                 };
+                if let (Some(conversation), Some((response_id, settled_ids))) =
+                    (&conversation, confirm_candidate.as_ref())
+                    && conversation.needs_confirmation()
+                {
+                    let settled_refs: Vec<&str> = settled_ids.iter().map(String::as_str).collect();
+                    let _ = conversation
+                        .confirm(&input.prompt, &settled_refs, Some(response_id.as_str()))
+                        .await;
+                }
                 let mut stream = match executor
                     .stream_with_source(
                         input,
@@ -2870,7 +4878,7 @@ impl DriverModel {
                     }
                 };
                 stream_opened = true;
-                let received = AssertUnwindSafe(receive(
+                let mut received = AssertUnwindSafe(receive(
                     &mut stream,
                     &mut writer,
                     item_acceptance,
@@ -2878,10 +4886,15 @@ impl DriverModel {
                     &send,
                     &cancellation,
                     &log,
+                    &mut pending_first_token,
                 ))
                 .catch_unwind()
                 .await;
-                if !matches!(&received, Ok(Ok(ReceiveOutcome::Completed))) {
+                let completed_turn = match &mut received {
+                    Ok(Ok(ReceiveOutcome::Completed(turn))) => turn.take(),
+                    _ => None,
+                };
+                if !matches!(&received, Ok(Ok(ReceiveOutcome::Completed(_)))) {
                     let cut = writer.snapshot();
                     if cut.binding.purpose == ModelPurpose::Main && cut.revision > 0 {
                         private_cut = Some(cut);
@@ -2917,18 +4930,25 @@ impl DriverModel {
                 let steered_closure =
                     if matches!(&received, Ok(Ok(ReceiveOutcome::Steered))) {
                         // Fence further admissions from this response while its own transport closes.
+                        // Include any buffered first-token timestamp in the same atomic commit so
+                        // ModelFirstTokenObserved is never appended after ModelClosed.
                         cancellation.cancel();
                         Some(
-                            async {
-                                witness.closed(
-                            maka_agent_facts::accounting::Outcome::Aborted,
-                            Some(maka_agent_state::fold::ModelClosure::STEERED_DIAGNOSTIC.into()),
-                            Default::default(),
-                            Value::Null,
-                            witnessed_at()?,
-                        ).await
-                            }
-                            .await,
+                            witness
+                                .closed_with_all(
+                                    pending_first_token.take(),
+                                    vec![],
+                                    maka_agent_facts::accounting::Outcome::Aborted,
+                                    Some(
+                                        maka_agent_state::fold::ModelClosure::STEERED_DIAGNOSTIC
+                                            .into(),
+                                    ),
+                                    Default::default(),
+                                    Value::Null,
+                                    None,
+                                    witnessed_at()?,
+                                )
+                                .await,
                         )
                     } else {
                         None
@@ -2937,6 +4957,61 @@ impl DriverModel {
                 let settled = stream.cancel_and_wait().await;
                 let source_settled = settled.is_ok();
                 let terminal_publication = async {
+                    if let Some(turn) = completed_turn {
+                        let prompt_closed = if source_settled {
+                            match materialization.as_ref() {
+                                Some(prompt) => match prompt.close().await {
+                                    Ok(()) => {
+                                        materialization = None;
+                                        true
+                                    }
+                                    Err(_) => false,
+                                },
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        #[cfg(test)]
+                        let cleanup_barrier =
+                            std::env::var_os("MAKA_TEST_MODEL_CLEANUP_BARRIER").is_some();
+                        #[cfg(not(test))]
+                        let cleanup_barrier = false;
+                        let coalesced_cleanup = (prompt_closed && !cleanup_barrier)
+                            .then_some(maka_plugin_core::operation::OperationCleanup::Confirmed);
+                        let fact = witness
+                            .closed_with_all(
+                                turn.first_token_at,
+                                turn.parts,
+                                maka_agent_facts::accounting::Outcome::Success,
+                                None,
+                                turn.usage,
+                                turn.protocol,
+                                coalesced_cleanup.clone(),
+                                witnessed_at()?,
+                            )
+                            .await?;
+                        if coalesced_cleanup.is_some() {
+                            original_cleanup.mark_confirmed(attempt);
+                            cleanup_already_published = true;
+                        }
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
+                        .await;
+                        return Ok::<(), RunError>(());
+                    }
+                    if let Some(first_at) = pending_first_token.take() {
+                        let fact = witness.first_token(first_at).await?;
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
+                        .await;
+                    }
                     let partial = || {
                         if source_settled {
                             private_cut.as_deref().map(private_partial_blob).transpose()
@@ -3089,38 +5164,44 @@ impl DriverModel {
                         .to_string(),
                 };
             }
-            let cleanup_confirmed =
-                cleanup_state == maka_plugin_core::operation::OperationCleanup::Confirmed;
-            let cleanup_publication = async {
-                let fact = if cleanup_confirmed {
-                    original_cleanup
-                        .publish_confirmed(attempt, witnessed_at()?)
+            let cleanup_confirmed = cleanup_already_published
+                || cleanup_state == maka_plugin_core::operation::OperationCleanup::Confirmed;
+            let cleanup_recorded = if cleanup_already_published {
+                true
+            } else {
+                let cleanup_publication = async {
+                    let fact = if cleanup_confirmed {
+                        original_cleanup
+                            .publish_confirmed(attempt, witnessed_at()?)
+                            .await
+                            .map_err(|error| {
+                                RunError::ReconciliationRequired(format!(
+                                    "original model cleanup metadata unresolved: {error}"
+                                ))
+                            })?
+                    } else {
+                        witness.cleanup(cleanup_state, witnessed_at()?).await?
+                    };
+                    Ok::<_, RunError>(fact)
+                }
+                .await;
+                let recorded = cleanup_publication.is_ok();
+                match cleanup_publication {
+                    Ok(fact) => {
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
                         .await
-                        .map_err(|error| {
-                            RunError::ReconciliationRequired(format!(
-                                "original model cleanup metadata unresolved: {error}"
-                            ))
-                        })?
-                } else {
-                    witness.cleanup(cleanup_state, witnessed_at()?).await?
-                };
-                Ok::<_, RunError>(fact)
-            }
-            .await;
-            match cleanup_publication {
-                Ok(fact) => {
-                    emit(
-                        &send,
-                        &cancellation,
-                        Ok(ModelObservation::Recorded { fact }),
-                    )
-                    .await
+                    }
+                    Err(error) => {
+                        cleanup.observe(&error);
+                        emit(&send, &cancellation, Err(error)).await;
+                    }
                 }
-                Err(error) => {
-                    cleanup.observe(&error);
-                    emit(&send, &cancellation, Err(error)).await;
-                }
-            }
+                recorded
+            };
             if let Some(observer) = late_cleanup {
                 original_cleanup.follow(
                     attempt,
@@ -3133,6 +5214,13 @@ impl DriverModel {
             }
             if let Err(error) = result {
                 cleanup.observe(&error);
+                let denial = authorization_failure.lock().unwrap().clone();
+                if cleanup_confirmed && cleanup_recorded && let Some(materialize::Denial::Memory(message)) = denial {
+                    // This local refusal is the outcome, not a wake hint. Deliver
+                    // it even when the bounded observation channel is full.
+                    let _ = send.send(Err(RunError::FrozenMemoryDenied(message))).await;
+                    return;
+                }
                 // Preparation failure and lost local observation are not upstream closure.
                 if proactive || !stream_opened || !matches!(&error, RunError::Model(_)) {
                     emit(&send, &cancellation, Err(error)).await;
@@ -3289,7 +5377,9 @@ impl DriverModel {
         {
             return Err(unsupported("recovery-contract-version"));
         }
-        let model = self.request_source(frozen)?.capture().await?;
+        let mut model = self.request_source(frozen)?.capture().await?;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         let Some(contract) = recovery.contract.as_ref() else {
             return Err(unsupported("provider-effects-or-unproved-adapter"));
@@ -3565,21 +5655,43 @@ async fn flush_assistant(
     Ok(())
 }
 
-fn validate_model_input_policy(
+fn validate_provider_input_policy(
     provenance: &Value,
-    model: &maka_agent_engine::PreparedModel,
+    provider: &mut maka_model::ProviderConfig,
 ) -> Result<(), RunError> {
     let original = provenance
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
-    if original
-        != &json!({"vision": model.supports_vision, "imageInput": model.provider.image_input})
-    {
+    if original.get("modalities").is_some() {
+        if original
+            != &json!({"modalities": provider.input_modalities, "imageInput": provider.image_input})
+        {
+            return Err(super::driver::source_authority_changed(
+                "original model input policy changed",
+            ));
+        }
+        return Ok(());
+    }
+    // Pre-audio/video frozen requests recorded {"vision": capabilities.vision != Some(false), "imageInput": ...};
+    // preserve that exact original authority without granting audio/video modalities or Files API transport.
+    let legacy_vision = provider.capabilities.vision != Some(false);
+    if original != &json!({"vision": legacy_vision, "imageInput": provider.image_input}) {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
+    provider.input_modalities.image = legacy_vision;
+    provider.input_modalities.audio = false;
+    provider.input_modalities.video = false;
+    provider.media_transport = Default::default();
     Ok(())
+}
+
+fn validate_model_input_policy(
+    provenance: &Value,
+    model: &mut maka_agent_engine::PreparedModel,
+) -> Result<(), RunError> {
+    validate_provider_input_policy(provenance, &mut model.provider)
 }
 
 fn same_adapter(current: &SourceRevision, original: &SourceRevision) -> bool {
@@ -3649,6 +5761,7 @@ fn publish_preview(
 }
 
 struct ObservationProtocol {
+    progress: Option<std::sync::Weak<super::worker_progress::Run>>,
     run: RunId,
     attempt: ModelAttemptId,
     contract_ref: ContentRef,
@@ -3661,6 +5774,23 @@ struct ObservationProtocol {
     scope: maka_agent_facts::model::assembly::AttemptBinding,
 }
 impl ObservationProtocol {
+    fn progress_part(&self, part: &maka_agent_facts::model::ModelPart) {
+        if self.scope.purpose == ModelPurpose::Main
+            && let maka_agent_facts::model::ModelPart::Text {
+                text_kind: maka_agent_facts::model::TextKind::Text,
+                text,
+                provider_options,
+            } = part
+            && provider_options
+                .as_deref()
+                .and_then(maka_agent_facts::model::responses_message_phase)
+                == Some("commentary")
+            && let Some(p) = self.progress.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            p.commentary(text.chunks().flat_map(str::chars));
+        }
+    }
+
     fn continuation(
         &self,
         index: u64,
@@ -3691,6 +5821,7 @@ impl ObservationProtocol {
         send: &mpsc::Sender<Result<ModelObservation, RunError>>,
         cancellation: &CancellationToken,
     ) -> Result<bool, RunError> {
+        self.progress_part(&part);
         let continuation = self.continuation(index, &part)?;
         let replayable = continuation.is_some();
         let fact = self
@@ -3718,61 +5849,16 @@ impl ObservationProtocol {
         publish_preview(&self.preview, writer.snapshot());
         Ok(replayable)
     }
-    async fn recorded_batch(
-        &self,
-        first: u64,
-        end: u64,
-        writer: &mut maka_agent_facts::model::assembly::AttemptWriter,
-    ) -> Result<(), RunError> {
-        if first == end {
-            return Ok(());
-        }
-        let cut = self.history.capture().await?;
-        let mut next = first;
-        while next < end {
-            let parts = self
-                .state
-                .model_items(
-                    self.run,
-                    self.attempt,
-                    next.checked_sub(1),
-                    (end - next).min(256) as u32,
-                )
-                .await?;
-            if parts.is_empty() {
-                return Err(RunError::ReconciliationRequired(
-                    "committed buffered parts are missing from the original model index".into(),
-                ));
-            }
-            for part in parts {
-                let Fact::ModelObserved { index, .. } = part.fact else {
-                    unreachable!("model_items returns canonical parts")
-                };
-                let sequence = self
-                    .history
-                    .fact_sequence(&cut, self.run, part.id)
-                    .await?
-                    .ok_or_else(|| {
-                        RunError::ReconciliationRequired(
-                            "committed buffered part has no canonical sequence".into(),
-                        )
-                    })?;
-                writer.recorded(maka_agent_facts::model::assembly::PartReceipt {
-                    part: maka_agent_facts::model::recorded::RecordedPartRef {
-                        event_id: part.id.to_string(),
-                        ordinal: index,
-                    },
-                    sequence,
-                });
-                next = index + 1;
-            }
-        }
-        publish_preview(&self.preview, writer.snapshot());
-        Ok(())
-    }
 }
+struct CompletedModelTurn {
+    first_token_at: Option<UnixMillis>,
+    parts: Vec<(u64, maka_agent_facts::model::ModelPart, Option<ContentBlob>)>,
+    usage: maka_agent_facts::model::ModelUsage,
+    protocol: Value,
+}
+
 enum ReceiveOutcome {
-    Completed,
+    Completed(Option<Box<CompletedModelTurn>>),
     Steered,
 }
 
@@ -3791,6 +5877,10 @@ async fn pending_steering(log: &SessionStore, state: &Store, run: RunId) -> Resu
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stream receiver tracks optional deferred first-token timestamp across fallback paths"
+)]
 async fn receive(
     stream: &mut maka_model::ModelStream,
     writer: &mut maka_agent_facts::model::assembly::AttemptWriter,
@@ -3799,12 +5889,14 @@ async fn receive(
     send: &mpsc::Sender<Result<ModelObservation, RunError>>,
     cancellation: &CancellationToken,
     log: &SessionStore,
+    pending_first_token: &mut Option<UnixMillis>,
 ) -> Result<ReceiveOutcome, RunError> {
     use maka_agent_facts::model::{ModelEvent, recorded::ModelObservation as RawObservation};
     let private_summary = observation.scope.purpose == ModelPurpose::Summary;
     let mut pending = BTreeMap::new();
     let mut emitted = 0u64;
     let mut saw_token = false;
+    let mut saw_provider_tool = false;
     let mut clock = crate::model_time::ModelTime::new();
     let mut provider_inputs = std::collections::BTreeSet::new();
     let mut can_steer = !private_summary && observation.contract.is_some();
@@ -3813,11 +5905,29 @@ async fn receive(
     loop {
         // Only poll steering between complete event observations. Dropping a
         // partially published item could leave its tool or replay proof orphaned.
+        // If parts were buffered for coalesced closure and the stream pauses for
+        // >25ms (slow streaming response or mid-stream interruption), flush them
+        // durably so partial output remains crash-recoverable and live-observable.
+        let has_buffered = !pending.is_empty();
         let next = tokio::select! {
+            biased;
             next = stream.next() => next,
             result = &mut steering, if can_steer => {
                 result?;
                 return Ok(ReceiveOutcome::Steered);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if has_buffered => {
+                if let Some(first_at) = pending_first_token.take() {
+                    let fact = observation.witness.first_token(first_at).await?;
+                    emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+                }
+                while let Some(part) = pending.remove(&emitted) {
+                    can_steer &= observation
+                        .part(part, emitted, writer, send, cancellation)
+                        .await?;
+                    emitted += 1;
+                }
+                continue;
             }
         };
         let Some(next) = next else { break };
@@ -3842,6 +5952,30 @@ async fn receive(
             ModelEvent::ProviderToolResult { id, .. } => clock.tool_finished(id),
             _ => {}
         }
+        if !private_summary
+            && let Some(progress) = observation
+                .progress
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+        {
+            use crate::contract::WorkerProgressKind as Kind;
+            match &emission.event {
+                ModelEvent::PartStarted { text_kind, .. } => progress.phase(
+                    if *text_kind == maka_agent_facts::model::TextKind::Thinking {
+                        Kind::Thinking
+                    } else {
+                        Kind::Generating
+                    },
+                ),
+                ModelEvent::ToolCall(call) if call.provider_executed => progress.start(
+                    &call.id,
+                    &call.name,
+                    call.input.as_json().unwrap_or(&serde_json::Value::Null),
+                ),
+                ModelEvent::ProviderToolResult { id, .. } => progress.finish(id),
+                _ => {}
+            }
+        }
         let finished = matches!(&emission.event, ModelEvent::Finished { .. });
         let model_time_ms = finished.then(|| clock.millis()).flatten();
         let first_token = !saw_token
@@ -3858,13 +5992,31 @@ async fn receive(
         if !private_summary {
             publish_preview(&observation.preview, writer.snapshot());
         }
+        if !private_summary
+            && matches!(&observations[..], [.., RawObservation::Part(_)])
+            && !saw_provider_tool
+        {
+            for event in &observations {
+                if let RawObservation::Part(record) = event
+                    && matches!(
+                        record.part.as_ref(),
+                        maka_agent_facts::model::ModelPart::ToolCall { call }
+                            if call.provider_executed
+                    )
+                {
+                    saw_provider_tool = true;
+                }
+            }
+        }
         if first_token {
-            let fact = observation
-                .witness
-                .first_token(observation_time(at)?)
-                .await?;
+            let first_at = observation_time(at)?;
             saw_token = true;
-            emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+            if private_summary || saw_provider_tool {
+                let fact = observation.witness.first_token(first_at).await?;
+                emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+            } else {
+                *pending_first_token = Some(first_at);
+            }
         }
         if item_acceptance && !private_summary && !finished {
             for event in observations {
@@ -3872,11 +6024,17 @@ async fn receive(
                     pending.insert(record.ordinal, record.part.as_ref().clone());
                 }
             }
-            while let Some(part) = pending.remove(&emitted) {
-                can_steer &= observation
-                    .part(part, emitted, writer, send, cancellation)
-                    .await?;
-                emitted += 1;
+            if saw_provider_tool {
+                if let Some(first_at) = pending_first_token.take() {
+                    let fact = observation.witness.first_token(first_at).await?;
+                    emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+                }
+                while let Some(part) = pending.remove(&emitted) {
+                    can_steer &= observation
+                        .part(part, emitted, writer, send, cancellation)
+                        .await?;
+                    emitted += 1;
+                }
             }
         }
         if finished {
@@ -3890,9 +6048,9 @@ async fn receive(
                     .filter(|record| record.ordinal >= first_buffered)
                 {
                     let part = record.part.as_ref().clone();
+                    observation.progress_part(&part);
                     let continuation = observation.continuation(record.ordinal, &part)?;
                     buffered.push((record.ordinal, part, continuation));
-                    emitted = record.ordinal + 1;
                 }
             }
             let summary = if private_summary {
@@ -3923,6 +6081,16 @@ async fn receive(
                 summary,
             })
             .map_err(RunError::Json)?;
+            if !private_summary {
+                return Ok(ReceiveOutcome::Completed(Some(Box::new(
+                    CompletedModelTurn {
+                        first_token_at: pending_first_token.take(),
+                        parts: buffered,
+                        usage: step.usage,
+                        protocol,
+                    },
+                ))));
+            }
             let fact = observation
                 .witness
                 .closed_with_parts(
@@ -3934,13 +6102,8 @@ async fn receive(
                     witnessed_at()?,
                 )
                 .await?;
-            if !private_summary {
-                observation
-                    .recorded_batch(first_buffered, emitted, writer)
-                    .await?;
-            }
             emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
-            return Ok(ReceiveOutcome::Completed);
+            return Ok(ReceiveOutcome::Completed(None));
         }
     }
     Err(maka_model::ModelError::Adapter(
@@ -4048,7 +6211,7 @@ fn run_went_through_skill_preparation(
             None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
         ) || matches!(
             &source.message.origin,
-            Some(maka_agent_facts::message::MessageOrigin::Session { execution })
+            Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })
                 if execution.session_id != session_id
         )
     })
@@ -4367,6 +6530,48 @@ fn recovery_for_failure(
     })
 }
 
+/// Format a concise MCP tool inventory only on the first Model turn with
+/// selected MCP tools or when a Run's frozen selected `mcp__*` tool set
+/// differs from its actual predecessor Run in session history. Computing this
+/// during model-input projection keeps queued edits/removals accurate, leaves
+/// persisted user messages clean, and preserves byte-identical KV prefix caches.
+fn mcp_context_section(
+    servers: &std::collections::BTreeMap<String, Vec<String>>,
+    previous: Option<&std::collections::BTreeSet<String>>,
+) -> (Option<String>, std::collections::BTreeSet<String>) {
+    let current: std::collections::BTreeSet<String> = servers
+        .values()
+        .flat_map(|tools| tools.iter().cloned())
+        .collect();
+    let changed = match previous {
+        None => !current.is_empty(),
+        Some(prev) => prev != &current,
+    };
+    if !changed {
+        return (None, current);
+    }
+    let mut section = String::from("<mcp_servers>\n");
+    if servers.is_empty() {
+        section.push_str("No external MCP servers are currently connected.\n");
+    } else {
+        section.push_str(
+            "Connected MCP servers available as tools (inspect schemas via ALL_TOOLS or tool_search):\n",
+        );
+        for (server, tools) in servers {
+            section.push_str(&format!("- {server}: {}\n", tools.join(", ")));
+        }
+    }
+    section.push_str("</mcp_servers>");
+    (Some(section), current)
+}
+
+fn append_mcp_section(content: &mut maka_agent_facts::input::MessageInput, section: &str) {
+    if !content.text.is_empty() {
+        content.text.push_str("\n\n");
+    }
+    content.text.push_str(section);
+}
+
 pub(crate) async fn append_continuation_cue(
     language: maka_agent_facts::language::Language,
     messages: &mut preparation::PromptBuilder,
@@ -4412,354 +6617,137 @@ fn format_retry_diagnostic(error: &RunError, now_unix_ms: u64) -> String {
 }
 
 #[cfg(test)]
-mod retry_wait_cap_tests {
+mod policy_tests {
     use super::*;
-    use maka_agent_facts::composition::SourceKind;
-    use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
-
-    fn probe(retry_at: u64) -> Result<RecoveryEvidence, RunError> {
-        let failure = ProviderFailure::new(
-            ProviderFailureReason::RateLimit,
-            "slow down",
-            true,
-            Some(retry_at),
-        );
-        recovery_for_failure(
-            &RunError::Model(maka_model::ModelError::Provider(failure)),
-            RunId::new(),
-            ModelAttemptId::new(),
-            ContentBlob::json(&"req").unwrap().reference().clone(),
-            SourceRevision {
-                kind: SourceKind::ModelAdapter,
-                name: "maka-model".into(),
-                package_id: "maka-model".into(),
-                entry_id: "maka-model".into(),
-                activation: "act".into(),
-                revision: "1".into(),
-            },
-            &[],
-            false,
-        )
-    }
-
-    #[test]
-    fn retry_after_wait_cap_blocks_over_fifteen_minutes_and_overflows() {
-        let now = ProviderFailure::now_unix_ms();
-        assert!(matches!(
-            probe(now + 60_000).unwrap().recovery,
-            AttemptRecovery::FrozenRetrySafe {
-                not_before: Some(_)
-            }
-        ));
-        assert!(!retry_wait_exceeded(now + MAX_RETRY_WAIT_MS, now));
-        assert!(retry_wait_exceeded(now + MAX_RETRY_WAIT_MS + 1, now));
-        for huge in [now + 16 * 60_000, 1_796_795_144_326_640, u64::MAX] {
-            assert!(
-                matches!(
-                    probe(huge).unwrap().recovery,
-                    AttemptRecovery::Blocked { .. }
-                ),
-                "expected blocked for retry_at={huge}"
-            );
-        }
-        let iso = format_retry_diagnostic(
-            &RunError::Model(maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::RateLimit,
-                "slow down",
-                true,
-                Some(now + 16 * 60_000),
-            ))),
-            now,
-        );
-        assert!(iso.contains("the service asks to retry after 20"), "{iso}");
-        let overflow = format_retry_diagnostic(
-            &RunError::Model(maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::RateLimit,
-                "slow down",
-                true,
-                Some(u64::MAX),
-            ))),
-            now,
-        );
-        assert!(overflow.contains("more than 15 minutes"), "{overflow}");
-    }
-
-    #[test]
-    fn context_overflow_terminal_outcome_interrupts_main_and_closes_summary() {
-        let no_output = RunError::Model(maka_model::ModelError::ContextOverflow {
-            observed_output: false,
-        });
-        assert_eq!(terminal_outcome(&no_output, ModelPurpose::Main), None);
-        assert_eq!(
-            terminal_outcome(&no_output, ModelPurpose::Summary),
-            Some(maka_agent_facts::accounting::Outcome::Error)
-        );
-    }
-}
-
-#[cfg(test)]
-mod withheld_recovery_tests {
-    use super::*;
-    use maka_agent_facts::{
-        accounting::Outcome,
-        context::ModelFailureProtocol,
-        durable::StepId,
-        model::error::{ProviderFailure, ProviderFailureReason},
+    use maka_agent_facts::configuration::{
+        InputModalities, MediaTransportCapabilities, ModelCapabilities,
     };
-    use maka_agent_state::fold::{Attempt, ModelClosure};
+    use maka_model::{ProviderConfig, ProviderKind};
 
-    fn withheld_attempt() -> Attempt {
-        let protocol = ModelFailureProtocol {
-            failure: maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::Withheld,
-                "refused",
-                false,
-                None,
-            )),
-            transport: None,
-        };
-        Attempt {
-            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-            step: StepId::new(),
-            admission: None,
-            observed: 0,
-            semantic: false,
-            has_tools: false,
-            recovery: None,
-            closed: Some(ModelClosure {
-                outcome: Outcome::Error,
-                diagnostic: Some("refused".into()),
-                usage: Default::default(),
-                protocol: serde_json::to_value(protocol).unwrap(),
-            }),
-            interrupted: None,
-            retry: None,
-            private_partial: None,
-            source_failure: None,
+    fn sample_provider(
+        vision: Option<bool>,
+        modalities: InputModalities,
+        media_transport: MediaTransportCapabilities,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            remote: None,
+            adapter: None,
+            connection_id: Some("conn-1".into()),
+            kind: ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.3-astra".into(),
+            auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            capabilities: ModelCapabilities {
+                vision,
+                ..Default::default()
+            },
+            image_input: None,
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: modalities,
+            media_transport,
         }
     }
 
     #[test]
-    fn withheld_before_ignores_proactive_summary_and_blocks_second_main_attempt() {
-        let mut attempts = BTreeMap::new();
-        let proactive = ModelAttemptId::new();
-        let main1 = ModelAttemptId::new();
-        let main2 = ModelAttemptId::new();
-        attempts.insert(proactive, withheld_attempt());
-        attempts.insert(main1, withheld_attempt());
-        assert!(
-            !withheld_before_in(&attempts, Some(proactive), main1),
-            "proactive summary refusal must not consume main turn retry"
-        );
-        attempts.insert(main2, withheld_attempt());
-        assert!(
-            withheld_before_in(&attempts, Some(proactive), main2),
-            "second main turn refusal must be blocked"
-        );
-    }
-}
-
-#[cfg(test)]
-mod frozen_text_tests {
-    use super::*;
-
-    fn minimal_wire_value() -> Value {
-        json!({
-            "continuing": null,
-            "accepted": {
-                "binding": {
-                    "connection_id": "00000000-0000-0000-0000-000000000001",
-                    "connection_slug": "fixture",
-                    "model": "fixture-model"
-                },
-                "thinking_level": null,
-                "tool_mode": "code_mode",
-                "editing_tools": "structured",
-                "public_model": {
-                    "id": "fixture-model",
-                    "displayName": "Fixture",
-                    "description": "",
-                    "contextWindow": 8192,
-                    "maxOutputTokens": 1024,
-                    "thinkingLevels": [],
-                    "structuredOutput": false,
-                    "lastUpdated": "2026-01-01",
-                    "capabilities": {
-                        "vision": false,
-                        "reasoning": false,
-                        "functionCalling": true,
-                        "imageGeneration": false
-                    },
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                },
-                "provider": {
-                    "packageId": "maka.providers",
-                    "entryId": "maka.providers",
-                    "scope": "profile",
-                    "name": "fixture"
-                },
-                "route": {
-                    "adapter": "chat-completions",
-                    "protocol": { "openai_compatible": { "name": "fixture" } },
-                    "base_url": "http://127.0.0.1:1/v1"
-                },
-                "model_override": { "codeMode": true, "applyPatch": false },
-                "body_overlay": null
-            },
-            "adapter": {
-                "kind": "model_adapter",
-                "name": "chat-completions",
-                "packageId": "maka.agent.agent",
-                "entryId": "maka.agent.api",
-                "activation": "act-1",
-                "revision": "rev-1"
-            },
-            "itemAcceptance": false,
-            "routeIdentity": "sha256:0",
-            "operation": "inference",
-            "language": "en",
-            "prompt": { "digest": "sha256:1", "bytes": 2 },
-            "layout": {
-                "version": 2,
-                "message_count": 1,
-                "index_offset": 0,
-                "byte_len": 2,
-                "identity": "0",
-                "breakdown": {
-                    "system": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "user": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "assistant": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "tool": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "toolSchemas": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "counts": { "messages": 1, "media": 0, "toolCalls": 0, "toolResults": 0, "tools": 0 }
-                }
-            },
-            "coveredPrefix": null,
-            "normalization": null,
-            "wire": { "format": "chat_completions", "codec": "{}", "identity": "0" },
-            "notifications": [],
-            "recoveredCells": [],
-            "toolChoice": "auto"
-        })
-    }
-
-    #[tokio::test]
-    async fn shared_system_text_deduplicates_on_seal_and_rejects_inline_fields() {
-        let shared = "You are a concise coding assistant.";
-        let base = minimal_wire_value();
-
-        // 1. Legacy inline fields are rejected directly at deserialization.
-        for (field, value) in [
-            ("instructions", json!(shared)),
-            (
-                "system",
-                json!({ "text": shared, "policy_revision": 1, "sources": [] }),
-            ),
-        ] {
-            let mut legacy = base.clone();
-            legacy[field] = value;
-            assert!(
-                serde_json::from_value::<FrozenInput>(legacy).is_err(),
-                "inline {field} field must be rejected"
-            );
-        }
-
-        // 2. Identical instructions and system.text collapse into one shared content blob.
-        let mut to_seal: FrozenInput = serde_json::from_value(base).unwrap();
-        to_seal.instructions = Some(shared.to_owned());
-        to_seal.system = Some(SystemPrompt {
-            text: shared.to_owned(),
-            policy_revision: 1,
-            sources: Vec::new(),
+    fn legacy_vision_policy_matches_capabilities_vision_and_survives_compaction_redispatch() {
+        let legacy_provenance = json!({
+            "modelInputPolicy": { "vision": true, "imageInput": null }
         });
-        let (bytes, blobs) = to_seal.seal_bytes().unwrap();
-        assert_eq!(
-            blobs.len(),
-            1,
-            "identical texts must deduplicate to one blob"
-        );
-        let expected_ref = ContentBlob::json(&shared).unwrap().reference().clone();
-        assert_eq!(blobs[0].reference(), &expected_ref);
-        let wire: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            wire.get("instructions").is_none(),
-            "wire omits inline instructions: {wire}"
-        );
-        assert!(
-            wire.get("system").is_none(),
-            "wire omits inline system: {wire}"
-        );
-        assert_eq!(to_seal.text_refs(), vec![expected_ref.clone()]);
-        assert!(to_seal.content_refs().contains(&expected_ref));
-
-        // 3. Round-trip reload restores both texts and preserves content_refs().
-        let reloaded: FrozenInput = serde_json::from_slice(&bytes).unwrap();
-        let hydrated = hydrate_frozen_input(reloaded, |reference| {
-            let blob_ref = expected_ref.clone();
-            async move {
-                assert_eq!(reference, blob_ref);
-                Ok(shared.to_owned())
-            }
-        })
-        .await
+        let legacy_route_baseline = preparation::route_identity(&sample_provider(
+            None,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        ))
         .unwrap();
-        assert_eq!(hydrated.instructions.as_deref(), Some(shared));
-        assert_eq!(
-            hydrated.system.as_ref().map(|s| s.text.as_str()),
-            Some(shared)
-        );
-        assert_eq!(hydrated.content_refs(), to_seal.content_refs());
-    }
 
-    #[test]
-    fn append_skill_deduplicates_identical_catalog_sections() {
-        let source = |rev: &str| SourceRevision {
-            kind: maka_agent_facts::composition::SourceKind::Input,
-            name: "maka.agent.skills".into(),
-            package_id: "maka.skills".into(),
-            entry_id: "skills".into(),
-            activation: "act".into(),
-            revision: rev.into(),
-        };
-        let mut system = Some(SystemPrompt {
-            text: "Base instructions".into(),
-            policy_revision: 1,
-            sources: Vec::new(),
+        // Upgraded provider has explicit text-only modalities (image=false) + vision=None,
+        // plus newly enabled OpenAI Files API media_transport.
+        let mut adopted_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut adopted_provider).unwrap();
+        assert_eq!(
+            adopted_provider.input_modalities,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            }
+        );
+        assert_eq!(
+            adopted_provider.media_transport,
+            MediaTransportCapabilities::default()
+        );
+        assert_eq!(
+            preparation::route_identity(&adopted_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Second dispatch after compaction keeps the original legacy provenance untouched,
+        // so fresh provider capture validates and reproduces the exact same route_identity.
+        let mut redispatch_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut redispatch_provider).unwrap();
+        assert_eq!(
+            preparation::route_identity(&redispatch_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Mismatched legacy vision (false vs capabilities.vision=None -> true) is rejected.
+        let mismatched = json!({
+            "modelInputPolicy": { "vision": false, "imageInput": null }
         });
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-1")],
-            },
-        );
-        // Repeated merge (e.g. steering or ancestry replay) with the same catalog text
-        // must not mutate system.text and invalidate the prompt cache prefix.
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-1"), source("rev-2")],
-            },
-        );
-        let merged = system.as_ref().unwrap();
-        assert_eq!(merged.text, "Base instructions\n\nAvailable skills: alpha");
-        assert_eq!(merged.sources, vec![source("rev-1"), source("rev-2")]);
+        assert!(validate_provider_input_policy(&mismatched, &mut redispatch_provider).is_err());
 
-        // A genuinely updated catalog still appends once.
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha, beta".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-3")],
+        // New modalities-format policy remains strict without relaxing to legacy semantics.
+        let modern_provenance = json!({
+            "modelInputPolicy": {
+                "modalities": { "image": false, "audio": false, "video": false, "pdf": false },
+                "imageInput": null
+            }
+        });
+        let mut audio_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: false,
+                pdf: false,
             },
+            MediaTransportCapabilities::default(),
         );
-        assert_eq!(
-            system.as_ref().unwrap().text,
-            "Base instructions\n\nAvailable skills: alpha\n\nAvailable skills: alpha, beta"
-        );
+        assert!(validate_provider_input_policy(&modern_provenance, &mut audio_provider).is_err());
     }
 }

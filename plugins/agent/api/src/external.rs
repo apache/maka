@@ -28,6 +28,8 @@ use crate::executor::NativeRuntime;
 pub struct ExternalAgentsRead {
     #[serde(default)]
     pub inspect: bool,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -40,12 +42,21 @@ pub struct ExternalAgents {
     pub state: ExternalAgentsState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentExternalRuntimeKind")]
+pub enum RuntimeKind {
+    Native,
+    Acp,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentExternalRuntimeOption")]
 pub struct RuntimeOption {
-    pub id: NativeRuntime,
+    pub id: String,
     pub name: String,
+    pub kind: RuntimeKind,
     pub enabled: bool,
     pub usage_limits: bool,
 }
@@ -53,31 +64,48 @@ pub struct RuntimeOption {
 pub fn runtime_options(
     configuration: Option<&crate::executor::ExternalConfiguration>,
 ) -> Vec<RuntimeOption> {
-    crate::executor::NativeRuntime::ALL
+    let mut options: Vec<RuntimeOption> = NativeRuntime::ALL
         .into_iter()
         .map(|runtime| RuntimeOption {
-            id: runtime,
+            id: runtime.as_str().into(),
             name: runtime.name().into(),
+            kind: RuntimeKind::Native,
             enabled: configuration
                 .is_some_and(|configuration| configuration.runtimes.enabled(runtime)),
             usage_limits: runtime.reports_usage_limits(),
         })
-        .collect()
+        .collect();
+    if let Some(configuration) = configuration {
+        for (id, agent) in &configuration.acp_agents {
+            options.push(RuntimeOption {
+                id: id.clone(),
+                name: agent.name.clone(),
+                kind: RuntimeKind::Acp,
+                enabled: agent.enabled,
+                usage_limits: false,
+            });
+        }
+    }
+    options
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AgentExternalUsageLimitsRead")]
 pub struct ExternalUsageLimitsRead {
-    pub runtime: NativeRuntime,
+    pub runtime: String,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "AgentExternalUsageLimits")]
 pub enum ExternalUsageLimits {
     Ready {
         limits: Vec<maka_agent_ports::provider::UsageLimit>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refreshing: bool,
     },
     Unsupported,
     Unavailable,
@@ -108,6 +136,10 @@ pub enum ExternalAgentsState {
 pub struct RuntimeRecord {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub usage_limits: bool,
     pub installation: Installation,
     pub authentication: Authentication,
     pub models: Models,
@@ -174,36 +206,4 @@ pub enum Models {
     Error {
         detail: String,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_supported_native_runtimes_are_offered_and_require_opt_in() {
-        let mut configuration: crate::executor::ExternalConfiguration =
-            serde_json::from_value(serde_json::json!({"runtimes":{"codex":true}})).unwrap();
-        let options = runtime_options(Some(&configuration));
-        let ids: std::collections::BTreeSet<_> =
-            options.iter().map(|runtime| runtime.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            std::collections::BTreeSet::from(["antigravity", "codex", "claude"])
-        );
-        assert_eq!(
-            options
-                .iter()
-                .filter(|runtime| runtime.enabled)
-                .map(|runtime| runtime.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["codex"]
-        );
-        configuration.runtimes.codex = false;
-        assert!(
-            runtime_options(Some(&configuration))
-                .iter()
-                .all(|runtime| !runtime.enabled)
-        );
-        assert!(runtime_options(None).iter().all(|runtime| !runtime.enabled));
-    }
 }

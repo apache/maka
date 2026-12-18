@@ -54,6 +54,7 @@ export function initCodeTabs() {
         } catch {}
       });
       tab.addEventListener('keydown', (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         let next = -1;
         if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
         else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;

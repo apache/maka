@@ -154,10 +154,10 @@ const SPARK_POINTS = 24;
 const SPARK_SMOOTH = 4;
 /** The newest point's ring at its widest: the canvas reaches this far past
  * the plot on every side, so the ring is never clipped. */
-const RING = 10;
+const RING = 8;
 /** The plot's size. */
-const SPARK_W = 104;
-const SPARK_H = 38;
+const SPARK_W = 84;
+const SPARK_H = 22;
 /** The shortest time between two pulses of a row (ms): each one completes. */
 const PULSE_GAP = 600;
 
@@ -305,9 +305,6 @@ function StockRow(props: { market: Market; stock: Stock; first: boolean; onPress
       class={props.wide ? (props.active ? "bg-accent" : "hover:bg-card") : undefined}
       style={{ height: 64, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, cursor: props.wide ? "pointer" : undefined }}
     >
-      <If when={props.active}>
-        <View style={{ position: "absolute", top: 14, bottom: 14, left: 0, width: 3, borderRadius: 1.5, backgroundColor: colors.accent }} />
-      </If>
       <If when={!props.first}>
         <View style={{ position: "absolute", top: 0, left: 16, right: 0, height: 1, backgroundColor: colors.line }} />
       </If>

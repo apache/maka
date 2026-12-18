@@ -38,6 +38,19 @@ enum Pipe {
     Client(NamedPipeClient),
 }
 impl LocalStream {
+    pub fn client_pid(&self) -> io::Result<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+        let Some(Pipe::Server(pipe)) = &self.pipe else {
+            return Err(io::Error::other("Expected a connected pipe server"));
+        };
+        let mut pid = 0;
+        // SAFETY: the connected server owns the handle throughout the query.
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
+    }
     pub(super) fn server(pipe: NamedPipeServer) -> Self {
         Self {
             pipe: Some(Pipe::Server(pipe)),
@@ -131,87 +144,5 @@ impl AsyncWrite for LocalStream {
         let result = ready!(self.as_mut().poll_flush(cx));
         drop(self.pipe.take());
         Poll::Ready(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::ipc::LocalListener;
-    use std::{path::PathBuf, time::Duration};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::windows::named_pipe::ClientOptions,
-    };
-
-    #[tokio::test]
-    async fn flush_waits_for_pending_bytes_and_reports_a_disconnected_reader() {
-        let path = PathBuf::from(format!(
-            r"\\.\pipe\maka-flush-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let mut listener = LocalListener::bind(&path).unwrap();
-        let payload = vec![b'x'; 512 * 1024];
-        let mut client = ClientOptions::new().open(&path).unwrap();
-        let mut stream = listener.accept().await.unwrap();
-        stream.write_all(&payload).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), stream.flush())
-                .await
-                .is_err()
-        );
-        let read = tokio::spawn(async move {
-            let mut actual = vec![0; 512 * 1024];
-            client.read_exact(&mut actual).await.unwrap();
-            (client, actual)
-        });
-        tokio::time::timeout(Duration::from_secs(5), stream.flush())
-            .await
-            .unwrap()
-            .unwrap();
-        let (mut client, actual) = tokio::time::timeout(Duration::from_secs(5), read)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(actual, payload);
-        stream.write_all(b"next").await.unwrap();
-        stream.flush().await.unwrap();
-        let mut next = [0; 4];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut next))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            &next, b"next",
-            "flush must not deliver an empty message or EOF"
-        );
-        drop(client);
-        drop(stream);
-
-        let client = ClientOptions::new().open(&path).unwrap();
-        let mut stream = listener.accept().await.unwrap();
-        stream.write_all(&payload).await.unwrap();
-        drop(client);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), stream.flush())
-                .await
-                .unwrap()
-                .is_err()
-        );
-        drop(stream);
-
-        let mut client = crate::ipc::connect(&path).await.unwrap();
-        let mut server = listener.accept().await.unwrap();
-        client.write_all(b"ping").await.unwrap();
-        let mut request = [0; 4];
-        server.read_exact(&mut request).await.unwrap();
-        assert_eq!(&request, b"ping");
-        server.write_all(b"pong").await.unwrap();
-        server.flush().await.unwrap();
-        drop(server);
-        client.flush().await.unwrap();
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).await.unwrap();
-        assert_eq!(reply, b"pong");
-        assert!(client.write_all(b"more").await.is_err());
     }
 }

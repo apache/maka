@@ -16,6 +16,7 @@ on:
       - "crates/nsh-core/**"
       - "crates/nsh-dev/**"
       - "crates/nsh-engine/**"
+      - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
@@ -39,6 +40,7 @@ on:
       - "examples/tasks/**"
       - "examples/tasks-rs/**"
       - "examples/extra/**"
+      - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -105,13 +107,13 @@ jobs:
         run: echo "RUST_MIN_STACK=268435456" >> "$GITHUB_ENV"
       - name: Install GTK 4 and GStreamer
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      # The self-hosted runner is shared: install the toolchain without
+      # The self-hosted runners are shared: install the toolchain without
       # making it the machine's default (RUSTUP_TOOLCHAIN picks it).
       - name: Setup Rust (self-hosted)
         if: runner.environment == 'self-hosted'
@@ -129,7 +131,7 @@ jobs:
         with:
           cache: rust-app
       - name: Clippy
-        run: cargo clippy -p gallery-native -p nsh-extra --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/speech --locked -- -D warnings
+        run: cargo clippy -p gallery-native -p nsh-extra --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
       # Without the optional features: no naga, wgpu, syntect, RaTeX, ropey,
       # imara-diff; no `zlib` or `crypto` module.
       - name: Check macOS without optional features
@@ -142,7 +144,7 @@ jobs:
       # gallery's features, so nothing is built twice. nsh-extra's with
       # every module on: off the phones, their APIs and backends.
       - name: Test the crate
-        run: cargo test -p gallery-native -p nsh-extra --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
+        run: cargo test -p gallery-native -p nsh-extra --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
       - name: Check the native dependency graph
         run: |
           cargo tree -p gallery-native --locked -e normal > "$RUNNER_TEMP/rust-app-dependencies.txt"
@@ -174,20 +176,36 @@ jobs:
       # C code (zstd) clang and llvm-ar. The describe program links the gallery's crate,
       # whose native entry (`cargo run`) uses GTK 4 on Linux.
       - name: Install clang, LLVM, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      # The script of the page `nsh package --target web` writes.
+      - name: Test the packaged page's script
+        run: node --test crates/nsh-cli/src/web/start.test.mjs
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
         uses: ./.github/actions/cargo
         with:
           cache: rust-app-web
-      # nsh-extra's web code (the browser's Web Speech API), which no other
-      # job compiles: the native jobs build it empty.
+      # nsh-extra's web code (the browser's geolocation, Web Share and Web
+      # Speech APIs), which no other job compiles: the native jobs build it
+      # empty.
       - name: Clippy nsh-extra for the web
-        run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/speech --locked -- -D warnings
+        run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
+      # The web runtime's unit tests (what it encodes for the page): the
+      # crate is wasm32 only, so they run under Node's WASI. A panic aborts
+      # the run, so the first failure ends it, and only uncaptured output
+      # shows its message. zstd's C code builds against its own headers and
+      # clang's: Ubuntu's clang would otherwise take the host's libc headers
+      # for wasm32-wasip1 (there is no WASI sysroot).
+      - name: Test the web runtime
+        env:
+          AR_wasm32_wasip1: llvm-ar
+          CFLAGS_wasm32_wasip1: -nostdlibinc
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/ci/wasi-test.mjs
+        run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked -- --nocapture
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
       - name: Publish the Rust gallery for the web
@@ -215,8 +233,14 @@ jobs:
           # bundler or parser. Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
+          # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
+          # test` to `.nsh/rust` (each keyed by whether it unifies features).
           check() {
-            cargo tree --manifest-path examples/gallery-rs/.nsh/rust/Cargo.toml \
+            case "$1" in
+              describe) workspace=rust-describe ;;
+              *) workspace=rust ;;
+            esac
+            cargo tree --manifest-path "examples/gallery-rs/.nsh/$workspace/Cargo.toml" \
               -p "nsh-app-gallery-native-$1" -e normal --target all \
               > "$RUNNER_TEMP/$1-dependencies.txt"
             if grep -E "$2" "$RUNNER_TEMP/$1-dependencies.txt"; then
@@ -240,6 +264,27 @@ jobs:
       # checking them (`skipLibCheck`), which would hide a broken one.
       - name: Type-check the generated declarations
         run: ./target/debug/nsh check examples/counter -- --skipLibCheck false
+      # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
+      # focus a press gives, the keymap's shortcuts; and
+      # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
+      # step runs the engine on the page) in Chrome on pull requests that
+      # touch the web backend, the components or the test runner; the full
+      # set below runs on main.
+      - name: Check whether the web smoke set applies
+        if: github.event_name == 'pull_request'
+        id: web-smoke
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh pr diff ${{ github.event.pull_request.number }} -R "$GITHUB_REPOSITORY" --name-only \
+            | grep -qE '^(crates/nsh-platform-web/|crates/nsh-base/|crates/nsh-testing/|examples/gallery/tests/(smoke\.test|fixtures/smoke-)|\.github/workflows/rust-app\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run the smoke set in Chrome
+        if: github.event_name != 'pull_request' || steps.web-smoke.outputs.run == 'true'
+        run: |
+          ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
       # The same tests in the runner's Chrome, headless, with the browser's
       # trusted input (`nsh test --target web`): those a real platform runs
       # (real time). The slowest part of the job: main's scheduled runs only.
@@ -261,6 +306,11 @@ jobs:
           ./target/debug/nsh test examples/gallery/tests/rich-editor.test.tsx --target web --filter 'Backspace after the caret moves'
           # The browser's own `<video>`: its end, seeks and leaving the page.
           ./target/debug/nsh test crates/nsh-platform-web/tests/video --target web
+          # A copy across blocks: a blank line between them (#4139).
+          ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
+          # One Escape in a dialog's field closes the dialog.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web
@@ -275,3 +325,9 @@ jobs:
           ls "$site"/app.*.js
           node crates/nsh-platform-web/web/browser/package-size.mjs "$site" --require-browser
           grep -q rust-exports/native "$site"/nsh.*.wasm
+      - name: Check that a blank web runtime leaves url and idna out
+        run: |
+          # Packaging a TSX app builds the linkable `nsh-browser.wasm`; verify
+          # a blank page's pruned runtime does not pull `url`, `idna` or ICU back in.
+          ./target/debug/nsh package examples/counter --target web -o target/counter-web
+          cargo test -p nsh-cli --bin nsh blank_page_leaves_out_url_and_idna --locked -- --ignored

@@ -27,12 +27,67 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Location {
-    id: LocationId,
-    root: Arc<Dir>,
-    path: PathBuf,
+fn settings_projection(configuration: &Value, redacted: bool) -> (Value, bool) {
+    let url = configuration.get("url");
+    let display_url = url
+        .and_then(Value::as_str)
+        .and_then(crate::mcp::display_http_url);
+    let has_literal_credentials = (url.is_some() && !matches!(display_url, Some((_, false))))
+        || ["env", "headers"].iter().any(|key| {
+            configuration.get(key).is_some_and(|value| {
+                !value.is_null() && !value.as_object().is_some_and(|fields| fields.is_empty())
+            })
+        });
+    let configuration = if redacted {
+        serde_json::Value::Object(
+            [
+                "type",
+                "url",
+                "command",
+                "args",
+                "cwd",
+                "disabled",
+                "passEnv",
+                "headerEnv",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                let value = if key == "url" {
+                    Value::String(display_url.as_ref()?.0.clone())
+                } else {
+                    configuration.get(key)?.clone()
+                };
+                Some((key.to_owned(), value))
+            })
+            .collect(),
+        )
+    } else {
+        configuration.clone()
+    };
+    (configuration, has_literal_credentials)
+}
+
+#[derive(Clone)]
+pub(super) struct Location {
+    pub(super) id: LocationId,
+    pub(super) root: Arc<Dir>,
+    pub(super) path: PathBuf,
 }
 impl Location {
+    pub(super) fn file_path(&self) -> String {
+        self.path.join("mcp.json").to_string_lossy().into_owned()
+    }
+    pub(super) fn ensure_dir(&self) -> Result<bool, String> {
+        let name = self.id.configuration_directory();
+        match self.root.create_dir(name) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+    pub(super) fn remove_dir_if_empty(&self) {
+        let _ = self.root.remove_dir(self.id.configuration_directory());
+    }
     fn directory(&self, create: bool) -> Result<Option<Dir>, String> {
         let name = self.id.configuration_directory();
         if create {
@@ -48,7 +103,7 @@ impl Location {
             Err(error) => Err(error.to_string()),
         }
     }
-    fn read(&self) -> Result<files::DocumentFile, String> {
+    pub(super) fn read(&self) -> Result<files::DocumentFile, String> {
         match self.directory(false)? {
             Some(directory) => files::document(&directory),
             None => Ok(files::DocumentFile {
@@ -57,17 +112,52 @@ impl Location {
             }),
         }
     }
+    pub(super) fn write(&self, value: &Value) -> Result<(), String> {
+        let directory = self
+            .directory(true)?
+            .ok_or("MCP configuration directory unavailable")?;
+        let name = format!(".mcp-{}.json", Uuid::new_v4());
+        let result = (|| {
+            let mut file = directory
+                .open_with(
+                    &name,
+                    cap_std::fs::OpenOptions::new().write(true).create_new(true),
+                )
+                .map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            {
+                use cap_std::fs::PermissionsExt;
+                file.set_permissions(cap_std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| error.to_string())?;
+            }
+            let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+            file.write_all(&bytes).map_err(|error| error.to_string())?;
+            file.write_all(
+                b"
+",
+            )
+            .map_err(|error| error.to_string())?;
+            file.sync_all().map_err(|error| error.to_string())?;
+            directory
+                .rename(&name, &directory, "mcp.json")
+                .map_err(|error| error.to_string())
+        })();
+        if result.is_err() {
+            let _ = directory.remove_file(&name);
+        }
+        result
+    }
 }
 impl Owner {
-    async fn mcp_locations(&self, workspace: Option<Workspace>) -> Result<Vec<Location>, String> {
+    pub(super) async fn mcp_locations(
+        &self,
+        workspace: Option<Workspace>,
+    ) -> Result<Vec<Location>, String> {
         let project = match workspace {
             Some(workspace) => {
-                let (path, directory, _) = workspace::open_workspace_observation(
-                    &self.workspace_roots,
-                    &workspace,
-                    &self.managed_worktrees,
-                )
-                .await?;
+                let (path, directory, _) =
+                    workspace::open_workspace_observation(&workspace, &self.managed_worktrees)
+                        .await?;
                 debug_assert!(Path::new(&workspace.path).is_absolute());
                 Some((Arc::new(directory), path))
             }
@@ -108,7 +198,34 @@ impl Owner {
     ) -> Result<McpConfigurationList, String> {
         self.resource_work(scope, move |owner, _scope| {
             Box::pin(async move {
+                let redacted = input.redacted;
+                let workspace = input.workspace.clone();
                 let locations = owner.mcp_locations(input.workspace).await?;
+                let project_trust = if let Some(workspace) = workspace.as_ref() {
+                    if let Ok(proposal) = owner.mcp_projects.proposal(workspace).await
+                        && let (Some(path), Some(revision)) =
+                            (proposal.project_path(), proposal.project_revision.as_ref())
+                    {
+                        let decision = match owner.mcp_projects.decision(&proposal).await? {
+                            Some(maka_config::ProjectMcpDecision::Trusted) => {
+                                ProjectMcpTrustDecision::Trusted
+                            }
+                            Some(maka_config::ProjectMcpDecision::Declined) => {
+                                ProjectMcpTrustDecision::Declined
+                            }
+                            None => ProjectMcpTrustDecision::Undecided,
+                        };
+                        Some(ProjectMcpTrustStatus {
+                            path,
+                            revision: revision.clone(),
+                            decision,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 tokio::task::spawn_blocking(move || {
                     let mut selected = BTreeMap::new();
                     let mut output = Vec::new();
@@ -119,9 +236,12 @@ impl Owner {
                             for (name, configuration) in entries {
                                 let shadowed_by = selected.get(name).copied();
                                 selected.entry(name.clone()).or_insert(location.id);
+                                let (configuration, has_literal_credentials) =
+                                    settings_projection(configuration, redacted);
                                 servers.push(McpConfigurationEntry {
                                     name: name.clone(),
-                                    configuration: configuration.clone(),
+                                    configuration,
+                                    has_literal_credentials,
                                     shadowed_by,
                                 });
                             }
@@ -137,10 +257,54 @@ impl Owner {
                             servers,
                         });
                     }
-                    Ok(McpConfigurationList { locations: output })
+                    Ok(McpConfigurationList {
+                        locations: output,
+                        project_trust,
+                    })
                 })
                 .await
                 .map_err(|error| error.to_string())?
+            })
+        })
+        .await
+    }
+    pub(crate) async fn set_project_mcp_decision(
+        self: &Arc<Self>,
+        input: McpProjectTrustChange,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<McpProjectTrustChangeResult, String> {
+        self.resource_work(scope, move |owner, _scope| {
+            Box::pin(async move {
+                workspace::validate(
+                    &input.workspace,
+                    &owner.managed_worktrees,
+                )
+                .await?;
+                let proposal = owner.mcp_projects.proposal(&input.workspace).await?;
+                if proposal.project_revision.as_deref() != Some(input.revision.as_str()) {
+                    return Ok(McpProjectTrustChangeResult::Changed);
+                }
+                match input.decision {
+                    ProjectMcpDecisionInput::Trusted => {
+                        owner.mcp_projects.trust(&proposal).await?;
+                    }
+                    ProjectMcpDecisionInput::Declined => {
+                        owner.mcp_projects.decline(&proposal).await?;
+                        if let Err(error) = owner
+                            .mcp_projects
+                            .drop_stale_for_scope(Some(&input.workspace))
+                            .await
+                        {
+                            tracing::warn!(error = %error, "MCP stale snapshot retirement failed after decision update");
+                        }
+                    }
+                }
+                owner
+                    .store
+                    .owned_root()
+                    .map_err(|_| "agent_root_unavailable")?
+                    .capability_source_changed();
+                Ok(McpProjectTrustChangeResult::Saved)
             })
         })
         .await
@@ -152,6 +316,7 @@ impl Owner {
     ) -> Result<McpConfigurationResult, String> {
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
+                let workspace = input.workspace.clone();
                 let locations = owner.mcp_locations(input.workspace).await?;
                 let location = locations
                     .into_iter()
@@ -161,7 +326,7 @@ impl Owner {
                     .store
                     .owned_root()
                     .map_err(|error| error.to_string())?;
-                tokio::task::spawn_blocking(move || {
+                let outcome = tokio::task::spawn_blocking(move || {
                     let result = (|| {
                         root.validate_current().map_err(|error| error.to_string())?;
                         let _lease = maka_event_log::root::FileLease::acquire(
@@ -206,7 +371,7 @@ impl Owner {
                                     server.remove(key);
                                 }
                                 server.extend(fields.clone());
-                                let server = Value::Object(server);
+                                let server = serde_json::Value::Object(server);
                                 files::validate_server(
                                     &input.name,
                                     server.clone(),
@@ -221,46 +386,33 @@ impl Owner {
                         if scope.cancellation.is_cancelled() {
                             return Err("MCP configuration change cancelled".into());
                         }
-                        let directory = location
-                            .directory(true)?
-                            .ok_or("MCP configuration directory unavailable")?;
-                        let name = format!(".mcp-{}.json", Uuid::new_v4());
-                        let result = (|| {
-                            let mut file = directory
-                                .open_with(
-                                    &name,
-                                    cap_std::fs::OpenOptions::new().write(true).create_new(true),
-                                )
-                                .map_err(|error| error.to_string())?;
-                            #[cfg(unix)]
-                            {
-                                use cap_std::fs::PermissionsExt;
-                                file.set_permissions(cap_std::fs::Permissions::from_mode(0o600))
-                                    .map_err(|error| error.to_string())?;
-                            }
-                            let bytes = serde_json::to_vec_pretty(&value)
-                                .map_err(|error| error.to_string())?;
-                            file.write_all(&bytes).map_err(|error| error.to_string())?;
-                            file.write_all(b"\n").map_err(|error| error.to_string())?;
-                            file.sync_all().map_err(|error| error.to_string())?;
-                            directory
-                                .rename(&name, &directory, "mcp.json")
-                                .map_err(|error| error.to_string())
-                        })();
-                        if result.is_err() {
-                            let _ = directory.remove_file(&name);
-                        }
-                        result?;
+                        location.write(&value)?;
                         root.capability_source_changed();
                         Ok(McpConfigurationResult::Saved)
                     })();
-                    Ok(match result {
+                    Ok::<_, String>(match result {
                         Ok(result) => result,
                         Err(reason) => McpConfigurationResult::Rejected { reason },
                     })
                 })
                 .await
-                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())??;
+                if matches!(outcome, McpConfigurationResult::Saved) {
+                    let scope_workspace = matches!(
+                        input.location,
+                        LocationId::ProjectMaka | LocationId::ProjectAgents
+                    )
+                    .then_some(workspace.as_ref())
+                    .flatten();
+                    if let Err(error) = owner
+                        .mcp_projects
+                        .drop_stale_for_scope(scope_workspace)
+                        .await
+                    {
+                        tracing::warn!(error = %error, "MCP stale snapshot retirement failed after configuration save");
+                    }
+                }
+                Ok(outcome)
             })
         })
         .await

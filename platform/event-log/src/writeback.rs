@@ -39,6 +39,10 @@ pub trait Statement: Send + Sized + 'static {
     type Value: Send + 'static;
     type Output: Send + 'static;
     const PREPARE_OFF_THREAD: bool = false;
+    /// Return whether this instance should run `prepare` on the off-thread pool.
+    fn needs_prepare(&self) -> bool {
+        Self::PREPARE_OFF_THREAD
+    }
     /// Drop-only owners of prepared inputs, retained through writer settlement.
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         Vec::new()
@@ -46,7 +50,23 @@ pub trait Statement: Send + Sized + 'static {
     fn prepare(self) -> Result<Self, StoreError> {
         Ok(self)
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError>;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError>;
+    /// Whether this statement can safely run in a no-SAVEPOINT optimistic multi-request
+    /// batch (rolled back and re-executed once with SAVEPOINT isolation if a peer hits
+    /// an isolated rejection). Override to false only for rare statements with
+    /// unavoidable pre-COMMIT non-SQLite side effects.
+    fn allows_optimistic_batch(&self) -> bool {
+        true
+    }
+    /// Optional deterministic derived-index finalization executed inside the
+    /// same outer SQLite transaction after all per-request savepoints release
+    /// and before `COMMIT`. Any error aborts the entire transaction atomically.
+    fn finalize_batch(
+        _value: &mut Self::Value,
+        _connection: &Connection,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     // Pure domain conversion; sealed effect tokens are constructed only here.
     fn committed(value: Self::Value) -> Self::Output;
     fn isolated_rejection(error: &StoreError) -> bool;
@@ -61,6 +81,7 @@ pub struct Notification {
     material_released: bool,
     sessions: BTreeSet<String>,
     metadata_scopes: BTreeSet<String>,
+    topics: BTreeSet<crate::CommitTopic>,
 }
 impl Notification {
     pub const NONE: Self = Self {
@@ -69,6 +90,7 @@ impl Notification {
         material_released: false,
         sessions: BTreeSet::new(),
         metadata_scopes: BTreeSet::new(),
+        topics: BTreeSet::new(),
     };
     pub const METADATA: Self = Self {
         metadata: true,
@@ -76,6 +98,7 @@ impl Notification {
         material_released: false,
         sessions: BTreeSet::new(),
         metadata_scopes: BTreeSet::new(),
+        topics: BTreeSet::new(),
     };
     pub const MATERIAL_RELEASED: Self = Self {
         metadata: false,
@@ -83,6 +106,7 @@ impl Notification {
         material_released: true,
         sessions: BTreeSet::new(),
         metadata_scopes: BTreeSet::new(),
+        topics: BTreeSet::new(),
     };
     pub fn metadata_scope(scope: String) -> Self {
         Self {
@@ -98,6 +122,10 @@ impl Notification {
         self.sessions.extend(sessions);
         self
     }
+    pub fn with_topic(mut self, topic: crate::CommitTopic) -> Self {
+        self.topics.insert(topic);
+        self
+    }
     /// Union every invalidation channel when pure statements share one receipt.
     pub fn combine(mut self, other: Self) -> Self {
         self.metadata |= other.metadata;
@@ -105,6 +133,7 @@ impl Notification {
         self.material_released |= other.material_released;
         self.sessions.extend(other.sessions);
         self.metadata_scopes.extend(other.metadata_scopes);
+        self.topics.extend(other.topics);
         self
     }
     fn publish(self, notice: &crate::commits::CommitNotice) {
@@ -115,6 +144,9 @@ impl Notification {
         }
         for scope in self.metadata_scopes {
             notice.metadata_scope(&scope);
+        }
+        for topic in self.topics {
+            notice.topic(topic);
         }
         if self.activation {
             notice.activations();
@@ -135,8 +167,14 @@ pub struct Prepared<T> {
 enum State<S: Statement> {
     Waiting(S),
     Writing,
-    Prepared(Prepared<S::Value>),
-    Rejected { error: StoreError, isolated: bool },
+    Prepared {
+        statement: S,
+        prepared: Prepared<S::Value>,
+    },
+    Rejected {
+        error: StoreError,
+        isolated: bool,
+    },
 }
 pub(crate) struct Pending<S: Statement> {
     state: State<S>,
@@ -185,6 +223,13 @@ impl<S: Statement> Pending<S> {
     }
 }
 impl<S: Statement> ErasedRequest for Pending<S> {
+    fn allows_optimistic_batch(&self) -> bool {
+        match &self.state {
+            State::Waiting(statement) => statement.allows_optimistic_batch(),
+            State::Rejected { .. } => true,
+            _ => false,
+        }
+    }
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError> {
         if matches!(self.state, State::Rejected { .. }) {
             return Ok(false);
@@ -192,16 +237,45 @@ impl<S: Statement> ErasedRequest for Pending<S> {
         let State::Waiting(statement) = std::mem::replace(&mut self.state, State::Writing) else {
             unreachable!("durable statement is prepared once")
         };
-        let prepared = statement.execute(connection)?;
-        let changed = prepared.changed;
-        self.state = State::Prepared(prepared);
-        Ok(changed)
+        match statement.execute(connection) {
+            Ok(prepared) => {
+                let changed = prepared.changed;
+                self.state = State::Prepared {
+                    statement,
+                    prepared,
+                };
+                Ok(changed)
+            }
+            Err(error) => {
+                self.state = State::Waiting(statement);
+                Err(error)
+            }
+        }
+    }
+    fn reset_optimistic(&mut self) {
+        if matches!(self.state, State::Prepared { .. }) {
+            let State::Prepared {
+                statement,
+                prepared,
+            } = std::mem::replace(&mut self.state, State::Writing)
+            else {
+                unreachable!()
+            };
+            drop(prepared);
+            self.state = State::Waiting(statement);
+        }
     }
     fn isolated_rejection(&self, error: &StoreError) -> bool {
         S::isolated_rejection(error)
     }
     fn reject(&mut self, error: StoreError, isolated: bool) {
         self.state = State::Rejected { error, isolated };
+    }
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError> {
+        if let State::Prepared { prepared, .. } = &mut self.state {
+            S::finalize_batch(&mut prepared.value, connection)?;
+        }
+        Ok(())
     }
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>) {
         let result = match self.state {
@@ -212,9 +286,25 @@ impl<S: Statement> ErasedRequest for Pending<S> {
             {
                 Err(error)
             }
-            State::Prepared(prepared) if transaction.is_ok() => {
+            State::Prepared {
+                statement,
+                prepared,
+            } if transaction.is_ok() => {
                 prepared.notification.publish(&self.commits);
-                Ok(S::committed(prepared.value))
+                let output = S::committed(prepared.value);
+                drop(statement);
+                Ok(output)
+            }
+            State::Prepared {
+                statement,
+                prepared,
+            } => {
+                drop(prepared);
+                drop(statement);
+                Err(transaction
+                    .as_ref()
+                    .expect_err("unprepared durable receipt")
+                    .error())
             }
             _ => Err(transaction
                 .as_ref()
@@ -233,20 +323,32 @@ impl<S: Statement> ErasedRequest for Pending<S> {
 // remain owned by their original statement through the transaction boundary.
 pub(crate) struct Request(Box<dyn ErasedRequest>);
 trait ErasedRequest: Send {
+    fn allows_optimistic_batch(&self) -> bool;
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError>;
+    fn reset_optimistic(&mut self);
     fn isolated_rejection(&self, error: &StoreError) -> bool;
     fn reject(&mut self, error: StoreError, isolated: bool);
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError>;
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>);
 }
 impl Request {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.0.allows_optimistic_batch()
+    }
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError> {
         self.0.prepare(connection)
+    }
+    fn reset_optimistic(&mut self) {
+        self.0.reset_optimistic();
     }
     fn isolated_rejection(&self, error: &StoreError) -> bool {
         self.0.isolated_rejection(error)
     }
     fn reject(&mut self, error: StoreError, isolated: bool) {
         self.0.reject(error, isolated);
+    }
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError> {
+        self.0.finalize_batch(connection)
     }
     fn finish(self, transaction: &Result<(), Aborted>) {
         self.0.finish(transaction);
@@ -291,23 +393,87 @@ pub(crate) fn commit(
     })
 }
 
+fn exec_cached(connection: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+    connection.prepare_cached(sql)?.execute([])?;
+    Ok(())
+}
+
+enum OptimisticOutcome {
+    Ready(bool),
+    NeedsIsolatedRetry(StoreError),
+}
+
 fn transaction(
     connection: &Connection,
     requests: &mut [Request],
     validate: &(impl Fn() -> Result<(), StoreError> + Sync),
 ) -> Result<bool, Aborted> {
     validate().map_err(Aborted::rejected)?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(|error| Aborted {
+    let optimistic = requests.len() > 1 && requests.iter().all(Request::allows_optimistic_batch);
+    if optimistic {
+        exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
             cause: Arc::new(error.into()),
             unknown: false,
             reusable: connection.is_autocommit() && validate().is_ok(),
         })?;
+        let prepared = panic::catch_unwind(AssertUnwindSafe(|| {
+            prepare_optimistic(connection, requests, validate)
+        }));
+        match prepared {
+            Ok(Ok(OptimisticOutcome::Ready(true))) => {
+                return match exec_cached(connection, "COMMIT") {
+                    Ok(()) => Ok(true),
+                    Err(error) => Err(abort(
+                        connection,
+                        StoreError::CommitUnknown(error),
+                        true,
+                        validate,
+                    )),
+                };
+            }
+            Ok(Ok(OptimisticOutcome::Ready(false))) => {
+                return rollback(connection)
+                    .map(|()| false)
+                    .map_err(|error| Aborted {
+                        cause: Arc::new(error.into()),
+                        unknown: true,
+                        reusable: false,
+                    });
+            }
+            Ok(Ok(OptimisticOutcome::NeedsIsolatedRetry(cause))) => {
+                rollback(connection).map_err(|cleanup| Aborted {
+                    cause: Arc::new(StoreError::RollbackFailed {
+                        cause: Arc::new(cause),
+                        cleanup,
+                    }),
+                    unknown: true,
+                    reusable: false,
+                })?;
+                for request in requests.iter_mut() {
+                    request.reset_optimistic();
+                }
+                validate().map_err(Aborted::rejected)?;
+            }
+            Ok(Err(error)) => return Err(abort(connection, error, false, validate)),
+            Err(_) => {
+                return Err(abort(
+                    connection,
+                    StoreError::OperationUnknown,
+                    true,
+                    validate,
+                ));
+            }
+        }
+    }
+    exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
+        cause: Arc::new(error.into()),
+        unknown: false,
+        reusable: connection.is_autocommit() && validate().is_ok(),
+    })?;
     let prepared =
         panic::catch_unwind(AssertUnwindSafe(|| prepare(connection, requests, validate)));
     match prepared {
-        Ok(Ok(true)) => match connection.execute_batch("COMMIT") {
+        Ok(Ok(true)) => match exec_cached(connection, "COMMIT") {
             Ok(()) => Ok(true),
             Err(error) => Err(abort(
                 connection,
@@ -337,9 +503,33 @@ fn transaction(
     }
 }
 
+fn prepare_optimistic(
+    connection: &Connection,
+    requests: &mut [Request],
+    validate: &(impl Fn() -> Result<(), StoreError> + Sync),
+) -> Result<OptimisticOutcome, StoreError> {
+    let mut changed = false;
+    for request in requests.iter_mut() {
+        match request.prepare(connection) {
+            Ok(written) => changed |= written,
+            Err(error) if request.isolated_rejection(&error) => {
+                return Ok(OptimisticOutcome::NeedsIsolatedRetry(error));
+            }
+            Err(cause) => return Err(cause),
+        }
+    }
+    if changed {
+        for request in requests.iter_mut() {
+            request.finalize_batch(connection)?;
+        }
+    }
+    validate()?;
+    Ok(OptimisticOutcome::Ready(changed))
+}
+
 fn rollback(connection: &Connection) -> Result<(), rusqlite::Error> {
     if !connection.is_autocommit() {
-        connection.execute_batch("ROLLBACK")?;
+        exec_cached(connection, "ROLLBACK")?;
     }
     Ok(())
 }
@@ -374,25 +564,30 @@ fn prepare(
 ) -> Result<bool, StoreError> {
     let mut changed = false;
     let isolate = requests.len() > 1;
-    for request in requests {
+    for request in requests.iter_mut() {
         if isolate {
-            connection.execute_batch("SAVEPOINT durable_request")?;
+            exec_cached(connection, "SAVEPOINT durable_request")?;
         }
         match request.prepare(connection) {
             Ok(written) => {
                 if isolate {
-                    connection.execute_batch("RELEASE durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 changed |= written;
             }
             Err(error) if request.isolated_rejection(&error) => {
                 if isolate {
-                    connection
-                        .execute_batch("ROLLBACK TO durable_request; RELEASE durable_request")?;
+                    exec_cached(connection, "ROLLBACK TO durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 request.reject(error, isolate);
             }
             Err(cause) => return Err(cause),
+        }
+    }
+    if changed {
+        for request in requests.iter_mut() {
+            request.finalize_batch(connection)?;
         }
     }
     validate()?;

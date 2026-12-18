@@ -10,7 +10,7 @@ fn t(text: &str) -> Inline {
 }
 
 fn p(content: Vec<Inline>) -> Block {
-    Block::Paragraph { content }
+    Block::paragraph(content)
 }
 
 fn cell(text: &str) -> TableCell {
@@ -221,22 +221,26 @@ fn headings_have_anchors() {
             Block::Heading {
                 level: 1,
                 content: vec![t("Getting started!")],
-                anchor: Some("getting-started".into())
+                anchor: Some("getting-started".into()),
+                align: ColumnAlign::None
             },
             Block::Heading {
                 level: 2,
                 content: vec![t("Intro")],
-                anchor: Some("intro".into())
+                anchor: Some("intro".into()),
+                align: ColumnAlign::None
             },
             Block::Heading {
                 level: 3,
                 content: vec![t("Intro")],
-                anchor: Some("own".into())
+                anchor: Some("own".into()),
+                align: ColumnAlign::None
             },
             Block::Heading {
                 level: 2,
                 content: vec![t("Intro")],
-                anchor: Some("intro-1".into())
+                anchor: Some("intro-1".into()),
+                align: ColumnAlign::None
             },
         ]
     );
@@ -374,14 +378,58 @@ fn table_without_head_and_spans() {
     assert_eq!(
         blocks,
         vec![Block::Table(Table {
-            align: vec![ColumnAlign::Right, ColumnAlign::Right],
-            head: vec![cell("a"), cell("b")],
-            rows: vec![vec![TableCell {
-                colspan: Some(2),
-                ..cell("c")
-            }]],
+            align: vec![ColumnAlign::None, ColumnAlign::None],
+            head: vec![],
+            rows: vec![
+                vec![cell("a"), cell("b")],
+                vec![TableCell {
+                    colspan: Some(2),
+                    ..cell("c")
+                }]
+            ],
         })]
     );
+}
+
+/// A first row of `<td>` is a row, not a header (emails lay out their
+/// tables so); a first row of `<th>` alone is one.
+#[test]
+fn table_header_is_th_only() {
+    let rows = |blocks: Vec<Block>| match blocks.as_slice() {
+        [Block::Table(table)] => (table.head.clone(), table.rows.clone()),
+        other => panic!("not one table: {other:?}"),
+    };
+    let (head, body) = rows(doc(
+        "<table><tr><td>Item</td><td>Amount</td></tr><tr><td>A</td><td>1</td></tr></table>",
+    ));
+    assert!(head.is_empty());
+    assert_eq!(
+        body,
+        vec![
+            vec![cell("Item"), cell("Amount")],
+            vec![cell("A"), cell("1")]
+        ]
+    );
+
+    let (head, body) = rows(doc(
+        "<table><tr><th>Item</th><th>Amount</th></tr><tr><td>A</td><td>1</td></tr></table>",
+    ));
+    assert_eq!(head, vec![cell("Item"), cell("Amount")]);
+    assert_eq!(body, vec![vec![cell("A"), cell("1")]]);
+
+    // A row header (`<th>` then `<td>`) does not make a header row.
+    let (head, body) = rows(doc(
+        "<table><tr><th>Item</th><td>A</td></tr><tr><th>Total</th><td>1</td></tr></table>",
+    ));
+    assert!(head.is_empty());
+    assert_eq!(body.len(), 2);
+
+    // A `<thead>` is one, whatever its cells.
+    let (head, body) = rows(doc(
+        "<table><tbody><tr><td>A</td><td>1</td></tr></tbody><thead><tr><td>Item</td><td>Amount</td></tr></thead></table>",
+    ));
+    assert_eq!(head, vec![cell("Item"), cell("Amount")]);
+    assert_eq!(body, vec![vec![cell("A"), cell("1")]]);
 }
 
 #[test]
@@ -452,7 +500,8 @@ fn whole_page() {
             Block::Heading {
                 level: 1,
                 content: vec![t("Story")],
-                anchor: Some("story".into())
+                anchor: Some("story".into()),
+                align: ColumnAlign::None
             },
             p(vec![t("Text")]),
         ]
@@ -726,7 +775,7 @@ fn mark_colors() {
     // gpui-kit's `test_mark`: `color` first, then the style's background.
     let marks = |html: &str| -> Vec<Option<String>> {
         let blocks = doc(html);
-        let Some(Block::Paragraph { content }) = blocks.first() else {
+        let Some(Block::Paragraph { content, .. }) = blocks.first() else {
             panic!("{blocks:?}");
         };
         content
@@ -800,8 +849,59 @@ fn text_colors() {
     // attribute.
     let parser = Parser::new().extension(MarkdownExtension::tag("span", "span"));
     let blocks = parse(&parser, r#"<p>x <span style="color: red">y</span></p>"#).blocks;
-    let Some(Block::Paragraph { content }) = blocks.first() else {
+    let Some(Block::Paragraph { content, .. }) = blocks.first() else {
         panic!("{blocks:?}");
     };
     assert!(matches!(&content[1], Inline::Custom(node) if node.name == "span"));
+}
+
+/// The text and alignment of each paragraph and heading in `blocks`.
+fn aligns(blocks: &[Block]) -> Vec<(String, ColumnAlign)> {
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Paragraph { align, .. } | Block::Heading { align, .. } => {
+                out.push((block.plain_text(), *align))
+            }
+            Block::Blockquote { children, .. } => out.extend(aligns(children)),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn blocks_align_as_their_align_attribute_says() {
+    let a = |s: &str, align| (s.to_owned(), align);
+    assert_eq!(
+        aligns(&doc(concat!(
+            "<p align=\"center\">Centered</p>",
+            "<h1 align=\"right\">Right</h1>",
+            "<div align=\"center\"><p>Inner</p><h2>Title</h2>",
+            "<p align=\"left\">Own</p><blockquote>Quoted</blockquote></div>",
+            "<div style=\"text-align: right\">Styled</div>",
+            "<center>Old</center>",
+            "<p align=\"justify\">Ignored</p>",
+            "<p>Plain</p>",
+        ))),
+        vec![
+            a("Centered", ColumnAlign::Center),
+            a("Right", ColumnAlign::Right),
+            a("Inner", ColumnAlign::Center),
+            a("Title", ColumnAlign::Center),
+            a("Own", ColumnAlign::Left),
+            a("Quoted", ColumnAlign::Center),
+            a("Styled", ColumnAlign::Right),
+            a("Old", ColumnAlign::Center),
+            a("Ignored", ColumnAlign::None),
+            a("Plain", ColumnAlign::None),
+        ]
+    );
+}
+
+#[test]
+fn an_aligned_paragraph_serializes_its_alignment() {
+    let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
+    assert_eq!(json[0]["align"], "center");
+    assert!(json[1].get("align").is_none());
 }

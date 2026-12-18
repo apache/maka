@@ -19,7 +19,6 @@
 //! Product authoring loads checked packages embedded in this executable.
 use super::{HostError, Input, Package, RemoteObservation, read_json};
 use clap::Args;
-use maka_event_log::applications::PreparedApplication;
 use maka_js_runtime::plugin::Vm;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,8 +34,8 @@ mod launch;
 mod update;
 pub(crate) use headless::update::live_update_available;
 pub(crate) use headless::{
-    LivePublication, ProductHost, Roots, configure_workspace_locations, directories, open_host,
-    prepare_live_publication, select_committed_host,
+    LivePublication, ProductHost, open_activation_host, open_host, prepare_live_publication,
+    prepare_saved, select_committed_host,
 };
 pub(super) use update::Update;
 
@@ -72,14 +71,13 @@ struct Sources {
     host: Input,
     deployment: uuid::Uuid,
     endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
-    native: Vec<maka_host_runtime::application::transport::NativeGrant>,
 }
 
 impl Compose {
     pub(super) async fn run(self) -> Result<(), HostError> {
         let configuration = read_json(&self.configuration)?;
         let (packages, authoring) = tokio::task::spawn_blocking(load_product).await??;
-        let (sources, installation, _) =
+        let (sources, installation) =
             author_with_source(configuration, &packages, &authoring).await?;
         tokio::task::spawn_blocking(move || export(self.output, sources, installation, packages))
             .await??;
@@ -89,19 +87,21 @@ impl Compose {
 }
 
 fn packages() -> Result<BTreeMap<String, Package>, HostError> {
-    BUNDLED
-        .iter()
-        .map(|bundled| {
-            let mut reader = zstd::Decoder::with_buffer(bundled.frame)?;
-            let mut files = BTreeMap::new();
-            for &(name, size) in bundled.files {
-                let mut bytes = vec![0; size];
-                reader.read_exact(&mut bytes)?;
-                files.insert(name.into(), bytes);
-            }
-            Ok((bundled.name.into(), Package::new(files)?))
-        })
-        .collect()
+    maka_plugin_core::with_validation_cache(|| {
+        BUNDLED
+            .iter()
+            .map(|bundled| {
+                let mut reader = zstd::Decoder::with_buffer(bundled.frame)?;
+                let mut files = BTreeMap::new();
+                for &(name, size) in bundled.files {
+                    let mut bytes = vec![0; size];
+                    reader.read_exact(&mut bytes)?;
+                    files.insert(name.into(), bytes);
+                }
+                Ok((bundled.name.into(), Package::new(files)?))
+            })
+            .collect()
+    })
 }
 
 fn fingerprint(source: &str, packages: impl IntoIterator<Item = (String, String)>) -> String {
@@ -154,7 +154,7 @@ async fn author_with_source(
     mut configuration: Value,
     packages: &BTreeMap<String, Package>,
     source: &str,
-) -> Result<(Sources, Value, PreparedApplication), HostError> {
+) -> Result<(Sources, Value), HostError> {
     let values = configuration
         .as_object_mut()
         .ok_or("installation configuration must be an object")?;
@@ -208,21 +208,16 @@ async fn author_with_source(
         };
     vm.shutdown().await;
     let sources: Sources = serde_json::from_value(result?)?;
-    let checked: Vec<_> = packages.values().cloned().collect();
-    let mut applications =
-        maka_event_log::applications::prepare_applications(&[(&sources.host, &[])], &checked)?;
-    let prepared = applications.pop().expect("one authored Host");
     if sources.deployment.is_nil() {
         return Err("Host deployment must not be nil".into());
     }
     maka_host_runtime::application::host::Configuration::PublicHost {
         endpoints: sources.endpoints.clone(),
-        native: sources.native.clone(),
         product_methods: Default::default(),
     }
     .validate()?;
     values.remove("packages");
-    Ok((sources, configuration, prepared))
+    Ok((sources, configuration))
 }
 
 fn export(
@@ -231,11 +226,18 @@ fn export(
     installation: Value,
     packages: BTreeMap<String, Package>,
 ) -> Result<(), HostError> {
+    let checked: Vec<_> = packages.values().cloned().collect();
+    maka_event_log::applications::validate_application(&sources.host, &[], &checked)?;
     let output = std::path::absolute(output)?;
     // All source validation precedes filesystem effects. Existing output,
     // including an empty directory or a symlink, is never replaced.
-    std::fs::create_dir(&output)?;
-    maka_event_log::root::private_directory(&output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&output)?;
+    }
+    #[cfg(windows)]
+    maka_event_log::root::windows::create_private_directory(&output)?;
     let package_directory = output.join("packages");
     std::fs::create_dir(&package_directory)?;
     let mut references = BTreeMap::new();
@@ -246,7 +248,6 @@ fn export(
     for (name, value) in [
         ("host", serde_json::to_value(sources.host)?),
         ("endpoints", serde_json::to_value(sources.endpoints)?),
-        ("native-grants", serde_json::to_value(sources.native)?),
         ("packages", serde_json::to_value(references)?),
         ("installation", installation),
     ] {
@@ -317,6 +318,3 @@ fn selected(
         .cloned()
         .collect())
 }
-
-#[cfg(test)]
-mod tests;

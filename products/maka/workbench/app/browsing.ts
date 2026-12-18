@@ -17,9 +17,11 @@
  * under the License.
  */
 
-import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
-import { batch, cleanup, platform, signal } from 'nsh';
+import { createText, errorText, isObservationCancelled, UiError } from './text';
+import { batch, cleanup, computed, platform, signal } from 'nsh';
+import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
+import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
   AgentSessionListScope,
   AgentSessionFilter,
@@ -35,22 +37,29 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 
 export type BrowserScope = AgentSessionListScope;
+export type BrowserFilter = 'all' | 'archived' | 'needs_you';
 export type BrowserSession = AgentSession;
 export type BrowserProject = AgentProject;
+export type BrowserSessionGroup = SessionGroup;
 export type BrowserWorkspace = AgentWorkspaceSelection;
 
 export type Browsing = {
   scope(): BrowserScope;
-  filter(): AgentSessionFilter;
+  filter(): BrowserFilter;
   sessions(): BrowserSession[];
+  groupedSessions(): BrowserSession[];
   needsYouCount(): number;
   projects(): BrowserProject[];
+  sessionGroups(): BrowserSessionGroup[];
+  sessionGroupsLoaded(): boolean;
+  sessionGroupsError(): string;
   hasMore(): boolean;
   loading(): boolean;
   error(): string;
   projectError(): string;
   setScope(scope: BrowserScope): void;
-  setFilter(filter: AgentSessionFilter): void;
+  setFilter(filter: BrowserFilter): void;
+  setGroupedSessionsActive(active: boolean): void;
   loadMore(): Promise<'advanced' | 'waiting' | 'complete'>;
   refresh(): Promise<void>;
 };
@@ -62,9 +71,13 @@ type Subscription = {
   next(): Promise<SessionPage | null>;
   close(): Promise<void>;
 };
+type GroupSubscription = {
+  next(): Promise<SessionGroupsView | null>;
+  close(): Promise<void>;
+};
 type CatalogRead = {
   scope: BrowserScope;
-  filter: AgentSessionFilter;
+  filter: BrowserFilter;
   stream: Subscription | null;
   // Local read intent: the last published row and one requested next page.
   extent: string | null;
@@ -72,31 +85,92 @@ type CatalogRead = {
   ready(): void;
 };
 
-const uniqueSessions = (items: BrowserSession[]) => [
-  ...new Map(items.map((session) => [session.id, session])).values(),
-];
+function mountedCatalog() {
+  const mounted = signal(new Map<string, BrowserSession>(), { equals: false });
+  let headCount = 0;
+  return {
+    sessions: computed(() => [...mounted().values()]),
+    replace(rows: Map<string, BrowserSession>, nextHeadCount = rows.size) {
+      headCount = nextHeadCount;
+      mounted.set(rows);
+    },
+    append(incoming: readonly BrowserSession[]) {
+      const rows = mounted();
+      for (const row of incoming) rows.set(row.id, row);
+      mounted.set(rows);
+    },
+    publishHead(page: SessionPage) {
+      const rows = mounted();
+      const updated = mergeMountedCatalogHead(rows, page.sessions, headCount);
+      headCount = page.sessions.length;
+      if (updated) mounted.set(rows);
+    },
+    publishStatus(page: SessionPage) {
+      const rows = mounted();
+      if (updateMountedCatalogStatus(rows, page.sessions)) mounted.set(rows);
+    },
+  };
+}
 
 // One mounted read projection serves the workspace browser and session picker.
 // Host revisions own paging; these snapshots grant no mutation authority.
-export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Browsing {
+export function createBrowsing(
+  host: Host,
+  kind: AgentSessionKind = 'agent',
+  options?: { sessionGroups?: boolean },
+): Browsing {
+  const enableSessionGroups = kind === 'agent' && Boolean(options?.sessionGroups);
   const scope = signal<BrowserScope>({ kind: 'all' });
-  const filter = signal<AgentSessionFilter>('all');
-  const sessions = signal<BrowserSession[]>([]);
+  const filter = signal<BrowserFilter>('all');
+  const catalog = mountedCatalog();
+  const groupedCatalog = mountedCatalog();
+  const sessions = catalog.sessions;
+  const groupedSessions = groupedCatalog.sessions;
   const needsYouCount = signal(0);
   const projects = signal<BrowserProject[]>([]);
+  const sessionGroups = signal<BrowserSessionGroup[]>([]);
+  const sessionGroupsLoaded = signal(!enableSessionGroups);
   const hasMore = signal(false);
   const loading = signal(true);
   const error = createText();
   const projectError = createText();
+  const groupWatchError = createText();
+  const groupedSessionsError = createText();
+  const sessionGroupsError = () => groupWatchError() || groupedSessionsError();
   let alive = true;
   let current: CatalogRead | null = null;
+  let headRevision: string | null = null;
   let page: SessionPage | null = null;
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
+  let groupWatchToken: object | null = null;
+  let groupStream: GroupSubscription | null = null;
+  let groupedSessionsActive = false;
+  let groupedStreamToken: object | null = null;
+  let groupedStream: Subscription | null = null;
+  const checkedMissingProjects = new Set<string>();
+  let pendingProjectSync = false;
   const owns = (read: CatalogRead) => alive && current === read;
-  // The desktop lists child conversations under the ones that created them.
-  const rootsOnly = (read: CatalogRead) =>
-    read.filter !== 'needs_you' && platform.idiom === 'terminal';
+  const missingProjectIds = (list: readonly BrowserSession[]) => {
+    const known = new Set(projects().map((project) => project.reference.id));
+    const missing: string[] = [];
+    for (const session of list) {
+      const id = session.workspace?.projectId;
+      if (id && !known.has(id) && !checkedMissingProjects.has(id)) missing.push(id);
+    }
+    return missing;
+  };
+  const syncMissingProjects = (list: readonly BrowserSession[]) => {
+    if (!alive || missingProjectIds(list).length === 0) return;
+    if (projectRead !== null) {
+      pendingProjectSync = true;
+      return;
+    }
+    void loadProjects();
+  };
+  // Only the ordinary Agent thread index is root-only (explicitly pinned and
+  // orphaned children are admitted by the backend); archived, needs_you, and rooms show all rows.
+  const rootsOnly = (read: CatalogRead) => kind === 'agent' && read.filter === 'all';
   const list = async (read: CatalogRead, position: AgentSessionPosition): Promise<SessionPage> =>
     host.query('agent', 'list', {
       kind,
@@ -105,16 +179,11 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       scope: read.scope,
       position,
     });
-  const sameRevision = (next: SessionPage, revision: string) => {
-    if (next.revision !== revision) throw new Error('agent_catalog_changed');
-  };
   const after = async (read: CatalogRead, previous: SessionPage): Promise<SessionPage> => {
     const next = await list(read, {
       kind: 'after',
-      revision: previous.revision,
       cursor: previous.after!,
     });
-    sameRevision(next, previous.revision);
     if (next.after === previous.after)
       throw new UiError('Conversation paging did not advance. Refresh to continue.');
     return next;
@@ -126,15 +195,189 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     read.stream = null;
     if (stream) void stream.close().catch(() => {});
   };
+  const closeGroupWatch = () => {
+    groupWatchToken = null;
+    const stream = groupStream;
+    groupStream = null;
+    if (stream) void stream.close().catch(() => {});
+  };
+  const closeGroupedStream = () => {
+    groupedStreamToken = null;
+    const stream = groupedStream;
+    groupedStream = null;
+    if (stream) void stream.close().catch(() => {});
+  };
   cleanup(() => {
     alive = false;
     close(current);
     current = null;
     projectRead = null;
+    closeGroupWatch();
+    closeGroupedStream();
   });
 
+  const syncGroupedSessionsStream = (forceRestart = false) => {
+    if (!alive || !enableSessionGroups || !groupedSessionsActive || sessionGroups().length === 0) {
+      closeGroupedStream();
+      groupedCatalog.replace(new Map());
+      groupedSessionsError.set('');
+      return;
+    }
+    if (!forceRestart && groupedStreamToken !== null) return;
+    closeGroupedStream();
+    const token = {};
+    groupedStreamToken = token;
+    const ownsGrouped = () => alive && groupedStreamToken === token;
+    groupedSessionsError.set('');
+    void (async () => {
+      for (let reconnects = 0; ownsGrouped(); ) {
+        let opened: Subscription | null = null;
+        try {
+          // rootsOnly=false ensures explicitly grouped child conversations remain
+          // visible in Group mode without relaxing ordinary Project/Time root rules.
+          opened = await host.subscribe('agent', 'catalog', {
+            kind: 'agent',
+            filter: 'all',
+            rootsOnly: false,
+            scope: { kind: 'grouped' },
+            position: { kind: 'start' },
+          });
+          if (!ownsGrouped()) {
+            await opened.close();
+            return;
+          }
+          groupedStream = opened;
+          let lastRevision: string | null = null;
+          for (;;) {
+            const next = await opened.next();
+            if (!ownsGrouped()) return;
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
+            reconnects = 0;
+            if (lastRevision === next.revision) continue;
+            let tail = next;
+            const rows = new Map(next.sessions.map((session) => [session.id, session]));
+            if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
+            const seenCursors = new Set<string>();
+            while (tail.after && !seenCursors.has(tail.after)) {
+              seenCursors.add(tail.after);
+              if (tail === next) groupedCatalog.publishHead(tail);
+              else groupedCatalog.publishStatus(tail);
+              const pageNext: SessionPage = await host.query('agent', 'list', {
+                kind: 'agent',
+                filter: 'all',
+                rootsOnly: false,
+                scope: { kind: 'grouped' },
+                position: { kind: 'after', cursor: tail.after },
+              });
+              if (!ownsGrouped()) return;
+              if (pageNext.sessions.length === 0 || pageNext.after === tail.after) break;
+              let added = 0;
+              for (const session of pageNext.sessions) {
+                if (!rows.has(session.id)) added += 1;
+                rows.set(session.id, session);
+              }
+              if (added === 0) break;
+              tail = pageNext;
+            }
+            lastRevision = next.revision;
+            batch(() => {
+              groupedCatalog.replace(rows, next.sessions.length);
+              groupedSessionsError.set('');
+            });
+          }
+        } catch (reason) {
+          if (!ownsGrouped()) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            if (reconnects > 1)
+              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            continue;
+          }
+          groupedSessionsError.set(
+            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+          );
+          return;
+        } finally {
+          if (opened) {
+            if (groupedStream === opened) groupedStream = null;
+            void opened.close().catch(() => {});
+          }
+        }
+      }
+    })();
+  };
+
+  const watchSessionGroups = () => {
+    if (!alive || !enableSessionGroups) return;
+    closeGroupWatch();
+    const token = {};
+    groupWatchToken = token;
+    groupWatchError.set('');
+    void (async () => {
+      for (let reconnects = 0; alive && groupWatchToken === token; ) {
+        let opened: GroupSubscription | null = null;
+        try {
+          opened = await host.subscribe('agent', 'watchSessionGroups', {});
+          if (!alive || groupWatchToken !== token) {
+            await opened.close();
+            return;
+          }
+          groupStream = opened;
+          let lastRevision: string | null = null;
+          for (;;) {
+            const next = await opened.next();
+            if (!alive || groupWatchToken !== token) return;
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
+            reconnects = 0;
+            if (lastRevision === next.revision) continue;
+            lastRevision = next.revision;
+            batch(() => {
+              sessionGroups.set(next.groups);
+              sessionGroupsLoaded.set(true);
+              groupWatchError.set('');
+            });
+            syncGroupedSessionsStream();
+          }
+        } catch (reason) {
+          if (!alive || groupWatchToken !== token) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            if (reconnects > 1)
+              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            continue;
+          }
+          groupWatchError.set(
+            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+          );
+          return;
+        } finally {
+          if (opened) {
+            if (groupStream === opened) groupStream = null;
+            void opened.close().catch(() => {});
+          }
+        }
+      }
+    })();
+  };
+
   const restart = (clear: boolean): Promise<void> => {
-    const extent = clear ? null : (current?.extent ?? sessions().at(-1)?.id ?? null);
+    const extent = clear ? null : (current?.extent ?? null);
     const extend = !clear && (current?.extend ?? false);
     close(current);
     let ready!: () => void;
@@ -150,13 +393,14 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       ready,
     };
     current = read;
+    headRevision = null;
     page = null;
     continuation = null;
     batch(() => {
       loading.set(clear || sessions().length === 0);
       error.set('');
       if (clear) {
-        sessions.set([]);
+        catalog.replace(new Map());
         hasMore.set(false);
         needsYouCount.set(0);
       }
@@ -177,67 +421,98 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
             return;
           }
           read.stream = opened;
-          if (reconnects > 0) void loadProjects();
+          if (reconnects > 0) void loadProjects(true);
           for (;;) {
             const next = await opened.next();
             if (!owns(read)) return;
-            if (next === null)
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                headRevision = null;
+                page = null;
+                continuation = null;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
             reconnects = 0;
-            if (page?.revision === next.revision) continue;
-            // Preserve the requested read range, never append across revisions.
-            // The old snapshot stays mounted while this revision is assembled.
+            if (headRevision === next.revision) continue;
+            // Reassemble the currently mounted range before replacing the snapshot.
             continuation = next;
             if (sessions().length) loading.set(false);
             let tail = next;
             const rows = new Map(next.sessions.map((session) => [session.id, session]));
             const through = read.extent;
             let boundary = through;
-            try {
-              if (boundary && !rows.has(boundary) && tail.after) {
-                const located = await list(read, { kind: 'at', cursor: boundary });
-                if (!owns(read)) return;
-                sameRevision(located, next.revision);
-                // At returns the current successor window, or the last window if
-                // the old boundary was removed at the end. Do not parse its ID.
-                if (!located.sessions.some((session) => session.id === boundary))
-                  boundary = located.sessions.at(-1)?.id ?? null;
-              }
-              for (;;) {
-                const reached = boundary === null || rows.has(boundary);
-                const extended =
-                  boundary !== through ||
-                  (through !== null && rows.has(through) && tail.sessions.at(-1)?.id !== through);
-                if ((reached && (!read.extend || extended)) || !tail.after) break;
-                tail = await after(read, tail);
-                if (!owns(read)) return;
-                for (const session of tail.sessions) rows.set(session.id, session);
-              }
-            } catch (reason) {
+            let publishedHead = false;
+            const publishHead = () => {
+              catalog.publishHead(next);
+              needsYouCount.set(next.needsYouCount);
+              publishedHead = true;
+            };
+            if (boundary && !rows.has(boundary) && tail.after) {
+              publishHead();
+              const located = await list(read, { kind: 'at', cursor: boundary });
               if (!owns(read)) return;
-              // Subscription-before-read guarantees a newer catalog window for
-              // this conflict. Keep the gate until it arrives, without retry IO.
-              if (errorMessage(reason) === 'agent_catalog_changed') continue;
-              throw reason;
+              catalog.publishStatus(located);
+              // At returns the current successor window, or the last window if
+              // the old boundary was removed at the end. Do not parse its ID.
+              if (!located.sessions.some((session) => session.id === boundary))
+                boundary = located.sessions.at(-1)?.id ?? null;
             }
-            const snapshot = [...rows.values()];
+            const seenCursors = new Set<string>();
+            for (;;) {
+              const reached = boundary === null || rows.has(boundary);
+              const extended =
+                through === null
+                  ? tail !== next
+                  : boundary !== through ||
+                    (rows.has(through) && tail.sessions.at(-1)?.id !== through);
+              if (
+                (reached && (!read.extend || extended)) ||
+                !tail.after ||
+                seenCursors.has(tail.after)
+              )
+                break;
+              seenCursors.add(tail.after);
+              if (!publishedHead && tail === next) {
+                publishHead();
+              } else if (tail !== next) {
+                catalog.publishStatus(tail);
+              }
+              tail = await after(read, tail);
+              if (!owns(read)) return;
+              let added = 0;
+              for (const session of tail.sessions) {
+                if (!rows.has(session.id)) added += 1;
+                rows.set(session.id, session);
+              }
+              if (added === 0) break;
+            }
+            headRevision = next.revision;
             page = tail;
             continuation = null;
-            read.extent = snapshot.at(-1)?.id ?? null;
             read.extend = false;
-            batch(() => {
-              sessions.set(snapshot);
+            const snapshot = batch(() => {
+              catalog.replace(rows, next.sessions.length);
+              const snapshot = sessions();
+              read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
               hasMore.set(tail.after !== null);
               needsYouCount.set(next.needsYouCount);
               loading.set(false);
               error.set('');
+              return snapshot;
             });
+            syncMissingProjects(snapshot);
             read.ready();
           }
         } catch (reason) {
           if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
+            headRevision = null;
             page = null;
             continuation = null;
             if (reconnects > 1)
@@ -255,6 +530,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     })()
       .catch((reason) => {
         if (!owns(read)) return;
+        headRevision = null;
         page = null;
         continuation = null;
         batch(() => {
@@ -281,36 +557,36 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     if (continuation || loading()) return 'waiting';
     continuation = original;
     loading.set(true);
-    let waitForCatalog = false;
     try {
       const next = await after(read, original);
       if (!owns(read) || continuation !== original) return 'waiting';
-      const snapshot = uniqueSessions([...sessions(), ...next.sessions]);
       page = next;
-      read.extent = snapshot.at(-1)?.id ?? null;
       read.extend = false;
-      batch(() => {
-        sessions.set(snapshot);
+      const snapshot = batch(() => {
+        catalog.append(next.sessions);
+        const snapshot = sessions();
+        read.extent = snapshot.at(-1)?.id ?? null;
         hasMore.set(next.after !== null);
+        return snapshot;
       });
+      syncMissingProjects(snapshot);
       return 'advanced';
     } catch (reason) {
       if (!owns(read) || continuation !== original) return 'waiting';
-      if (errorMessage(reason) === 'agent_catalog_changed') {
-        waitForCatalog = true;
-        return 'waiting';
-      }
       error.set(errorText(reason, 'Could not update the conversation.'));
       return 'complete';
     } finally {
       if (owns(read) && continuation === original) {
-        if (!waitForCatalog) continuation = null;
+        continuation = null;
         loading.set(false);
       }
     }
   };
 
-  const loadProjects = async () => {
+  const loadProjects = async (clearChecked = false) => {
+    if (clearChecked) checkedMissingProjects.clear();
+    pendingProjectSync = false;
+    const requestedMissing = missingProjectIds(sessions());
     const reading = {};
     projectRead = reading;
     projectError.set('');
@@ -335,6 +611,11 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
           items.push(...next.projects);
           cursor = next.next;
           if (cursor === null) {
+            const loadedIds = new Set(items.map((project) => project.reference.id));
+            for (const id of requestedMissing) {
+              if (!loadedIds.has(id)) checkedMissingProjects.add(id);
+            }
+            for (const id of loadedIds) checkedMissingProjects.delete(id);
             projects.set(items);
             return;
           }
@@ -342,14 +623,30 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       }
       throw new UiError('Projects changed while reading. Refresh to try again.');
     } catch (reason) {
+      for (const id of requestedMissing) checkedMissingProjects.add(id);
       if (alive && projectRead === reading)
         projectError.set(errorText(reason, 'Projects are unavailable.'));
+    } finally {
+      if (projectRead === reading) {
+        projectRead = null;
+        if (alive && pendingProjectSync) {
+          pendingProjectSync = false;
+          syncMissingProjects(sessions());
+        }
+      }
     }
   };
 
+  const setGroupedSessionsActive = (active: boolean) => {
+    if (!alive || !enableSessionGroups || groupedSessionsActive === active) return;
+    groupedSessionsActive = active;
+    syncGroupedSessionsStream();
+  };
   const refresh = async () => {
     if (!alive) return;
-    await Promise.all([restart(false), loadProjects()]);
+    watchSessionGroups();
+    syncGroupedSessionsStream(true);
+    await Promise.all([restart(false), loadProjects(true)]);
   };
   const setScope = (next: BrowserScope) => {
     if (!alive) return;
@@ -370,7 +667,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       void restart(true);
     });
   };
-  const setFilter = (next: AgentSessionFilter) => {
+  const setFilter = (next: BrowserFilter) => {
     if (!alive || next === filter()) return;
     batch(() => {
       filter.set(next);
@@ -382,14 +679,19 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     scope,
     filter,
     sessions,
+    groupedSessions,
     needsYouCount,
     projects,
+    sessionGroups,
+    sessionGroupsLoaded,
+    sessionGroupsError,
     hasMore,
     loading,
     error,
     projectError,
     setScope,
     setFilter,
+    setGroupedSessionsActive,
     loadMore,
     refresh,
   };

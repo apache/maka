@@ -18,6 +18,7 @@
  */
 
 use crate::tail::Tail;
+use maka_plugin_core::shell_result::ShellStatus;
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitStatus};
 
@@ -43,7 +44,9 @@ pub struct Captured {
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
+    pub stdout_eof: bool,
     pub stderr_truncated: bool,
+    pub duration_ms: u64,
 }
 
 impl Captured {
@@ -52,18 +55,19 @@ impl Captured {
         #[cfg(windows)]
         let cwd = dunce::simplified(&cwd);
         let (status, code, failure) = match self.outcome {
-            Outcome::Exited(exit) if exit.success() => ("completed", Some(0), None),
-            Outcome::Exited(exit) => ("failed", exit.code(), Some(failure(exit))),
+            Outcome::Exited(exit) if exit.success() => (ShellStatus::Completed, Some(0), None),
+            Outcome::Exited(exit) => (ShellStatus::Failed, exit.code(), Some(failure(exit))),
             Outcome::Interrupted {
                 reason: Termination::Timeout,
                 ..
-            } => ("timed_out", Some(124), None),
+            } => (ShellStatus::TimedOut, Some(124), None),
             Outcome::Interrupted {
                 reason: Termination::Cancelled,
                 ..
-            } => ("cancelled", Some(130), None),
+            } => (ShellStatus::Cancelled, Some(130), None),
         };
         let mut result = json!({"kind":"terminal","cwd":cwd,"cmd":command,"status":status,
+        "durationMs":self.duration_ms,
         "output":{"mode":"pipes","stdout":self.stdout,"stderr":self.stderr,
         "stdoutTruncated":self.stdout_truncated,"stderrTruncated":self.stderr_truncated,"redacted":false}});
         if let Some(code) = code {
@@ -75,13 +79,22 @@ impl Captured {
         result
     }
 
-    pub(crate) fn new(outcome: Outcome, mut stdout: Tail, mut stderr: Tail) -> Self {
+    pub(crate) fn new(
+        outcome: Outcome,
+        mut stdout: Tail,
+        mut stderr: Tail,
+        duration_ms: u64,
+    ) -> Self {
+        let stdout_text = stdout.text();
+        let stderr_text = stderr.text();
         Self {
             outcome,
-            stdout: stdout.text(),
-            stderr: stderr.text(),
-            stdout_truncated: stdout.truncated,
-            stderr_truncated: stderr.truncated,
+            stdout: stdout_text,
+            stderr: stderr_text,
+            stdout_truncated: stdout.truncated(),
+            stdout_eof: stdout.reached_eof,
+            stderr_truncated: stderr.truncated(),
+            duration_ms,
         }
     }
 }

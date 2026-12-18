@@ -1,6 +1,6 @@
 {
   "name": "maka",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "private": true,
   "engines": {
@@ -11,6 +11,7 @@
   "workspaces": [
     "packages/plugin-sdk",
     "products/maka/bundle",
+    "products/maka/web",
     "packages/cli"
   ],
   "scripts": {
@@ -24,11 +25,14 @@
     "@biomejs/biome": "2.6.3",
     "esbuild": "0.28.2",
     "husky": "^9.1.7",
+    "katex": "0.19.1",
     "typescript": "7.0.2",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },
   "overrides": {
-    "tinyglobby": "npm:glob@14.0.6"
+    "json-schema-to-typescript": {
+      "tinyglobby": "npm:glob@14.0.6"
+    }
   }
 }

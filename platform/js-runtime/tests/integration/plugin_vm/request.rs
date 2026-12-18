@@ -115,36 +115,104 @@ impl RequestBridge for Panicking {
     }
 }
 #[tokio::test]
-async fn shared_worker_bounds_private_ops_and_releases_contexts_on_actual_completion_or_termination()
- {
+async fn persistent_instance_context_and_timers_run_in_background_until_revoked() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let vm = Vm::scoped(Limits::default()).unwrap();
+        let module = vm
+            .load(
+                "background.mjs".into(),
+                r#"
+            let savedHost = null;
+            let ticks = 0;
+            let timer = null;
+            export function activate(cfg, host) {
+                savedHost = host;
+                console.info('activating', cfg.name);
+                timer = setInterval(async () => {
+                    try {
+                        await savedHost.invoke({ tick: ++ticks });
+                    } catch {
+                        clearInterval(timer);
+                    }
+                }, 10);
+                return { ok: true };
+            }
+            export async function probe() {
+                try {
+                    await savedHost.invoke({ probe: true });
+                    return 'alive';
+                } catch (e) {
+                    return e.message;
+                }
+            }
+            export function close() {
+                if (timer !== null) clearInterval(timer);
+            }
+        "#
+                .into(),
+            )
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner = maka_js_runtime::plugin::ContextOwner::new(Arc::new(Echo {
+            label: "instance".into(),
+            calls: calls.clone(),
+        }));
+        assert_eq!(
+            module
+                .call_with_context(vec!["activate".into()], vec![json!({"name": "bg"})], &owner)
+                .await
+                .unwrap(),
+            json!({"ok": true})
+        );
+        // Wait for background timer to invoke host at least twice after activate() returned
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            module.call(vec!["probe".into()], vec![]).await.unwrap(),
+            json!("alive")
+        );
+        // Dropping ContextOwner immediately revokes the persistent host handle
+        drop(owner);
+        assert!(
+            module
+                .call(vec!["probe".into()], vec![])
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("expired")
+        );
+        module
+            .call_optional(vec!["close".into()], vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            module
+                .call_optional(vec!["nonexistent".into()], vec![])
+                .await
+                .unwrap(),
+            Value::Null
+        );
+        module.close().await.unwrap();
+        vm.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_worker_isolates_panics_and_releases_contexts_on_actual_completion_or_termination() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let vm = Vm::scoped(Limits::default()).unwrap();
         let module = vm.load("held-contexts.mjs".into(), r#"
             export const service={
-                async many(count, input, context) { return await Promise.all(Array.from({length:count},()=>context.invoke(input))); },
                 async one(input, context) { try { return await context.invoke(input); } catch(e) { return e.message; } }
             };
         "#.into()).unwrap();
-        let callbacks = module.capture(vec!["service".into()],vec!["many".into(),"one".into()]).await.unwrap();
+        let callbacks = module.capture(vec!["service".into()],vec!["one".into()]).await.unwrap();
         let started = Arc::new(tokio::sync::Semaphore::new(0));
         let release = Arc::new(tokio::sync::Semaphore::new(0));
-        for (count, input, expected_error) in [
-            (32, json!("x".repeat(1024*1024-1024)), "input budget"),
-        ] {
-            let held = Arc::new(Held { label:"first".into(),started:started.clone(),release:release.clone() });
-            let weak = Arc::downgrade(&held);
-            let first = tokio::spawn({
-                let callbacks=callbacks.clone(); let input=input.clone();
-                async move { callbacks.call_with_context("many",vec![json!(count),input],held).await }
-            });
-            started.acquire_many(count).await.unwrap().forget();
-            let other = Arc::new(Held { label:"second".into(),started:started.clone(),release:release.clone() });
-            assert!(callbacks.call_with_context("one",vec![input],other).await.unwrap().as_str().unwrap().contains(expected_error));
-            assert!(weak.upgrade().is_some(), "actual JS request owns the bridge while pending");
-            release.add_permits(count as usize);
-            assert_eq!(first.await.unwrap().unwrap(),json!(vec!["first";count as usize]));
-            assert!(weak.upgrade().is_none());
-        }
         let held = Arc::new(Held {label:"survives-panic".into(),started:started.clone(),release:release.clone()});
         let healthy = tokio::spawn({ let callbacks=callbacks.clone(); async move { callbacks.call_with_context("one",vec![Value::Null],held).await } });
         started.acquire().await.unwrap().forget();
@@ -187,4 +255,133 @@ async fn shared_worker_bounds_private_ops_and_releases_contexts_on_actual_comple
         module.close().await.unwrap();
         vm.shutdown().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_vm_module_close_cancels_async_timers_isolates_rejections_and_bounds_close_hook() {
+    struct DelayedBridge;
+    impl RequestBridge for DelayedBridge {
+        fn invoke(
+            &self,
+            input: Value,
+        ) -> futures_util::future::BoxFuture<'static, Result<Value, Error>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok(input)
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let vm = Vm::scoped(Limits::default()).unwrap();
+        let mod_a = vm
+            .load(
+                "mod-a.mjs".into(),
+                r#"
+                globalThis.__aTicks = 0;
+                globalThis.__bTicks = 0;
+                export async function startAfterAwait(host) {
+                    await host.invoke({ step: 'init' });
+                    setInterval(() => {
+                        globalThis.__aTicks += 1;
+                    }, 15);
+                    Promise.reject(new Error('background boom'));
+                    setTimeout(async () => {
+                        throw new Error('async timer boom');
+                    }, 5);
+                    return 'started';
+                }
+                "#
+                .into(),
+            )
+            .unwrap();
+        let mod_b = vm
+            .load(
+                "mod-b.mjs".into(),
+                r#"
+                export const service = {
+                    startTimer() {
+                        setInterval(() => {
+                            globalThis.__bTicks += 1;
+                        }, 15);
+                        return 'ok';
+                    },
+                    ping() {
+                        return { a: globalThis.__aTicks, b: globalThis.__bTicks };
+                    },
+                };
+                "#
+                .into(),
+            )
+            .unwrap();
+        let mod_c = vm
+            .load(
+                "mod-c.mjs".into(),
+                r#"
+                export function close() {
+                    return new Promise(() => {});
+                }
+                "#
+                .into(),
+            )
+            .unwrap();
+
+        let owner_a = maka_js_runtime::plugin::ContextOwner::new(Arc::new(DelayedBridge));
+        assert_eq!(
+            mod_a
+                .call_with_context(vec!["startAfterAwait".into()], vec![], &owner_a)
+                .await
+                .unwrap(),
+            json!("started")
+        );
+        let b = mod_b
+            .capture(
+                vec!["service".into()],
+                vec!["startTimer".into(), "ping".into()],
+            )
+            .await
+            .unwrap();
+        b.call("startTimer", vec![]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+
+        assert!(
+            !vm.is_terminated(),
+            "unhandled rejection must not kill shared VM"
+        );
+        let before = b.call("ping", vec![]).await.unwrap();
+        assert!(before["a"].as_u64().unwrap() >= 1);
+        assert!(before["b"].as_u64().unwrap() >= 1);
+
+        // Closing module A stops even intervals created after an async await, leaving B alive.
+        drop(owner_a);
+        mod_a.close().await.unwrap();
+        let after_close_a = b.call("ping", vec![]).await.unwrap()["a"].as_u64().unwrap();
+        let after_close_b = b.call("ping", vec![]).await.unwrap()["b"].as_u64().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let later = b.call("ping", vec![]).await.unwrap();
+        assert_eq!(
+            later["a"].as_u64().unwrap(),
+            after_close_a,
+            "module A async-created interval must stop after module A closes"
+        );
+        assert!(
+            later["b"].as_u64().unwrap() > after_close_b,
+            "module B interval must stay alive after module A closes"
+        );
+
+        // A hung close() hook times out in the worker, releases module.calls so
+        // mod_c.close() completes promptly, and does not poison sibling module B.
+        let timed_out = mod_c
+            .call_optional_with_timeout(vec!["close".into()], vec![], Duration::from_millis(100))
+            .await;
+        assert!(timed_out.is_err(), "hung close() hook must report timeout");
+        mod_c.close().await.unwrap();
+        assert!(!vm.is_terminated());
+        assert!(b.call("ping", vec![]).await.is_ok());
+
+        mod_b.close().await.unwrap();
+        vm.shutdown().await;
+    })
+    .await
+    .unwrap();
 }

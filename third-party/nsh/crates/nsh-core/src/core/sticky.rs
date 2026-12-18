@@ -1,7 +1,11 @@
 //! Views with `position: sticky`: laid out in the flow as `relative`, they
 //! stay their `top` (in a horizontal scroll view, `left`) from the start of
 //! the viewport of the scroll view around them while their parent shows,
-//! as far as the end of their parent's content box, as in a browser.
+//! as far as the end of their parent's content box, as in a browser. A
+//! `bottom` (or `right` in a horizontal scroll view) inset instead holds
+//! them at the viewport's end less the inset and their size while their
+//! normal place is past it, never before the start of their containing
+//! block. When both insets on an axis are set, the start one wins.
 //!
 //! The scroll view moves its content on the main thread, without the
 //! engine, so stickiness is mounted data: each sticky view's range of
@@ -15,8 +19,8 @@
 //!
 //! The scroll view is the nearest scroll view or list of its own around
 //! the view, whatever its axis (CSS's nearest scroll container): one that
-//! scrolls the other way keeps it in place. `bottom` and `right` are not
-//! supported (a warning, once), nor a zoomable scroll view.
+//! scrolls the other way keeps it in place. A zoomable scroll view does
+//! not pin sticky views.
 
 use super::{Core, Key, Kind, NO_KEY, list::StickyRange};
 use crate::{animation::AnimationProp, text::TextEngine};
@@ -29,9 +33,9 @@ impl<M: TextEngine> Core<M> {
         insets: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     ) {
         let node = &mut self.nodes[key as usize];
-        let was = node.sticky.is_some();
-        node.sticky = insets;
-        let is = node.sticky.is_some();
+        let was = node.rare().sticky.is_some();
+        node.set_rare(insets, |r| &mut r.sticky);
+        let is = node.rare().sticky.is_some();
         if is && !was {
             self.sticky_nodes.push(key);
         } else if was && !is {
@@ -39,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.sync_reclaim_self(key);
             self.restack(key);
         }
     }
@@ -87,13 +92,13 @@ impl<M: TextEngine> Core<M> {
 
     /// Where sticky view `key` travels: the scroll view around it and its
     /// range there; `None` when it does not stick (no scroll view around
-    /// it, its inset on that axis `auto`, not laid out).
+    /// it, its insets on that axis `auto`, not laid out).
     fn sticky_range(&mut self, key: Key) -> Option<(Key, StickyRange)> {
         let node = &self.nodes[key as usize];
         if !node.created || node.frame.size.width.0.is_nan() {
             return None;
         }
-        let insets = **node.sticky.as_ref()?;
+        let insets = **node.rare().sticky.as_ref()?;
         let (view, horizontal) = self.sticky_scroller(key)?;
         let main = |x: f32, y: f32| if horizontal { x } else { y };
         let v = &self.nodes[view as usize];
@@ -109,10 +114,10 @@ impl<M: TextEngine> Core<M> {
         } else {
             AnimationProp::StickyTop
         };
-        let offset = (self.nodes[key as usize].animated.iter())
+        let offset = (self.nodes[key as usize].rare().animated.iter())
             .find(|(p, _)| *p == prop)
             .map(|&(_, n)| n);
-        let across = (self.nodes[key as usize].animated.iter()).any(|(p, _)| {
+        let across = (self.nodes[key as usize].rare().animated.iter()).any(|(p, _)| {
             matches!(p, AnimationProp::StickyTop | AnimationProp::StickyLeft) && *p != prop
         });
         if across && !self.inset_warned {
@@ -124,51 +129,83 @@ impl<M: TextEngine> Core<M> {
             );
         }
         use taffy::style::ExpandedLengthPercentageAuto as Inset;
-        let inset = match lead.expand() {
-            Inset::Length(v) => v,
+        // Where both insets are set only `top` (`left`) applies and the
+        // trailing one is ignored; CSS applies both and lets the leading
+        // one win only where they conflict. A trailing inset alone holds
+        // the view at the viewport's end.
+        let (inset, from_end) = match lead.expand() {
+            Inset::Length(v) => (v, false),
             // Of the scroll view's viewport, as of a scrollport.
-            Inset::Percent(p) => p * viewport,
-            Inset::Auto if offset.is_some() => 0.0,
-            Inset::Auto => {
-                if !matches!(trail.expand(), Inset::Auto) && !self.sticky_warned {
-                    self.sticky_warned = true;
-                    log::warn!(
-                        target: "js",
-                        "position: sticky sticks at `top` (`left` in a horizontal scroll view); `bottom` and `right` are not supported"
-                    );
+            Inset::Percent(p) => (p * viewport, false),
+            Inset::Auto if offset.is_some() => (0.0, false),
+            Inset::Auto => match trail.expand() {
+                Inset::Length(v) => (v, true),
+                Inset::Percent(p) => (p * viewport, true),
+                Inset::Auto => {
+                    if !self.sticky_warned {
+                        self.sticky_warned = true;
+                        log::warn!(
+                            target: "js",
+                            "position: sticky needs a `top` (`left` in a horizontal scroll view) or `bottom` (`right`) inset on its axis"
+                        );
+                    }
+                    return None;
                 }
-                return None;
-            }
-            // `calc()` (taffy's `calc` feature, which another crate of the
-            // build may turn on): nsh's styles never make one.
+                // `calc()` (taffy's `calc` feature, which another crate of
+                // the build may turn on): nsh's styles never make one.
+                #[allow(unreachable_patterns)]
+                _ => return None,
+            },
+            // `calc()`: see above.
             #[allow(unreachable_patterns)]
             _ => return None,
         };
+        // An animated inset places the view from the viewport's start; a
+        // trailing one has no animated value.
+        let offset = if from_end { None } else { offset };
         let at = self.offset_in(key, view)?;
         let node = &self.nodes[key as usize];
         let size = main(node.frame.size.width.0, node.frame.size.height.0);
-        // As far as the end of the parent's content box (a scroll view's
-        // own children: of its content).
+        // The parent's content box (a scroll view's own children: its
+        // content), which a sticky view never leaves.
         let parent = node.parent;
-        let bound = if parent == view {
+        let (block_start, block_end) = if parent == view {
             let v = &self.nodes[view as usize];
-            match (&v.list, v.scroll.as_ref().and_then(|s| s.content)) {
+            let end = match (&v.list, v.scroll.as_ref().and_then(|s| s.content)) {
                 (Some(list), _) => list.content_len(),
                 (None, Some(content)) => main(content.width.0, content.height.0),
                 (None, None) => f32::INFINITY,
-            }
+            };
+            (0.0, end)
         } else {
             let p = &self.nodes[parent as usize];
             let l = self.rounded_layout(p.layout?);
-            let end = if horizontal {
-                l.size.width - l.border.right - l.padding.right
+            let (start, end) = if horizontal {
+                (
+                    l.border.left + l.padding.left,
+                    l.size.width - l.border.right - l.padding.right,
+                )
             } else {
-                l.size.height - l.border.bottom - l.padding.bottom
+                (
+                    l.border.top + l.padding.top,
+                    l.size.height - l.border.bottom - l.padding.bottom,
+                )
             };
-            self.offset_in(parent, view)? + end
+            let origin = self.offset_in(parent, view)?;
+            (origin + start, origin + end)
         };
-        let start = at - inset;
-        let end = start + (bound - at - size).max(0.0);
+        let (start, end) = if from_end {
+            // Its normal place is inside the viewport's end less the
+            // inset: it stays there. Before that it is held at the end less
+            // the inset and its size, and never before its parent's start.
+            let start = at + size + inset - viewport;
+            (start, block_start + size + inset - viewport)
+        } else {
+            // As far as the end of the parent's content box (a scroll
+            // view's own children: of its content).
+            let start = at - inset;
+            (start, start + (block_end - at - size).max(0.0))
+        };
         Some((
             view,
             StickyRange {
@@ -176,6 +213,7 @@ impl<M: TextEngine> Core<M> {
                 start,
                 end,
                 offset,
+                pinned: false,
             },
         ))
     }

@@ -116,6 +116,13 @@ pub(super) async fn discover(
                 RuntimeAdapter::OpenaiChat {}
                 | RuntimeAdapter::OpenaiResponses { .. }
                 | RuntimeAdapter::OpenaiCompatible { .. } => {
+                    if matches!(
+                        provider.facts.runtime_adapter,
+                        RuntimeAdapter::OpenaiResponses { .. }
+                    ) {
+                        let base = super::route::responses_base(url.path()).to_owned();
+                        url.set_path(&format!("{base}/"));
+                    }
                     if let Some(path) = path {
                         url = url.join(path).map_err(|_| invalid())?;
                         if url.origin() != endpoint(&configuration.base_url)?.origin() {
@@ -131,6 +138,14 @@ pub(super) async fn discover(
             }
             if let Some(query) = query {
                 url.query_pairs_mut().extend_pairs(query);
+            }
+            if provider.id == "openrouter"
+                && !query
+                    .as_ref()
+                    .is_some_and(|q| q.contains_key("output_modalities"))
+            {
+                url.query_pairs_mut()
+                    .append_pair("output_modalities", "text,image");
             }
             let root = client.get(url).await?;
             let raw =

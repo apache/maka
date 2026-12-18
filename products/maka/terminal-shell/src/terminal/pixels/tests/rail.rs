@@ -97,6 +97,9 @@ fn check_marks(source: &str) {
         protocol: None,
         synchronized: false,
         sixel_geometry: Default::default(),
+        kitty_transport: Default::default(),
+        is_otty: false,
+        sixel_incremental: false,
     };
     let frames = Rc::new(RefCell::new(Vec::<CandidateFrame>::new()));
     let received = frames.clone();
@@ -180,7 +183,12 @@ fn check_marks(source: &str) {
                     let has_tick = (width - 24..width)
                         .filter(|x| {
                             let pixel = &frame.pixels()[(y * width + x) * 4..][..3];
-                            pixel[0] >= 35 && pixel[0] <= 55 && pixel[1] >= 36 && pixel[2] >= 39
+                            pixel[0] >= 35
+                                && pixel[0] <= 55
+                                && pixel[1] >= 36
+                                && pixel[1] <= 58
+                                && pixel[2] >= 39
+                                && pixel[2] <= 65
                         })
                         .count()
                         >= 3;
@@ -261,8 +269,10 @@ fn check_marks(source: &str) {
                 platform.pump_with_draw(true);
                 for frame in frames.borrow_mut().drain(..) {
                     let width = frame.size().width.0 as usize;
+                    // The preview floats: matches DARK.surface (#1d2025), the dark `floating`
+                    // fill in products/maka/workbench/app/ui.tsx.
                     let preview = frame.pixels().as_chunks::<4>().0.iter().enumerate().any(
-                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [42, 43, 46],
+                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [29, 32, 37],
                     );
                     if preview == visible {
                         return;

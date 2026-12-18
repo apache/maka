@@ -95,6 +95,17 @@ pub(crate) fn model(row: &Value) -> Result<ModelInfo, String> {
         capabilities.function_calling = Some(contains(parameters, "tools"));
         model.structured_output = Some(contains(parameters, "structured_outputs"));
     }
+    if let Some(endpoints) = row.get("endpoints") {
+        let endpoints = array(endpoints)?;
+        let has_images = contains(endpoints, "/api/v1/images");
+        let has_chat = contains(endpoints, "/api/v1/chat/completions");
+        if !has_chat {
+            capabilities.chat = Some(false);
+        }
+        if !has_images && !has_chat {
+            capabilities.image_generation = Some(false);
+        }
+    }
     if capabilities != ModelCapabilities::default() {
         model.capabilities = Some(capabilities);
     }
@@ -180,14 +191,8 @@ fn reasoning(row: &Value, model: &mut ModelInfo) -> Result<(), String> {
 }
 
 pub(super) fn effort(effort: &str) -> Option<ThinkingLevel> {
-    Some(match effort {
-        "none" => ThinkingLevel::Off,
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => return None,
-    })
+    if matches!(effort, "off" | "ultra") {
+        return None;
+    }
+    crate::metadata::reasoning_effort(effort)
 }

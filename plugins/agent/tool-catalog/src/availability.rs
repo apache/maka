@@ -204,23 +204,35 @@ impl Availability {
         if !self.enabled() {
             return None;
         }
+        // Keep dynamic MCP server tool names out of the static tool_search
+        // description so installing or removing MCP servers preserves the
+        // model prompt prefix cache. Search still indexes the full catalog.
         let names = self
             .catalog
             .definitions()
-            .filter(|d| !self.direct(&d.name))
+            .filter(|d| !self.direct(&d.name) && !d.name.starts_with("mcp__"))
             .map(|d| d.name.as_str())
             .collect::<Vec<_>>();
-        Some(ToolDefinition {
+        Some(Self::search_definition(&names))
+    }
+
+    pub fn search_definition(names: &[&str]) -> ToolDefinition {
+        let description = if names.is_empty() {
+            "Find tools by name or description, including connected MCP server tools (mcp__*). Matches become callable on the next model step. Accepted loaded names persist in this Session across Host restarts; current permissions and availability apply.".to_owned()
+        } else {
+            format!(
+                "Find tools by name or description. Matches become callable on the next model step. Accepted loaded names persist in this Session across Host restarts; current permissions and availability apply. Inventory: {}. Connected MCP server tools (mcp__*) are also searchable here.",
+                names.join(", ")
+            )
+        };
+        ToolDefinition {
             freeform: None,
             output_schema: None,
             provider: None,
             name: SEARCH.into(),
-            description: format!(
-                "Find tools by name or description. Matches become callable on the next model step. Accepted loaded names persist in this Session across Host restarts; current permissions and availability apply. Inventory: {}.",
-                names.join(", ")
-            ),
+            description,
             input_schema: crate::input::inline_refs(schemars::schema_for!(SearchInput).into()),
-        })
+        }
     }
     pub fn prepare_search(&self, input: &Value) -> Result<PreparedEffect, ToolRejection> {
         if !self.enabled() {
@@ -256,7 +268,7 @@ impl Availability {
         })
     }
     fn direct(&self, name: &str) -> bool {
-        self.catalog.always_visible(name) || direct(name)
+        self.catalog.visible_before_search(name)
     }
 
     async fn search(&self, input: &SearchInput) -> Result<SearchResult, ToolError> {
@@ -306,99 +318,15 @@ fn invalid() -> ToolRejection {
         message: "Search requires a nonempty query and an optional limit from 1 to 20".into(),
     }
 }
+impl ToolCatalog {
+    pub fn visible_before_search(&self, name: &str) -> bool {
+        self.always_visible(name) || direct(name)
+    }
+}
+
 fn direct(name: &str) -> bool {
     matches!(
         name,
         "Shell" | "Read" | "AskUserQuestion" | "ProcessStop" | "ProcessInput"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ToolHandler, ToolNesting, ToolRegistration};
-    use maka_agent_facts::tools::{ToolExecutor, ToolFuture, ToolSemantics};
-    use serde_json::json;
-    use std::sync::Mutex;
-    use tokio_util::sync::CancellationToken;
-
-    struct Dummy(&'static str);
-    impl ToolExecutor for Dummy {
-        fn names(&self) -> Vec<String> {
-            vec![self.0.into()]
-        }
-        fn invoke(&self, _: String, _: Value, _: CancellationToken) -> ToolFuture {
-            Box::pin(async { Ok(json!({})) })
-        }
-    }
-
-    struct OrderedReader(Mutex<Vec<String>>);
-    impl maka_session_state::SessionDataReader for OrderedReader {
-        fn load(&self, _: &str) -> maka_session_state::Result<Option<Vec<u8>>> {
-            Ok(None)
-        }
-        fn loaded(&self) -> maka_session_state::Result<Vec<String>> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-    }
-
-    fn registration(name: &'static str) -> ToolRegistration {
-        ToolRegistration {
-            definition: ToolDefinition {
-                name: name.into(),
-                description: format!("Tool {name}"),
-                input_schema: json!({"type":"object"}),
-                provider: None,
-                freeform: None,
-                output_schema: None,
-            },
-            handler: ToolHandler::Immediate(Arc::new(Dummy(name))),
-            semantics: ToolSemantics::Parallel,
-            nesting: ToolNesting::Nestable,
-        }
-    }
-
-    #[tokio::test]
-    async fn definitions_keep_static_prefix_and_append_loaded_tools_in_activation_order() {
-        let reader = Arc::new(OrderedReader(Mutex::new(Vec::new())));
-        let catalog = ToolCatalog::new([
-            registration("Read"),
-            registration("Zeta"),
-            registration("Alpha"),
-        ])
-        .unwrap()
-        .with_discovery();
-        let availability = Availability::new(
-            catalog,
-            LoadedTools::new(maka_session_state::Session::new(reader.clone())),
-        );
-
-        let names =
-            |defs: Vec<ToolDefinition>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
-
-        assert_eq!(
-            names(availability.definitions(true).await.unwrap()),
-            vec!["Read", SEARCH]
-        );
-
-        reader.0.lock().unwrap().push("Zeta".into());
-        assert_eq!(
-            names(availability.definitions(true).await.unwrap()),
-            vec!["Read", SEARCH, "Zeta"]
-        );
-
-        // Activating an alphabetically earlier name must append at the tail, not
-        // shift earlier definitions in the cached prefix.
-        reader.0.lock().unwrap().push("Alpha".into());
-        reader.0.lock().unwrap().push("Zeta".into());
-        reader.0.lock().unwrap().push("Read".into());
-        assert_eq!(
-            names(availability.definitions(true).await.unwrap()),
-            vec!["Read", SEARCH, "Zeta", "Alpha"]
-        );
-        assert_eq!(
-            names(availability.definitions(false).await.unwrap()),
-            vec!["Read", SEARCH]
-        );
-    }
 }

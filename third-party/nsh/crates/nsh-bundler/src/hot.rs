@@ -27,18 +27,26 @@ use oxc::{
     allocator::{Allocator, ArenaVec},
     ast::{
         ast::{
-            Argument, AssignmentOperator, AssignmentTarget, BindingPattern, Declaration,
-            ExportDefaultDeclarationKind, Expression, IdentifierName, Program, Statement,
-            VariableDeclaration, VariableDeclarationKind,
+            Argument, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
+            BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, Function,
+            IdentifierName, Program, Statement, VariableDeclaration, VariableDeclarationKind,
         },
         builder::AstBuilder,
     },
-    ast_visit::Visit,
+    ast_visit::{Visit, VisitMut, walk_mut},
     span::{GetSpan, SPAN, Span},
 };
 
 /// Name of the hot runtime global.
 const HOT: &str = "__nsh_hot";
+
+/// The global call standing for a top-level `await` while rolldown makes
+/// CommonJS, which has no top-level await: the hot bundle puts the `await`
+/// back and makes the module's factory async ([`crate::bundle`]).
+pub(crate) const AWAIT: &str = "__nsh_await";
+
+/// The last argument of an [`AWAIT`] call, marking where it ends.
+pub(crate) const AWAIT_END: &str = "__nsh_await_";
 
 /// Calls whose top-level `const` results keep their state across runs of
 /// their module (`__nsh_hot.keep`).
@@ -371,6 +379,40 @@ pub(crate) fn transform<'a>(
     for (index, statement) in after {
         program.body.insert(index + 1, statement);
     }
+}
+
+/// Replaces each top-level `await x` of `program` (not inside a function)
+/// with `__nsh_await(x, __nsh_await_)` ([`AWAIT`], [`AWAIT_END`]).
+pub(crate) fn defer_awaits<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    struct Defer<'a> {
+        b: AstBuilder<'a>,
+        name: &'a str,
+        end: &'a str,
+    }
+    impl<'a> VisitMut<'a> for Defer<'a> {
+        fn visit_expression(&mut self, e: &mut Expression<'a>) {
+            walk_mut::walk_expression(self, e);
+            if let Expression::AwaitExpression(a) = e {
+                let span = a.span;
+                let null = Expression::new_null_literal(SPAN, &self.b);
+                let argument = std::mem::replace(&mut a.argument, null);
+                let callee = Expression::new_identifier(SPAN, self.name, &self.b);
+                let end = Expression::new_identifier(SPAN, self.end, &self.b);
+                let args = [Argument::from(argument), Argument::from(end)];
+                let args = ArenaVec::from_iter_in(args, &self.b);
+                *e = Expression::new_call_expression(span, callee, None, args, false, &self.b);
+            }
+        }
+        // Their `await`s are not at the top level.
+        fn visit_function(&mut self, _: &mut Function<'a>, _: oxc::syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &mut ArrowFunctionExpression<'a>) {}
+    }
+    Defer {
+        b: AstBuilder::new(allocator),
+        name: allocator.alloc_str(AWAIT),
+        end: allocator.alloc_str(AWAIT_END),
+    }
+    .visit_program(program);
 }
 
 /// Replaces the initializer of declarator `declarator` of the variable

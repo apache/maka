@@ -47,7 +47,11 @@ test("the block menu and the link popover open from the toolbar", async () => {
 test("the arrows walk the formatting bar in the tree's order, the block menu's trigger among its items", async () => {
   // Undo and Redo are disabled, so Tab enters at the block menu's trigger and Right reaches Bold. A popup's trigger
   // renders after the toolbar's later items: in the order items came, Tab would enter at Bold and Right would reach
-  // Italic. Space presses the item the focus is on. (Where Tab starts is the platform's: Tab on to the bar.)
+  // Italic. Space presses the item the focus is on. Tab starts past the sidebar's stops (its search, `mod+k`, its
+  // demos and its settings menu's trigger), so it goes on into the page: Tab on to the bar.
+  await app.keyboard.press("mod+k");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
   let tabs = 0;
   while (!app.shows("Bold: off")) {
     expect(++tabs).toBeLessThan(10);

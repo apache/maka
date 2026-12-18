@@ -202,9 +202,9 @@ impl DataBatch {
             mutations: prepared,
         })
     }
-    fn execute(self, connection: &Connection) -> Result<Vec<Record>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Vec<Record>, StoreError> {
         let mut records = Vec::with_capacity(self.mutations.len());
-        for (mutation, encoded) in self.mutations {
+        for (mutation, encoded) in &self.mutations {
             let current = read(connection, &self.namespace, &mutation.key)?;
             let actual = current.as_ref().map(|record| record.revision);
             if actual != mutation.expected_revision {
@@ -223,7 +223,7 @@ impl DataBatch {
                 ON CONFLICT(package_id, scope_id, key) DO UPDATE SET revision = excluded.revision, value_json = excluded.value_json", rusqlite::params![self.namespace.package(), String::from(self.namespace.scope().clone()), &mutation.key, revision as i64, encoded])?;
             records.push(Record {
                 revision,
-                data: mutation.data,
+                data: mutation.data.clone(),
             });
         }
         Ok(records)
@@ -273,7 +273,7 @@ impl crate::writeback::Statement for WritePluginData {
     type Value = Vec<Record>;
     type Output = Vec<Record>;
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         if self.require_session_visible

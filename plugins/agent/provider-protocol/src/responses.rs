@@ -19,6 +19,7 @@
 
 //! Pure Responses request encoding and incremental output decoding.
 pub mod decode;
+mod markers;
 pub mod replay;
 pub mod request;
 pub mod sse;
@@ -27,6 +28,7 @@ use crate::output::{Stop, TextKind, Usage};
 pub use replay::Replay;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningMode {
@@ -147,11 +149,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Invalid(String),
     Truncated {
+        message: &'static str,
         replay_safe: bool,
         retained_output_safe: bool,
     },
     Provider {
         error: Box<crate::output::ProviderError>,
+        headers: BTreeMap<String, String>,
         observed_output: bool,
         replay_safe: bool,
         retained_output_safe: bool,
@@ -161,7 +165,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(message) => f.write_str(message),
-            Self::Truncated { .. } => f.write_str("Responses stream ended without completion"),
+            Self::Truncated { message, .. } => f.write_str(message),
             Self::Provider { error, .. } => write!(
                 f,
                 "Responses provider failed: {}",

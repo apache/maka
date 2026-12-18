@@ -10,7 +10,6 @@
 use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
-use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// One hunk: lines `old.start..old.end` of the old text became `new.start..new.end` of the new one (either may be
@@ -78,20 +77,33 @@ pub(crate) struct DiffModel {
 impl DiffModel {
     /// Diffs `old` and `new` by lines (histogram, then git's indent heuristic).
     pub(crate) fn compute(old: &str, new: &str) -> DiffModel {
-        let input = InternedInput::new(old, new);
-        let mut diff = Diff::compute(Algorithm::Histogram, &input);
-        diff.postprocess_lines(&input);
-        let hunks = diff
-            .hunks()
-            .map(|hunk| Hunk {
-                old: hunk.before.start as usize..hunk.before.end as usize,
-                new: hunk.after.start as usize..hunk.after.end as usize,
-            })
-            .collect();
+        DiffModel::compute_with(old, new, false)
+    }
+
+    /// Diffs `old` and `new` by lines, as [`DiffModel::compute`] does; with
+    /// `ignore_whitespace`, lines whose whitespace removed are equal are
+    /// unchanged. Their line breaks stay as they are, so a missing final
+    /// line break still differs.
+    pub(crate) fn compute_with(old: &str, new: &str, ignore_whitespace: bool) -> DiffModel {
         let old_starts = line_starts(old);
         let new_starts = line_starts(new);
-        debug_assert_eq!(old_starts.len(), input.before.len());
-        debug_assert_eq!(new_starts.len(), input.after.len());
+        let hunks = if ignore_whitespace {
+            let old_lines = without_whitespace(old, &old_starts);
+            let new_lines = without_whitespace(new, &new_starts);
+            let mut input = InternedInput::default();
+            input.reserve(old_lines.len() as u32, new_lines.len() as u32);
+            input.update_before(old_lines.iter().map(String::as_str));
+            input.update_after(new_lines.iter().map(String::as_str));
+            let hunks = diff_hunks(&input);
+            debug_assert_eq!(old_lines.len(), input.before.len());
+            debug_assert_eq!(new_lines.len(), input.after.len());
+            hunks
+        } else {
+            let input = InternedInput::new(old, new);
+            debug_assert_eq!(old_starts.len(), input.before.len());
+            debug_assert_eq!(new_starts.len(), input.after.len());
+            diff_hunks(&input)
+        };
         DiffModel {
             old_lines: old_starts.len(),
             new_lines: new_starts.len(),
@@ -111,6 +123,16 @@ impl DiffModel {
     /// Line `line` of `new` (the text this model was computed from), without its line break; "" past the end.
     pub(crate) fn new_line<'a>(&self, new: &'a str, line: usize) -> &'a str {
         line_in(new, &self.new_starts, line)
+    }
+
+    /// Bytes of the requested old lines, with their line breaks.
+    pub(super) fn old_bytes(&self, old: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(old, &self.old_starts, lines)
+    }
+
+    /// Bytes of the requested new lines, with their line breaks.
+    pub(super) fn new_bytes(&self, new: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(new, &self.new_starts, lines)
     }
 
     /// The byte range of old line `line` without its line break (the end of the text past the last line).
@@ -134,23 +156,30 @@ impl DiffModel {
         let Some(hunk) = self.hunks.get(index) else {
             return Vec::new();
         };
-        let a: Vec<&str> = hunk
-            .old
-            .clone()
-            .map(|line| self.old_line(old, line))
-            .collect();
-        let b: Vec<&str> = hunk
-            .new
-            .clone()
-            .map(|line| self.new_line(new, line))
-            .collect();
-        let anchors = align(&a, &b);
-        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        let (n, m) = (hunk.old.len(), hunk.new.len());
+        // For a single replacement there is only one possible pair. As
+        // for one-sided and oversized hunks, no line text is needed.
+        let anchors = if n == 0 || m == 0 || n.max(m) > PAIR_CAP || (n == 1 && m == 1) {
+            Vec::new()
+        } else {
+            let a: Vec<_> = hunk
+                .old
+                .clone()
+                .map(|line| self.old_line(old, line))
+                .collect();
+            let b: Vec<_> = hunk
+                .new
+                .clone()
+                .map(|line| self.new_line(new, line))
+                .collect();
+            align(&a, &b)
+        };
+        let mut out = Vec::with_capacity(n.max(m));
         let (mut i, mut j) = (0, 0);
         let ends = anchors
             .iter()
             .map(|&(x, y)| (x, y, true))
-            .chain([(a.len(), b.len(), false)]);
+            .chain([(n, m, false)]);
         for (x, y, anchor) in ends {
             let both = (x - i).min(y - j);
             for k in 0..both {
@@ -314,6 +343,39 @@ pub(crate) fn line_range(text: &str, line: usize) -> Range<usize> {
     start..end
 }
 
+/// The hunks of `input` (histogram, then git's indent heuristic).
+fn diff_hunks<T: AsRef<[u8]>>(input: &InternedInput<T>) -> Vec<Hunk> {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
+    diff.hunks()
+        .map(|hunk| Hunk {
+            old: hunk.before.start as usize..hunk.before.end as usize,
+            new: hunk.after.start as usize..hunk.after.end as usize,
+        })
+        .collect()
+}
+
+/// The lines of `text` (by the index `starts`) without their whitespace, each
+/// with its line break as it is: a line's whitespace removed, the line break
+/// kept, so a missing final line break still differs.
+fn without_whitespace(text: &str, starts: &[usize]) -> Vec<String> {
+    starts
+        .iter()
+        .enumerate()
+        .map(|(line, &start)| {
+            let end = starts.get(line + 1).copied().unwrap_or(text.len());
+            let (content, line_break) = match text[start..end].strip_suffix('\n') {
+                Some(content) => (content, "\n"),
+                None => (&text[start..end], ""),
+            };
+            let mut normalized = String::with_capacity(content.len() + line_break.len());
+            normalized.extend(content.chars().filter(|c| !c.is_ascii_whitespace()));
+            normalized.push_str(line_break);
+            normalized
+        })
+        .collect()
+}
+
 /// The start offset of every line (a line index, built once per text): one per line, none for an empty text, none
 /// after a final line break.
 pub(crate) fn line_starts(text: &str) -> Vec<usize> {
@@ -372,9 +434,6 @@ fn splice(into: &str, lines: Range<usize>, from: &str, from_lines: Range<usize>)
 /// the most total similarity (a weighted longest common subsequence).
 fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 || n > PAIR_CAP || m > PAIR_CAP {
-        return Vec::new();
-    }
     let ta: Vec<Vec<&str>> = a.iter().map(|line| content_tokens(line)).collect();
     let tb: Vec<Vec<&str>> = b.iter().map(|line| content_tokens(line)).collect();
     let width = m + 1;
@@ -445,30 +504,34 @@ fn similarity(a: &str, b: &str, ta: &[&str], tb: &[&str]) -> f32 {
     if ta.is_empty() || tb.is_empty() {
         return affix;
     }
-    let mut counts: FxHashMap<&str, i32> = FxHashMap::default();
-    for token in ta {
-        *counts.entry(*token).or_default() += 1;
-    }
-    let mut common = 0;
-    for token in tb {
-        if let Some(count) = counts.get_mut(token)
-            && *count > 0
-        {
-            *count -= 1;
-            common += 1;
+    // Each line participates in many comparisons. Merge its sorted
+    // tokens with the other's, consuming each occurrence at most once.
+    let (mut left, mut right) = (ta, tb);
+    let mut common = 0usize;
+    while let ([x, xs @ ..], [y, ys @ ..]) = (left, right) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => left = xs,
+            std::cmp::Ordering::Greater => right = ys,
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                left = xs;
+                right = ys;
+            }
         }
     }
     let dice = (2 * common) as f32 / (ta.len() + tb.len()) as f32;
     affix.max(dice)
 }
 
-/// A line's word tokens without its whitespace (for similarity).
+/// A line's non-whitespace tokens in sorted order, including repeats.
 fn content_tokens(line: &str) -> Vec<&str> {
-    word_tokens(line)
+    let mut tokens: Vec<_> = word_tokens(line)
         .into_iter()
         .map(|range| &line[range])
         .filter(|token| !token.trim().is_empty())
-        .collect()
+        .collect();
+    tokens.sort_unstable();
+    tokens
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -657,6 +720,21 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_changes_are_ignored_when_asked() {
+        let (old, new) = ("a b\nc\td\ne \n", "ab\nc d\ne\n");
+        assert_eq!(DiffModel::compute(old, new).stats(), (3, 3));
+        let model = DiffModel::compute_with(old, new, true);
+        assert!(model.hunks.is_empty());
+        assert_eq!(model.stats(), (0, 0));
+        // A missing final line break is not whitespace.
+        let model = DiffModel::compute_with("a\nb\n", "a\nb", true);
+        assert_eq!(model.hunks, vec![hunk(1..2, 1..2)]);
+        // A change of other characters still counts.
+        let model = DiffModel::compute_with("a b\n", "a c\n", true);
+        assert_eq!(model.hunks, vec![hunk(0..1, 0..1)]);
+    }
+
+    #[test]
     fn crlf_is_content() {
         let (old, new) = ("a\r\nb\r\n", "a\nb\r\n");
         let model = DiffModel::compute(old, new);
@@ -691,6 +769,39 @@ mod tests {
         assert_eq!(model.hunk_at_old(4), Some(1));
         assert_eq!(model.hunk_at_old(3), Some(0));
         assert_eq!(model.hunk_at_old(0), None);
+    }
+
+    #[test]
+    fn similarity_counts_each_repeated_word_only_as_often_as_both_lines_have_it() {
+        let score = |a: &str, b: &str| similarity(a, b, &content_tokens(a), &content_tokens(b));
+        // No common prefix or suffix. One x and one y are shared, even
+        // when the other line has several copies of one of them.
+        assert_eq!(score("a x x x y b", "c y y x d"), 4.0 / 11.0);
+        assert_eq!(score("c y y x d", "a x x x y b"), 4.0 / 11.0);
+        assert_eq!(score("a 甲甲乙 b", "c 乙甲甲 d"), 6.0 / 10.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_diff_line_pairing() {
+        use std::hint::black_box;
+
+        for count in [1, 8, PAIR_CAP, 10_000] {
+            let text = |name: &str| {
+                (0..count)
+                    .map(|i| format!("    let item_{i} = {name}(rows[{i}], value, value);\n"))
+                    .collect::<String>()
+            };
+            let (old, new) = (text("before"), text("after"));
+            let model = DiffModel::compute(&old, &new);
+            assert_eq!(model.hunks, [hunk(0..count, 0..count)]);
+            let repeats = (2_000 / count).max(10);
+            let start = std::time::Instant::now();
+            for _ in 0..repeats {
+                black_box(model.pairs(0, &old, &new));
+            }
+            eprintln!("pair {count}: {:?}", start.elapsed() / repeats as u32);
+        }
     }
 
     #[test]

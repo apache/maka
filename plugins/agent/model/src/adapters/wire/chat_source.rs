@@ -357,6 +357,7 @@ async fn encode(
         MessageRecipe::User {
             content: parts,
             provider_options,
+            ..
         } => {
             let value = if parts.len() == 1 {
                 let mut cursor = parts.open(0);
@@ -414,7 +415,7 @@ async fn encode(
             let mut has_calls = false;
             let mut hosted_results = Vec::new();
             while let Some(part) = cursor.next().await.map_err(error)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 let part_options = match &part {
                     AssistantRecipe::CodexCompaction { .. } => {
                         return Err(ModelError::Adapter(
@@ -435,7 +436,7 @@ async fn encode(
                 validate_options(part_options, &budget).await?;
                 match part {
                     AssistantRecipe::Text { text, .. } if !nonempty_text => {
-                        nonempty_text = !source::escaped_equals(&text, b"", budget.clone())
+                        nonempty_text = !source::is_empty_text(&text, budget.clone())
                             .await
                             .map_err(error)?
                     }
@@ -444,10 +445,9 @@ async fn encode(
                         provider_options,
                     } => {
                         if !nonempty_reasoning {
-                            nonempty_reasoning =
-                                !source::escaped_equals(&text, b"", budget.clone())
-                                    .await
-                                    .map_err(error)?;
+                            nonempty_reasoning = !source::is_empty_text(&text, budget.clone())
+                                .await
+                                .map_err(error)?;
                         }
                         if observed_reasoning.is_none()
                             && let Some(options) = provider_options
@@ -497,7 +497,7 @@ async fn encode(
         } => {
             let mut cursor = results.open(0);
             while let Some(result) = cursor.next().await.map_err(error)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 validate_options(&result.provider_options, &budget).await?;
                 items.push(tool_message(result, options, language, &budget).await?);
             }
@@ -904,7 +904,7 @@ enum MessageState {
 impl MessageCursor<'_> {
     pub(super) async fn next(&mut self) -> Result<Option<SourceItem>, ModelError> {
         loop {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             match &mut self.state {
                 MessageState::Complete => return Ok(None),
                 MessageState::Ready(items) => return Ok(items.next()),
@@ -991,6 +991,24 @@ impl Compiler {
             ..Self::new(options, language)
         }
     }
+    pub(super) fn has_deferred_media(&self) -> bool {
+        !self.media.is_empty()
+    }
+    pub(super) async fn flush_deferred(
+        &mut self,
+        budget: Arc<dyn SourceBudget>,
+    ) -> Result<Vec<SourceItem>, ModelError> {
+        let before = self.owned_bytes;
+        let mut items = Vec::new();
+        self.flush(budget, &mut items).await?;
+        if let Some(item) = items.first_mut() {
+            item.owned_bytes = item
+                .owned_bytes
+                .checked_add(self.owned_bytes - before)
+                .ok_or_else(|| ModelError::Adapter("wire owned metadata size overflow".into()))?;
+        }
+        Ok(items)
+    }
     async fn flush(
         &mut self,
         budget: Arc<dyn SourceBudget>,
@@ -1004,6 +1022,7 @@ impl Compiler {
             items.extend(
                 encode(
                     MessageRecipe::User {
+                        is_pinned_memory: false,
                         content: parts(std::mem::take(&mut self.media)),
                         provider_options: None,
                     },
@@ -1040,6 +1059,7 @@ impl Compiler {
     ) -> Result<Vec<SourceItem>, ModelError> {
         let mut items = Vec::new();
         let message = if let MessageRecipe::User {
+            is_pinned_memory,
             content,
             provider_options,
         } = message
@@ -1057,17 +1077,20 @@ impl Compiler {
                         .await?;
                 if was_media && matches!(adapted, ContentRecipe::Text { .. }) {
                     MessageRecipe::User {
+                        is_pinned_memory,
                         content: parts(vec![adapted]),
                         provider_options,
                     }
                 } else {
                     MessageRecipe::User {
+                        is_pinned_memory,
                         content,
                         provider_options,
                     }
                 }
             } else {
                 MessageRecipe::User {
+                    is_pinned_memory,
                     content,
                     provider_options,
                 }
@@ -1084,7 +1107,7 @@ impl Compiler {
         };
         let mut cursor = content.open(0);
         while let Some(mut result) = cursor.next().await.map_err(error)? {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             if result.kind == ToolResultKind::Notification {
                 self.flush(budget.clone(), &mut items).await?;
                 let content = notification_content(
@@ -1096,6 +1119,7 @@ impl Compiler {
                 items.extend(
                     encode(
                         MessageRecipe::User {
+                            is_pinned_memory: false,
                             content,
                             provider_options: None,
                         },
@@ -1114,7 +1138,7 @@ impl Compiler {
                 let mut cursor = content.open(0);
                 let mut labelled = false;
                 while let Some(part) = cursor.next().await.map_err(error)? {
-                    tokio::task::yield_now().await;
+                    tokio::task::coop::consume_budget().await;
                     let part =
                         audio_fallback(part, self.language, budget.clone(), &mut self.owned_bytes)
                             .await?;
@@ -1127,24 +1151,25 @@ impl Compiler {
                             .await
                             .map_err(error)?;
                         if self.projection == Projection::Generated
-                            && (kind == source::MediaKind::Image
-                                || matches!(
-                                    kind,
-                                    source::MediaKind::AudioWav
-                                        | source::MediaKind::AudioMp3
-                                        | source::MediaKind::AudioOther
-                                ))
-                        {
-                            let audio = matches!(
+                            && matches!(
                                 kind,
-                                source::MediaKind::AudioWav
+                                source::MediaKind::Image
+                                    | source::MediaKind::Video
+                                    | source::MediaKind::AudioWav
                                     | source::MediaKind::AudioMp3
                                     | source::MediaKind::AudioOther
-                            );
-                            let kind = if audio {
-                                maka_agent_facts::i18n::wire::media_kind_audio(self.language)
-                            } else {
-                                maka_agent_facts::i18n::wire::media_kind_image(self.language)
+                            )
+                        {
+                            let kind = match kind {
+                                source::MediaKind::AudioWav
+                                | source::MediaKind::AudioMp3
+                                | source::MediaKind::AudioOther => {
+                                    maka_agent_facts::i18n::wire::media_kind_audio(self.language)
+                                }
+                                source::MediaKind::Video => {
+                                    maka_agent_facts::i18n::wire::media_kind_video(self.language)
+                                }
+                                _ => maka_agent_facts::i18n::wire::media_kind_image(self.language),
                             };
                             if !labelled {
                                 const ID_SLOT: &str = "\0ID\0";

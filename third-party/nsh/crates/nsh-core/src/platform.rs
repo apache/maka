@@ -5,26 +5,15 @@
 pub mod clipboard;
 pub mod web_evaluation;
 
-use crate::geometry::{Edges, Points, Size};
+use crate::geometry::{Bounds, Edges, Points, Size};
 
 /// The native component of `nsh/mobile`'s `TabBar`, which the iOS and
 /// Android backends register themselves (`TabBarComponent.java`'s `NAME` keeps
 /// the same name).
 pub const TAB_BAR_COMPONENT: &str = "nsh/tab-bar";
 
-/// The native component of `nsh/mobile`'s `SegmentedControl`, which the iOS
-/// backend registers itself (`UISegmentedControl`).
-pub const SEGMENTED_CONTROL_COMPONENT: &str = "nsh/segmented-control";
-
-/// The native component of `nsh/mobile`'s `Switch`, which the iOS backend
-/// (`UISwitch`) and the Android backend register themselves
-/// (`SwitchComponent.java`'s `NAME` keeps the same name).
-pub const SWITCH_COMPONENT: &str = "nsh/switch";
-
-/// The native component of `nsh/mobile`'s `DateTimePicker`, which the iOS
-/// backend (`UIDatePicker`) and the Android backend register themselves
-/// (`DateTimePickerComponent.java`'s `NAME` keeps the same name).
-pub const DATE_TIME_PICKER_COMPONENT: &str = "nsh/date-time-picker";
+/// The iOS tab controller hosting navigation stacks and a bottom accessory.
+pub const TAB_VIEW_COMPONENT: &str = "nsh/tab-view";
 
 /// The native component of `nsh/base`'s `MenuButton`, which the iOS backend
 /// registers itself (a `UIButton` showing its `UIMenu` as its primary
@@ -90,8 +79,10 @@ impl Appearance {
 /// (`focus-visible:`) by it, as browsers decide CSS's `:focus-visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputModality {
-    /// A key press (not a modifier alone): Tab, an arrow, a shortcut,
-    /// typing, from a hardware keyboard.
+    /// A key press from a hardware keyboard that is not a modifier alone
+    /// nor held with Command, Control or Alt
+    /// ([`crate::keymap::Modifiers::holds_shortcut`]): Tab, an arrow,
+    /// Escape, typing (AltGr's characters too).
     Keyboard,
     /// A mouse button, a pen or a finger going down.
     Pointer,
@@ -440,6 +431,11 @@ pub struct Environment {
     pub vertical_size_class: Option<SizeClass>,
     /// Insets not covered by system UI (notch, home indicator, title bar).
     pub safe_area: Edges<Points>,
+    /// The parts of the surface the device reserves inside the safe area
+    /// (TS: `reservedRegions()`): the fold of a partly folded display,
+    /// a camera that shows through it. Empty where the platform reports
+    /// none.
+    pub reserved_regions: ReservedRegions,
     /// The title bar's area while the app hides it (desktops,
     /// [`crate::desktop::TitleBarStyle::Hidden`]): `top` is its height,
     /// `left` and `right` the widths the system's window controls take at
@@ -457,8 +453,16 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Light or dark appearance.
     pub color_scheme: ColorScheme,
+    /// The accent color the user chose in the system's settings, in a
+    /// shade for each appearance (macOS's accent color, Windows' accent
+    /// color, the desktop portal's `accent-color`, Android's dynamic
+    /// colors); `None` where the system has none (iOS, the terminal) or
+    /// does not say (a browser without the `AccentColor` system color).
+    pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
+    /// Preferred text weight offset relative to each style's weight (-200..=200; 0 is the default).
+    pub font_weight_offset: i16,
     /// The user's language is written right to left.
     pub rtl: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
@@ -475,12 +479,16 @@ pub struct Environment {
     /// nothing more; without it, they announce the row or move the screen
     /// reader's focus to it.
     pub reads_active_descendants: bool,
+    /// The system's setting for showing keyboard cues, where it has one
+    /// (Windows' "Underline access keys", `SPI_GETKEYBOARDCUES`):
+    /// `Some(true)` shows the keyboard focus (`focus-visible:`) whatever
+    /// moved it, `Some(false)` shows none until a key is typed (an
+    /// `autoFocus` at launch shows none). `None` where the system has no
+    /// such setting: the focus before any input shows, as a browser's
+    /// `autofocus` does.
+    pub keyboard_cues: Option<bool>,
     /// The operating system.
     pub os: Os,
-    /// The backend matches key bindings against native focus paths.
-    pub native_focus_scopes: bool,
-    /// The backend matches fallback bindings after native input handling.
-    pub fallback_key_bindings: bool,
     /// The platform's name where it is not the OS's: a platform built
     /// outside NSH, on NSH's engine (`docs/dev/platforms.md`), names itself
     /// here (`Some("miniprogram")`) and reports the OS it runs on in
@@ -540,33 +548,18 @@ pub struct Environment {
     /// ([`crate::Command::RenderCanvas`], `OffscreenCanvas`); without it,
     /// a render fails at once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub canvas_render: bool,
-    /// The platform shows the system's share sheet
-    /// ([`crate::Command::Share`], `Share.show`); without it, a share fails
-    /// at once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
-    pub share: bool,
     /// The platform opens the app's own page in the system's settings
     /// ([`crate::Command::OpenAppSettings`], `nsh/mobile`'s
     /// `AppSettings.open`: iOS and Android); without it, opening it fails at
     /// once with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
     /// ([`crate::mobile::open_app_settings`]).
     pub app_settings: bool,
-    /// The platform shows web sign-in sessions
-    /// ([`crate::Command::AuthSession`]: iOS's
-    /// `ASWebAuthenticationSession`, Android's Custom Tabs); without it,
-    /// a session opens the system browser and waits for a link of a scheme
-    /// the app claims where the platform hands it such links
-    /// ([`Self::scheme_links()`]), and fails at once elsewhere
-    /// ([`crate::auth_session`]).
-    pub auth_session: bool,
     /// Whether the platform hands the app links of the schemes it claims
     /// (`nsh.json` `schemes`, [`crate::element::next_url_scheme_open`]).
     /// `None` (the default): as NSH's native backends on [`Self::os`],
     /// every OS but the web, where a page hears only its own address. The
     /// GPUI and terminal backends, which hear no links, say `Some(false)`,
-    /// as does a platform built outside NSH that hears none. Without it, a
-    /// sign-in session the platform does not show itself
-    /// ([`Self::auth_session`]) fails at once, since nothing could bring
-    /// its callback back ([`Self::scheme_links()`]).
+    /// as does a platform built outside NSH that hears none.
     pub scheme_links: Option<bool>,
     /// The platform handles file requests ([`crate::Command::FileRequest`]).
     /// Desktops implement the full set; mobile platforms answer the open
@@ -589,10 +582,11 @@ pub struct Environment {
     /// so the app shows its tabs with `nsh/base`'s `Tabs`. Read only on iOS
     /// and Android.
     pub tab_bar: bool,
+    /// Whether the platform provides native Liquid Glass.
+    pub liquid_glass: bool,
     /// Whether the platform puts images on the system clipboard and reads
     /// them back (`Clipboard.readImage`, `writeImage`, `hasImage`). `None`
-    /// (the default): as NSH's own backends on [`Self::os`], every OS but
-    /// Android, whose backend holds text only. A platform built outside
+    /// (the default): yes, as every NSH backend does. A platform built outside
     /// NSH says what it does with `Some`: without images its image calls
     /// reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and `hasImage` is
     /// false.
@@ -605,8 +599,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS); without it, the command
-    /// does nothing.
+    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
+    /// command does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.
@@ -682,20 +676,22 @@ impl Default for Environment {
             horizontal_size_class: None,
             vertical_size_class: None,
             safe_area: Edges::default(),
+            reserved_regions: ReservedRegions::NONE,
             title_bar: Edges::default(),
             window_state: None,
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
+            accent_color: None,
             font_scale: 1.0,
+            font_weight_offset: 0,
             rtl: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             os: Os::default(),
-            native_focus_scopes: false,
-            fallback_key_bindings: false,
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
@@ -710,14 +706,13 @@ impl Default for Environment {
             screen_color: false,
             clipboard_write_result: false,
             canvas_render: false,
-            share: false,
             app_settings: false,
-            auth_session: false,
             scheme_links: None,
             file_requests: false,
             notifications: false,
             audio: false,
             tab_bar: true,
+            liquid_glass: false,
             clipboard_images: None,
             cell: None,
             web_input: false,
@@ -742,6 +737,9 @@ pub struct HostEnvironment {
     /// The text size in place of the user's ([`Environment::font_scale`]);
     /// values that are not finite and positive count as `None`.
     pub font_scale: Option<f32>,
+    /// The text weight offset in place of the default ([`Environment::font_weight_offset`]),
+    /// clamped to -200..=200.
+    pub font_weight_offset: Option<i16>,
 }
 
 impl HostEnvironment {
@@ -753,6 +751,9 @@ impl HostEnvironment {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             env.font_scale = scale;
+        }
+        if let Some(offset) = self.font_weight_offset {
+            env.font_weight_offset = offset.clamp(-200, 200);
         }
     }
 }
@@ -838,6 +839,22 @@ impl Locale {
         // What follows the language is a script (4 letters) or a region.
         self.as_str().split('-').skip(1).find(|s| s.len() != 4)
     }
+
+    /// Whether the language is written right to left (`ar`, `he`, `fa`,
+    /// `ur`): by its script subtag when it has one (`az-Arab`, `pa-Arab`
+    /// are; `ku-Latn` is not), else by the language's usual script. Close to
+    /// the web runtime's `rightToLeft`, which also reads a region's script
+    /// (`pa-PK`); this one does not.
+    pub fn right_to_left(&self) -> bool {
+        const SCRIPTS: [&str; 7] = ["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg"];
+        const LANGUAGES: [&str; 13] = [
+            "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb", "syr", "ks",
+        ];
+        match self.as_str().split('-').skip(1).find(|s| s.len() == 4) {
+            Some(script) => SCRIPTS.contains(&script),
+            None => LANGUAGES.contains(&self.language()),
+        }
+    }
 }
 
 impl Default for Locale {
@@ -855,6 +872,125 @@ impl std::fmt::Debug for Locale {
 impl std::fmt::Display for Locale {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// What a reserved region asks of the content in it (TS:
+/// `ReservedRegion["kind"]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum ReservedRegionKind {
+    /// Something covers it (a camera that shows through the display):
+    /// keep what matters out of it.
+    #[default]
+    Occlusion,
+    /// The display divides there (the fold of a partly folded display):
+    /// keep content clear of it, on either side.
+    Division,
+}
+
+impl ReservedRegionKind {
+    /// The kind's name in TS (`"occlusion"`, `"division"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Occlusion => "occlusion",
+            Self::Division => "division",
+        }
+    }
+}
+
+/// A part of the surface the device reserves (TS: `ReservedRegion`): what
+/// UIKit calls a reserved region (`UIView.ReservedRegion`), Jetpack
+/// WindowManager a display feature.
+#[derive(Debug, Clone, Copy, PartialEq, Default, crate::element::JsObject)]
+#[non_exhaustive]
+pub struct ReservedRegion {
+    /// What it asks of the content in it.
+    pub kind: ReservedRegionKind,
+    /// Where it is, in the surface's points (as layout places views),
+    /// with the margin interactive content keeps from it.
+    pub bounds: Bounds<Points>,
+}
+
+impl ReservedRegion {
+    /// A region of `kind` at `bounds`.
+    pub fn new(kind: ReservedRegionKind, bounds: Bounds<Points>) -> ReservedRegion {
+        ReservedRegion { kind, bounds }
+    }
+}
+
+/// The regions the device reserves in a surface ([`ReservedRegion`]), at
+/// most [`ReservedRegions::CAPACITY`]. Held inline so that the environment
+/// stays `Copy`.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ReservedRegions {
+    regions: [ReservedRegion; ReservedRegions::CAPACITY],
+    len: u8,
+}
+
+impl ReservedRegions {
+    /// How many it keeps: a device reserves a few (iPhone Duo: its fold
+    /// and its cameras); the rest are left out.
+    pub const CAPACITY: usize = 8;
+
+    /// None, the default.
+    pub const NONE: ReservedRegions = ReservedRegions {
+        regions: [ReservedRegion {
+            kind: ReservedRegionKind::Occlusion,
+            bounds: Bounds {
+                origin: crate::geometry::Point {
+                    x: Points(0.0),
+                    y: Points(0.0),
+                },
+                size: Size {
+                    width: Points(0.0),
+                    height: Points(0.0),
+                },
+            },
+        }; ReservedRegions::CAPACITY],
+        len: 0,
+    };
+
+    /// These regions, the first [`ReservedRegions::CAPACITY`] kept.
+    pub fn new(regions: impl IntoIterator<Item = ReservedRegion>) -> ReservedRegions {
+        let mut list = Self::NONE;
+        for region in regions.into_iter().take(Self::CAPACITY) {
+            list.regions[usize::from(list.len)] = region;
+            list.len += 1;
+        }
+        list
+    }
+
+    /// All of them.
+    pub fn as_slice(&self) -> &[ReservedRegion] {
+        &self.regions[..usize::from(self.len)]
+    }
+
+    /// All of them.
+    pub fn iter(&self) -> impl Iterator<Item = ReservedRegion> + '_ {
+        self.as_slice().iter().copied()
+    }
+
+    /// There are none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+}
+
+impl Default for ReservedRegions {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl std::fmt::Debug for ReservedRegions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
     }
 }
 
@@ -1106,6 +1242,11 @@ pub struct PerfStats {
     /// The share of recent frames that took longer than one refresh, from 0
     /// to 1 (`0.05` is 5%), as TS's `dropped` reads it.
     pub dropped: crate::geometry::Percentage,
+    /// Memory the process owns, in bytes, as the monitor's panel shows it:
+    /// the physical footprint on Apple platforms (Activity Monitor's Memory
+    /// column), the resident set elsewhere. `None` where the platform does
+    /// not say, and on the web.
+    pub memory: Option<u64>,
 }
 
 impl PerfStats {
@@ -1800,6 +1941,43 @@ pub fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// `uri` as a web link a drag may carry beside local files
+/// (`FileDropEvent::links`): an absolute `http:` or `https:` URL with a host,
+/// at most [`crate::open_url::MAX_URL_LEN`] bytes, in its parsed form. Any
+/// other scheme (`file:`, `javascript:`, `data:`, `ftp:`) or a relative URL
+/// is `None`. Every backend classifies dragged URLs with it.
+#[doc(hidden)]
+pub fn web_link(uri: &str) -> Option<String> {
+    if uri.len() > crate::open_url::MAX_URL_LEN {
+        return None;
+    }
+    let url = crate::url_host::ParsedUrl::parse(uri).ok()?;
+    let web = matches!(url.scheme(), "http" | "https");
+    let link = String::from(url);
+    (web && link.len() <= crate::open_url::MAX_URL_LEN).then_some(link)
+}
+
+/// The URLs a test's `dropFiles` step drops, as a drag carries them: local
+/// files' `file:` URLs (in any case, spelled as given) and web links
+/// ([`web_link`]), each in its order. Any other URL is an error naming it.
+#[doc(hidden)]
+pub fn split_dropped_urls(uris: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut links = Vec::new();
+    for uri in uris {
+        if crate::url_host::ParsedUrl::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
+            files.push(uri);
+        } else if let Some(link) = web_link(&uri) {
+            links.push(link);
+        } else {
+            return Err(format!(
+                "`{uri}` is neither a local file's `file:` URL nor an `http:` or `https:` link"
+            ));
+        }
+    }
+    Ok((files, links))
+}
+
 /// The MIME type of a local file by its name's extension, `""` when the
 /// name says none (a directory, no extension, one this table lacks), as the
 /// DOM's `File.type`. File drags and drops report it beside each URL
@@ -2053,20 +2231,47 @@ mod tests {
             ..Environment::default()
         };
         HostEnvironment::default().apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (Locale::EN_US, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (Locale::EN_US, 1.25, 0)
+        );
         let zh = Locale::parse("zh-Hans-CN").unwrap();
         HostEnvironment {
             locale: Some(zh),
             font_scale: Some(f32::NAN),
+            font_weight_offset: Some(-500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.25, -200)
+        );
         HostEnvironment {
             locale: None,
             font_scale: Some(1.5),
+            font_weight_offset: Some(500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.5));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.5, 200)
+        );
+        // After a platform re-reads system defaults (resetting font_weight_offset to 0),
+        // applying `None` leaves the baseline offset at 0.
+        env.font_weight_offset = 0;
+        HostEnvironment::default().apply(&mut env);
+        assert_eq!(env.font_weight_offset, 0);
+    }
+
+    #[test]
+    fn locales_know_their_writing_direction() {
+        let rtl = |tag: &str| Locale::parse(tag).unwrap().right_to_left();
+        for tag in ["ar", "he-IL", "fa-IR", "ur", "ckb", "az-Arab", "pa-Arab-PK"] {
+            assert!(rtl(tag), "{tag}");
+        }
+        for tag in ["en-US", "zh-Hans-CN", "ja", "ku-Latn", "uz-Latn", "arn"] {
+            assert!(!rtl(tag), "{tag}");
+        }
     }
 
     #[test]
@@ -2094,7 +2299,7 @@ mod tests {
         env.locale_settings.languages = system;
         HostEnvironment {
             locale: Some(ja),
-            font_scale: None,
+            ..HostEnvironment::default()
         }
         .apply(&mut env);
         assert_eq!(
@@ -2340,5 +2545,78 @@ mod tests {
         ] {
             assert_eq!(file_mime_type(none), "", "{none}");
         }
+    }
+}
+
+/// Logs, once per backend and command kind, that a backend ignores a command.
+///
+/// Backends call this from their catch-all arm so an app learns that a call
+/// does nothing on this platform, without one log line per frame or call. The
+/// kind is the leading variant chain of the command's `Debug` output (for
+/// `Desktop(SetAttributes(..))`, `Desktop(SetAttributes`), so commands with
+/// different payloads share one warning.
+pub fn warn_unsupported(backend: &str, command: &dyn std::fmt::Debug) {
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, OnceLock},
+    };
+
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let debug = format!("{command:?}");
+    let key = format!("{backend}:{}", unsupported_kind(&debug));
+    let seen = SEEN.get_or_init(Default::default);
+    if seen
+        .lock()
+        .map(|mut seen| seen.insert(key))
+        .unwrap_or(false)
+    {
+        log::warn!(
+            "{backend}: {} is not supported on this platform and is ignored",
+            unsupported_kind(&debug)
+        );
+    }
+}
+
+/// The leading `Variant(Variant` (at most two levels) of a `Debug` string.
+fn unsupported_kind(debug: &str) -> &str {
+    let mut end = 0;
+    let bytes = debug.as_bytes();
+    let mut i = 0;
+    // A command and, for grouped commands such as `Desktop`, its subcommand.
+    for _ in 0..2 {
+        let start = i;
+        // Variants start with an uppercase letter; a number or a string is a payload.
+        if !bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+            break;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        end = i;
+        if i < bytes.len() && bytes[i] == b'(' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 { debug } else { &debug[..end] }
+}
+
+#[cfg(test)]
+mod unsupported_tests {
+    use super::unsupported_kind;
+
+    #[test]
+    fn kind_is_the_variant_chain() {
+        assert_eq!(
+            unsupported_kind("Desktop(SetAttributes(Foo { a: 1 }))"),
+            "Desktop(SetAttributes"
+        );
+        assert_eq!(unsupported_kind("Share { text: \"x\" }"), "Share");
+        assert_eq!(unsupported_kind("Vibrate(12)"), "Vibrate");
+        assert_eq!(unsupported_kind("Quit"), "Quit");
     }
 }

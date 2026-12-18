@@ -34,6 +34,14 @@
 | [`acp/`](acp/src/lib.rs) | `maka-acp` | Exposes Maka sessions to external editors and clients over the Agent Client Protocol |
 | [`cli/`](cli/src/main.rs) | `maka-cli` | Builds the `maka` binary: terminal entry, Host daemon (`host serve`), `desktop` launcher, `acp`, `sandbox`, `browser`, and `application` commands |
 
+## Updating a standalone Maka Server
+
+Open **Remote Access** in Desktop or **Fleet** in the Web console. Enrolled devices can check for updates. Only Admin and Control users can install them. A built-in Server updates with Desktop. Older Servers without the remote update endpoint cannot be updated from this panel.
+
+Use a dedicated, writable installation directory containing only the release files. Keep the working directory, `--state-dir`, TLS keys and certificates outside it. Updates may replace the entire installation directory. If it contains Server data, **do not run an in-place update**. Back up the data and separate it from the installation first.
+
+Before confirming, make sure you have local or SSH access. Restarting disconnects all computers and devices. **There is no automatic rollback.** The panel verifies the running version after restart. It stops retrying after two minutes without a status response; successful progress reports reset this timer. A timeout means the outcome is unknown. Check the Server process and startup logs locally or over SSH. If it failed to start, correct the startup error and restart it with the original arguments and state directory. **Retry** checks status without installing again.
+
 ## Windows clipboard history
 
 With Clipboard History and the quick launcher enabled, type `cb` to search recent text, images, PDFs and file lists. Select a result to copy it again. History stays in memory and skips items marked private by their source. Use the tool settings to change the entry limit or clear the list.
@@ -45,6 +53,10 @@ Open **Proactive discovery** in the Bot header. Leave the direction blank for br
 Choose **Read-only tools** or **Standard Session tools**, then select the tool groups shown below the preset. To let a new investigation install, replace or configure plugins, select **Install and manage plugins** separately. You can change the investigation model in the same form. **Show selected tools** lists their exact names. The terminal, desktop and extension tools you approve operate under the existing workspace and network permissions.
 
 Use **View investigation** to open the original worker conversation. Select and quote text from a Bot reply to attach feedback to its investigation.
+
+## Cloud Session activation
+
+The [one-shot activation protocol](cli/activation.md) admits an explicit input under an execution grant, continues an exact checkpoint in a fresh worker, publishes its successor and confirms cleanup. The Unix CLI reference adapter uses independent state, Workspace, configuration and repository roots.
 
 ## Running and testing
 

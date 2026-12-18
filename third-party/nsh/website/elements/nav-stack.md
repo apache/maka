@@ -231,8 +231,9 @@ the props' snake-case names.
 | `headerTransparent` | `.header_transparent(..)` | `boolean` | `false` | iOS and Android: the content extends under a transparent system header. |
 | `headerShadowVisible` | `.header_shadow_visible(..)` | `boolean` | `true` | iOS: the hairline under the system header. `false` draws a bar without it, as iOS 26's own bars. Android's header has none. |
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android: the title at the start of the system header, or centered between the items on either side. iOS: the system bar always centers the title and ignores this value. |
-| `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it, as UIKit's own bars. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
+| `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS and Android: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS and Android: the system tab bar leaves while this page is on top, moving in the transition, and comes back when the page pops. On iOS, the animation follows interactive swipes and the bar is never rebuilt. |
+| `contentBackground` | `.content_background(..)` | `boolean` | `true` | The desktops (macOS, Windows, Linux, GPUI) and the web: the opaque background in the window's color under the page's content, which hides the page below it. `false` draws none, so what is under the stack (a window's glass or `backdrop` material) shows through the page, as does the page below it while a transition runs. |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls; the content scrolls under the header. |
 | `headerBackTitle` | `.header_back_title(..)` | `string` | none | iOS and Android: the label of the back button that leads back to this page (on Android, its description for screen readers). |
 | `headerBackVisible` | `.header_back_visible(..)` | `boolean` | `true` | iOS and Android: the back button shows. |
@@ -243,7 +244,7 @@ the props' snake-case names.
 | `headerClass` | `.header_style_with(\|s\| ..)` | `string` | none | The same colors as classes: `bg-*`, `text-*` for the title, `tint-*` for the buttons (in Rust `.bg(..)`, `.text_color(..)`, `.tint_color(..)`, theme colors following the appearance). `headerStyle` wins over them. |
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
-| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "none"` | `"default"` | How the page enters and leaves. |
+| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades. See [Shared element transitions](#shared-element-transitions). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
 | `ios={{ supportedOrientations }}`, `android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | the app's | The orientations the screen may take while the page is shown: a viewer that rotates in an app kept upright, or the reverse. Of the pages displayed, the one shown most recently with a setting decides, and the one under it applies again when it goes; a page kept in a tab that is not shown (`display: none`) does not decide. iOS: the window's root controller in an app made by `nsh package` (an app embedded in a native one: the host's controller, which returns `NshAppView.supportedInterfaceOrientations` from its `supportedInterfaceOrientations`, [iOS](../docs/ios.md#nshappview)). Android: the activity's requested orientation, given back when no page sets one. `landscape-left` is the device turned clockwise, its home side on the left (UIKit's `landscapeLeft`), on both. |
@@ -257,6 +258,27 @@ the props' snake-case names.
 |---|---|---|
 | `onBackPress` | `.on_back_press(..)` | The user pressed back on the page (the header's back button, Android back, Escape, Alt+Left or a mouse's back button on the desktops, the browser's back), whether or not `popOnBack` let it pop. |
 | `onDismiss` | `.on_dismiss(..)` | The user popped the page (back button, swipe); its route is gone in TSX, and Rust drops it here. |
+| `onTransitionStart` | `.on_transition_start(..)` | The page started to come in (`{ closing: false }`: pushed) or go (`{ closing: true }`: popped, or a back gesture began). |
+| `onTransitionEnd` | `.on_transition_end(..)` | The page's motion ended. A page that comes or goes at once hears both events together. `onDismiss` still says its route is gone. |
+| `onGestureCancel` | `.on_gesture_cancel(..)` | The user let a back gesture go without popping the page, which stays (`{ closing: true }`). |
+
+## Shared element transitions
+
+A page with `animation="shared"` grows each view that has a `sharedElement` key out of the view with that key on the page below it (a thumbnail in a list) as it is pushed, and shrinks it back into that view as it pops; the rest of the page fades. The move follows the view's `sharedTransition` (300 ms, easing in and out, by default), and the view below stays mounted. A view with no pair showing below, because it is scrolled out of view or not there, fades in with the page. With `sharedBounds`, the view's content cross-fades with that of its pair.
+
+```tsx
+<NavPage animation="shared">
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ width: "100%", aspectRatio: 1 }} />
+</NavPage>
+```
+
+```rust
+nav_page()
+    .animation(ScreenAnimation::Shared)
+    .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
+```
+
+The view keeps its final layout while its frame moves: photos and cards read well; for text that must scale with the frame, use `ios={{ zoomTransition }}` on iOS 18 and later.
 
 ## Header slots
 
@@ -279,7 +301,7 @@ go into the system header on iOS and Android.
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn profile(edit: impl Fn() + 'static) -> Screen {
+fn profile(edit: impl Fn() + 'static) -> NavPage {
     nav_page()
         .title("Profile")
         .header(profile_bar())
@@ -290,8 +312,8 @@ fn profile(edit: impl Fn() + 'static) -> Screen {
 ```
 
 The page's content starts below the header: below an opaque system header on iOS and Android, below `header` on the
-desktops and the web. With `headerTransparent`, `headerLargeTitle` or `headerVisible={false}`, it starts at the top of
-the page on iOS and Android; use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
+desktops and the web. With `headerTransparent` or `headerVisible={false}` on iOS and Android, or `headerLargeTitle` on
+iOS, it starts at the top of the page; Android has no large title, so `headerLargeTitle` changes nothing there. Use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
 header and the status bar.
 
 On iOS, `headerVisible={false}` keeps swipe back enabled while `popOnSwipe` and `popOnBack` are true.
@@ -344,7 +366,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<u32>>) -> Screen {
+fn edit_note(routes: Signal<Vec<u32>>) -> NavPage {
     let note = signal(String::new());
     let confirm = move || {
         spawn(async move {

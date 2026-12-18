@@ -24,11 +24,14 @@ mod attachment_paths;
 pub mod bindings;
 mod clipboard;
 mod composer_input;
+pub mod desktop_permissions;
 pub mod host;
 mod live_image;
+mod locales;
 pub mod reload;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, Limits, Policy};
+use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
 /// Whether the terminal or window the workbench shows in is in the
@@ -37,11 +40,6 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
 
-/// Marks a Host whose filesystem namespace differs from the shell's local OS
-/// (such as a Linux WSL Host driven from Windows), disabling the shell's
-/// native folder picker.
-pub struct RemoteHostFilesystem;
-
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
 pub struct UiScale {
@@ -49,15 +47,69 @@ pub struct UiScale {
     pub current: Box<dyn Fn() -> Result<f32, String> + Send + Sync>,
 }
 
+pub const MERMAID_CHUNK_ID: &str = "maka-mermaid.js";
+
 fn bundle_source(frame: &[u8]) -> String {
     String::from_utf8(zstd::decode_all(frame).expect("bundled UI frame"))
         .expect("bundled UI source")
 }
 
+pub fn mermaid_chunk_source() -> String {
+    bundle_source(include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.zst")))
+}
+
+/// Local user-private cache directory where remote Note media assets are materialized.
+pub fn note_asset_cache_dir() -> Option<PathBuf> {
+    bindings::note_assets::cache_dir().ok()
+}
+
+fn normalize_fs_read_root(path: &Path) -> Option<String> {
+    normalize_fs_read_root_str(path.to_str()?)
+}
+
+fn normalize_fs_read_root_str(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            let plain = format!(r"\\{}", &rest[4..]);
+            if plain.len() < 260 {
+                return Some(plain);
+            }
+            return Some(raw.to_owned());
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && &bytes[1..3] == b":\\"
+            && rest.len() < 260
+        {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(raw.to_owned())
+}
+
 /// The common loader for trusted UI packages, without a product root or assets.
 pub fn bootstrap_bundle() -> Bundle {
+    bootstrap_bundle_with_media_roots(std::iter::empty())
+}
+
+/// The common loader with explicit `capabilities.fs.read` roots for Maka-managed media playback.
+pub fn bootstrap_bundle_with_media_roots(media_roots: impl IntoIterator<Item = PathBuf>) -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec!["*".into()];
+    for root in media_roots {
+        if let Some(normalized) = normalize_fs_read_root(&root)
+            && !capabilities.fs.read.contains(&normalized)
+        {
+            capabilities.fs.read.push(normalized);
+        }
+    }
     Bundle::source(bundle_source(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/bootstrap.js.zst"
@@ -73,7 +125,9 @@ fn system_permission_bundle() -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec![
         "computerPermissions.close".into(),
+        "permissionGuide.reveal".into(),
         "appearance.textSize".into(),
+        "appearance.fontWeight".into(),
     ];
     Bundle::source(bundle_source(include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -91,690 +145,199 @@ pub fn configuration(
     registry: nsh_core::element::Registry,
     runtime: tokio::runtime::Handle,
 ) -> EngineConfig {
+    configuration_with_media_roots(registry, runtime, std::iter::empty())
+}
+
+#[nsh_core::element::class]
+struct StartupHost;
+
+#[nsh_core::element::class]
+impl StartupHost {
+    #[getter]
+    pub fn system_locale(&self) -> String {
+        maka_i18n::system_locale()
+    }
+}
+
+fn startup_progress_bundle() -> Bundle {
+    let mut capabilities = Capabilities::all();
+    capabilities.host = vec!["desktop.quit".into(), "startup.ready".into()];
+    Bundle::source(bundle_source(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/startup-progress.js.zst"
+    ))))
+    .with_policy(Policy {
+        declared: Some(capabilities),
+        ..Policy::development()
+    })
+}
+
+/// Minimal cross-platform startup view shown when Host boot or database
+/// migration takes longer than the fast-start grace period.
+pub fn startup_configuration(runtime: tokio::runtime::Handle) -> EngineConfig {
+    let mut registry = bindings::ui_registry();
+    registry.value("host", || nsh_core::element::Instance::new(StartupHost));
+    EngineConfig {
+        header_heights: nsh_core::NO_NATIVE_HEADER,
+        limits: Limits::standalone(),
+        ui_sets: vec![nsh_base::registry(), registry],
+        runtime: Some(runtime),
+        ..EngineConfig::new(startup_progress_bundle())
+    }
+}
+
+/// Runs the UI bootstrap with explicit `capabilities.fs.read` roots for Maka-managed media files.
+pub fn configuration_with_media_roots(
+    registry: nsh_core::element::Registry,
+    runtime: tokio::runtime::Handle,
+    media_roots: impl IntoIterator<Item = PathBuf>,
+) -> EngineConfig {
     EngineConfig {
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: Limits::standalone(),
         ui_sets: vec![nsh_base::registry(), registry],
         network: Some(nsh_engine::net::network()),
         runtime: Some(runtime),
-        ..EngineConfig::new(bootstrap_bundle())
+        ..EngineConfig::new(bootstrap_bundle_with_media_roots(media_roots))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{
-        Points, Size,
-        element::Instance,
-        platform::{Environment, Os},
-        prelude::px,
-    };
+    #[test]
+    fn ui_bundles_exclude_authoring_contracts_catalog() {
+        for (name, bytes) in [
+            (
+                "bootstrap",
+                include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.js.zst")).as_slice(),
+            ),
+            (
+                "computer-permission-setup",
+                include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/computer-permission-setup.js.zst"
+                ))
+                .as_slice(),
+            ),
+            (
+                "startup-progress",
+                include_bytes!(concat!(env!("OUT_DIR"), "/startup-progress.js.zst")).as_slice(),
+            ),
+        ] {
+            let source = bundle_source(bytes);
+            assert!(
+                !source.contains("maka.agent.ToolProvider"),
+                "{name} UI bundle unexpectedly pulled in the authoring-only plugin-sdk contracts catalog ({} bytes)",
+                source.len()
+            );
+        }
+    }
+
+    use super::*;
+    use nsh_core::access::{MediaFiles, TrustedPaths};
+
+    #[test]
+    fn normalize_fs_read_root_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_fs_read_root_str(r"\\?\C:\Users\m4n5t\.maka\application\host\plugin-data"),
+            Some(r"C:\Users\m4n5t\.maka\application\host\plugin-data".to_owned())
+        );
+        assert_eq!(
+            normalize_fs_read_root_str(r"\\?\UNC\fileserver\share\maka\plugin-data"),
+            Some(r"\\fileserver\share\maka\plugin-data".to_owned())
+        );
+        assert_eq!(
+            normalize_fs_read_root_str("/Users/m4n5ter/.maka/application/host/plugin-data"),
+            Some("/Users/m4n5ter/.maka/application/host/plugin-data".to_owned())
+        );
+    }
+
+    #[test]
+    fn media_read_roots_grant_managed_assets_and_refuse_outside_files() {
+        let base = std::env::temp_dir().join(format!(
+            "maka-media-roots-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let plugin_data = base.join("plugin-data");
+        let cache_dir = base.join("note-assets");
+        let outside = base.join("outside.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+
+        // Build MediaFiles before plugin-data and note-assets exist (cold-start behavior).
+        let bundle = bootstrap_bundle_with_media_roots([plugin_data.clone(), cache_dir.clone()]);
+        let access = bundle.policy.access();
+        let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
+
+        let local_video = plugin_data.join("abc").join("assets").join("clip.mp4");
+        std::fs::create_dir_all(local_video.parent().unwrap()).unwrap();
+        std::fs::write(&local_video, b"local").unwrap();
+
+        let cached_video = cache_dir.join("cached.mp4");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(&cached_video, b"cached").unwrap();
+
+        let local_url = url::Url::from_file_path(&local_video).unwrap().to_string();
+        let cached_url = url::Url::from_file_path(&cached_video).unwrap().to_string();
+        let outside_url = url::Url::from_file_path(&outside).unwrap().to_string();
+        let traversal_url = format!(
+            "{}/../outside.mp4",
+            url::Url::from_file_path(&plugin_data).unwrap()
+        );
+
+        assert!(
+            access.media_url(&local_url, None, Some(&files)).is_some(),
+            "local managed plugin-data video should be granted"
+        );
+        assert!(
+            access.media_url(&cached_url, None, Some(&files)).is_some(),
+            "cached remote note-assets video should be granted"
+        );
+        assert!(
+            access.media_url(&outside_url, None, Some(&files)).is_none(),
+            "arbitrary files outside managed roots must stay refused"
+        );
+        assert!(
+            access
+                .media_url(&traversal_url, None, Some(&files))
+                .is_none(),
+            "parent traversal out of managed roots must stay refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[nsh_core::element::class]
-    struct CompletionHost;
+    struct ExportTestHost;
 
     #[nsh_core::element::class]
-    impl CompletionHost {
+    impl ExportTestHost {
         #[getter]
         pub fn system_locale(&self) -> String {
             "en".into()
         }
+
+        #[getter]
+        pub fn root_id(&self) -> String {
+            "local".into()
+        }
     }
 
-    fn fixture(entry: &str) -> nsh_testing::Headless {
-        headless_fixture(
-            &format!("tests/fixtures/{entry}"),
-            Size::new(px(480.0), px(200.0)),
-            true,
-        )
-    }
-
-    #[test]
-    fn discovery_panel_approves_scope_controls_runs_and_rejects_stale_edits() {
-        let mut app = headless_fixture(
-            "tests/fixtures/discovery.tsx",
-            Size::new(px(1100.0), px(900.0)),
-            false,
-        );
-        app.wait_for("text:Earlier discovery").unwrap();
-        app.wait_for("text:Please stop this recommendation.")
-            .unwrap();
-        app.wait_for("role:button[View investigation]").unwrap();
-        app.press("role:button[View investigation] >> nth=0")
-            .unwrap();
-        app.wait_for("text:Opened original-worker").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("text:/sample-command-code/").unwrap();
-        app.wait_for("text:/isolated.sample/").unwrap();
-        app.wait_for("label:File reading: On").unwrap();
-        assert!(!app.screen().matches("label:Terminal tools: On").unwrap());
-        app.press("role:button[Standard Session tools]").unwrap();
-        app.wait_for("label:Install and manage plugins: Off")
-            .unwrap();
-        app.press("label:Extensions and other tools: On").unwrap();
-        app.press("label:Terminal tools: On").unwrap();
-        app.press("label:Conversations and memory: On").unwrap();
-        app.wait_for("text:/Read and its aliases can also open existing references/")
-            .unwrap();
-        app.press("label:File reading: On").unwrap();
-        app.wait_for("label:File reading: Off").unwrap();
-        assert!(
-            !app.screen()
-                .matches("text:/Read and its aliases can also open existing references/")
-                .unwrap()
-        );
-        app.press("label:File reading: Off").unwrap();
-        app.press("role:button[Show selected tools]").unwrap();
-        app.wait_for("text:DiscoveryComplete · Read · WebFetch · Write")
-            .unwrap();
-        app.press("role:button[Approve and enable]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.wait_for("text:/Next check.*15:59:58/").unwrap();
-        app.wait_for("text:/Last check.*15:49:27/").unwrap();
-        app.press("role:button[Pause]").unwrap();
-        app.wait_for("role:button[Resume]").unwrap();
-        app.press("role:button[Resume]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.press_key("mod+shift+r").unwrap();
-        app.wait_for("text:Needs renewed approval").unwrap();
-        app.press("role:button[Review permissions]").unwrap();
-        app.wait_for("label:Terminal tools: Off").unwrap();
-        app.press("role:button[Approve and resume]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.wait_for("role:button[Edit plan]").unwrap();
-        app.press("role:button[Edit plan]").unwrap();
-        app.press("role:button[Read-only tools]").unwrap();
-        app.wait_for("label:File reading: On").unwrap();
-        app.press("role:button[Standard Session tools]").unwrap();
-        app.wait_for("text:3 of 7 groups selected").unwrap();
-        app.type_text(
-            "label:Investigation direction (optional)",
-            "Review the release",
-        )
-        .unwrap();
-        app.clear("label:Interval (minutes)").unwrap();
-        app.wait_for("text:Enter a positive whole number of minutes.")
-            .unwrap();
-        app.type_text("label:Interval (minutes)", "45").unwrap();
-        app.press("role:combobox[Check schedule]").unwrap();
-        app.press("role:option[Fixed interval]").unwrap();
-        app.press("role:combobox[Investigation model]").unwrap();
-        app.press("role:option[Replacement model]").unwrap();
-        app.wait_for("text:3 of 7 groups selected").unwrap();
-        app.wait_for("role:button[Approve and save]").unwrap();
-        app.press("role:button[Approve and save]").unwrap();
-        app.wait_for("role:button[Close]").unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.wait_for("text:Action update fixed 2700 replacement Review the release DiscoveryComplete · Read · WebFetch · Write").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("role:button[Edit plan]").unwrap();
-        app.press("role:button[Edit plan]").unwrap();
-        app.wait_for("role:button[Approve and save]").unwrap();
-        app.press_key("mod+u").unwrap();
-        app.press("role:button[Approve and save]").unwrap();
-        app.wait_for("text:/The plan changed/").unwrap();
-        app.press("role:button[Cancel]").unwrap();
-        app.wait_for("role:button[Close]").unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("role:button[Check now]").unwrap();
-        app.press("role:button[Check now]").unwrap();
-        app.wait_for("text:Investigating").unwrap();
-        app.wait_for("text:/Next check.*Scheduled when this check ends/")
-            .unwrap();
-        app.press("role:button[View investigation] >> nth=0")
-            .unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.wait_for("text:Opened original-worker").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("text:Investigating").unwrap();
-        app.press_key("mod+shift+f").unwrap();
-        app.wait_for("text:/Could not load the discovery plan/")
-            .unwrap();
-        app.press_key("mod+shift+e").unwrap();
-        app.wait_for("text:Completed").unwrap();
-        app.press("role:button[Delete]").unwrap();
-        app.wait_for("text:Delete this plan?").unwrap();
-        app.press("role:button[Delete] >> nth=1").unwrap();
-        app.wait_for("role:button[Approve and enable]").unwrap();
-    }
-
-    #[test]
-    fn discovery_draft_preserves_group_choices_when_switching_tool_presets() {
-        let mut app = headless_fixture(
-            "tests/fixtures/discovery.tsx",
-            Size::new(px(1100.0), px(900.0)),
-            false,
-        );
-        app.wait_for("role:button[Proactive discovery]").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.press("label:Conversations and memory: On").unwrap();
-        app.press("role:button[Standard Session tools]").unwrap();
-        app.wait_for("label:Terminal tools: On").unwrap();
-        app.press("label:File reading: On").unwrap();
-        app.press("role:button[Read-only tools]").unwrap();
-        app.press("role:button[Approve and enable]").unwrap();
-
-        app.wait_for("role:button[Edit plan]").unwrap();
-        app.press("role:button[Edit plan]").unwrap();
-        app.press("role:button[Show selected tools]").unwrap();
-        app.wait_for("text:/^DiscoveryComplete$/").unwrap();
-
-        app.press("role:button[Standard Session tools]").unwrap();
-        app.wait_for("label:Extensions and other tools: Off")
-            .unwrap();
-        app.press("label:Extensions and other tools: Off").unwrap();
-        app.press("label:Install and manage plugins: Off").unwrap();
-        app.press("role:button[Approve and save]").unwrap();
-        app.wait_for("role:button[Edit plan]").unwrap();
-        app.press("role:button[Edit plan]").unwrap();
-        app.wait_for("label:Install and manage plugins: On")
-            .unwrap();
-        app.press("role:button[Show selected tools]").unwrap();
-        app.wait_for("text:DiscoveryComplete · PluginConfigure · mcp__sample__lookup")
-            .unwrap();
-
-        app.press("role:button[Cancel]").unwrap();
-        app.wait_for("role:button[New plan]").unwrap();
-        app.press("role:button[New plan]").unwrap();
-        app.wait_for("text:2 of 2 groups selected").unwrap();
-    }
-
-    #[test]
-    fn discovery_panel_keeps_lone_background_followups_manageable_and_offers_a_replacement_model() {
-        let mut app = headless_fixture(
-            "tests/fixtures/discovery.tsx",
-            Size::new(px(1100.0), px(900.0)),
-            false,
-        );
-        app.wait_for("role:button[Proactive discovery]").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("role:button[Approve and enable]").unwrap();
-        app.press("role:button[Approve and enable]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.press_key("mod+shift+b").unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.wait_for("role:button[Proactive discovery]").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("role:button[View background follow-ups]")
-            .unwrap();
-        assert!(
-            !app.screen()
-                .matches("role:button[Approve and enable]")
-                .unwrap()
-        );
-        app.press("role:button[View background follow-ups]")
-            .unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.press("role:button[Hide background follow-ups]")
-            .unwrap();
-        app.wait_for("role:button[View background follow-ups]")
-            .unwrap();
-        app.press("role:button[View background follow-ups]")
-            .unwrap();
-        app.press("role:button[Pause]").unwrap();
-        app.wait_for("role:button[Resume]").unwrap();
-        app.press_key("mod+shift+m").unwrap();
-        app.press("role:button[Resume]").unwrap();
-        app.wait_for("role:combobox[Investigation model]").unwrap();
-        app.press("role:combobox[Investigation model]").unwrap();
-        app.press("role:option[Replacement model]").unwrap();
-        app.wait_for("label:File reading: Partially enabled (1/2)")
-            .unwrap();
-        app.press("role:button[Approve and resume]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.wait_for("text:Action approved replacement DiscoveryComplete · DiscoveryMemory · Read")
-            .unwrap();
-
-        // A previously revoked preset can lack both an active grant and a saved selection.
-        app.press_key("mod+shift+b").unwrap();
-        app.press_key("mod+shift+r").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.press("role:button[View background follow-ups]")
-            .unwrap();
-        app.wait_for("role:button[Review permissions]").unwrap();
-        app.press("role:button[Review permissions]").unwrap();
-        app.wait_for("text:Submit investigation results only")
-            .unwrap();
-        app.press("role:button[Standard Session tools]").unwrap();
-        app.wait_for("label:File reading: Off").unwrap();
-        app.press("label:File reading: Off").unwrap();
-        app.press("role:button[Approve and resume]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-        app.press("role:button[Close]").unwrap();
-        app.wait_for("text:Action approved replacement DiscoveryComplete · NewReader · Read")
-            .unwrap();
-    }
-
-    #[test]
-    fn discovery_panel_reports_tool_and_authorization_save_rejections() {
-        let mut app = headless_fixture(
-            "tests/fixtures/discovery.tsx",
-            Size::new(px(1100.0), px(900.0)),
-            false,
-        );
-        app.wait_for("role:button[Proactive discovery]").unwrap();
-        app.press("role:button[Proactive discovery]").unwrap();
-        app.wait_for("role:button[Approve and enable]").unwrap();
-
-        app.press_key("mod+shift+t").unwrap();
-        app.press("role:button[Approve and enable]").unwrap();
-        app.wait_for(
-            "text:Available tools changed. Review the updated selection and confirm again.",
-        )
-        .unwrap();
-        app.wait_for("label:File reading: Off").unwrap();
-
-        app.press_key("mod+shift+g").unwrap();
-        app.press("role:button[Approve and enable]").unwrap();
-        app.wait_for(
-            "text:The workspace or model changed. Review the displayed settings and confirm again.",
-        )
-        .unwrap();
-        app.wait_for("text:/isolated.updated/").unwrap();
-
-        app.press("role:button[Approve and enable]").unwrap();
-        app.wait_for("role:button[Pause]").unwrap();
-
-        app.press("role:button[Edit plan]").unwrap();
-        app.wait_for("role:button[Approve and save]").unwrap();
-        app.press_key("mod+shift+p").unwrap();
-        app.press("role:button[Approve and save]").unwrap();
-        app.wait_for("text:/Fixture preview failed/").unwrap();
-        assert!(
-            !app.screen()
-                .matches("text:/The workspace or model changed/")
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn fullscreen_composer_removes_and_sends_quotes_without_typed_text() {
-        let mut app = fixture("stage-quotes.tsx");
-        app.wait_for("text:First selected passage").unwrap();
-        app.press("role:button[Remove quote] >> nth=0").unwrap();
-        assert!(!app.screen().matches("text:First selected passage").unwrap());
-        app.wait_for("text:Second selected passage").unwrap();
-        app.press("role:button[Send message]").unwrap();
-        app.wait_for("text:Sent Second selected passage").unwrap();
-        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
-    }
-
-    #[test]
-    fn turn_usage_shows_coverage_for_each_partially_reported_field() {
-        let mut app = headless_fixture(
-            "tests/fixtures/turn-usage.tsx",
-            Size::new(px(600.0), px(480.0)),
-            false,
-        );
-        let input = "role:button[Input tokens: 1.2k (2/3 requests) · Show exact token count]";
-        app.wait_for(input).unwrap();
-        app.press(input).unwrap();
-        app.wait_for("text:1,220 (2/3 requests)").unwrap();
-        app.wait_for("text:250").unwrap();
-        app.wait_for("text:0 (1/3 requests)").unwrap();
-        app.wait_for("text:$0.006000 (2/3 requests)").unwrap();
-        app.wait_for("text:Unavailable >> nth=1").unwrap();
-    }
-
-    #[test]
-    fn request_metrics_toggle_token_counts_independently() {
-        let mut app = headless_fixture(
-            "tests/fixtures/request-metrics.tsx",
-            Size::new(px(460.0), px(420.0)),
-            false,
-        );
-        app.wait_for("text:1h 43m 4s").unwrap();
-        app.wait_for("text:325 ms").unwrap();
-        app.wait_for("text:984").unwrap();
-        app.wait_for("role:button[Context window (tokens): 4m · Show exact token count]")
-            .unwrap();
-
-        app.press("role:button[Estimated input tokens: 3.1k · Show exact token count]")
-            .unwrap();
-        app.wait_for("role:button[Estimated input tokens: 3,125 · Show compact token count]")
-            .unwrap();
-        assert!(app.shows("4m"));
-        app.press("role:button[Context window (tokens): 4m · Show exact token count]")
-            .unwrap();
-        app.wait_for("text:4,000,000").unwrap();
-        app.press("role:button[Estimated input tokens: 3,125 · Show compact token count]")
-            .unwrap();
-        app.wait_for("role:button[Estimated input tokens: 3.1k · Show exact token count]")
-            .unwrap();
-        assert!(app.shows("4,000,000"));
-    }
-
-    fn headless_fixture_in(
-        entry: &str,
-        viewport: Size<Points>,
-        native_focus_scopes: bool,
-        idiom: nsh_core::platform::Idiom,
+    fn start_export_fixture(
+        fixture: &str,
+        viewport: (f32, f32),
+        clock: Option<nsh_engine::Clock>,
+        environment: nsh_core::platform::Environment,
     ) -> nsh_testing::Headless {
+        use nsh_core::{Size, element::Instance, prelude::px};
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut registry = crate::bindings::ui_registry();
-        registry.value("host", || Instance::new(CompletionHost));
+        registry.value("host", || Instance::new(ExportTestHost));
         let sets = vec![nsh_base::registry(), registry];
         let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-            entry: std::path::Path::new(entry).canonicalize().unwrap(),
-            minify: false,
-            split: false,
-            ui_sets: sets
-                .iter()
-                .flat_map(nsh_core::element::Registry::sets)
-                .map(Into::into)
-                .collect(),
-            asset_root_from: Some(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
-            ),
-            ..Default::default()
-        })
-        .unwrap();
-        nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport,
-            environment: Environment {
-                os: Os::MacOs,
-                idiom,
-                native_focus_scopes,
-                ..Environment::default()
-            },
-            ui_sets: sets,
-            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap()
-    }
-
-    fn headless_fixture(
-        entry: &str,
-        viewport: Size<Points>,
-        native_focus_scopes: bool,
-    ) -> nsh_testing::Headless {
-        headless_fixture_in(
-            entry,
-            viewport,
-            native_focus_scopes,
-            Environment::default().idiom,
-        )
-    }
-
-    #[test]
-    fn stopping_an_agent_terminal_requires_confirmation() {
-        let mut app = fixture("terminal-sidebar.tsx");
-        app.set_viewport(Size::new(px(480.0), px(420.0))).unwrap();
-        app.wait_for("role:button[View terminal]").unwrap();
-        app.press("role:button[View terminal]").unwrap();
-        app.wait_for("label:Back to Agent terminals").unwrap();
-        app.press("label:Back to Agent terminals").unwrap();
-        app.wait_for("label:Open terminal cargo test").unwrap();
-        app.press("label:Open terminal cargo test").unwrap();
-
-        app.wait_for("label:Stop terminal process").unwrap();
-        app.press("label:Stop terminal process").unwrap();
-        app.wait_for("text:Stop this agent command?").unwrap();
-        app.press("role:button[Cancel]").unwrap();
-        app.wait_for("text:/running.*Read only/").unwrap();
-        app.press("label:Stop terminal process").unwrap();
-        app.press("label:Confirm stop terminal process").unwrap();
-        app.wait_for("text:/cancelled.*Read only/").unwrap();
-    }
-
-    #[test]
-    fn terminal_sidebar_restores_the_personal_shell_and_opens_the_exact_agent_resource() {
-        let mut app = fixture("terminal-sidebar.tsx");
-        app.set_viewport(Size::new(px(480.0), px(420.0))).unwrap();
-        app.wait_for("role:button[View terminal]").unwrap();
-        app.press("role:button[View terminal]").unwrap();
-        app.wait_for("text:cargo fmt").unwrap();
-        app.wait_for("text:/completed.*Read only/").unwrap();
-        assert!(
-            !app.screen()
-                .matches("label:Terminal keyboard input")
-                .unwrap()
-        );
-
-        app.press("label:Show conversation terminals").unwrap();
-        app.wait_for("text:/maka/").unwrap();
-        assert!(!app.screen().matches("text:cargo test").unwrap());
-        app.press("label:New terminal").unwrap();
-        app.wait_for("text:Shell 1").unwrap();
-        app.wait_for("label:Terminal keyboard input").unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:1: Enter reached shell-1").unwrap();
-        app.press_key("ctrl+c").unwrap();
-        app.wait_for("text:Interrupt reached shell-1").unwrap();
-        app.paste(
-            "label:Terminal keyboard input",
-            &nsh_core::PasteEvent::new("printf demo"),
-        )
-        .unwrap();
-        app.wait_for("text:Pasted into shell-1: printf demo")
-            .unwrap();
-
-        app.press("label:New terminal").unwrap();
-        app.wait_for("text:Shell 2").unwrap();
-        app.press("text:Shell 1").unwrap();
-        app.press("role:button[Agent terminals]").unwrap();
-        app.wait_for("text:cargo test").unwrap();
-        assert!(!app.screen().matches("text:cargo fmt").unwrap());
-        app.press_key("ctrl+c").unwrap();
-        app.wait_for("text:Workbench interrupt").unwrap();
-        app.press("role:button[Finished commands]").unwrap();
-        app.wait_for("text:cargo fmt").unwrap();
-        app.press("label:Open terminal cargo fmt").unwrap();
-        app.wait_for("text:/completed.*Read only/").unwrap();
-        assert!(
-            !app.screen()
-                .matches("label:Terminal keyboard input")
-                .unwrap()
-        );
-        app.press("label:Show conversation terminals").unwrap();
-        app.wait_for("label:Terminal keyboard input").unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:2: Enter reached shell-1").unwrap();
-    }
-
-    #[test]
-    fn original_tool_arguments_show_freeform_script_and_reject_another_tool() {
-        let mut app = fixture("tool-source.tsx");
-        app.wait_for(r"text:/const word = '雪'; text\(word\);/")
-            .unwrap();
-        app.wait_for("text:The original tool source could not be verified.")
-            .unwrap();
-    }
-
-    #[test]
-    fn tool_cards_show_inputs_before_outputs_and_fold_long_scripts() {
-        let mut app = headless_fixture(
-            "tests/fixtures/tool-card-order.tsx",
-            Size::new(px(900.0), px(1400.0)),
-            false,
-        );
-        app.wait_for("text:/const line1 = 1;/").unwrap();
-        app.wait_for(r#"text:/"kind":"changed"/"#).unwrap();
-        app.wait_for("label:Show 4 more lines").unwrap();
-        app.wait_for("label:Copy Script").unwrap();
-        app.wait_for("label:Copy Output").unwrap();
-        app.wait_for("text:Recorded edit · 1 replacement · Recorded line 521")
-            .unwrap();
-        app.wait_for("text:/read arguments timed out/").unwrap();
-
-        let texts = app.screen().texts();
-        let pos = |needle: &str| {
-            texts
-                .iter()
-                .position(|item| item.contains(needle))
-                .unwrap_or_else(|| panic!("expected {needle:?} in {texts:?}"))
-        };
-        assert!(
-            pos("const line1 = 1;") < pos(r#""kind":"changed""#),
-            "script should appear before output: {texts:?}"
-        );
-        assert!(
-            pos("arguments") < pos("Recorded edit · 1 replacement · Recorded line 521"),
-            "edit diff should appear before recorded receipt: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|item| item.contains("const line10 = 10;")),
-            "long script should collapse past 6 lines initially: {texts:?}"
-        );
-        assert!(
-            texts.contains(&"src/ToolCard.tsx")
-                && texts.contains(&"Read lines 1–1 / 10")
-                && !texts.contains(&"File"),
-            "read card should merge path into header instead of rendering a trailing File section: {texts:?}"
-        );
-        assert!(
-            texts.contains(&"read-result-fetches:1"),
-            "read result should load once: {texts:?}"
-        );
-
-        app.press("label:Copy Script").unwrap();
-        app.wait_for("text:Copied").unwrap();
-        assert!(
-            app.screen()
-                .clipboard()
-                .is_some_and(|copied| copied.contains("const line10 = 10;")),
-            "copying a folded script should still copy all lines"
-        );
-
-        app.press("label:Show 4 more lines").unwrap();
-        app.wait_for("text:/const line10 = 10;/").unwrap();
-        app.wait_for("label:Show fewer lines").unwrap();
-
-        app.press("label:Toggle read original").unwrap();
-        app.wait_for("text:Original arguments").unwrap();
-        let raw_texts = app.screen().texts();
-        let raw_pos = |needle: &str| {
-            raw_texts
-                .iter()
-                .position(|item| item.contains(needle))
-                .unwrap_or_else(|| panic!("expected {needle:?} in {raw_texts:?}"))
-        };
-        assert!(raw_pos("Original arguments") < raw_pos("Original result"));
-        assert!(raw_texts.contains(&"read-result-fetches:1"));
-    }
-
-    #[test]
-    fn terminal_tool_cards_preserve_untruncated_long_lines() {
-        let mut app = headless_fixture_in(
-            "tests/fixtures/tool-card-order.tsx",
-            Size::new(px(900.0), px(1400.0)),
-            false,
-            nsh_core::platform::Idiom::Terminal,
-        );
-        app.wait_for("text:/TAIL/").unwrap();
-        let texts = app.screen().texts();
-        assert!(
-            !texts.iter().any(|item| item.contains("more characters")),
-            "terminal mode must not apply desktop CoreText 720-column truncation: {texts:?}"
-        );
-    }
-
-    #[test]
-    fn steering_warning_follows_the_original_queued_message() {
-        let mut app = fixture("messages-dock.tsx");
-        let steer = "label:Steer queued message 1 now";
-        let warning = "text:This turn cannot accept this message right now. It remains queued.";
-        app.wait_for(steer).unwrap();
-        app.press(steer).unwrap();
-        app.press("label:Release receipt").unwrap();
-        app.wait_for(warning).unwrap();
-        app.press("label:Deliver first").unwrap();
-        app.wait_for("text:second").unwrap();
-        assert!(!app.screen().matches(warning).unwrap());
-
-        app.press(steer).unwrap();
-        app.press("label:Deliver first").unwrap();
-        app.press("label:Release receipt").unwrap();
-        app.wait_for("text:Empty dock").unwrap();
-        assert!(!app.screen().matches(warning).unwrap());
-    }
-
-    #[test]
-    fn inline_dictation_cancels_or_inserts_at_the_original_caret() {
-        let mut app = fixture("inline-dictation.tsx");
-        app.wait_for("label:Microphone").unwrap();
-        let bounds = |app: &nsh_testing::Headless, selector: &str| {
-            let screen = app.screen();
-            let id = screen.id(selector).unwrap();
-            screen
-                .layout_nodes()
-                .into_iter()
-                .find(|n| n.id == id)
-                .unwrap()
-                .bounds
-        };
-        let plus = bounds(&app, "label:Add to message").center();
-        app.press("label:Microphone").unwrap();
-        app.wait_for("text:Recording").unwrap();
-        app.press("label:Cancel dictation").unwrap();
-        app.wait_for("text:周五开会").unwrap();
-        app.press("label:Microphone").unwrap();
-        app.wait_for("label:Finish and transcribe").unwrap();
-        assert_eq!(bounds(&app, "id:recording-dot").center(), plus);
-        let cancel = bounds(&app, "label:Cancel dictation").origin;
-        let status = bounds(&app, "text:Recording").origin;
-        app.press("label:Finish and transcribe").unwrap();
-        app.wait_for("text:Transcribing…").unwrap();
-        assert_eq!(bounds(&app, "label:Transcribing…").center(), plus);
-        assert_eq!(bounds(&app, "label:Cancel dictation").origin, cancel);
-        assert_eq!(bounds(&app, "text:Transcribing…").origin, status);
-        app.press("label:Release transcription").unwrap();
-        app.wait_for("text:Transcription failed").unwrap();
-        app.press("label:Retry transcription").unwrap();
-        app.wait_for("text:周五下午开会").unwrap();
-        app.wait_for("text:Unsent").unwrap();
-        app.press("label:Microphone").unwrap();
-        app.wait_for("label:Transcribe and send").unwrap();
-        app.press("label:Transcribe and send").unwrap();
-        app.wait_for("text:Sent: 周五下午下午开会").unwrap();
-        app.wait_for("label:Microphone").unwrap();
-    }
-
-    #[test]
-    fn recycled_completion_cells_refresh_labels_and_press_actions() {
-        let mut app = fixture("composer-completion.tsx");
-        app.wait_for("role:button[skill-00]").unwrap();
-        app.scroll("label:Skills", px(900.0)).unwrap();
-        app.wait_for("text:/Description of skill-15/").unwrap();
-        app.press("role:button[skill-15]").unwrap();
-        app.wait_for("text:/1:skill:skill-15/").unwrap();
-
-        app.press("id:refresh").unwrap();
-        app.press("role:button[skill-15]").unwrap();
-        app.wait_for("text:/2:skill:skill-15/").unwrap();
-    }
-
-    #[test]
-    fn pending_composer_selects_slash_skills_with_enter_and_tab() {
-        let mut app = fixture("composer-completion.tsx");
-        app.wait_for("text:Open new chat").unwrap();
-        app.press("id:pending").unwrap();
-        app.wait_for("label:New chat").unwrap();
-        app.type_text("label:New chat", "/skill-1").unwrap();
-        app.wait_for("role:button[skill-11]").unwrap();
-        app.press_key("down").unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for(r#"text:Draft "/skill:skill-11 ""#).unwrap();
-        app.wait_for(r#"text:Submitted """#).unwrap();
-
-        app.press_key("mod+a").unwrap();
-        app.type_text("label:New chat", "/skill-15").unwrap();
-        app.wait_for("role:button[skill-15]").unwrap();
-        app.press_key("tab").unwrap();
-        app.wait_for(r#"text:Draft "/skill:skill-15 ""#).unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for(r#"text:Submitted "/skill:skill-15 ""#)
-            .unwrap();
-    }
-
-    #[test]
-    fn skills_edit_as_units_and_sent_messages_preserve_copy_and_shortcuts() {
-        let mut registry = crate::bindings::ui_registry();
-        registry.value("host", || Instance::new(CompletionHost));
-        let sets = vec![nsh_base::registry(), registry];
-        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-            entry: std::path::Path::new("tests/fixtures/skill-input.tsx")
+            entry: manifest_dir
+                .join("tests/fixtures")
+                .join(fixture)
                 .canonicalize()
                 .unwrap(),
             minify: false,
@@ -784,1456 +347,1307 @@ mod tests {
                 .flat_map(nsh_core::element::Registry::sets)
                 .map(Into::into)
                 .collect(),
-            asset_root_from: Some(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
-            ),
+            asset_root_from: Some(manifest_dir.join("../../..")),
             ..Default::default()
         })
         .unwrap();
-        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport: Size::new(px(640.0), px(480.0)),
-            environment: Environment {
-                os: Os::MacOs,
-                ..Environment::default()
-            },
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(viewport.0), px(viewport.1)),
+            environment,
             ui_sets: sets,
             ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap();
-        app.wait_for("text:Ready").unwrap();
-        app.type_text("label:Draft", "").unwrap();
-        for key in ["left", "left", "left", "shift+right", "mod+c"] {
-            app.press_key(key).unwrap();
-        }
-        assert_eq!(app.screen().clipboard(), Some("/skill:review"));
-        app.press_key("backspace").unwrap();
-        app.wait_for(r#"text:Draft "前😀  后""#).unwrap();
-        app.press_key("mod+z").unwrap();
-        app.wait_for(r#"text:Draft "前😀 /skill:review 后""#)
-            .unwrap();
-        app.press_key("mod+a").unwrap();
-        let mut paste = nsh_core::PasteEvent::new("a\nb");
-        paste.html = "<pre>a\nb</pre>".into();
-        app.paste("label:Draft", &paste).unwrap();
-        app.wait_for(r#"text:Draft "a\nb""#).unwrap();
-        let input = app
-            .screen()
-            .commands()
-            .iter()
-            .rev()
-            .find_map(|(id, command)| matches!(command, nsh_core::Command::Focus).then_some(*id))
-            .unwrap();
-        let compose = |app: &mut nsh_testing::Headless, active| {
-            app.engine().control().dispatch_event(
-                input,
-                nsh_core::EventKind::CompositionChange,
-                nsh_core::EventPayload::Map(vec![
-                    ("composing", nsh_core::PayloadValue::Bool(active)),
-                    ("text", nsh_core::PayloadValue::Str(String::new())),
-                ]),
-            );
-            app.wait_for(if active {
-                "text:Composing"
-            } else {
-                "text:Idle"
-            })
-            .unwrap();
         };
-        compose(&mut app, true);
-        app.press_key("left").unwrap();
-        app.wait_for("text:IME key released").unwrap();
-        app.press("label:Reset").unwrap();
-        app.wait_for(r#"text:Draft """#).unwrap();
-        compose(&mut app, false);
-        app.press_key("mod+z").unwrap();
-        assert!(app.shows("Draft \"\""));
-        app.press_key("mod+i").unwrap();
-        app.wait_for(r#"text:Draft "/skill:fix ""#).unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for(r#"text:Submitted "/skill:fix ""#).unwrap();
-        app.press_key("mod+a").unwrap();
-        app.paste("label:Draft", &nsh_core::PasteEvent::new("ab"))
+        if let Some(clock) = clock {
+            config.clock = clock;
+        }
+        nsh_testing::Headless::start(config).unwrap()
+    }
+
+    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
+        use nsh_core::platform::{Environment, Os};
+        use std::time::{Duration, SystemTime};
+        let dec_12_1200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_076_800);
+        start_export_fixture(
+            "selection-context-copy.tsx",
+            (800.0, 900.0),
+            Some(nsh_engine::Clock::manual(dec_12_1200z)),
+            Environment {
+                os: Os::MacOs,
+                idiom,
+                ..Environment::default()
+            },
+        )
+    }
+
+    #[test]
+    fn context_menu_export_submenu_completes_after_popup_unmount_across_chat_room_and_bot() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        // Standard MessageRow: right-click submenu triggers async readOriginal + exportMessageText
+        // even after ContextMenu immediately unmounts on MenuItem select.
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Export as Markdown]").unwrap();
+        app.press("role:menuitem[Export as Markdown]").unwrap();
+        app.wait_for(
+            "text:export-state:text:md:assistant|toast:info:Exported Markdown to /tmp/out.md",
+        )
+        .unwrap();
+
+        // RoomMessageRow (context-menu only entrypoint): copy as image completes after popup closes.
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Copy as image]").unwrap();
+        app.press("role:menuitem[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:copy:room:truncated=false|toast:info:Copied message as image.",
+        )
+        .unwrap();
+
+        // BotReply: truncated copy & save image exports both surface warning toasts.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Copy as image]").unwrap();
+        app.press("role:menuitem[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:copy:bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Save as image]").unwrap();
+        app.press("role:menuitem[Save as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:save:bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn terminal_idiom_hides_all_message_export_entrypoints() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Terminal);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        assert!(
+            !app.screen().matches("role:button[Export]").unwrap(),
+            "terminal UI must not render message export buttons"
+        );
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal UI must not expose message export menu items"
+        );
+
+        // Even if text is selected and a context menu opens on Room or Bot messages in terminal mode,
+        // Export and Quick Q&A must stay absent.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(nsh_core::prelude::px(120.0), nsh_core::prelude::px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal Room context menu must not expose Export"
+        );
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "terminal Room context menu must not expose Quick Q&A even with text selected"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(nsh_core::prelude::px(120.0), nsh_core::prelude::px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal Bot context menu must not expose Export"
+        );
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "terminal Bot context menu must not expose Quick Q&A even with text selected"
+        );
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Select messages]")
+                .unwrap(),
+            "terminal UI must not expose Select messages"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "terminal UI must not expose message selection checkboxes"
+        );
+    }
+
+    #[test]
+    fn selection_context_menu_opens_quick_qa_panel_and_hides_when_disabled() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for(
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
+        )
+        .unwrap();
+
+        // Without a text selection, Quick Q&A must not appear in context menus.
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "Quick Q&A must stay hidden when no text is selected"
+        );
+        app.press_key("escape").unwrap();
+
+        // Drag-selecting text in MessageRow exposes Quick Q&A and auto-submits the selection directly.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:Ask a follow-up").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|reloads=0\\|system=selection\\|lang=en/")
             .unwrap();
-        compose(&mut app, true);
-        app.press("label:Reset").unwrap();
-        app.wait_for(r#"text:Draft """#).unwrap();
-        app.engine().control().dispatch_event(
-            input,
-            nsh_core::EventKind::ChangeText,
-            nsh_core::EventPayload::Text {
-                text: "文".into(),
-                count: 0,
+
+        // Hot-reloading the plugin (fresh activate() instance remounting with preserved panel.params)
+        // must never re-submit the already-consumed selection request.
+        app.press("role:button[Hot reload Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=1/").unwrap();
+        assert!(
+            app.screen()
+                .matches("text:/samples=1\\|reloads=1/")
+                .unwrap(),
+            "hot-reloading with preserved panel.params must not trigger a duplicate sample"
+        );
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "selection Quick Q&A must auto-submit instead of staging a pending quote banner"
+        );
+        assert!(
+            !app.screen().matches("text:/prompt=> /").unwrap(),
+            "selection auto-submit must send the selected text cleanly without blockquote/template prefix"
+        );
+
+        // From-selection panel menu must offer Close (not Back).
+        app.press("role:button[Launcher actions]").unwrap();
+        app.wait_for("role:menuitem[Close]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Back]").unwrap(),
+            "fromSelection panel menu must label its exit action Close instead of Back"
+        );
+        app.press_key("escape").unwrap();
+
+        // Escape in fromSelection mode invokes input.close() directly once streaming finishes.
+        app.press_key("escape").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=1/")
+            .unwrap();
+
+        // Selecting text in RoomMessageRow auto-submits with the selection system prompt,
+        // and the follow-up input remains usable with the default system prompt.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=2\\|reloads=1\\|system=selection/")
+            .unwrap();
+
+        app.type_text("text:Ask a follow-up", "What is this?")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:What is this?").unwrap();
+        app.wait_for("text:/samples=3\\|reloads=1\\|system=default.*\\|prompt=What is this\\?/")
+            .unwrap();
+
+        // Switching to QuickQaTool's history scope must surface the saved selection turn.
+        app.press("role:button[Show QA history]").unwrap();
+        app.wait_for("text:/history=[^|]+::/").unwrap();
+
+        // Switching runtime UI locale via currentLocale.set('zh-CN') updates the emitted
+        // selection system prompt language instruction dynamically.
+        app.press("role:button[Switch locale zh-CN]").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[快问快答]").unwrap();
+        app.press("role:menuitem[快问快答]").unwrap();
+        app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
+            .unwrap();
+        app.press("role:button[Switch locale en]").unwrap();
+        app.press("role:button[Launcher actions]").unwrap();
+        app.wait_for("role:menuitem[Close]").unwrap();
+        app.press("role:menuitem[Close]").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=2/")
+            .unwrap();
+
+        // Disabling quick-qa hides the Quick Q&A menu item even when text is selected.
+        app.press("role:button[Toggle Quick Q&A]").unwrap();
+        app.wait_for("text:/quick-qa:enabled=false/").unwrap();
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "Quick Q&A must hide when the quick-qa tool is disabled"
+        );
+    }
+
+    #[test]
+    fn selection_quick_qa_handles_consecutive_quote_replacement_and_mid_stream_retrigger() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
+            .unwrap();
+
+        // 1. Start a slow selection auto-submit stream and type an unsent follow-up draft.
+        app.press("role:button[Arm slow stream]").unwrap();
+        app.hover("text:/Room one two three/").unwrap();
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("text:/Stale streaming partial/").unwrap();
+        app.type_text("text:Ask a follow-up", "unsent draft")
+            .unwrap();
+        app.wait_for("text:unsent draft").unwrap();
+
+        // 2. Retriggering Quick Q&A mid-stream:
+        //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
+        app.press("role:button[Toggle reject open]").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        assert!(
+            app.screen().matches("text:/staleCancelled=false/").unwrap(),
+            "rejected openPanel must not prematurely reset or cancel the active quick-qa stream"
+        );
+        assert!(
+            app.screen()
+                .matches("text:/Stale streaming partial/")
+                .unwrap(),
+            "active quick-qa transcript must remain intact when openPanel is rejected"
+        );
+
+        //    b) Once openPanel commits, mounting QuickQaPanelView aborts the stale run, clears unsent draft,
+        //       auto-submits the fresh selection cleanly, and drops any late chunks from the superseded stream.
+        app.press("role:button[Toggle reject open]").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("text:/staleCancelled=true/").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=0\\|system=selection/")
+            .unwrap();
+        assert!(
+            !app.screen().matches("text:unsent draft").unwrap(),
+            "re-opening Quick Q&A with a new selection must reset unsent follow-up draft"
+        );
+
+        // Force the superseded stream to emit late progress + finished events: it must not resurrect.
+        app.press("role:button[Release stale stream]").unwrap();
+        assert!(
+            !app.screen().matches("text:/STALE_RESURRECTED/").unwrap(),
+            "late events from a cancelled quick-qa run must never overwrite the new thread"
+        );
+        assert!(
+            !app.screen()
+                .matches("text:/Stale streaming partial/")
+                .unwrap(),
+            "cancelled quick-qa turn must not remain in the fresh thread"
+        );
+        assert!(
+            app.screen().matches("text:/samples=1/").unwrap(),
+            "fresh selection must complete cleanly as a single new sample"
+        );
+    }
+
+    #[test]
+    fn multi_select_batch_export_orders_chronologically_handles_cancel_and_escape() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/User first second/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+
+        app.wait_for("text:1 message selected").unwrap();
+        app.wait_for("role:button[Export as Markdown]").unwrap();
+
+        // Fixture has 5 exportable rows (1 pre-selected + 4 unselected) and 1 deleted room row
+        // which must not render a checkbox.
+        assert!(
+            app.screen()
+                .matches("role:button[Select message] >> nth=3")
+                .unwrap(),
+            "all 4 remaining exportable messages must show checkboxes"
+        );
+        assert!(
+            !app.screen()
+                .matches("role:button[Select message] >> nth=4")
+                .unwrap(),
+            "deleted room message must not render a selection checkbox"
+        );
+
+        // Check the first unselected message (assistantRow) to verify reverse-order clicks
+        // still export strictly chronologically (assistant before user).
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Export as Markdown]").unwrap();
+
+        app.wait_for(
+            "text:export-state:batch:md:assistant,user|toast:info:Exported Markdown to /tmp/out.md",
+        )
+        .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Export as Markdown]")
+                .unwrap(),
+            "successful batch export must exit multi-select mode"
+        );
+
+        // Enter multi-select from Room agent message and trigger a cancelled save dialog:
+        // selection mode and selection count must stay preserved.
+        app.right_click("text:/mercury venus earth/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press("role:button[Export as plain text]").unwrap();
+        app.wait_for("text:/export-state:batch:cancelled/").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "cancelled save dialog must preserve current selection"
+        );
+
+        // Pressing Escape exits multi-select mode and removes selection controls.
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "exiting multi-select must unmount checkboxes"
+        );
+
+        // BotReply entrypoint enters multi-select and Cancel exits cleanly.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Cancel]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Cancel button must exit multi-select mode"
+        );
+    }
+
+    #[test]
+    fn multi_select_covers_button_entry_clear_zero_state_batch_images_and_session_switch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        // Enter multi-select via the message action bar Export button menu (not context menu).
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        // Clear selection transitions cleanly to 0-selected state and disables all 4 export actions.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Clear selection]")
+                .unwrap(),
+            "Clear selection must hide when 0 messages are selected"
+        );
+        for action in [
+            "role:button[Export as Markdown]",
+            "role:button[Export as plain text]",
+            "role:button[Copy as image]",
+            "role:button[Save as image]",
+        ] {
+            assert!(
+                app.press(action).is_err(),
+                "{action} must be disabled when 0 messages are selected"
+            );
+        }
+        assert!(
+            app.screen()
+                .matches("text:export-state:idle|toast:none")
+                .unwrap(),
+            "disabled export buttons must not trigger export"
+        );
+
+        // Select assistantRow (nth=0) and BotReply (nth=3 of remaining 4) and run batch Copy image.
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:copy:assistant,bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Copy as image]").unwrap(),
+            "successful batch Copy image must exit multi-select mode"
+        );
+
+        // Enter via Export button again and run batch Save image with truncated warning toast.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Save as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:save:assistant,bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Save as image]").unwrap(),
+            "successful batch Save image must exit multi-select mode"
+        );
+
+        // Switching sessions automatically exits and clears multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch session]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching sessions must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "switching sessions must unmount checkboxes"
+        );
+
+        // Switching reading view (e.g. chat -> trajectory) also exits multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch view]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching view mode must exit multi-select mode"
+        );
+    }
+
+    #[test]
+    fn multi_select_escape_respects_pane_focus_and_text_editing_and_hides_hover_export() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:sibling-escape:0").unwrap();
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must be present before entering multi-select"
+        );
+
+        // Start with focus in the sibling pane, then enter multi-select via the Export button menu.
+        // Entering multi-select must hide single-message Export buttons and move focus into the
+        // primary pane so an immediate Escape exits multi-select cleanly.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must hide while multi-select is active"
+        );
+
+        // Moving focus to the sibling pane must prevent the primary pane from hijacking Escape.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:sibling-escape:1").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed in a focused sibling pane must not exit another pane's multi-select"
+        );
+
+        // Moving focus into a text input inside the primary pane must not hijack Escape either.
+        app.press("role:button[Focus primary draft]").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed while editing a text input must not exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "sibling pane must not receive Escape when primary pane holds focus"
+        );
+
+        // Pressing Clear selection unmounts the Clear button; focus stays on Cancel so Escape
+        // still exits multi-select cleanly.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:No messages selected").unwrap(),
+            "Escape after Clear selection must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "exiting multi-select must restore single-message hover Export buttons"
+        );
+
+        // Re-entering via ContextMenu from an unfocused pane also restores focus to the primary
+        // pane so pressing Escape immediately exits multi-select and restores hover Export buttons.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape immediately after entering via ContextMenu must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "focus must have moved off the sibling pane on enter()"
+        );
+    }
+
+    #[test]
+    fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
+        use nsh_core::{
+            platform::{Environment, Idiom, Os},
+            prelude::px,
+        };
+        let mut app = start_export_fixture(
+            "link-context-copy.tsx",
+            (800.0, 900.0),
+            None,
+            Environment {
+                os: Os::Windows,
+                idiom: Idiom::Desktop,
+                ..Environment::default()
             },
         );
-        compose(&mut app, false);
-        app.wait_for(r#"text:Draft "ab文""#).unwrap();
-        assert!(app.type_text("label:前😀 /skill:review 后", "x").is_err());
-        app.press("text:/前😀/").unwrap();
-        app.press_key("mod+a").unwrap();
-        app.press_key("mod+c").unwrap();
-        assert_eq!(app.screen().clipboard(), Some("前😀 /skill:review 后"));
-        app.press_key("mod+n").unwrap();
-        app.wait_for("text:Shortcut received").unwrap();
-    }
 
-    mod computer_stage {
-        use super::*;
-        use nsh_core::JsonValue;
-        use serde_json::json;
-
-        fn start() -> nsh_testing::Headless {
-            start_with_reduce_motion(true)
-        }
-
-        fn start_with_reduce_motion(reduce_motion: bool) -> nsh_testing::Headless {
-            start_with_clock(reduce_motion, nsh_core::time::Clock::default())
-        }
-
-        fn start_with_clock(
-            reduce_motion: bool,
-            clock: nsh_core::time::Clock,
-        ) -> nsh_testing::Headless {
-            let mut registry = crate::bindings::ui_registry();
-            registry.value("host", || Instance::new(CompletionHost));
-            let sets = vec![nsh_base::registry(), registry];
-            let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-                entry: std::path::Path::new("tests/fixtures/computer-stage.tsx")
-                    .canonicalize()
-                    .unwrap(),
-                minify: false,
-                split: false,
-                ui_sets: sets.iter().map(Into::into).collect(),
-                ..Default::default()
-            })
-            .unwrap();
-            let mut capabilities = nsh_engine::Capabilities::all();
-            capabilities.host = vec!["*".into()];
-            let bundle = nsh_engine::Bundle::source(bundle.code).with_policy(nsh_engine::Policy {
-                declared: Some(capabilities),
-                ..nsh_engine::Policy::development()
-            });
-            let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
-                viewport: Size::new(px(900.0), px(720.0)),
-                environment: Environment {
-                    os: Os::MacOs,
-                    reduce_motion,
-                    ..Environment::default()
-                },
-                ui_sets: sets,
-                clock,
-                ..nsh_engine::EngineConfig::new(bundle)
-            })
-            .unwrap();
-            app.wait_for("text:Slots none").unwrap();
-            streams(&mut app, 1, 0);
-            app
-        }
-
-        fn send(app: &mut nsh_testing::Headless, command: JsonValue) {
-            app.send_host_event("computer", command).unwrap();
-        }
-
-        fn stage(
-            app: &mut nsh_testing::Headless,
-            session: &str,
-            binding: &str,
-            revision: u64,
-            ids: &[&str],
-            active: Option<&str>,
-            target_revision: u64,
-        ) {
-            let targets: Vec<_> = ids.iter().map(|id| json!({
-                "id": id, "title": format!("Target {id}"), "kind": "browser", "revision": target_revision,
-            })).collect();
-            send(
-                app,
-                json!({"kind":"stage", "value": {
-                    "sessionId": session, "bindingId": binding, "revision": revision,
-                    "targets": targets, "activeTargetId": active,
-                }}),
-            );
-        }
-
-        fn streams(app: &mut nsh_testing::Headless, control: usize, frames: usize) {
-            app.wait_for(&format!(
-                "text:/^Streams {control}.{frames} closed [0-9]+$/"
-            ))
-            .unwrap();
-        }
-
-        fn pixels(app: &mut nsh_testing::Headless, value: &str) {
-            app.wait_for(&format!("text:Pixels {value}")).unwrap();
-        }
-
-        fn notice(app: &mut nsh_testing::Headless, sequence: &[u64]) {
-            send(
-                app,
-                json!({"kind":"notice", "targetId":"a", "sequences": sequence}),
-            );
-        }
-
-        fn resolve(
-            app: &mut nsh_testing::Headless,
-            index: usize,
-            sequence: u64,
-            revision: u64,
-            marker: &str,
-        ) {
-            send(
-                app,
-                json!({"kind":"resolve", "index":index, "sequence":sequence, "revision":revision, "marker":marker}),
-            );
-        }
-
-        fn decode(app: &mut nsh_testing::Headless, id: &str, value: bool) {
-            send(app, json!({"kind":"decode", "targetId":id, "value":value}));
-        }
-
-        fn load(app: &mut nsh_testing::Headless, id: &str, index: usize, width: u32, height: u32) {
-            send(
-                app,
-                json!({"kind":"notice", "targetId":id, "sequences":[1]}),
-            );
-            app.wait_for(&format!("text:/^Reads {} maxBusy /", index + 1))
-                .unwrap();
-            send(
-                app,
-                json!({"kind":"resolve", "index":index, "sequence":1, "revision":1,
-                "marker":format!("image-{id}"), "width":width, "height":height}),
-            );
-            app.wait_for(&format!("text:/^Pixels .*{id}:image-{id}/"))
-                .unwrap();
-        }
-
-        #[test]
-        fn a_presentation_action_reads_new_window_geometry_before_the_settle_deadline() {
-            use nsh_core::{
-                Bounds, EventKind, EventPayload,
-                desktop::{WindowMode, WindowPlacement, WindowState},
-                geometry::{point, size},
-            };
-            let mut app = start_with_clock(
-                true,
-                nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
-            );
-            let button = app.screen().id("label:Read native placement").unwrap();
-            for x in [10., 350.] {
-                let bounds = Bounds::new(point(px(x as f32), px(20.)), size(px(900.), px(720.)));
-                let mut state =
-                    WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
-                let mut native = nsh_core::desktop::NativeDesktopBounds::default();
-                native.x = (x as f32).into();
-                native.y = 20_f32.into();
-                native.width = 900_f32.into();
-                native.height = 720_f32.into();
-                state.native_content_bounds = Some(native);
-                let main = app
-                    .screen()
-                    .commands()
-                    .iter()
-                    .rev()
-                    .find_map(|(id, command)| match command {
-                        nsh_core::Command::Desktop(cmd) => match cmd.as_ref() {
-                            nsh_core::desktop::DesktopCommand::OpenWindow(open)
-                                if open.options.id == "main" =>
-                            {
-                                Some(*id)
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .expect("implicit main window should be open");
-                let control = app.engine().control();
-                control.dispatch_event(
-                    main,
-                    EventKind::Window,
-                    EventPayload::Window(Box::new(nsh_core::desktop::WindowEvent::State(
-                        Box::new(state),
-                    ))),
-                );
-                control.dispatch_event(button, EventKind::Press, EventPayload::None);
-                app.wait_for(&format!("text:Placement {x}")).unwrap();
-            }
-        }
-
-        #[test]
-        fn stage_rear_selects_and_front_presents_current_target_without_changing_pin() {
-            let mut app = start();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                1,
-                &["a", "b"],
-                Some("a"),
-                1,
-            );
-            streams(&mut app, 1, 1);
-            for (index, id) in ["a", "b"].into_iter().enumerate() {
-                load(&mut app, id, index, 1200, 800);
-                decode(&mut app, id, true);
-            }
-            app.hover("label:Target a").unwrap();
-            app.press("label:Pin target").unwrap();
-            app.press("label:Target b").unwrap();
-            app.wait_for("text:Selected b pinned true").unwrap();
-            app.wait_for("text:Frame b presented true image-b").unwrap();
-            app.wait_for("text:Presented none").unwrap();
-            streams(&mut app, 1, 1);
-            app.press("label:Target b").unwrap();
-            app.wait_for("text:Presented none").unwrap();
-            app.wait_for("text:Fault none").unwrap();
-            load(&mut app, "b", 2, 1200, 800);
-            decode(&mut app, "b", true);
-            app.press("label:Target b").unwrap();
-            app.wait_for("text:Presented b@1:binding:feed-2").unwrap();
-            app.wait_for("text:Selected b pinned true").unwrap();
-            send(
-                &mut app,
-                json!({"kind":"notice", "targetId":"b", "sequences":[2]}),
-            );
-            send(
-                &mut app,
-                json!({"kind":"resolve", "index":3, "sequence":2, "revision":1,
-                "marker":"updated-b", "width":1200, "height":800}),
-            );
-            app.wait_for("text:Frame b presented true updated-b")
-                .unwrap();
-            app.wait_for("text:Selected b pinned true").unwrap();
-            app.wait_for("text:Lifetimes a:1/0,b:1/0").unwrap();
-            app.press("label:Target b").unwrap();
-            app.wait_for("text:Presented b@1:binding:feed-2,b@1:binding:feed-2")
-                .unwrap();
-            app.wait_for("text:Selected b pinned true").unwrap();
-            streams(&mut app, 1, 1);
-            app.wait_for("text:Reads 4 maxBusy 1 after 0,0,0,1")
-                .unwrap();
-            app.wait_for("text:Fault none").unwrap();
-        }
-
-        #[test]
-        fn stage_presentations_require_fresh_frames_after_target_binding_source_and_visibility_boundaries()
-         {
-            for boundary in ["removal", "revision", "binding", "source", "visibility"] {
-                let mut app = start();
-                stage(&mut app, "session-1", "binding", 1, &["a"], Some("a"), 1);
-                streams(&mut app, 1, 1);
-                load(&mut app, "a", 0, 800, 1200);
-                decode(&mut app, "a", true);
-                app.wait_for("text:Frame a presented true image-a").unwrap();
-                app.press("label:Target a").unwrap();
-                app.wait_for("text:Presented a@1:binding:feed-1").unwrap();
-                match boundary {
-                    "removal" => stage(&mut app, "session-1", "binding", 2, &[], None, 1),
-                    "revision" => stage(&mut app, "session-1", "binding", 2, &["a"], Some("a"), 2),
-                    "binding" => stage(
-                        &mut app,
-                        "session-1",
-                        "new-binding",
-                        1,
-                        &["a"],
-                        Some("a"),
-                        1,
-                    ),
-                    "source" => send(&mut app, json!({"kind":"source", "sessionId":"session-2"})),
-                    "visibility" => send(&mut app, json!({"kind":"visible", "value":false})),
-                    _ => unreachable!(),
-                }
-                pixels(&mut app, "none");
-                assert!(
-                    app.press("label:Target a").is_err(),
-                    "{boundary} exposed a retired target action"
-                );
-                app.wait_for("text:Presented a@1:binding:feed-1").unwrap();
-                if boundary == "removal" {
-                    stage(&mut app, "session-1", "binding", 3, &["a"], Some("a"), 1);
-                    load(&mut app, "a", 1, 800, 1200);
-                    decode(&mut app, "a", true);
-                    app.wait_for("text:Frame a presented true image-a").unwrap();
-                    app.wait_for("text:Presented a@1:binding:feed-1").unwrap();
-                    app.press("label:Target a").unwrap();
-                    app.wait_for("text:Presented a@1:binding:feed-1,a@1:binding:feed-2")
-                        .unwrap();
-                }
-            }
-        }
-
-        #[test]
-        fn stage_blurs_decoded_frames_on_entrance_and_clears_the_filter() {
-            use nsh_core::transition::{Live, restyle};
-            use std::sync::{Arc, Mutex};
-            let radius = |style: &nsh_core::ViewStyle| {
-                style
-                    .effects
-                    .as_ref()
-                    .map_or(0., |effects| nsh_core::blur_radius(&effects.filters).0)
-            };
-            for cached_ready in [false, true] {
-                let mut app = start_with_reduce_motion(false);
-                send(
-                    &mut app,
-                    json!({"kind":"cached-ready", "value":cached_ready}),
-                );
-                let samples = Arc::new(Mutex::new(Vec::new()));
-                let observed = samples.clone();
-                app.observe(move |_, batch| {
-                    for item in &batch.items {
-                        if let nsh_core::MountItem::ViewStyle { id, style } = item {
-                            observed.lock().unwrap().push((*id, style.clone()));
-                        }
-                    }
-                });
-                stage(&mut app, "session-1", "binding", 1, &["a"], Some("a"), 1);
-                streams(&mut app, 1, 1);
-                load(&mut app, "a", 0, 800, 600);
-                decode(&mut app, "a", true);
-                app.next_frame(std::time::Duration::from_secs(1)).unwrap();
-                let samples = samples.lock().unwrap();
-                let (card, initial) = samples
-                    .iter()
-                    .find(|(_, style)| radius(style) == 18.)
-                    .expect("entrance starts blurred");
-                let mut target = samples
-                    .iter()
-                    .rev()
-                    .find(|(id, style)| id == card && radius(style) == 0.)
-                    .expect("ready screenshot clears the same layer")
-                    .1
-                    .clone();
-                // Native backends receive styles, then sample this transition themselves.
-                let mut live = Live::default();
-                live.restyle(restyle(initial, &mut target, false).expect("entrance must animate"));
-                let mut frame = nsh_core::Bounds::default();
-                live.step(0., &mut frame, &mut target);
-                live.step(140., &mut frame, &mut target);
-                assert!(radius(&target) > 0. && radius(&target) < 18.);
-                assert!(live.step(280., &mut frame, &mut target).finished);
-                assert_eq!(radius(&target), 0.);
-            }
-        }
-
-        #[test]
-        fn stage_auto_shows_stable_targets_and_user_pin_follow_hide_do_not_send_input() {
-            let mut app = start();
-            assert!(!app.shows("Computer"));
-            stage(&mut app, "session-1", "binding", 1, &["a"], Some("a"), 1);
-            app.wait_for("text:Slots a").unwrap();
-            app.wait_for("text:Selected a pinned false").unwrap();
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 0, 800, 600);
-            assert!(!app.shows("Frame a presented true image-a"));
-            decode(&mut app, "a", true);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                2,
-                &["c", "a", "b", "d", "e", "f"],
-                Some("a"),
-                1,
-            );
-            app.wait_for("text:Slots a,c,b,d,e").unwrap();
-            assert!(!app.shows("Target f"));
-            // Adding targets must retain the existing authorized front while they decode.
-            pixels(&mut app, "a:image-a");
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            for (index, id) in ["c", "b", "d", "e"].into_iter().enumerate() {
-                load(&mut app, id, index + 1, 800, 600);
-                decode(&mut app, id, true);
-            }
-            app.hover("label:Target a").unwrap();
-            app.press("label:Pin target").unwrap();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                3,
-                &["e", "d", "c", "b", "a", "f"],
-                Some("b"),
-                1,
-            );
-            app.wait_for("text:Slots a,c,b,d,e").unwrap();
-            app.wait_for("text:Selected a pinned true").unwrap();
-            app.wait_for("text:Lifetimes a:1/0,c:1/0,b:1/0,d:1/0,e:1/0")
-                .unwrap();
-            app.press("label:Target c").unwrap();
-            app.wait_for("text:Selected c pinned true").unwrap();
-            app.press("label:Follow agent").unwrap();
-            app.wait_for("text:Selected b pinned false").unwrap();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                4,
-                &["f", "e", "d", "c", "b", "a"],
-                Some("f"),
-                1,
-            );
-            app.wait_for("text:Slots a,c,b,d,f").unwrap();
-            app.wait_for("text:Selected f pinned false").unwrap();
-            load(&mut app, "f", 5, 800, 600);
-            decode(&mut app, "f", true);
-            app.wait_for("text:Frame f presented true image-f").unwrap();
-            notice(&mut app, &[2]);
-            app.hover("label:Target f").unwrap();
-            app.press("label:Hide live view").unwrap();
-            streams(&mut app, 1, 0);
-            pixels(&mut app, "none");
-            assert!(!app.shows("Frame f presented true image-f"));
-            resolve(&mut app, 6, 2, 1, "late-hidden");
-            pixels(&mut app, "none");
-            app.press("label:Show live view").unwrap();
-            streams(&mut app, 1, 1);
-            app.wait_for("text:Fault none").unwrap();
-        }
-
-        #[test]
-        fn stage_latest_frames_are_bounded_and_revocation_source_visibility_and_owner_fence_late_work()
-         {
-            let mut app = start();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                1,
-                &["a", "b"],
-                Some("a"),
-                1,
-            );
-            streams(&mut app, 1, 1);
-            notice(&mut app, &[1]);
-            app.wait_for("text:Reads 1 maxBusy 1 after 0").unwrap();
-            notice(&mut app, &[2, 3, 9]);
-            app.wait_for("text:Reads 1 maxBusy 1 after 0").unwrap();
-            resolve(&mut app, 0, 1, 1, "first");
-            app.wait_for("text:Reads 2 maxBusy 1 after 0,1").unwrap();
-            pixels(&mut app, "a:first");
-            resolve(&mut app, 1, 9, 1, "latest");
-            pixels(&mut app, "a:latest");
-            app.wait_for("text:Reads 2 maxBusy 1 after 0,1").unwrap();
-
-            // Selection is priority, not a new pixel owner: do not flash white.
-            send(&mut app, json!({"kind":"select", "targetId":"b"}));
-            app.wait_for("text:Selected b pinned false").unwrap();
-            pixels(&mut app, "a:latest");
-            notice(&mut app, &[1]); // Pending read from the now-revoked feed.
-            app.wait_for("text:Reads 3 maxBusy 1 after 0,1,0").unwrap();
-            // R1: same control revision and binding, but an empty revocation snapshot.
-            stage(&mut app, "session-1", "binding", 1, &[], None, 1);
-            app.wait_for("text:Slots none").unwrap();
-            pixels(&mut app, "none");
-            streams(&mut app, 1, 0);
-            resolve(&mut app, 2, 1, 1, "revoked");
-            pixels(&mut app, "none");
-
-            stage(&mut app, "session-1", "binding", 2, &["a"], Some("a"), 1);
-            streams(&mut app, 1, 1);
-            notice(&mut app, &[1]);
-            resolve(&mut app, 3, 1, 1, "origin-one");
-            pixels(&mut app, "a:origin-one");
-            notice(&mut app, &[2]);
-            stage(&mut app, "session-1", "binding", 3, &["a"], Some("a"), 2);
-            pixels(&mut app, "none");
-            resolve(&mut app, 4, 2, 1, "late-origin-one");
-            pixels(&mut app, "none");
-            // Even a response on the new feed cannot display the old origin.
-            notice(&mut app, &[1]);
-            resolve(&mut app, 5, 1, 1, "wrong-origin");
-            pixels(&mut app, "none");
-            notice(&mut app, &[2]);
-            resolve(&mut app, 6, 2, 2, "origin-two");
-            pixels(&mut app, "a:origin-two");
-
-            notice(&mut app, &[3]);
-            send(&mut app, json!({"kind":"source", "sessionId":"session-1"}));
-            app.wait_for("text:Slots none").unwrap();
-            pixels(&mut app, "none");
-            streams(&mut app, 1, 0);
-            resolve(&mut app, 7, 3, 2, "old-host");
-            pixels(&mut app, "none");
-            stage(
-                &mut app,
-                "session-1",
-                "new-binding",
-                1,
-                &["a"],
-                Some("a"),
-                1,
-            );
-            notice(&mut app, &[1]);
-            send(&mut app, json!({"kind":"source", "sessionId":"session-2"}));
-            resolve(&mut app, 8, 1, 1, "old-session");
-            pixels(&mut app, "none");
-            stage(&mut app, "session-2", "binding-2", 1, &["a"], Some("a"), 1);
-            notice(&mut app, &[1]);
-            send(&mut app, json!({"kind":"visible", "value":false}));
-            streams(&mut app, 0, 0);
-            pixels(&mut app, "none");
-            resolve(&mut app, 9, 1, 1, "hidden");
-            pixels(&mut app, "none");
-
-            // Subscription admission can complete after hiding; it must be closed too.
-            send(&mut app, json!({"kind":"visible", "value":true}));
-            streams(&mut app, 1, 0);
-            send(&mut app, json!({"kind":"hold", "method":"watchFrames"}));
-            stage(&mut app, "session-2", "binding-2", 1, &["a"], Some("a"), 1);
-            send(&mut app, json!({"kind":"visible", "value":false}));
-            send(&mut app, json!({"kind":"release"}));
-            streams(&mut app, 0, 0);
-            send(&mut app, json!({"kind":"hold", "method":"watchStage"}));
-            send(&mut app, json!({"kind":"visible", "value":true}));
-            send(&mut app, json!({"kind":"source", "sessionId":"session-3"}));
-            send(&mut app, json!({"kind":"release"}));
-            streams(&mut app, 1, 0);
-
-            stage(&mut app, "session-3", "binding-3", 1, &["a"], Some("a"), 1);
-            notice(&mut app, &[1]);
-            send(&mut app, json!({"kind":"mounted", "value":false}));
-            streams(&mut app, 0, 0);
-            app.wait_for("text:Unmounted").unwrap();
-            resolve(&mut app, 10, 1, 1, "unmounted");
-            send(&mut app, json!({"kind":"mounted", "value":true}));
-            streams(&mut app, 1, 0);
-            pixels(&mut app, "none");
-            app.wait_for("text:Fault none").unwrap();
-        }
-
-        #[test]
-        fn stage_requires_decode_but_pending_targets_do_not_block_healthy_frames() {
-            let mut app = start();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                1,
-                &["a", "b", "c", "d", "e"],
-                Some("a"),
-                1,
-            );
-            streams(&mut app, 1, 1);
-            for (index, id) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
-                load(&mut app, id, index, 800, 600);
-            }
-            assert!(!app.shows("Frame a presented true image-a"));
-            decode(&mut app, "a", true);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            for id in ["b", "c", "d", "e"] {
-                assert!(!app.shows(&format!("Frame {id} presented true image-{id}")));
-                decode(&mut app, id, true);
-                app.wait_for(&format!("text:Frame {id} presented false image-{id}"))
-                    .unwrap();
-            }
-        }
-
-        #[test]
-        fn stage_selection_waits_for_decode_and_metadata_does_not_dispose_authorized_frames() {
-            let mut app = start();
-            stage(&mut app, "session-1", "binding", 1, &["a"], Some("a"), 1);
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 0, 800, 600);
-            decode(&mut app, "a", true);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                2,
-                &["a", "b"],
-                Some("b"),
-                1,
-            );
-            app.wait_for("text:Selected b pinned false").unwrap();
-            pixels(&mut app, "a:image-a");
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            load(&mut app, "b", 1, 800, 600);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            assert!(!app.shows("Frame b presented true image-b"));
-            decode(&mut app, "b", true);
-            app.wait_for("text:Frame b presented true image-b").unwrap();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                3,
-                &["b", "a"],
-                Some("b"),
-                1,
-            );
-            app.wait_for("text:Lifetimes a:1/0,b:1/0").unwrap();
-            // A newer encoded frame must not blank the already-decoded authorized target.
-            send(
-                &mut app,
-                json!({"kind":"notice", "targetId":"b", "sequences":[2]}),
-            );
-            resolve(&mut app, 2, 2, 1, "b-next");
-            app.wait_for("text:Frame b presented true b-next").unwrap();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                4,
-                &["a", "b"],
-                Some("b"),
-                2,
-            );
-            pixels(&mut app, "none");
-            assert!(!app.shows("Frame b presented true b-next"));
-            app.wait_for("text:Lifetimes a:1/1,b:1/1").unwrap();
-        }
-
-        fn measured(app: &mut nsh_testing::Headless) -> Vec<(String, f64, f64, f64, f64)> {
-            send(app, json!({"kind":"measure"}));
-            app.wait_for("text:/^Bounds \\[/").unwrap();
-            let text = app
-                .screen()
-                .texts()
+        let menu_labels = |app: &nsh_testing::Headless| -> Vec<String> {
+            app.menu()
+                .unwrap_or_default()
                 .into_iter()
-                .find(|text| text.starts_with("Bounds ["))
-                .unwrap();
-            serde_json::from_str(text.strip_prefix("Bounds ").unwrap()).unwrap()
-        }
-
-        #[test]
-        fn stage_tracks_the_session_content_corner_when_the_pane_moves_and_resizes() {
-            for (source_width, source_height) in [(1200, 800), (800, 1200)] {
-                for count in [1, 5] {
-                    let mut app = start();
-                    app.set_viewport(Size::new(px(1600.), px(1200.))).unwrap();
-                    let ids = ["a", "b", "c", "d", "e"];
-                    stage(
-                        &mut app,
-                        "session-1",
-                        "binding",
-                        1,
-                        &ids[..count],
-                        Some("a"),
-                        1,
-                    );
-                    streams(&mut app, 1, 1);
-                    for (index, id) in ids[..count].iter().enumerate() {
-                        load(&mut app, id, index, source_width, source_height);
-                        decode(&mut app, id, true);
-                    }
-                    if count == 5 {
-                        app.hover("label:Target a").unwrap();
-                        app.press("label:Pin target").unwrap();
-                    }
-                    for (left, top, width, height, long_edge) in [
-                        (240., 120., 550., 500., 240.),
-                        (100., 40., 780., 650., 327.6),
-                        (80., 20., 1480., 1000., 480.),
-                        (140., 80., 700., 420., 252.),
-                        (240., 120., 550., 500., 240.),
-                        (240., 120., 550., 280., if count == 5 { 136. } else { 192. }),
-                    ] {
-                        send(
-                            &mut app,
-                            json!({"kind":"pane", "left":left, "top":top, "width":width, "height":height}),
-                        );
-                        let cards = measured(&mut app);
-                        assert_eq!(cards.len(), count);
-                        let front = cards.iter().find(|card| card.0 == "a").unwrap();
-                        assert!(
-                            (front.1 + front.3 - (left + width - 24.)).abs() < 0.6,
-                            "{front:?}"
-                        );
-                        assert!((front.2 - (top + 24.)).abs() < 0.6, "{front:?}");
-                        assert!(
-                            (front.3.max(front.4) - long_edge).abs() < 0.6,
-                            "resize must change the card: {front:?}, expected {long_edge}"
-                        );
-                        for card in &cards {
-                            assert!(
-                                (card.3 / card.4 - source_width as f64 / source_height as f64)
-                                    .abs()
-                                    < 0.01
-                            );
-                            assert!(
-                                card.1 >= left
-                                    && card.2 >= top
-                                    && card.1 + card.3 <= left + width
-                                    && card.2 + card.4 <= top + height,
-                                "card escaped its pane: {card:?}"
-                            );
-                        }
-                        app.wait_for("text:Frame a presented true image-a").unwrap();
-                        app.wait_for(&format!("text:Selected a pinned {}", count == 5))
-                            .unwrap();
-                        app.wait_for("text:Streams 1/1 closed 0").unwrap();
-                        let lifetimes = ids[..count]
-                            .iter()
-                            .map(|id| format!("{id}:1/0"))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        app.wait_for(&format!("text:Lifetimes {lifetimes}"))
-                            .unwrap();
-                    }
-                    assert!(
-                        !app.screen().commands().iter().any(|(_, command)| matches!(command, nsh_core::Command::Desktop(value) if matches!(value.as_ref(), nsh_core::desktop::DesktopCommand::OpenWindow(open) if open.options.id != "main")))
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn stage_docks_at_all_four_corners_and_keeps_the_chosen_corner_on_resize_hide_and_cancel() {
-            use nsh_core::{EventKind, EventPayload, geometry::point};
-            let mut app = start();
-            stage(
-                &mut app,
-                "session-1",
-                "binding",
-                1,
-                &["a", "b"],
-                Some("a"),
-                1,
-            );
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 0, 1200, 800);
-            decode(&mut app, "a", true);
-            load(&mut app, "b", 1, 800, 1200);
-            decode(&mut app, "b", true);
-            app.hover("label:Target a").unwrap();
-            app.press("label:Pin target").unwrap();
-            let anchored =
-                |app: &nsh_testing::Headless, left: bool, bottom: bool, width: f32, height: f32| {
-                    let screen = app.screen();
-                    let id = screen.id("label:Computer").unwrap();
-                    let node = screen
-                        .layout_nodes()
-                        .into_iter()
-                        .find(|node| node.id == id)
-                        .unwrap();
-                    let bounds = node.bounds;
-                    let horizontal = if left {
-                        bounds.origin.x.0 - 140.
-                    } else {
-                        140. + width - bounds.origin.x.0 - bounds.size.width.0
-                    };
-                    let vertical = if bottom {
-                        80. + height - bounds.origin.y.0 - bounds.size.height.0
-                    } else {
-                        bounds.origin.y.0 - 80.
-                    };
-                    assert!(
-                        (horizontal - 8.).abs() < 0.6 && (vertical - 8.).abs() < 0.6,
-                        "corner did not stay anchored: {bounds:?}, left={left}, bottom={bottom}"
-                    );
-                };
-            anchored(&app, false, false, 700., 600.);
-            for (dx, dy, left, bottom) in [
-                (-500., 0., true, false),
-                (0., 450., true, true),
-                (500., 0., false, true),
-                (0., -450., false, false),
-                (-500., 450., true, true),
-            ] {
-                app.drag_and_hold(
-                    "label:Target b",
-                    point(px(dx), px(dy)),
-                    nsh_testing::DragOptions::default(),
-                )
-                .unwrap();
-                app.drop_held().unwrap();
-                anchored(&app, left, bottom, 700., 600.);
-                app.wait_for("text:Selected a pinned true").unwrap();
-                app.wait_for("text:Presented none").unwrap();
-                let screen = app.screen();
-                let nodes = screen.layout_nodes();
-                let bounds = |label| {
-                    let id = screen.id(label).unwrap();
-                    nodes.iter().find(|node| node.id == id).unwrap().bounds
-                };
-                let card = bounds("label:Target a");
-                for label in ["label:Unpin target", "label:Hide live view"] {
-                    let control = bounds(label);
-                    assert!(
-                        control.origin.x.0 >= card.origin.x.0 - 0.6
-                            && control.origin.y.0 >= card.origin.y.0 - 0.6
-                            && control.origin.x.0 + control.size.width.0
-                                <= card.origin.x.0 + card.size.width.0 + 0.6
-                            && control.origin.y.0 + control.size.height.0
-                                <= card.origin.y.0 + card.size.height.0 + 0.6,
-                        "{label} escaped the front card after docking: {control:?} in {card:?}"
-                    );
-                }
-            }
-            send(
-                &mut app,
-                json!({"kind":"pane","left":140,"top":80,"width":600,"height":520}),
-            );
-            anchored(&app, true, true, 600., 520.);
-            let node = app.screen().id("label:Computer").unwrap();
-            app.engine().control().dispatch_event(
-                node,
-                EventKind::PanEnd,
-                EventPayload::PanCancelled {
-                    origin: point(px(0.), px(0.)),
-                    translation: point(px(500.), px(-450.)),
-                    velocity_x: 0.,
-                    velocity_y: 0.,
-                    value_x: None,
-                    value_y: None,
-                },
-            );
-            app.next_frame(std::time::Duration::from_millis(16))
-                .unwrap();
-            anchored(&app, true, true, 600., 520.);
-            app.press("label:Hide live view").unwrap();
-            app.press("label:Show live view").unwrap();
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 2, 1200, 800);
-            decode(&mut app, "a", true);
-            load(&mut app, "b", 3, 800, 1200);
-            decode(&mut app, "b", true);
-            anchored(&app, true, true, 600., 520.);
-            app.wait_for("text:Selected a pinned true").unwrap();
-            app.wait_for("text:Presented none").unwrap();
-            app.wait_for("text:Fault none").unwrap();
-        }
-
-        #[test]
-        fn stage_drag_holds_its_offset_until_release_then_returns_home_without_selecting() {
-            use nsh_core::{MountItem, animation::Animator, geometry::point};
-            use std::sync::{Arc, Mutex};
-            for (reduced, pinned) in [(false, false), (true, false), (false, true)] {
-                let mut app = start_with_clock(
-                    reduced,
-                    nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
-                );
-                send(&mut app, json!({"kind":"mounted", "value":false}));
-                let samples = Arc::new(Mutex::new(Vec::<MountItem>::new()));
-                let observed = samples.clone();
-                app.observe(move |_, batch| {
-                    observed.lock().unwrap().extend(batch.items.iter().cloned())
-                });
-                send(&mut app, json!({"kind":"mounted", "value":true}));
-                stage(
-                    &mut app,
-                    "session-1",
-                    "binding",
-                    1,
-                    &["a", "b"],
-                    Some("a"),
-                    1,
-                );
-                streams(&mut app, 1, 1);
-                load(&mut app, "a", 0, 800, 600);
-                decode(&mut app, "a", true);
-                app.wait_for("text:Frame a presented true image-a").unwrap();
-                load(&mut app, "b", 1, 800, 600);
-                decode(&mut app, "b", true);
-                app.wait_for("text:Frame b presented false image-b")
-                    .unwrap();
-                if pinned {
-                    app.hover("label:Target a").unwrap();
-                    app.press("label:Pin target").unwrap();
-                }
-                app.wait_for(&format!("text:Selected a pinned {pinned}"))
-                    .unwrap();
-                let node = app.screen().id("label:Computer").unwrap();
-                let mut native = Animator::default();
-                let mut consumed = 0;
-                let apply = |native: &mut Animator, consumed: &mut usize| {
-                    let items = samples.lock().unwrap();
-                    for item in &items[*consumed..] {
-                        native.apply(item);
-                    }
-                    *consumed = items.len();
-                };
-                apply(&mut native, &mut consumed);
-                native.tick(0.);
-                // The renderer drives the same native pan bindings as the headless pointer.
-                native.pan_began(node);
-                native.pan_moved(node, point(px(-120.), px(60.)));
-                app.drag_and_hold(
-                    "label:Target b",
-                    point(px(-120.), px(60.)),
-                    nsh_testing::DragOptions::default(),
-                )
-                .unwrap();
-                apply(&mut native, &mut consumed);
-                native.tick(1.);
-                assert_eq!(native.pan_values(node), (Some(-120.), Some(60.)));
-                app.run_for(std::time::Duration::from_millis(500)).unwrap();
-                apply(&mut native, &mut consumed);
-                native.tick(2.);
-                assert_eq!(native.pan_values(node), (Some(-120.), Some(60.)));
-                app.drop_held().unwrap();
-                apply(&mut native, &mut consumed);
-                native.tick(2.);
-                if !reduced {
-                    native.tick(2.1);
-                    let (x, y) = native.pan_values(node);
-                    assert!(x.unwrap() > -120. && x.unwrap() < 0.);
-                    assert!(y.unwrap() > 0. && y.unwrap() < 60.);
-                    native.tick(4.);
-                }
-                let (x, y) = native.pan_values(node);
-                assert!(x.unwrap().abs() < 0.01 && y.unwrap().abs() < 0.01);
-                app.wait_for(&format!("text:Selected a pinned {pinned}"))
-                    .unwrap();
-                app.press("label:Target b").unwrap();
-                app.wait_for(&format!("text:Selected b pinned {pinned}"))
-                    .unwrap();
-                app.wait_for("text:Fault none").unwrap();
-            }
-        }
-
-        #[test]
-        fn stage_long_title_toolbar_stays_inside_the_front_card_when_hovered_and_pinned() {
-            for (width, height) in [(1200, 800), (800, 1200)] {
-                let mut app = start();
-                app.set_viewport(Size::new(px(1600.), px(1200.))).unwrap();
-                let ids = ["a", "b", "c", "d", "e"];
-                let title = |id: &str| {
-                    format!(
-                        "http://127.0.0.1:51128/fixture#owned=stage-long-title-3adaef0fdfce4beeb2bce62e0d43801a&target={id}"
-                    )
-                };
-                let targets: Vec<_> = ids
-                    .iter()
-                    .map(|id| {
-                        json!({
-                            "id": id, "title": title(id), "kind": "browser", "revision": 1,
-                        })
-                    })
-                    .collect();
-                send(
-                    &mut app,
-                    json!({"kind":"stage", "value": {
-                        "sessionId":"session-1", "bindingId":"binding", "revision":1,
-                        "targets":targets, "activeTargetId":"a",
-                    }}),
-                );
-                streams(&mut app, 1, 1);
-                for (index, id) in ids.iter().enumerate() {
-                    load(&mut app, id, index, width, height);
-                    decode(&mut app, id, true);
-                }
-                app.wait_for("text:Frame a presented true image-a").unwrap();
-                app.hover(&format!("label:{}", title("a"))).unwrap();
-
-                let check = |app: &mut nsh_testing::Headless, pinned: bool| {
-                    let front = measured(app)
-                        .into_iter()
-                        .find(|card| card.0 == "a")
-                        .unwrap();
-                    let screen = app.screen();
-                    let nodes = screen.layout_nodes();
-                    let pin = screen
-                        .id(if pinned {
-                            "label:Unpin target"
-                        } else {
-                            "label:Pin target"
-                        })
-                        .unwrap();
-                    let hide = screen.id("label:Hide live view").unwrap();
-                    let pin_node = nodes.iter().find(|node| node.id == pin).unwrap();
-                    let toolbar = nodes
-                        .iter()
-                        .find(|node| node.id == pin_node.parent)
-                        .unwrap();
-                    let title_node = nodes
-                        .iter()
-                        .find(|node| {
-                            node.parent == toolbar.id
-                                && node
-                                    .text
-                                    .as_ref()
-                                    .is_some_and(|text| text.text.text == title("a"))
-                        })
-                        .unwrap();
-                    if front.3 >= 240. {
-                        let title_width = title_node.text.as_ref().unwrap().content.size.width.0;
-                        assert!(
-                            title_width > 40.,
-                            "wide cards must leave readable title space: {title_node:?}, toolbar={toolbar:?}"
-                        );
-                    }
-                    let mut visible = vec![toolbar.id, title_node.id, pin, hide];
-                    if pinned {
-                        visible.push(screen.id("label:Follow agent").unwrap());
-                    }
-                    for id in visible {
-                        let node = nodes.iter().find(|node| node.id == id).unwrap();
-                        let left = f64::from(node.bounds.origin.x.0);
-                        let right = left + f64::from(node.bounds.size.width.0);
-                        let top = f64::from(node.bounds.origin.y.0);
-                        let bottom = top + f64::from(node.bounds.size.height.0);
-                        if id != toolbar.id {
-                            let bar_left = f64::from(toolbar.bounds.origin.x.0);
-                            let bar_top = f64::from(toolbar.bounds.origin.y.0);
-                            assert!(
-                                left >= bar_left - 0.6
-                                    && right
-                                        <= bar_left + f64::from(toolbar.bounds.size.width.0) + 0.6
-                                    && top >= bar_top - 0.6
-                                    && bottom
-                                        <= bar_top + f64::from(toolbar.bounds.size.height.0) + 0.6,
-                                "control escaped toolbar background: {node:?}, toolbar={toolbar:?}"
-                            );
-                        }
-                        assert!(
-                            left >= front.1 - 0.6
-                                && right <= front.1 + front.3 + 0.6
-                                && top >= front.2 - 0.6
-                                && bottom <= front.2 + front.4 + 0.6,
-                            "toolbar and its controls must fit the front card: {node:?}, front={front:?}, toolbar={toolbar:?}"
-                        );
-                    }
-                    let toolbar_right =
-                        f64::from(toolbar.bounds.origin.x.0 + toolbar.bounds.size.width.0);
-                    assert!((toolbar_right - (front.1 + front.3 - 8.)).abs() < 0.6);
-                };
-                for (width, height) in [(550, 500), (1150, 900), (700, 600), (550, 280)] {
-                    send(
-                        &mut app,
-                        json!({"kind":"pane", "left":140, "top":80, "width":width, "height":height}),
-                    );
-                    app.hover(&format!("label:{}", title("a"))).unwrap();
-                    check(&mut app, false);
-                }
-                app.press("label:Pin target").unwrap();
-                app.wait_for("label:Unpin target").unwrap();
-                app.wait_for("label:Follow agent").unwrap();
-                for (width, height) in [(550, 500), (1150, 900), (700, 600), (550, 280)] {
-                    send(
-                        &mut app,
-                        json!({"kind":"pane", "left":140, "top":80, "width":width, "height":height}),
-                    );
-                    check(&mut app, true);
-                }
-                app.press("label:Follow agent").unwrap();
-                app.wait_for("text:Selected a pinned false").unwrap();
-                app.press("label:Hide live view").unwrap();
-                streams(&mut app, 1, 0);
-            }
-        }
-
-        #[test]
-        fn stage_portrait_landscape_and_two_to_five_cards_use_real_proportional_bounds() {
-            for (width, height) in [(1200, 800), (800, 1200)] {
-                let mut app = start();
-                let ids = ["a", "b", "c", "d", "e"];
-                for count in 1..=5 {
-                    stage(
-                        &mut app,
-                        "session-1",
-                        "binding",
-                        count as u64,
-                        &ids[..count],
-                        Some("a"),
-                        1,
-                    );
-                    streams(&mut app, 1, 1);
-                    load(&mut app, ids[count - 1], count - 1, width, height);
-                    decode(&mut app, ids[count - 1], true);
-                    app.wait_for("text:Frame a presented true image-a").unwrap();
-                    let cards = measured(&mut app);
-                    assert_eq!(cards.len(), count, "all cards must remain native children");
-                    let front = cards.iter().find(|card| card.0 == "a").unwrap();
-                    for (depth, id) in ids[..count].iter().enumerate() {
-                        let card = cards.iter().find(|card| card.0 == *id).unwrap();
-                        let long = card.3.max(card.4);
-                        assert!(
-                            (293.5..=294.5).contains(&long),
-                            "{id} became a thumbnail: {card:?}"
-                        );
-                        assert!(
-                            (card.3 / card.4 - width as f64 / height as f64).abs() < 0.01,
-                            "distorted aspect ratio: {card:?}"
-                        );
-                        assert!(
-                            (card.3 - front.3).abs() < 0.6 && (card.4 - front.4).abs() < 0.6,
-                            "back cards must not shrink: {cards:?}"
-                        );
-                        assert!(
-                            (card.1 - front.1 + depth as f64 * 18.0).abs() < 0.6,
-                            "wrong horizontal stack offset: {cards:?}"
-                        );
-                        assert!(
-                            (card.2 - front.2 - depth as f64 * 14.0).abs() < 0.6,
-                            "wrong vertical stack offset: {cards:?}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn stage_faults_expose_reason_and_explicit_retry_but_empty_and_normal_close_are_not_errors()
-        {
-            let mut app = start();
-            assert_eq!(app.screen().count("label:Computer").unwrap(), 0);
-            assert!(!app.shows("Live view unavailable"));
-            stage(&mut app, "session-1", "binding", 1, &[], None, 1);
-            assert_eq!(app.screen().count("label:Computer").unwrap(), 0);
-            send(&mut app, json!({"kind":"end", "method":"watchStage"}));
-            streams(&mut app, 0, 0);
-            app.wait_for("text:Fault none").unwrap();
-            assert!(!app.shows("Live view unavailable"));
-
-            send(&mut app, json!({"kind":"source", "sessionId":"session-2"}));
-            streams(&mut app, 1, 0);
-            send(
-                &mut app,
-                json!({"kind":"failure", "method":"watchStage", "reason":"Control permission denied: owner revoked"}),
-            );
-            app.wait_for("text:Live view unavailable").unwrap();
-            app.wait_for("text:Control permission denied: owner revoked")
-                .unwrap();
-            streams(&mut app, 0, 0);
-            app.press("label:Retry live view").unwrap();
-            streams(&mut app, 1, 0);
-            assert!(!app.shows("Live view unavailable"));
-            stage(&mut app, "session-2", "binding-2", 1, &["a"], Some("a"), 1);
-            streams(&mut app, 1, 1);
-            notice(&mut app, &[1]);
-            send(
-                &mut app,
-                json!({"kind":"unavailable", "index":0, "reason":"Screen capture denied: target a"}),
-            );
-            app.wait_for("text:Screen capture denied: target a")
-                .unwrap();
-            app.press("label:Retry live view").unwrap();
-            streams(&mut app, 1, 0);
-            stage(&mut app, "session-2", "binding-2", 2, &["a"], Some("a"), 1);
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 1, 800, 600);
-            decode(&mut app, "a", true);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            assert!(!app.shows("Live view unavailable"));
-            send(&mut app, json!({"kind":"end", "method":"watchFrames"}));
-            streams(&mut app, 1, 0);
-            pixels(&mut app, "none");
-            assert!(!app.shows("Live view unavailable"));
-            send(&mut app, json!({"kind":"end", "method":"watchStage"}));
-            streams(&mut app, 0, 0);
-            assert_eq!(app.screen().count("label:Computer").unwrap(), 0);
-            assert!(!app.shows("Live view unavailable"));
-
-            send(&mut app, json!({"kind":"source", "sessionId":"session-3"}));
-            stage(&mut app, "session-3", "binding-3", 1, &["a"], Some("a"), 1);
-            streams(&mut app, 1, 1);
-            load(&mut app, "a", 2, 800, 600);
-            decode(&mut app, "a", true);
-            app.wait_for("text:Frame a presented true image-a").unwrap();
-            send(
-                &mut app,
-                json!({"kind":"failure", "method":"presentTarget", "reason":"Window presentation refused"}),
-            );
-            app.press("label:Target a").unwrap();
-            app.wait_for("text:Window presentation refused").unwrap();
-            stage(&mut app, "session-3", "binding-3", 2, &[], None, 1);
-            streams(&mut app, 1, 0);
-            assert_eq!(app.screen().count("label:Computer").unwrap(), 0);
-            assert!(!app.shows("Live view unavailable"));
-            assert!(!app.shows("Window presentation refused"));
-        }
-    }
-
-    #[test]
-    fn model_select_switches_in_place_and_cascades_reasoning_effort() {
-        let mut app = fixture("model-select.tsx");
-        app.set_viewport(Size::new(px(640.0), px(480.0))).unwrap();
-        app.wait_for("label:Choose model and effort").unwrap();
-        app.press("label:Choose model and effort").unwrap();
-        app.wait_for("label:Search models and sources").unwrap();
-        app.wait_for("label:Manage models").unwrap();
-        app.wait_for("text:Unsupported").unwrap();
-
-        let bounds_of = |app: &nsh_testing::Headless, selector: &str| {
-            let id = app.screen().id(selector).unwrap();
-            app.screen()
-                .layout_nodes()
-                .into_iter()
-                .find(|node| node.id == id)
-                .unwrap()
-                .bounds
+                .map(|entry| entry.label)
+                .collect()
         };
-        let search_before = bounds_of(&app, "label:Search models and sources");
-        let manage_before = bounds_of(&app, "label:Manage models");
 
-        app.press_key("f6").unwrap();
-        app.press("label:Use Reasoning model · OpenAI").unwrap();
-        assert!(
-            !app.screen()
-                .enabled("label:Use Plain model · DeepSeek")
-                .unwrap()
-        );
-        assert!(
-            !app.screen()
-                .enabled("label:Choose reasoning effort")
-                .unwrap()
-        );
-        assert!(!app.screen().enabled("label:Manage models").unwrap());
-        assert!(!app.screen().matches("text:Saving selection…").unwrap());
+        app.wait_for("Apache Maka").unwrap();
+        app.wait_for("Room Guide").unwrap();
+        app.wait_for("Bot Docs").unwrap();
+        app.wait_for("Apache Source Link").unwrap();
 
-        app.press_key("f7").unwrap();
-        assert!(
-            app.screen()
-                .matches("label:Search models and sources")
-                .unwrap()
-        );
-        app.wait_for("text: · medium").unwrap();
-        assert!(
-            app.screen()
-                .enabled("label:Choose reasoning effort")
-                .unwrap()
-        );
+        // 1. Ordinary link in Chat MessageRow: Copy link copies exact URL + toast; Open link triggers openLink.
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        app.wait_for("text:opened:none|toast:info:Link copied")
+            .unwrap();
         assert_eq!(
-            bounds_of(&app, "label:Search models and sources"),
-            search_before
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
         );
-        assert_eq!(bounds_of(&app, "label:Manage models"), manage_before);
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Open link").unwrap();
+        app.wait_for("text:opened:https://github.com/apache/maka|toast:info:Link copied")
+            .unwrap();
 
-        app.press("label:Choose reasoning effort").unwrap();
-        app.wait_for("label:Use effort high").unwrap();
-        app.press("label:Use effort high").unwrap();
-        app.wait_for("text: · high").unwrap();
-        assert!(!app.screen().matches("label:Use effort high").unwrap());
-        assert!(
-            app.screen()
-                .matches("label:Search models and sources")
-                .unwrap()
+        // 2. Link containing nested strong + code elements copies its exact URL.
+        app.right_click("bold and code docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/nested?a=1&b=2")
         );
 
-        app.press("label:Use Plain model · DeepSeek").unwrap();
-        app.wait_for("text:Unsupported").unwrap();
-        assert!(
-            !app.screen()
-                .enabled("label:Choose reasoning effort")
-                .unwrap()
+        // 2b. With active text selection in MessageRow, right-clicking a link offers Copy selection
+        //     alongside Open link & Copy link, and both actions copy their respective targets.
+        app.drag(
+            "text:/Plain chat intro/",
+            nsh_core::Point::new(px(90.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("Apache Maka").unwrap();
+        assert_eq!(
+            menu_labels(&app),
+            ["Copy selection", "Open link", "Copy link"]
         );
+        app.choose_menu_item("Copy selection").unwrap();
+        let copied_sel = app.screen().clipboard().unwrap_or_default().to_owned();
         assert!(
-            app.screen()
-                .matches("label:Search models and sources")
-                .unwrap()
+            !copied_sel.is_empty() && copied_sel != "https://github.com/apache/maka",
+            "Copy selection must copy selected text, got: {copied_sel:?}"
         );
-        assert_eq!(bounds_of(&app, "label:Manage models"), manage_before);
+        app.right_click("Apache Maka").unwrap();
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://github.com/apache/maka")
+        );
 
-        assert!(!app.screen().matches("text:Speed").unwrap());
-        app.press("label:Use Sol · ChatGPT").unwrap();
-        app.wait_for("label:Ultrafast").unwrap();
-        app.press("label:Ultrafast").unwrap();
-        app.wait_for("text: · Ultrafast").unwrap();
-        app.press("label:Choose reasoning effort").unwrap();
-        app.press("label:Use effort high").unwrap();
-        app.wait_for("text: · high · Ultrafast").unwrap();
-        app.press("label:Fast").unwrap();
-        app.wait_for("text: · high · Fast").unwrap();
-        app.press("label:Default").unwrap();
-        app.wait_for("text: · high").unwrap();
-        app.press("label:Use Plain model · DeepSeek").unwrap();
-        app.wait_for("text:Unsupported").unwrap();
-        assert!(!app.screen().matches("text:Speed").unwrap());
-
-        app.press("label:Manage models").unwrap();
-        app.wait_for("text:Managed:1").unwrap();
+        // 3. Blank href link in TextView does not open the link copy menu.
+        app.right_click("blank link").unwrap();
         assert!(
-            !app.screen()
-                .matches("label:Search models and sources")
-                .unwrap()
+            app.menu().is_none(),
+            "blank href links must not open the link context menu"
+        );
+        // Dismiss any outer message ContextMenu that caught the fallback right click.
+        app.press_key("escape").unwrap();
+
+        // 4. Plain non-link text in MessageRow keeps the message ContextMenu without Copy link.
+        app.right_click("text:/Plain chat intro/").unwrap();
+        app.wait_for("role:menuitem[Copy message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "non-link message text must not show Copy link"
+        );
+        app.press_key("escape").unwrap();
+
+        // 5. RoomMessageRow and BotReply links both offer localized Copy link.
+        app.right_click("Room Guide").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/room-guide")
+        );
+
+        app.right_click("Bot Docs").unwrap();
+        assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
+        app.choose_menu_item("Copy link").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/bot-docs")
+        );
+
+        // 6. Non-TextView AnswerSourceList link opens Maka ContextMenu with Copy link & Open link,
+        //    and whitespace-only source link disables its context menu.
+        app.right_click("role:link[Apache Source Link]").unwrap();
+        app.wait_for("role:menuitem[Open link]").unwrap();
+        app.wait_for("role:menuitem[Copy link]").unwrap();
+        app.press("role:menuitem[Copy link]").unwrap();
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://apache.org/licenses/LICENSE-2.0")
+        );
+
+        app.right_click("role:link[Blank Source Link]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Copy link]").unwrap(),
+            "whitespace-only source links must not open Copy link context menu"
         );
     }
 
     #[test]
-    fn models_settings_unifies_sources_without_inline_layout_jumps() {
-        let mut app = fixture("models-settings.tsx");
-        app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
-        app.wait_for("label:Edit connection OpenAI").unwrap();
-        app.wait_for("label:Checking external agents…").unwrap();
+    fn bot_reply_selection_toolbar_context_menu_footer_marks_and_active_turn_guard() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:bot-side:idle|opened=none|active=false")
+            .unwrap();
 
-        app.press_key("f7").unwrap();
-        app.wait_for("label:Disable Codex").unwrap();
-        app.wait_for("text:0.42.0 · 5 models available").unwrap();
-        app.wait_for("label:Enable Claude Code").unwrap();
+        // 1. SideNotes under BotReply: unmatched & unread side questions show; idle matched mark
+        //    is underlined in TextView and omitted from SideNotes.
+        app.press("role:button[Toggle bot side notes]").unwrap();
+        app.wait_for("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("role:button[Side question: Unread Bot side]")
+            .unwrap();
         assert!(
             !app.screen()
-                .matches("label:Checking external agents…")
-                .unwrap()
+                .matches("role:button[Side question: Matched Bot side]")
+                .unwrap(),
+            "idle side question whose quote matched in TextView should be underlined rather than duplicated in SideNotes"
         );
-        assert!(!app.screen().matches("text:Details").unwrap());
+        app.press("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("text:bot-side:idle|opened=side-unmatched|active=false")
+            .unwrap();
 
-        let y_of = |app: &nsh_testing::Headless, selector: &str| {
-            let id = app.screen().id(selector).unwrap();
-            app.screen()
-                .layout_nodes()
-                .into_iter()
-                .find(|node| node.id == id)
-                .unwrap()
-                .bounds
-                .origin
-                .y
+        // 2. Selecting text in BotReply reveals floating SelectionToolbar (Quote / Comment / Ask beside)
+        //    and scrollTick dismisses the floating overlay.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must show Ask beside for finished Bot turns"
+        );
+        app.press("role:button[Bump bot scroll tick]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Comment]").unwrap(),
+            "scrollTick must dismiss floating SelectionToolbar on BotReply"
+        );
+
+        // 3. SelectionToolbar actions: Comment and Ask beside.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        app.press("role:button[Comment]").unwrap();
+        app.wait_for(r"text:/bot-side:comment:[^|]+\|opened=side-unmatched/")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        // Verify context menu coexistence with Quick Q&A, Comment on selection…, and Ask about the selection beside.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:menuitem[Quote selection]").unwrap();
+        app.wait_for("role:menuitem[Comment on selection…]")
+            .unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "context menu Ask about the selection beside must pass the selected passage, not whole"
+        );
+
+        // 4. Right-click without selection offers Quote message & Ask beside (no Comment on selection…).
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        app.wait_for("role:menuitem[Ask beside]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Comment on selection…]")
+                .unwrap(),
+            "Comment on selection… must only appear when text is selected"
+        );
+        app.press("role:menuitem[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        // 5. Bottom hover bar buttons: Quote message and Ask beside (plus bindPress preserving selection).
+        app.press("role:button[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "bottom Ask about the selection beside button must preserve selected passage via bindPress"
+        );
+
+        // 6. Active Turn guard: while active, Ask beside disappears from footer, context menu, and toolbar.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "bottom Ask beside button must be hidden during an active Bot turn"
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "context menu Ask beside must be hidden during an active Bot turn"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must omit Ask beside during an active Bot turn"
+        );
+
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "Ask beside must stay hidden while quoting from an active Bot turn"
+        );
+
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=1")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must still clear the draft quote"
+        );
+    }
+
+    #[test]
+    fn final_actions_and_message_row_respect_running_draft_quote_and_keep_selection_on_reject() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enable side questions on assistantRow (FinalActions + MessageRow SelectionToolbar).
+        app.press("role:button[Toggle assistant side]").unwrap();
+        app.press("role:button[Toggle reject assistant ask]")
+            .unwrap();
+
+        // 1. Selecting text in assistantRow and triggering FinalActions Ask when side.ask returns
+        //    false (e.g. Too many quotes) must preserve the user's text selection.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside across FinalActions and BotReply"
+        );
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in FinalActions context menu"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
+        );
+
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=2")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must remain functional"
+        );
+    }
+
+    #[test]
+    fn startup_progress_view_renders_starting_upgrading_and_error_states() {
+        use nsh_core::{
+            Size,
+            element::Instance,
+            platform::{Environment, Idiom, Os},
+            prelude::px,
         };
-        let codex_y = y_of(&app, "label:Disable Codex");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || Instance::new(ExportTestHost));
+        let config = EngineConfig {
+            header_heights: nsh_core::NO_NATIVE_HEADER,
+            viewport: Size::new(px(900.0), px(640.0)),
+            environment: Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                ..Environment::default()
+            },
+            limits: Limits::standalone(),
+            ui_sets: vec![nsh_base::registry(), registry],
+            runtime: Some(runtime.handle().clone()),
+            ..EngineConfig::new(startup_progress_bundle())
+        };
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        config.host.handle("startup.ready", move |_| {
+            let _ = ready_tx.send(());
+        });
+        let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+        config.host.handle("desktop.quit", move |_| {
+            let _ = quit_tx.send(());
+        });
+        let host = config.host.clone();
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("role:progressbar[Loading…]").unwrap();
+        assert!(
+            !app.screen().matches("text:Starting Maka").unwrap(),
+            "normal startup view must not render text"
+        );
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("StartupProgressEntry must emit startup.ready once mounted");
 
-        app.press_key("f6").unwrap();
-        app.set_environment("background", |env| {
-            env.lifecycle = nsh_core::platform::Lifecycle::Background;
+        host.send(
+            "startup.progress",
+            serde_json::json!({
+                "upgrading": true,
+                "completed": 1,
+                "total": 5,
+                "version": 89,
+                "elapsedSeconds": 12,
+                "error": null
+            }),
+        )
+        .unwrap();
+        app.wait_for("text:Upgrading database").unwrap();
+        app.wait_for("text:Step 2 of 5 · 00:12").unwrap();
+
+        host.send(
+            "startup.progress",
+            serde_json::json!({
+                "upgrading": false,
+                "completed": 0,
+                "total": 0,
+                "version": null,
+                "elapsedSeconds": 15,
+                "error": "disk full"
+            }),
+        )
+        .unwrap();
+        app.wait_for("text:Failed to start Maka").unwrap();
+        app.wait_for("text:disk full").unwrap();
+        app.wait_for("role:button[Close]").unwrap();
+        app.press_window_close("main").unwrap();
+        quit_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("closing the startup window must emit desktop.quit");
+    }
+
+    #[test]
+    fn local_day_clock_tracks_locale_midnight_wake_and_background() {
+        use nsh_core::platform::{
+            Environment, HourCycle, Idiom, Lifecycle, LocaleSettings, Os, TimeZone,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_0200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_040_800);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::parse("-05:00").unwrap();
+        locale_settings.hour_cycle = HourCycle::H23;
+        let mut app = start_export_fixture(
+            "local-day-clock.tsx",
+            (400.0, 200.0),
+            Some(nsh_engine::Clock::manual(dec_12_0200z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("text:19:30").unwrap();
+        app.set_environment("utc h12", |e| {
+            e.locale_settings.time_zone = TimeZone::UTC;
+            e.locale_settings.hour_cycle = HourCycle::H12;
         })
         .unwrap();
-        app.set_environment("active", |env| {
-            env.lifecycle = nsh_core::platform::Lifecycle::Active;
+        app.wait_for("text:12:30 AM").unwrap();
+
+        app.set_environment("inactive h23", |e| {
+            e.locale_settings.hour_cycle = HourCycle::H23;
+            e.lifecycle = Lifecycle::Inactive;
         })
         .unwrap();
-        assert!(app.screen().matches("label:Disable Codex").unwrap());
-        assert!(!app.screen().enabled("label:Disable Codex").unwrap());
+        app.fast_forward(Duration::from_secs(22 * 3600 - 1))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.fast_forward(Duration::from_secs(2)).unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
+
+        app.set_system_time(dec_12_0200z).unwrap();
+        app.set_environment("wake same day", |e| {
+            e.wake_count = e.wake_count.wrapping_add(1);
+        })
+        .unwrap();
+        app.wait_for("text:00:30").unwrap();
+
+        app.set_environment("background", |e| e.lifecycle = Lifecycle::Background)
+            .unwrap();
+        app.fast_forward(Duration::from_secs(22 * 3600 + 5))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.set_environment("resume active", |e| e.lifecycle = Lifecycle::Active)
+            .unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
+    }
+
+    #[test]
+    fn reply_footer_timestamps_render_for_assistant_and_bot_without_duplicates() {
+        use nsh_core::platform::{Environment, HourCycle, Idiom, LocaleSettings, Os, TimeZone};
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_2000z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_105_600);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::UTC;
+        locale_settings.hour_cycle = HourCycle::H23;
+        // Tall viewport keeps all fixture rows unclipped so scoped assertions inspect every branch.
+        let mut app = start_export_fixture(
+            "reply-footer-timestamp.tsx",
+            (800.0, 1800.0),
+            Some(nsh_engine::Clock::manual(dec_12_2000z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("id:msg-desktop >> text:19:30").unwrap();
         assert!(
             !app.screen()
-                .matches("label:Checking external agents…")
-                .unwrap()
+                .matches("id:msg-desktop >> text:19:30 >> nth=1")
+                .unwrap(),
+            "desktop assistant timestamp should appear once"
         );
-        assert_eq!(y_of(&app, "label:Disable Codex"), codex_y);
 
-        app.press_key("f7").unwrap();
-        assert!(app.settle());
-        assert!(app.screen().enabled("label:Disable Codex").unwrap());
-        assert_eq!(y_of(&app, "label:Disable Codex"), codex_y);
-
-        app.press("label:Enable Claude Code").unwrap();
-        app.wait_for("text:Confirm permissions and enable").unwrap();
-        app.press("label:Cancel enabling external agents").unwrap();
-        app.wait_for("label:Edit connection OpenAI").unwrap();
-
-        app.press("label:Edit connection OpenAI").unwrap();
-        app.wait_for("label:Edit model gpt-4.1").unwrap();
-        let model_row_y = y_of(&app, "label:Edit model gpt-4.1");
-        app.type_text("label:API key", "sk-test").unwrap();
-        app.wait_for("text:Save or discard the connection changes before editing models.")
+        app.wait_for("id:msg-quick >> text:19:31 · quick-model · 1.2s")
             .unwrap();
-        assert_eq!(y_of(&app, "label:Edit model gpt-4.1"), model_row_y);
-        app.press("label:Discard changes and reload").unwrap();
-        app.wait_for("label:Edit model gpt-4.1").unwrap();
 
-        app.press("label:Edit model gpt-4.1").unwrap();
-        app.wait_for("label:Use provider reasoning efforts: On")
-            .unwrap();
-        assert!(!app.screen().matches("label:Support effort high").unwrap());
-        app.press("label:Use provider reasoning efforts: On")
-            .unwrap();
-        app.wait_for("label:Use provider reasoning efforts: Off")
-            .unwrap();
-        assert!(app.screen().enabled("label:Support effort high").unwrap());
-        app.wait_for("text:Save").unwrap();
+        app.wait_for("id:msg-compact >> text:19:32").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-compact >> text:19:32 >> nth=1")
+                .unwrap(),
+            "compact assistant reply must not render duplicate timestamps"
+        );
 
-        app.press_key("f8").unwrap();
-        app.wait_for("text:Discard unsaved changes?").unwrap();
-        app.press("text:Discard changes").unwrap();
-        app.wait_for("label:Edit connection OpenAI").unwrap();
-        app.wait_for("label:Disable Codex").unwrap();
+        // Streaming live row has actionRow open via hasSources, yet must withhold timestamp until finalOutput.
+        app.wait_for("id:msg-streaming >> text:Streaming assistant answer")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-streaming >> text:19:33")
+                .unwrap(),
+            "streaming assistant row must not display a footer timestamp before completion"
+        );
+
+        app.wait_for("id:msg-invalid-ts >> text:only-model · 0.8s")
+            .unwrap();
+
+        app.wait_for("id:msg-local-quick >> text:19:39 · 0.4s · local-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-local-quick >> text:/19:39/ >> nth=1")
+                .unwrap(),
+            "localQuickReply must not render duplicate timestamps"
+        );
+
+        app.wait_for("id:bot-text >> text:19:34").unwrap();
+        app.wait_for("id:bot-text >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-attachment >> text:19:35").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-attachment >> role:button[{action}]"))
+                    .unwrap(),
+                "attachment-only BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-choice >> text:19:36").unwrap();
+        app.wait_for("id:bot-choice >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-discovery >> text:Proactive discovery")
+            .unwrap();
+        app.wait_for("id:bot-discovery >> text:19:40").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-discovery >> role:button[{action}]"))
+                    .unwrap(),
+                "discovery-only BotReply must not expose {action}"
+            );
+        }
+
+        assert!(
+            !app.screen().matches("id:bot-empty >> text:19:37").unwrap(),
+            "empty BotReply must not render a footer timestamp"
+        );
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-empty >> role:button[{action}]"))
+                    .unwrap(),
+                "empty BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-invalid-ts >> text:Bot invalid timestamp reply")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Ask beside]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-invalid-ts >> text:/NaN|Invalid Date/")
+                .unwrap(),
+            "invalid BotReply timestamp must not render NaN or Invalid Date"
+        );
+
+        app.wait_for("id:bot-compact >> text:19:38 · 0.5s · bot-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-compact >> text:/19:38/ >> nth=1")
+                .unwrap(),
+            "compact BotReply must not render duplicate timestamps"
+        );
     }
 }
-
-#[cfg(test)]
-mod desktop_residency_tests;
-
-#[cfg(test)]
-mod preset_settings_tests;
-
-#[cfg(test)]
-mod spec_view_tests;

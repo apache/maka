@@ -1,5 +1,7 @@
 //! What is selected in a table and how the keyboard moves it.
 
+use super::{DataTableCellPosition, DataTableCellRange};
+
 /// What a table lets presses and keys select (`rowSelectable`,
 /// `columnSelectable`, `cellSelectable`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9,7 +11,7 @@ pub(crate) struct Selectable {
     pub(crate) cells: bool,
 }
 
-/// The selection: nothing, a row, a column (a definition index) or a cell.
+/// The selection: nothing, a row, a column, a cell or a range of cells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Selection {
     #[default]
@@ -17,12 +19,14 @@ pub(crate) enum Selection {
     Row(usize),
     Column(usize),
     Cell(usize, usize),
+    Range(DataTableCellRange),
 }
 
 impl Selection {
     pub(crate) fn row(&self) -> Option<usize> {
         match *self {
             Selection::Row(r) | Selection::Cell(r, _) => Some(r),
+            Selection::Range(range) => Some(range.active_cell().row as usize),
             _ => None,
         }
     }
@@ -30,6 +34,7 @@ impl Selection {
     pub(crate) fn column(&self) -> Option<usize> {
         match *self {
             Selection::Column(c) | Selection::Cell(_, c) => Some(c),
+            Selection::Range(range) => Some(range.active_cell().column as usize),
             _ => None,
         }
     }
@@ -40,7 +45,7 @@ impl Selection {
             Selection::None => true,
             Selection::Row(_) => allowed.rows,
             Selection::Column(_) => allowed.columns,
-            Selection::Cell(..) => allowed.cells,
+            Selection::Cell(..) | Selection::Range(_) => allowed.cells,
         }
     }
 }
@@ -59,6 +64,7 @@ pub(crate) enum Move {
 }
 
 /// What a move needs to know of the table.
+#[derive(Clone, Copy)]
 pub(crate) struct Nav<'a> {
     pub(crate) selectable: Selectable,
     pub(crate) rows: usize,
@@ -133,15 +139,13 @@ impl Nav<'_> {
         // Where the move starts: a row selected by its header enters its
         // cells at the first (or for End the last) one, a column selected by
         // its title at its first (or last) row, nothing at the first cell.
-        let (row, at) = match from {
-            Selection::Cell(row, col) => (
-                Some(row.min(self.rows - 1)),
-                self.columns.iter().position(|&d| d == col),
-            ),
-            Selection::Row(row) => (Some(row.min(self.rows - 1)), None),
-            Selection::Column(col) => (None, self.columns.iter().position(|&d| d == col)),
-            Selection::None => return Some(Selection::Cell(0, self.columns[0])),
-        };
+        if from == Selection::None {
+            return Some(Selection::Cell(0, self.columns[0]));
+        }
+        let row = from.row().map(|row| row.min(self.rows - 1));
+        let at = from
+            .column()
+            .and_then(|col| self.columns.iter().position(|&def| def == col));
         match movement {
             Move::Left | Move::Right | Move::First | Move::Last => {
                 let to = self.horizontal(at, movement)?;
@@ -152,6 +156,74 @@ impl Nav<'_> {
                 Some(Selection::Cell(to, self.columns[at.unwrap_or(0)]))
             }
         }
+    }
+
+    /// The selection after Shift with `movement` from `from`, when cells
+    /// select: the range's end moves as the key alone moves a cell, and its
+    /// start and active cell stay, as a spreadsheet's (and as a Shift-press
+    /// moves it). A single cell starts a range at itself; a range whose end
+    /// comes back to its start is that cell again. The end does not wrap.
+    /// `None` when nothing is a cell or a range: the key moves as it would
+    /// without Shift.
+    pub(crate) fn extend(&self, from: Selection, movement: Move) -> Option<Selection> {
+        if !self.selectable.cells {
+            return None;
+        }
+        let (start, end, active) = match from {
+            Selection::Cell(row, column) => {
+                let cell = DataTableCellPosition::new(row as u32, column as u32);
+                (cell, cell, None)
+            }
+            Selection::Range(range) => (range.start, range.end, range.active),
+            _ => return None,
+        };
+        let nav = Nav {
+            wrap: false,
+            ..*self
+        };
+        let end = Selection::Cell(end.row as usize, end.column as usize);
+        let Selection::Cell(row, column) = nav.step_cell(end, movement)? else {
+            return None;
+        };
+        let end = DataTableCellPosition::new(row as u32, column as u32);
+        if end == start && active.is_none_or(|a| a == start) {
+            return Some(Selection::Cell(row, column));
+        }
+        Some(Selection::Range(DataTableCellRange { start, end, active }))
+    }
+
+    /// The cell Tab (`forward`) or Shift+Tab moves to when cells select:
+    /// along the row, then to the next (or previous) row's first (or last)
+    /// cell, as a spreadsheet's. `None` past the last cell or before the
+    /// first, and when cells do not select: there the key goes on and the
+    /// focus leaves the table (WAI-ARIA's grid). `wrap` does not apply.
+    pub(crate) fn tab(&self, from: Selection, forward: bool) -> Option<Selection> {
+        if !self.selectable.cells || self.rows == 0 || self.columns.is_empty() {
+            return None;
+        }
+        let last_row = self.rows - 1;
+        let last = self.columns.len() - 1;
+        if from == Selection::None {
+            return Some(if forward {
+                Selection::Cell(0, self.columns[0])
+            } else {
+                Selection::Cell(last_row, self.columns[last])
+            });
+        }
+        let row = from.row().map_or(0, |row| row.min(last_row));
+        let at = from
+            .column()
+            .and_then(|col| self.columns.iter().position(|&def| def == col));
+        let (row, to) = match (at, forward) {
+            (None, true) => (row, 0),
+            (None, false) => (row, last),
+            (Some(at), true) if at < last => (row, at + 1),
+            (Some(_), true) if row < last_row => (row + 1, 0),
+            (Some(at), false) if at > 0 => (row, at - 1),
+            (Some(_), false) if row > 0 => (row - 1, last),
+            (Some(_), _) => return None,
+        };
+        Some(Selection::Cell(row, self.columns[to]))
     }
 
     /// The row after a vertical `movement` (Home and End are the first and
@@ -205,6 +277,12 @@ impl Nav<'_> {
     }
 }
 
+pub(super) fn range_in_bounds(range: DataTableCellRange, rows: usize, columns: usize) -> bool {
+    [range.start, range.end, range.active_cell()]
+        .iter()
+        .all(|cell| (cell.row as usize) < rows && (cell.column as usize) < columns)
+}
+
 /// `selection` kept inside a table of `rows` rows and `columns` columns, and
 /// of a kind `allowed` selects (anything else is cleared).
 pub(crate) fn clamp(
@@ -220,6 +298,7 @@ pub(crate) fn clamp(
         Selection::Row(r) if r >= rows => Selection::None,
         Selection::Column(c) if c >= columns => Selection::None,
         Selection::Cell(r, c) if r >= rows || c >= columns => Selection::None,
+        Selection::Range(range) if !range_in_bounds(range, rows, columns) => Selection::None,
         other => other,
     }
 }
@@ -385,6 +464,80 @@ mod tests {
         assert_eq!(
             w.step(Selection::Cell(1, 1), Move::Right),
             Some(Selection::Cell(1, 2))
+        );
+    }
+
+    fn range(start: (u32, u32), end: (u32, u32), active: Option<(u32, u32)>) -> Selection {
+        let at = |(row, column)| DataTableCellPosition::new(row, column);
+        Selection::Range(DataTableCellRange {
+            start: at(start),
+            end: at(end),
+            active: active.map(at),
+        })
+    }
+
+    #[test]
+    fn shift_moves_a_ranges_end_and_keeps_its_start() {
+        // Columns in display order: 2, 0, 1.
+        let n = nav(CELLS, true);
+        let r = n.extend(Selection::Cell(1, 0), Move::Down).unwrap();
+        assert_eq!(r, range((1, 0), (2, 0), None));
+        let r = n.extend(r, Move::Right).unwrap();
+        assert_eq!(r, range((1, 0), (2, 1), None));
+        // Back over the start: the range turns the other way.
+        let r = n.extend(r, Move::Up).unwrap();
+        let r = n.extend(r, Move::Up).unwrap();
+        assert_eq!(r, range((1, 0), (0, 1), None));
+        let r = n.extend(r, Move::Left).unwrap();
+        let r = n.extend(r, Move::Left).unwrap();
+        assert_eq!(r, range((1, 0), (0, 2), None));
+        // Home, End and the pages move the end as they move a cell.
+        assert_eq!(n.extend(r, Move::Last), Some(range((1, 0), (0, 1), None)));
+        assert_eq!(n.extend(r, Move::First), Some(range((1, 0), (0, 2), None)));
+        assert_eq!(
+            n.extend(r, Move::PageDown),
+            Some(range((1, 0), (4, 2), None))
+        );
+        // The active cell an app gave stays.
+        let given = range((1, 0), (2, 0), Some((2, 0)));
+        assert_eq!(
+            n.extend(given, Move::Down),
+            Some(range((1, 0), (3, 0), Some((2, 0))))
+        );
+    }
+
+    #[test]
+    fn a_ranges_end_stops_at_the_edges_and_shrinks_back_to_its_cell() {
+        let n = nav(CELLS, true);
+        // No wrapping at an edge, though the plain keys wrap.
+        let corner = range((0, 2), (0, 2), None);
+        assert_eq!(
+            n.extend(Selection::Cell(0, 2), Move::Up),
+            Some(Selection::Cell(0, 2))
+        );
+        assert_eq!(
+            n.extend(Selection::Cell(0, 2), Move::Left),
+            Some(Selection::Cell(0, 2))
+        );
+        assert_eq!(n.extend(corner, Move::Up), Some(Selection::Cell(0, 2)));
+        assert_eq!(
+            n.extend(Selection::Cell(9, 1), Move::Down),
+            Some(Selection::Cell(9, 1))
+        );
+        let r = n.extend(Selection::Cell(9, 1), Move::Up).unwrap();
+        assert_eq!(r, range((9, 1), (8, 1), None));
+        assert_eq!(n.extend(r, Move::Down), Some(Selection::Cell(9, 1)));
+    }
+
+    #[test]
+    fn shift_moves_plainly_without_a_cell_or_range() {
+        let n = nav(ALL, false);
+        assert_eq!(n.extend(Selection::None, Move::Down), None);
+        assert_eq!(n.extend(Selection::Row(1), Move::Down), None);
+        assert_eq!(n.extend(Selection::Column(0), Move::Right), None);
+        assert_eq!(
+            nav(ROWS, false).extend(Selection::Cell(1, 0), Move::Down),
+            None
         );
     }
 

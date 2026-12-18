@@ -17,10 +17,11 @@
  * under the License.
  */
 
-use super::{Policy, Record, now_ms, read, write};
+use super::{Intent, Policy, Record, now_ms, read, write};
 use crate::{
     deployment::{
-        self, Admission, Deployment, RootId, directory, query, store, update::Action, updates,
+        self, Admission, Deployment, RootId, directory, query, service, store, update::Action,
+        updates,
     },
     distribution,
 };
@@ -33,6 +34,7 @@ use std::{
     process::Stdio,
     sync::Arc,
 };
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::deployment) enum Dispatch {
@@ -43,7 +45,7 @@ pub(in crate::deployment) enum Dispatch {
     },
     Local {
         current: Deployment,
-        pending: Option<updates::Pending>,
+        pending: Option<Box<updates::Pending>>,
     },
 }
 
@@ -80,7 +82,10 @@ pub(in crate::deployment) async fn resolve_dispatch_with(
                     root_id: current.root_id,
                 });
             }
-            Ok(Dispatch::Local { current, pending })
+            Ok(Dispatch::Local {
+                current,
+                pending: pending.map(Box::new),
+            })
         }
         store::Handoff::Newer { active, pending } => {
             if active.root_id != root_id {
@@ -109,6 +114,44 @@ pub(in crate::deployment) async fn resolve_dispatch_with(
 pub(crate) struct Reconcile {
     #[arg(long)]
     root_id: RootId,
+    #[arg(long, hide = true)]
+    finish: bool,
+}
+
+async fn finish(
+    executable: &Path,
+    root_id: String,
+    result: Result<(), HostError>,
+) -> Result<(), HostError> {
+    match (result, run_finish(executable, root_id).await) {
+        (Err(update), Err(cleanup)) => Err(format!("{update}; cleanup failed: {cleanup}").into()),
+        (result, cleanup) => result.and(cleanup),
+    }
+}
+
+async fn run_finish(executable: &Path, root_id: String) -> Result<(), HostError> {
+    let args = [
+        "host".into(),
+        "auto-update".into(),
+        "--root-id".into(),
+        root_id,
+        "--finish".into(),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    return execute(executable, &args).await;
+    #[cfg(target_os = "macos")]
+    {
+        // launchd bootout terminates the job's process group. Do not inherit
+        // the observer's pipes or its group when handing off removal.
+        tokio::process::Command::new(executable)
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
 }
 
 impl Reconcile {
@@ -116,6 +159,24 @@ impl Reconcile {
         crate::operation::check()?;
         let directory = directory(&self.root_id.0)?;
         let current_exe = std::env::current_exe()?.canonicalize()?;
+        if self.finish {
+            let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
+            let store::Handoff::Current(store::Installation::Installed(active)) =
+                store::read_handoff(&directory).await?
+            else {
+                return Ok(());
+            };
+            active.validate_record(&directory)?;
+            if active.root_id != self.root_id.0
+                || active.admission != Admission::Active
+                || active.executable != current_exe
+                || read(&directory).await?.enabled()
+                || query::pending(&directory, &active).await?.is_some()
+            {
+                return Ok(());
+            }
+            return service::finish_update(active, lease).await;
+        }
         let (current, pending) = match resolve_dispatch_with(
             &directory,
             &self.root_id.0,
@@ -140,12 +201,19 @@ impl Reconcile {
                 )
                 .await;
             }
-            Dispatch::Local { current, pending } => (current, pending),
+            Dispatch::Local { current, pending } => (current, pending.map(|p| *p)),
         };
         let executor = current_exe;
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
         let previous = read(&directory).await?;
-        if previous.policy == Policy::Manual || previous.next_check_ms > now_ms()? {
+        if !previous.enabled() {
+            if pending.is_some() {
+                return Ok(());
+            }
+            drop(lease);
+            return finish(&current.executable, current.root_id, Ok(())).await;
+        }
+        if previous.next_check_ms > now_ms()? {
             return Ok(());
         }
         let mut claim = previous.clone();
@@ -156,35 +224,53 @@ impl Reconcile {
         // Neither the executor nor Root is held across any network request.
         let result = perform(&current, pending, &claim).await;
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
-        let store::Handoff::Current(store::Installation::Installed(active)) =
-            store::read_handoff(&directory).await?
-        else {
-            return Ok(());
-        };
-        // The new executable may have migrated policy storage. Its next
-        // scheduled invocation owns completion bookkeeping; an old writer
-        // must not open the newer schema after successful handoff.
-        if active.executable != executor
-            || query::pending(&directory, &active)
+        let (active, pending) =
+            match resolve_dispatch_with(&directory, &self.root_id.0, &executor, store::MIGRATIONS)
                 .await?
-                .is_some_and(|pending| pending.deployment.executable != executor)
-        {
-            return Ok(());
-        }
+            {
+                Dispatch::Handoff {
+                    executable,
+                    root_id,
+                } if claim.policy == Policy::Manual => {
+                    drop(lease);
+                    return finish(&executable, root_id, result).await;
+                }
+                Dispatch::Local { current, pending } if current.executable == executor => {
+                    (current, pending)
+                }
+                _ => return result,
+            };
         let previous = read(&directory).await?;
+        if !previous.enabled() {
+            drop(lease);
+            return finish(&active.executable, active.root_id, result).await;
+        }
         if active.deployment_id != current.deployment_id || previous != claim {
-            return Ok(());
+            return result;
         }
         let mut next = previous.clone();
-        match result {
+        match &result {
             Ok(()) => {
-                if query::pending(&directory, &active).await?.is_none() {
+                if previous.intent.is_none() && pending.is_none() {
                     next.next_check_ms = now_ms()? + 60 * 60 * 1000;
                 }
             }
-            Err(error) => next.last_error = Some(error.to_string().chars().take(2048).collect()),
+            Err(error) => {
+                next.last_error = Some(error.to_string().chars().take(2048).collect());
+                if next.intent.is_some() {
+                    next = Record {
+                        last_error: next.last_error,
+                        next_check_ms: next.next_check_ms,
+                        ..previous.change(previous.policy, None)?
+                    };
+                }
+            }
         }
-        write(&directory, lease, &active, &previous, &next).await
+        write(&directory, lease, &active, &previous, &next).await?;
+        if !next.enabled() {
+            return finish(&active.executable, active.root_id, result).await;
+        }
+        result
     }
 }
 
@@ -203,14 +289,67 @@ async fn perform(
         .await?;
         return Ok(());
     }
-    let version = distribution::preview_version().await?;
-    let artifact = distribution::fetch(version).await?;
-    execute(
-        &artifact.executable,
-        &deployment::Expected::from_deployment(current, claim.revision).arguments(Action::Update),
-    )
-    .await?;
-    Ok(())
+    let args =
+        deployment::Expected::from_deployment(current, claim.revision).arguments(Action::Update);
+    match &claim.intent {
+        Some(Intent::Requested { update, .. }) => {
+            deployment::remote_update::execute(update, &args).await
+        }
+        Some(Intent::Waiting { sha256, .. }) => {
+            let directory = directory(&current.root_id)?;
+            let mut staged = current.clone();
+            staged.sha256 = sha256.clone();
+            staged.executable = deployment::package::path(&directory, sha256);
+            staged.validate_record(&directory)?;
+            execute(&staged.executable, &args).await
+        }
+        None if claim.policy == Policy::SignedNightly => {
+            let Some(update) =
+                deployment::remote_update::check(&maka_updater::BuildInfo::current()).await?
+            else {
+                return Ok(());
+            };
+            deployment::remote_update::execute(&update, &args).await
+        }
+        None => {
+            let version = distribution::nightly_version().await?;
+            let artifact = distribution::fetch(version).await?;
+            execute(&artifact.executable, &args).await
+        }
+    }
+}
+
+async fn diagnostics(stderr: tokio::process::ChildStderr) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 8192;
+    let mut reader = BufReader::new(stderr);
+    let mut detail = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take(LIMIT as u64)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            return Ok(detail);
+        }
+        if line.starts_with(b"MAKA_HOST_PROGRESS ") && line.ends_with(b"\n") {
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                if let Err(error) = std::io::stderr().lock().write_all(&line)
+                    && error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await??;
+            line = Vec::new();
+        } else {
+            detail.extend_from_slice(&line[..line.len().min(LIMIT - detail.len())]);
+        }
+    }
 }
 
 pub(in crate::deployment) async fn execute(
@@ -219,30 +358,72 @@ pub(in crate::deployment) async fn execute(
 ) -> Result<(), HostError> {
     let mut command = tokio::process::Command::new(executable);
     crate::operation::check()?;
-    let remaining = crate::operation::remaining(std::time::Duration::from_secs(180));
+    let remaining = crate::operation::remaining(std::time::Duration::from_secs(900));
     command
         .args(args)
         .args(["--timeout-ms", &remaining.as_millis().max(1).to_string()])
         .stdin(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(false);
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let status = tokio::time::timeout(remaining, command.status())
-        .await
-        .map_err(
-            |_| "update executor outcome is unconfirmed; query deployment status before recovery",
-        )??;
+    let mut child = command.spawn()?;
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (status, detail) = tokio::time::timeout(remaining, async {
+        tokio::try_join!(child.wait(), diagnostics(stderr))
+    })
+    .await
+    .map_err(
+        |_| "update executor outcome is unconfirmed; query deployment status before recovery",
+    )??;
     if !status.success() {
-        return Err(format!("native update executor failed: {status}").into());
+        let detail = String::from_utf8_lossy(&detail);
+        let mut message = format!("native update executor failed: {status}");
+        if !detail.trim().is_empty() {
+            message.push_str(": ");
+            message.push_str(detail.trim());
+        }
+        return Err(message.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn executor_drains_large_stderr_but_reports_only_a_bounded_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let (shell, args, script, body) = (
+        "cmd.exe",
+        vec!["/d".into(), "/c".into()],
+        "failure.cmd",
+        "@echo off\r\necho MAKA_HOST_PROGRESS {} 1>&2\r\necho Host has active tasks 1>&2\r\nfor /L %%i in (1,1,4096) do echo 01234567890123456789012345678901 1>&2\r\nexit /b 1",
+    );
+    #[cfg(unix)]
+    let (shell, args, script, body) = (
+        "/bin/sh",
+        Vec::new(),
+        "failure.sh",
+        "echo 'MAKA_HOST_PROGRESS {}' >&2; echo 'Host has active tasks' >&2; printf '%131072s' x >&2; exit 1",
+    );
+    let path = temp.path().join(script);
+    std::fs::write(&path, body).unwrap();
+    let mut args = args;
+    args.push(path.to_str().unwrap().into());
+    let error = execute(Path::new(shell), &args)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Host has active tasks"), "{error}");
+    assert!(!error.contains("MAKA_HOST_PROGRESS"));
+    assert!(error.len() < 8400);
 }
 
 #[derive(Args)]
 pub(crate) struct Upgrade {
     #[command(flatten)]
     expected: deployment::Expected,
-    /// Exact native package version. Omit to resolve rust-preview once.
+    /// Exact native package version. Omit to resolve nightly once.
     #[arg(long)]
     version: Option<Version>,
 }
@@ -252,7 +433,7 @@ impl Upgrade {
         crate::operation::check()?;
         let version = match self.version {
             Some(version) => version,
-            None => distribution::preview_version().await?,
+            None => distribution::nightly_version().await?,
         };
         let artifact = distribution::fetch(version).await?;
         // The selected distribution writes its own configuration and stages the

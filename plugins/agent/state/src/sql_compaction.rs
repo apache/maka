@@ -20,11 +20,12 @@
 use maka_agent_facts::{
     accounting::Outcome,
     context::{
-        CheckpointContent, CompactedContext, CompactionOptions, ModelClosureProtocol,
-        ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin, SummaryResult,
+        CheckpointContent, CheckpointMode, CompactedContext, CompactionOptions,
+        ModelClosureProtocol, ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin,
+        SummaryResult,
     },
     durable::*,
-    history_snapshot::RequestSource,
+    history_snapshot::{HistoryCut, RequestSource},
     model::ModelFinishReason,
 };
 use maka_event_log::{StoreError, connection::Query};
@@ -99,6 +100,124 @@ fn compaction_options(
     Ok(CompactionOptions::from_input(&call.input)?)
 }
 
+pub(crate) struct CountMatchingFailedProactiveSummaries {
+    pub run: RunId,
+    pub main_step: StepId,
+    pub options: CompactionOptions,
+    pub stop_after: u64,
+}
+
+fn attempt_failure_applies(
+    c: &Connection,
+    run: RunId,
+    attempt: &Attempt,
+    main_provenance: &RequestContextEvidence,
+) -> Result<bool, StoreError> {
+    let protocol: Option<maka_agent_facts::context::ModelFailureProtocol> =
+        if let Some(reference) = &attempt.source_failure {
+            Some(original(c, run, reference)?)
+        } else if let Some(closed) = attempt
+            .closed
+            .as_ref()
+            .filter(|closed| closed.outcome == Outcome::Error)
+            && closed
+                .protocol
+                .get("failure")
+                .is_some_and(|failure| !failure.is_null())
+        {
+            Some(serde_json::from_value(closed.protocol.clone())?)
+        } else {
+            None
+        };
+    let Some(protocol) = protocol else {
+        return Ok(true);
+    };
+    Ok(match &protocol.failure {
+        maka_agent_facts::model::error::ModelError::Cancelled
+        | maka_agent_facts::model::error::ModelError::LocalAuthorization(_)
+        | maka_agent_facts::model::error::ModelError::CleanupUnconfirmed => false,
+        maka_agent_facts::model::error::ModelError::RequestEncodingRejected {
+            encoding, ..
+        } => main_provenance.encoding_matches_compression(encoding),
+        _ => true,
+    })
+}
+
+impl Query for CountMatchingFailedProactiveSummaries {
+    type Output = u64;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if self.stop_after == 0 {
+            return Ok(0);
+        }
+        let main_request = request(c, self.run, self.main_step)?;
+        let main_provenance: RequestContextEvidence =
+            original(c, self.run, &main_request.provenance)?;
+        let (namespace_id, admission_sequence): (i64, i64) = c
+            .prepare_cached(
+                "SELECT n.id, r.admission_sequence
+                 FROM agent_runs r
+                 JOIN agent_namespaces n ON n.owner=r.owner AND n.session=r.session
+                 WHERE r.run=?1",
+            )?
+            .query_row([self.run.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .ok_or_else(|| invalid("proactive summary history namespace missing"))?;
+        let mut statement = c.prepare_cached(
+            "SELECT body_text
+             FROM (
+                 SELECT h.sequence, maka_content_text(a.body,a.body_encoding) AS body_text
+                 FROM agent_session_history h INDEXED BY agent_session_history_kind
+                 JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
+                 WHERE h.namespace_id=?1
+                   AND h.kind='proactive_summary_prepared'
+                   AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                   AND h.run=?2
+                   AND h.sequence>=?3
+             )
+             WHERE json_extract(body_text,'$.sourceFailure') IS NOT NULL
+                OR json_extract(body_text,'$.closed.outcome')='error'
+             ORDER BY sequence DESC",
+        )?;
+        let mut rows = statement.query(params![
+            namespace_id,
+            self.run.to_string(),
+            admission_sequence
+        ])?;
+        let mut count = 0u64;
+        while let Some(row) = rows.next()? {
+            let body: String = row.get(0)?;
+            let attempt: Attempt = serde_json::from_str(&body)?;
+            let summary_request = request(c, self.run, attempt.step)?;
+            if summary_request.accounting.purpose != ModelPurpose::Summary
+                || summary_request.compaction_recovery.is_some()
+                || summary_request.summary_repair_of.is_some()
+            {
+                continue;
+            }
+            let summary_provenance: RequestContextEvidence =
+                original(c, self.run, &summary_request.provenance)?;
+            if summary_provenance.previous_checkpoint_id != main_provenance.previous_checkpoint_id {
+                break;
+            }
+            if main_provenance.accepts_background_summary(&summary_provenance, &self.options)
+                && main_provenance.same_summary_route(
+                    &main_request,
+                    &summary_request,
+                    &summary_provenance,
+                )
+                && attempt_failure_applies(c, self.run, &attempt, &main_provenance)?
+            {
+                count = count.saturating_add(1);
+                if count >= self.stop_after {
+                    break;
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
 pub(crate) struct PreviousProactiveSummary(pub RunId, pub StepId);
 
 impl Query for PreviousProactiveSummary {
@@ -116,15 +235,20 @@ fn previous_proactive_summary(
 ) -> Result<Option<SummaryOrigin>, StoreError> {
     let candidate: Option<(String, String)> = c
         .query_row(
-            "SELECT r.run,r.proactive_summary FROM agent_runs current
-         JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
-         JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
-         WHERE current.run=? AND r.admission_sequence<current.admission_sequence
-           AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
-           AND json_extract(r.terminal,'$') IN ('completed','cancelled')
-           AND json_extract(a.body,'$.closed.outcome')='success'
-           AND json_extract(a.body,'$.cleanup.kind')='confirmed'
-         ORDER BY r.admission_sequence DESC LIMIT 1",
+            "SELECT run, proactive_summary
+         FROM (
+             SELECT r.run, r.proactive_summary, r.admission_sequence,
+                    jsonb(maka_content_text(a.body,a.body_encoding)) AS doc
+             FROM agent_runs current
+             JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
+             JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
+             WHERE current.run=? AND r.admission_sequence<current.admission_sequence
+               AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
+               AND json_extract(r.terminal,'$') IN ('completed','cancelled')
+         )
+         WHERE json_extract(doc,'$.closed.outcome')='success'
+           AND json_extract(doc,'$.cleanup.kind')='confirmed'
+         ORDER BY admission_sequence DESC LIMIT 1",
             [run.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -264,13 +388,50 @@ fn proactive_summary(
     Ok(Some((producer, summary, attempt)))
 }
 
+pub(super) struct CheckpointSource {
+    producer: RunId,
+    cut: HistoryCut,
+    adopting_main: Option<StepId>,
+}
+
+impl CheckpointSource {
+    pub(super) fn enqueue(
+        self,
+        c: &Connection,
+        view: &RunView,
+        checkpoint: FactId,
+        at: UnixMillis,
+        master_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        if let Some(step) = self.adopting_main {
+            let main = request(c, view.run, step)?;
+            let context: RequestContextEvidence = original(c, view.run, &main.provenance)?;
+            if context.compaction_request.is_some() {
+                return Ok(false);
+            }
+        }
+        crate::memory::automatic::checkpoint(
+            c,
+            view.run,
+            &view.spec,
+            self.producer,
+            crate::memory::automatic::Checkpoint {
+                id: checkpoint,
+                cut: self.cut,
+            },
+            master_epoch,
+            at,
+        )
+    }
+}
+
 pub(super) fn validate(
     c: &Connection,
     view: &RunView,
     reference: &ContentRef,
     at: UnixMillis,
     saving_for_next_run: bool,
-) -> Result<(), StoreError> {
+) -> Result<Option<CheckpointSource>, StoreError> {
     if view.stopped && !saving_for_next_run {
         return Err(invalid(
             "stopped Run can only save compaction for the next Run",
@@ -443,7 +604,16 @@ pub(super) fn validate(
         }
     }
     pin(c, view.run, &material.source_capture)?;
-    Ok(())
+    let automatic = checkpoint.mode != CheckpointMode::Standalone
+        && provenance.compaction_request.is_none()
+        && crate::memory::automatic::checkpoint_run(&view.spec);
+    Ok(automatic.then_some(CheckpointSource {
+        producer,
+        cut: source.current,
+        adopting_main: view
+            .current_step
+            .filter(|step| *step != checkpoint.summary_step_id),
+    }))
 }
 
 // A second pre-turn compaction consumes the installed first result without

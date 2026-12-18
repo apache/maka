@@ -52,7 +52,7 @@ async fn write_restriction_is_present_at_foreground_pipe_and_conpty_startup() {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(&work).unwrap();
         acl::set(&directory, capability.sid(), Scope::Subtree, Some(Permission::Write)).unwrap();
-        let token = Arc::new(WriteToken::current(std::slice::from_ref(&capability)).unwrap());
+        let token = Arc::new(WriteToken::current(std::slice::from_ref(&capability), &[]).unwrap());
         let executable = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let command = |terminal| {
@@ -75,8 +75,7 @@ async fn write_restriction_is_present_at_foreground_pipe_and_conpty_startup() {
             "#));
             plan
         };
-        let observed = command(false).observe(Some(10_000), CancellationToken::new()).unwrap();
-        let captured = observed.completion.await.unwrap();
+        let captured = command(false).run_shell(Some(10_000), CancellationToken::new()).await.unwrap();
         assert!(matches!(captured.outcome, ProcessOutcome::Exited(exit) if exit.code() == Some(17)), "{captured:?}");
         assert!(captured.stdout.contains("token-io"), "{captured:?}");
 

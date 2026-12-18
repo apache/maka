@@ -25,7 +25,6 @@ import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { nativeCliTargets } from './pack-cli.mjs';
 import { rustTarget } from './build-cli.mjs';
 import { licenseFiles, licenseName } from './license-files.mjs';
 import { licenseDownloader } from './license-source.mjs';
@@ -34,9 +33,13 @@ import { uiCompiler } from './product.mjs';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const documentPath = 'products/maka/cli/THIRD_PARTY_NOTICES.txt';
 const manifestPath = 'products/maka/cli/notices.json';
-const distributionTargets = Object.values(nativeCliTargets).map(({ os, cpu }) =>
-  rustTarget(os, cpu),
-);
+export const distributionTargets = [
+  ['darwin', 'arm64'],
+  ['darwin', 'x64'],
+  ['linux', 'arm64'],
+  ['linux', 'x64'],
+  ['win32', 'x64'],
+].map(([os, cpu]) => rustTarget(os, cpu));
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const localPath = (directory, file) => relative(directory, file).replaceAll('\\', '/');
 
@@ -153,7 +156,7 @@ export async function cargoLicenseRecord(root, pkg, supplements, provenance) {
 /** Resolve installed components and licensing facts, independently of the reviewed snapshot. */
 async function components(
   root,
-  { bundleInputs, target, env = process.env, run: metadataCommand = run },
+  { bundleInputs, webInputs, target, env = process.env, run: metadataCommand = run },
   scope = { cargoTargets: target ? [target] : distributionTargets },
 ) {
   if (!bundleInputs) throw new Error('The current product bundle input manifest is required');
@@ -191,7 +194,7 @@ async function components(
   const directory = join(root, 'third-party/playwright');
   const playwright = JSON.parse(await readFile(join(directory, 'upstream.json'), 'utf8'));
   const playwrightFiles = [];
-  for (const path of ['injected.js', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
+  for (const path of ['keyboard.json', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
     const content = await readFile(join(directory, path));
     if (hash(content) !== playwright.files[path])
       throw new Error(`Vendored Playwright ${path} does not match upstream.json`);
@@ -199,11 +202,11 @@ async function components(
   }
   add({
     id: `asset:${playwright.registry_package}@${playwright.registry_version} ${playwright.archive.url}#${playwright.archive.sha256}`,
-    component: `${playwright.registry_package}@${playwright.registry_version} (${playwright.license}; vendored injected script)`,
+    component: `${playwright.registry_package}@${playwright.registry_version} (${playwright.license}; vendored US keyboard data)`,
     license: playwright.license,
     files: playwrightFiles,
     texts: playwrightFiles
-      .filter(({ path }) => path !== 'injected.js')
+      .filter(({ path }) => path !== 'keyboard.json')
       .map(({ path, content }) => ({
         source: `${playwright.archive.url} (SHA-256 ${playwright.archive.sha256}) :: package/${path}`,
         content: content.toString('utf8'),
@@ -246,9 +249,11 @@ async function components(
   }
   const bundled = new Set();
   // Ajv standalone validators embed compiler-generated code without importing it.
+  const webBundleInputs = webInputs ? JSON.parse(await readFile(webInputs, 'utf8')) : [];
   for (const input of [
     require.resolve('ajv/dist/standalone/index.js'),
     ...JSON.parse(await readFile(bundleInputs, 'utf8')),
+    ...webBundleInputs,
   ]) {
     if (!input.includes('node_modules')) continue;
     let directory = dirname(resolve(root, input));
@@ -406,9 +411,23 @@ async function withProduct(root, action, options) {
       MAKA_UI_BUNDLER: await uiCompiler(root),
       MAKA_UI_BUNDLE_DIR: '',
     });
+    const webInputs = join(stage, 'web-inputs.json');
+    run(
+      process.execPath,
+      [
+        'products/maka/web-nsh/scripts/build.mjs',
+        '--outDir',
+        join(stage, 'web-dist'),
+        '--inputsOut',
+        webInputs,
+      ],
+      root,
+      process.env,
+    );
     return await action(root, {
       ...options,
       bundleInputs: join(product, 'bundle-inputs.json'),
+      webInputs,
     });
   } finally {
     await rm(stage, { recursive: true, force: true });

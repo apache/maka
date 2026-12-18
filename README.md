@@ -19,6 +19,10 @@
 
 <h1 align="center"><img src="assets/logo.png" alt="Maka" width="72" align="absmiddle" /> Apache Maka (Incubating)</h1>
 
+<p align="center">
+  <a href="https://maka.apache.org/en/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.3.0%20(incubating)-blue" alt="Apache Release 0.3.0 (incubating)" /></a>
+</p>
+
 [简体中文](README.zh-CN.md)
 
 Apache Maka (Incubating) is a local-first agent workspace for the terminal and desktop. A background Rust Runtime Host owns model execution, sandboxing, permissions, and SQLite state, keeping an auditable record of every run, approval, and tool receipt.
@@ -45,7 +49,20 @@ target/release/maka desktop
 
 On macOS, `just build` stages `Maka.app` alongside `maka`; on Windows, binaries carry `.exe`. Both the terminal and desktop shells run the same NSH workbench UI against the same Host process—closing the window detaches the UI while in-flight work finishes in the background.
 
-In WSL, `just run` skips the Linux `native-desktop` feature and bridges Computer Use to the Windows desktop by default. Point `MAKA_CUA_WINDOWS_EXECUTABLE` to a matching Windows `maka.exe` when running from source; see [Computer Use](platform/computer-use/README.md).
+### Linux
+
+- **Supported distributions**: Ubuntu 24.04+, Debian 13+, Fedora 40+, and current rolling distributions (such as Arch Linux). Older enterprise distributions like Rocky Linux 9 / RHEL 9 ship older GLib/Pango/GTK4 headers and `bubblewrap` 0.6.3, which cannot build `maka-desktop-shell` or run the Linux sandbox.
+- **Desktop build dependencies**: Building the full desktop shell (`maka-desktop-shell`) requires development packages for **GLib**, **Pango (≥ 1.50)**, and **GTK4 (≥ 4.14)** (e.g. `libgtk-4-dev` on Debian/Ubuntu or `gtk4-devel` on Fedora, which pull in GLib and Pango headers), alongside the X11/Wayland/Fontconfig/FreeType/`libclang` libraries listed in [`scripts/rust/README.md`](scripts/rust/README.md).
+- **Sandbox runtime**: Managed command sandboxing ([`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)) requires `bubblewrap` at `/usr/bin/bwrap` supporting `--disable-userns` (0.8.0+) and `--bind-fd` / `--ro-bind-fd` (upstream 0.10.0+, or distro backports such as Ubuntu 24.04's `0.9.0-1ubuntu0.1`+; 0.11+ recommended — check with `/usr/bin/bwrap --help`). Rocky Linux 9's 0.6.3 does not support `--disable-userns`.
+- **CLI-only build**: To build the CLI and Python worker without `maka-desktop-shell` (no GLib/Pango/GTK4 required) after `just setup`:
+
+```sh
+cargo build --release --locked -p maka-cli -p maka-python-runtime
+```
+
+Add `--no-default-features` on headless hosts to also skip the Linux `native-desktop` Computer Use feature (X11 development libraries).
+
+Desktop actions currently require macOS. Browser works through CDP or the Chrome extension. See [Computer Use](platform/computer-use/README.md).
 
 ## Repository layout
 
@@ -64,7 +81,7 @@ Run `just --list` to see common development recipes. Further reading: [Architect
 
 ## Distribution
 
-**Apache Releases**: The latest approved release is Apache Maka `0.2.2` (incubating). The signed source archive is the official release; see the [downloads page](https://maka.apache.org/en/downloads/) and [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md) for verification instructions.
+**Apache Releases**: The latest approved release is Apache Maka `0.3.0` (incubating). The signed source archive is the official release; see the [downloads page](https://maka.apache.org/en/downloads/) and [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md) for verification instructions.
 
 **Convenience builds**: `@maka-agent/cli` is a thin npm wrapper that dispatches to a platform-specific native binary package built from a single verified source archive; see [packages/cli](packages/cli/README.md).
 

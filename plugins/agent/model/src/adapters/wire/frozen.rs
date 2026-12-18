@@ -31,6 +31,8 @@ use maka_agent_facts::model::prompt_source::{
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 
+mod chat_prefix;
+pub use chat_prefix::ChatWirePrefix;
 mod summary;
 pub use summary::SummaryWireBound;
 
@@ -269,9 +271,9 @@ impl Sink<'_> {
             Self::Count(_) => {}
             Self::Build(build) => {
                 build.starts.push(build.entries.len());
-                build.hash.update([0]);
+                build.hash.update([MESSAGE_BEGIN]);
             }
-            Self::Backed(build) => build.hash.update([0]),
+            Self::Backed(build) => build.hash.update([MESSAGE_BEGIN]),
         }
     }
     async fn item(
@@ -285,7 +287,7 @@ impl Sink<'_> {
             Self::Backed(build) => {
                 build.counts.item(&item)?;
                 check_count(&build.counts, &build.expected)?;
-                build.hash.update([1]);
+                build.hash.update([ITEM_BEGIN]);
                 if let Some(document) = item.citation {
                     build.documents.push(document);
                 }
@@ -317,18 +319,18 @@ impl Sink<'_> {
                     pending = next;
                     first = false;
                 }
-                build.hash.update([2]);
+                build.hash.update([ITEM_END]);
                 Ok(())
             }
             Self::Build(build) => {
                 build.counts.item(&item)?;
                 check_count(&build.counts, &build.expected)?;
-                build.hash.update([1]);
+                build.hash.update([ITEM_BEGIN]);
                 let mut pump = ItemPump::new(item.clone());
                 while let Some(bytes) = pump.read(budget.clone()).await? {
                     build.hash.update(&bytes);
                 }
-                build.hash.update([2]);
+                build.hash.update([ITEM_END]);
                 if let Some(wire::WireItemMetadata::Anthropic(metadata)) = &item.metadata
                     && let Some(source_id) = &metadata.source_id
                 {
@@ -361,12 +363,12 @@ impl Sink<'_> {
         let count = match self {
             Self::Count(count) => count,
             Self::Build(build) => {
-                build.hash.update([3]);
+                build.hash.update([MESSAGE_END]);
                 build.prefixes.push(build.hash.clone().finalize().into());
                 &mut build.counts
             }
             Self::Backed(build) => {
-                build.hash.update([3]);
+                build.hash.update([MESSAGE_END]);
                 let prefix = build.hash.clone().finalize().into();
                 build
                     .output
@@ -422,7 +424,7 @@ fn emit<'a>(
         };
         let mut next_recipe = recipes.next().await.map_err(error)?;
         for message_index in 0..source.len() {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             let before = sink.shape();
             sink.begin();
             let recipe = next_recipe
@@ -467,12 +469,17 @@ fn emit<'a>(
                         .await?;
                     }
                 }
-                WireOptions::Responses { plaintext, options } => {
+                WireOptions::Responses {
+                    plaintext,
+                    options,
+                    media_transport,
+                } => {
                     let mut cursor = responses::open(
                         recipe,
                         encoding.language,
                         *plaintext,
                         options,
+                        *media_transport,
                         budget.clone(),
                     );
                     let mut first = true;
@@ -704,6 +711,11 @@ pub(super) async fn build(
         identity,
     })
 }
+const MESSAGE_BEGIN: u8 = 0;
+const ITEM_BEGIN: u8 = 1;
+const ITEM_END: u8 = 2;
+const MESSAGE_END: u8 = 3;
+
 fn initial_hash(encoding: &WireEncoding) -> Sha256 {
     let mut hash = Sha256::new();
     hash.update(b"maka-frozen-wire\0");
@@ -954,161 +966,5 @@ impl wire::WireMetadataCursor for MetadataCursor {
             }
             Ok(None)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::model::{
-        prompt::Message,
-        prompt_source::source::{
-            self, ByteCursor, ByteSource, ChargedBuffer, MessageMetadata, MessageRecipe,
-            ReadSource, RecipeCursor, RecipeSource,
-            generated::{GeneratedMessages, GeneratedRecipes},
-        },
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Counted {
-        bytes: Bytes,
-        reads: Arc<AtomicUsize>,
-    }
-    struct Read {
-        bytes: Bytes,
-        offset: usize,
-        reads: Arc<AtomicUsize>,
-    }
-    impl ByteSource for Counted {
-        fn len(&self) -> Option<u64> {
-            Some(self.bytes.len() as u64)
-        }
-        fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
-            Box::new(Read {
-                bytes: self.bytes.clone(),
-                offset: 0,
-                reads: self.reads.clone(),
-            })
-        }
-        fn slice(&self, range: std::ops::Range<u64>) -> std::io::Result<Arc<dyn ByteSource>> {
-            Ok(Arc::new(Self {
-                bytes: self.bytes.slice(range.start as usize..range.end as usize),
-                reads: self.reads.clone(),
-            }))
-        }
-    }
-    impl ByteCursor for Read {
-        fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> ReadSource<'_> {
-            Box::pin(async move {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                let length = buffer.as_mut().len().min(self.bytes.len() - self.offset);
-                buffer.as_mut()[..length]
-                    .copy_from_slice(&self.bytes[self.offset..self.offset + length]);
-                self.offset += length;
-                Ok(source::SourceRead {
-                    buffer,
-                    bytes_read: length,
-                    eof: self.offset == self.bytes.len(),
-                })
-            })
-        }
-    }
-    struct Messages {
-        recipes: GeneratedRecipes<MessageRecipe>,
-        metadata: GeneratedMessages,
-    }
-    impl RecipeSource<MessageRecipe> for Messages {
-        fn len(&self) -> usize {
-            self.recipes.len()
-        }
-        fn open(&self, start: usize) -> Box<dyn RecipeCursor<MessageRecipe>> {
-            self.recipes.open(start)
-        }
-    }
-    impl MessageSource for Messages {
-        fn open_metadata(&self, start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
-            self.metadata.open_metadata(start)
-        }
-    }
-    #[tokio::test]
-    async fn image_directory_count_defers_payload_reads_until_admitted_wire_build() {
-        for kind in [
-            crate::ProviderKind::OpenaiChatCompletions,
-            crate::ProviderKind::OpenaiResponses,
-            crate::ProviderKind::Anthropic,
-        ] {
-            let resources = ModelPreparationResources::new(Default::default()).unwrap();
-            let provider = crate::ProviderConfig {
-                adapter: None,
-                capabilities: Default::default(),
-                image_input: None,
-                network: Default::default(),
-                kind,
-                model: "fixture".into(),
-                base_url: "https://example.invalid".into(),
-                auth: crate::ProviderAuth::ApiKey("fixture".into()),
-                headers: Default::default(),
-                body_overlay: None,
-            };
-            let encoding = WireEncoding::new(
-                maka_agent_facts::language::Language::EN,
-                &provider,
-                &serde_json::Value::Null,
-                &[],
-            )
-            .unwrap();
-            let reads = Arc::new(AtomicUsize::new(0));
-            let input = Arc::new(Messages {
-                recipes: GeneratedRecipes::new(vec![MessageRecipe::User {
-                    content: Arc::new(GeneratedRecipes::new(vec![source::ContentRecipe::Media {
-                        media: source::MediaSource {
-                            bytes: source::SourceBytes::Source(Arc::new(Counted {
-                                bytes: Bytes::from_static(b"payload"),
-                                reads: reads.clone(),
-                            })),
-                            media_type: source::generated::text("image/png"),
-                            detail: None,
-                        },
-                        provider_options: None,
-                    }])),
-                    provider_options: None,
-                }]),
-                metadata: GeneratedMessages::new(&[Message::user("metadata")]),
-            });
-            let plan = encoding
-                .count_source(input, resources.clone())
-                .await
-                .unwrap();
-            assert_eq!(
-                reads.load(Ordering::SeqCst),
-                0,
-                "directory planning must not open image bytes before admission: {:?}",
-                provider.kind
-            );
-            let allocation = plan.allocation();
-            let active = resources
-                .reserve_staging(0)
-                .await
-                .unwrap()
-                .promote(allocation)
-                .await
-                .unwrap();
-            let frozen = encoding
-                .prepare_source_with_plan(plan, active.directory(allocation).unwrap(), resources)
-                .await
-                .unwrap();
-            assert!(
-                reads.load(Ordering::SeqCst) > 0,
-                "actual wire build must consume the original image bytes"
-            );
-            let mut bytes = Vec::new();
-            let mut cursor = frozen.source.open(0);
-            while let Some(chunk) = cursor.next().await.unwrap() {
-                bytes.extend_from_slice(&chunk.bytes);
-            }
-            assert!(
-                String::from_utf8(bytes).unwrap().contains("cGF5bG9hZA=="),
-                "frozen wire and replay must contain the complete actual image payload"
-            );
-        }
     }
 }

@@ -162,6 +162,11 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
     configuration: typeof configurations.workspaceProcesses;
     exports: { protocol: typeof contracts.protocolProcesses };
   };
+  notes: {
+    implementation: string;
+    configuration: typeof configurations.notes;
+    exports: { notes: typeof contracts.notes };
+  };
   workspaceWeb: {
     implementation: string;
     configuration: typeof configurations.workspaceWeb;
@@ -193,28 +198,13 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema';
       title: 'Configuration';
       type: 'object';
-      properties: {
-        locale: { type: 'string'; default: '' };
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }];
-          default: null;
-        };
-      };
+      properties: { locale: { type: 'string'; default: '' } };
       additionalProperties: false;
-      $defs: {
-        Configuration: {
-          type: 'object';
-          properties: {
-            agent: { type: 'string' };
-            skills: { type: ['string', 'null'] };
-            processes: { type: ['string', 'null'] };
-          };
-          additionalProperties: false;
-          required: ['agent'];
-        };
-      };
     };
-    exports: { Settings: typeof contracts.settings };
+    exports: {
+      ChannelRuntime: typeof contracts.channelRuntime;
+      Settings: typeof contracts.settings;
+    };
   };
   settingsAuthentication: {
     implementation: string;
@@ -222,26 +212,8 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema';
       title: 'Configuration';
       type: 'object';
-      properties: {
-        locale: { type: 'string'; default: '' };
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }];
-          default: null;
-        };
-      };
+      properties: { locale: { type: 'string'; default: '' } };
       additionalProperties: false;
-      $defs: {
-        Configuration: {
-          type: 'object';
-          properties: {
-            agent: { type: 'string' };
-            skills: { type: ['string', 'null'] };
-            processes: { type: ['string', 'null'] };
-          };
-          additionalProperties: false;
-          required: ['agent'];
-        };
-      };
     };
     exports: { Authentication: typeof contracts.settingsAuthentication };
   };
@@ -256,26 +228,8 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema';
       title: 'Configuration';
       type: 'object';
-      properties: {
-        locale: { type: 'string'; default: '' };
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }];
-          default: null;
-        };
-      };
+      properties: { locale: { type: 'string'; default: '' } };
       additionalProperties: false;
-      $defs: {
-        Configuration: {
-          type: 'object';
-          properties: {
-            agent: { type: 'string' };
-            skills: { type: ['string', 'null'] };
-            processes: { type: ['string', 'null'] };
-          };
-          additionalProperties: false;
-          required: ['agent'];
-        };
-      };
     };
     exports: { Setup: typeof contracts.settingsSetup };
   };
@@ -421,6 +375,11 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
     configuration: configurations.workspaceProcesses,
     exports: { protocol: contracts.protocolProcesses },
   },
+  notes: {
+    implementation: 'maka.notes.service',
+    configuration: configurations.notes,
+    exports: { notes: contracts.notes },
+  },
   workspaceWeb: {
     implementation: 'maka.workspace.web',
     configuration: configurations.workspaceWeb,
@@ -452,28 +411,10 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       title: 'Configuration',
       type: 'object',
-      properties: {
-        locale: { type: 'string', default: '' },
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }],
-          default: null,
-        },
-      },
+      properties: { locale: { type: 'string', default: '' } },
       additionalProperties: false,
-      $defs: {
-        Configuration: {
-          type: 'object',
-          properties: {
-            agent: { type: 'string' },
-            skills: { type: ['string', 'null'] },
-            processes: { type: ['string', 'null'] },
-          },
-          additionalProperties: false,
-          required: ['agent'],
-        },
-      },
     },
-    exports: { Settings: contracts.settings },
+    exports: { ChannelRuntime: contracts.channelRuntime, Settings: contracts.settings },
   },
   settingsAuthentication: {
     implementation: 'maka.settings.authentication',
@@ -481,26 +422,8 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       title: 'Configuration',
       type: 'object',
-      properties: {
-        locale: { type: 'string', default: '' },
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }],
-          default: null,
-        },
-      },
+      properties: { locale: { type: 'string', default: '' } },
       additionalProperties: false,
-      $defs: {
-        Configuration: {
-          type: 'object',
-          properties: {
-            agent: { type: 'string' },
-            skills: { type: ['string', 'null'] },
-            processes: { type: ['string', 'null'] },
-          },
-          additionalProperties: false,
-          required: ['agent'],
-        },
-      },
     },
     exports: { Authentication: contracts.settingsAuthentication },
   },
@@ -515,26 +438,8 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       title: 'Configuration',
       type: 'object',
-      properties: {
-        locale: { type: 'string', default: '' },
-        workspaceLocations: {
-          anyOf: [{ $ref: '#/$defs/Configuration' }, { type: 'null' }],
-          default: null,
-        },
-      },
+      properties: { locale: { type: 'string', default: '' } },
       additionalProperties: false,
-      $defs: {
-        Configuration: {
-          type: 'object',
-          properties: {
-            agent: { type: 'string' },
-            skills: { type: ['string', 'null'] },
-            processes: { type: ['string', 'null'] },
-          },
-          additionalProperties: false,
-          required: ['agent'],
-        },
-      },
     },
     exports: { Setup: contracts.settingsSetup },
   },

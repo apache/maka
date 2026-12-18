@@ -213,6 +213,51 @@ fn cleanups_run_before_a_rerun_and_on_dispose() {
 }
 
 #[test]
+fn a_root_disposed_with_another_owner_goes_before_what_that_owner_made() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let on_cleanup = |log: &Rc<RefCell<Vec<&'static str>>>, what: &'static str| {
+        let l = log.clone();
+        let _ = graph().on_cleanup(Box::new(move || l.borrow_mut().push(what)));
+    };
+    // The keeper and what it made (a memo the root reads).
+    let (keeper, state) = with_root(Test, || {
+        on_cleanup(&log, "keeper");
+        computed(|| 1)
+    });
+    let t = signal(0);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let (root, ()) = with_root(Test, || {
+        on_cleanup(&log, "root");
+        let reads = reads.clone();
+        render_effect(move || {
+            let disposed = graph().disposed(state);
+            reads.borrow_mut().push((get(t), disposed));
+        });
+    });
+    dispose_with(Test, root, keeper);
+    // One that went on its own is no longer the keeper's to dispose: its
+    // slot, reused, is another node's.
+    let (gone, ()) = with_root(Test, || on_cleanup(&log, "gone"));
+    dispose_with(Test, gone, keeper);
+    dispose_owner(Test, gone);
+    let (reused, ()) = with_root(Test, || on_cleanup(&log, "reused"));
+    assert_eq!(reused, gone, "the slot is reused");
+    log.borrow_mut().clear();
+
+    dispose_owner(Test, keeper);
+    assert_eq!(*log.borrow(), ["root", "keeper"], "the root first");
+    assert!(graph().disposed(root));
+    assert!(!graph().disposed(reused));
+    set(t, 1);
+    assert_eq!(
+        *reads.borrow(),
+        [(0, false)],
+        "its effect never saw the memo gone"
+    );
+    dispose_owner(Test, reused);
+}
+
+#[test]
 fn an_owner_disposes_what_it_made_when_it_runs_again() {
     let show = signal(1);
     let inner = signal(0);
@@ -232,6 +277,48 @@ fn an_owner_disposes_what_it_made_when_it_runs_again() {
     set(show, 0);
     set(inner, 2);
     assert_eq!(inner_runs.get(), 2, "the inner effect went with its run");
+}
+
+#[test]
+fn stale_owners_run_before_a_child_queued_first() {
+    let (outer, middle, inner) = (signal(0), signal(0), signal(0));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let cleaned = Rc::new(Cell::new(0));
+    let log = seen.clone();
+    let cleanups = cleaned.clone();
+    let (root, ()) = with_root(Test, || {
+        render_effect(move || {
+            log.borrow_mut().push(("outer", get(outer)));
+            let log = log.clone();
+            let cleanups = cleanups.clone();
+            render_effect(move || {
+                log.borrow_mut().push(("middle", get(middle)));
+                let log = log.clone();
+                let cleanups = cleanups.clone();
+                render_effect(move || {
+                    log.borrow_mut().push(("inner", get(inner)));
+                    let cleanups = cleanups.clone();
+                    let _ = graph().on_cleanup(Box::new(move || {
+                        cleanups.set(cleanups.get() + 1);
+                    }));
+                });
+            });
+        });
+    });
+    seen.borrow_mut().clear();
+    // The child is first in the effect queue, but both owners must run
+    // before it. Their reruns dispose it and make its replacement once.
+    batch(Test, || {
+        set(inner, 1);
+        set(middle, 1);
+        set(outer, 1);
+    });
+    assert_eq!(*seen.borrow(), [("outer", 1), ("middle", 1), ("inner", 1)]);
+    assert_eq!(cleaned.get(), 1);
+    check_links();
+    dispose_owner(Test, root);
+    assert_eq!(cleaned.get(), 2);
+    check_links();
 }
 
 #[test]
@@ -297,6 +384,320 @@ fn an_effect_that_keeps_writing_what_it_reads_runs_away() {
         set(a, v + 1);
     });
     assert!(graph().data.runaway);
+}
+
+#[test]
+fn an_effect_left_dirty_by_a_runaway_can_be_scheduled_again() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    assert_ne!(graph().nodes[effect as usize].state, CLEAN);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "a dirty effect left unqueued by the runaway runs when its source changes"
+    );
+}
+
+#[test]
+fn a_memo_left_dirty_by_a_runaway_can_be_scheduled_again() {
+    let a = signal(0);
+    let doubled = computed(move || get(a) * 2);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(doubled);
+        r.set(r.get() + 1);
+    });
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    for id in [doubled, effect] {
+        assert_ne!(graph().nodes[id as usize].state, CLEAN);
+    }
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "a dirty memo left unqueued by the runaway tells its readers when its source changes"
+    );
+}
+
+#[test]
+fn a_runaway_keeps_recovered_user_effects_after_render_effects() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let x = signal(0);
+    let z = signal(0);
+    let trigger = signal(0);
+    let v = signal(0);
+    let w = signal(0);
+
+    let a = computed(move || get(x));
+    let a2 = computed(move || get(x));
+    let arm_runaway = Rc::new(Cell::new(false));
+    let arm = arm_runaway.clone();
+    let b = computed(move || {
+        let av = get(a);
+        let zv = get(z);
+        if av != 0 {
+            if !arm.get() {
+                arm.set(true);
+                graph().runs = MAX_RUNS;
+            }
+            set(z, zv + 1);
+        }
+        av
+    });
+    let q = computed(move || get(a2));
+
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let nested_runaway = Rc::new(Cell::new(false));
+    let hit_runaway = nested_runaway.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // `b` arms the runaway count when it runs in its nested memo round;
+        // its next write of `z` then trips the protection while this effect
+        // is suspended in the read.
+        get(b);
+        hit_runaway.set(graph().data.runaway);
+        get(q);
+        set(v, 1);
+        set(w, 1);
+    });
+    let log = order.clone();
+    render_effect(move || {
+        if get(v) != 0 {
+            log.borrow_mut().push("render");
+        }
+    });
+    let log = order.clone();
+    user_effect(move || {
+        get(trigger);
+        if get(w) != 0 {
+            log.borrow_mut().push("user");
+        }
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert!(
+        nested_runaway.get(),
+        "the runaway happens inside the effect's nested memo read"
+    );
+    assert!(
+        order.borrow().is_empty(),
+        "the aborted round must not resume queued computations: {:?}",
+        order.borrow()
+    );
+
+    batch(Test, || {
+        set(v, 2);
+        set(w, 2);
+    });
+    assert_eq!(*order.borrow(), ["render", "user"]);
+}
+
+#[test]
+fn a_user_effect_made_after_a_runaway_still_runs() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // Updating `b` for the read queues it again in the nested memo
+        // round, whose next run trips the protection.
+        graph().runs = MAX_RUNS;
+        get(b);
+        let r = r.clone();
+        user_effect(move || r.set(r.get() + 1));
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert_eq!(
+        runs.get(),
+        1,
+        "a user effect made after the runaway has nothing to be queued again from"
+    );
+}
+
+#[test]
+fn orphaned_recovery_passes_through_a_memo_chain() {
+    let a = signal(0);
+    let first = computed(move || get(a));
+    let second = computed(move || get(first));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(second);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "recovery propagates through every orphaned memo in the chain"
+    );
+}
+
+#[test]
+fn a_suspended_outer_update_left_dirty_by_a_nested_runaway_can_be_scheduled_again() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a));
+    let suspended = computed(move || get(x));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(suspended);
+        r.set(r.get() + 1);
+    });
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // Resolving `b` suspends the outer update queue. When `a` republishes,
+        // `b` is queued in the nested round and trips the protection there.
+        graph().runs = MAX_RUNS;
+        untracked(Test, || {
+            get(b);
+        });
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert_ne!(graph().nodes[suspended as usize].state, CLEAN);
+    let before = runs.get();
+    set(x, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "an entry suspended in the outer updates queue is still recoverable"
+    );
+}
+
+#[test]
+fn recovery_can_repeat_after_a_second_runaway() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    set(a, 2);
+    assert_eq!(runs.get(), 2);
+
+    graph().runs = MAX_RUNS;
+    set(a, 3);
+    set(a, 4);
+    assert_eq!(
+        runs.get(),
+        3,
+        "the recovery bit is cleared and can be set again by a later abort"
+    );
+}
+
+#[test]
+fn disposing_an_orphaned_effect_keeps_it_from_running_again() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    dispose(Test, effect);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(runs.get(), before);
+    check_links();
+}
+
+#[test]
+fn a_nested_read_updates_a_memo_already_queued_in_the_outer_round() {
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a) * 2);
+    let seen = Rc::new(Cell::new(0));
+    let s = seen.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        s.set(get(b));
+    });
+
+    set(trigger, 1);
+    assert_eq!(seen.get(), 2);
+}
+
+#[test]
+fn a_render_effect_updated_as_an_owner_reruns_before_user_effects() {
+    let s = signal(0);
+    let t = signal(0);
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let log = order.clone();
+    render_effect(move || {
+        let tv = get(t);
+        // Made before the parent reads `s`, the child is queued ahead of it:
+        // running the child updates the parent first, and the new child
+        // writes what the parent read while the parent's entry still waits.
+        render_effect(move || {
+            if get(s) == 1 {
+                set(t, 1);
+            }
+        });
+        get(s);
+        log.borrow_mut().push(("render", tv));
+    });
+    let log = order.clone();
+    user_effect(move || log.borrow_mut().push(("user", get(s))));
+    order.borrow_mut().clear();
+
+    set(s, 1);
+    assert_eq!(*order.borrow(), [("render", 0), ("render", 1), ("user", 1)]);
 }
 
 #[test]
@@ -640,4 +1041,57 @@ fn a_memo_that_failed_once_still_updates_the_memos_that_read_it() {
     set(a, 1);
     set(a, 2);
     assert_eq!(*seen.borrow(), vec![100, 102]);
+}
+
+/// Signal updates with one or many bindings, with setup and disposal
+/// outside the samples. Run both revisions with the same test:
+/// `cargo test --release -p nsh-core --lib bench_reactive_updates -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_reactive_updates() {
+    use std::{hint::black_box, time::Instant};
+
+    for observers in [1, 32, 1024] {
+        let calls = Rc::new(Cell::new(0usize));
+        let last = Rc::new(Cell::new(0));
+        let (root, source) = with_root(Test, || {
+            let source = graph().owned_signal(0, Equals::Default);
+            for _ in 0..observers {
+                let calls = calls.clone();
+                let last = last.clone();
+                render_effect(move || {
+                    last.set(black_box(get(source)));
+                    calls.set(calls.get() + 1);
+                });
+            }
+            source
+        });
+        let mut value = 0i64;
+        for _ in 0..256 {
+            value += 1;
+            set(source, value);
+        }
+        let writes = (500_000 / observers).max(1000);
+        let mut samples = [0u128; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..writes {
+                value += 1;
+                set(source, black_box(value));
+            }
+            *sample = start.elapsed().as_nanos() / writes as u128;
+        }
+        assert_eq!(last.get(), value);
+        assert_eq!(calls.get(), observers * (value as usize + 1));
+        assert!(!graph().data.runaway);
+        samples.sort_unstable();
+        eprintln!(
+            "reactive {observers} observers: min / median {} / {} ns per write ({} ns per observer)",
+            samples[0],
+            samples[3],
+            samples[3] / observers as u128,
+        );
+        dispose_owner(Test, root);
+        check_links();
+    }
 }

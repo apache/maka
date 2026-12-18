@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, signal, untracked, View } from 'nsh';
-import { currentWindow } from 'nsh/desktop';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { LiveImage } from 'maka/host';
 import { ComputerStage } from './ComputerStage';
 import {
@@ -102,8 +102,9 @@ export function ComputerStageView(props: {
   viewport: { width: number; height: number };
   report(reason: unknown): void;
 }) {
-  const parent = currentWindow();
+  const parent = desktopAvailable ? currentWindow() : null;
   const visible = computed(() => {
+    if (!parent) return props.visible();
     const state = parent.state();
     return props.visible() && state !== null && state.visible && !state.minimized;
   });
@@ -113,101 +114,96 @@ export function ComputerStageView(props: {
     visible,
     report: props.report,
   });
-  const bindingId = computed(() => props.controller.snapshot()?.bindingId ?? null);
   const hasContent = computed(
     () => props.controller.targets().length > 0 || props.controller.fault() !== null,
   );
   return (
     <If when={visible() && hasContent()}>
       <Each of={props.source() ? [props.source()!] : []} key={(owner) => owner}>
-        {() => (
-          <Each of={[bindingId()]} key={(binding) => binding}>
-            {() =>
-              untracked(() => {
-                const ready = signal<ReadonlyMap<string, string>>(new Map());
-                const failures = signal<ReadonlyMap<string, string>>(new Map());
-                const frameFor = (target: ComputerTarget) => {
-                  const value = live.frames().get(target.id);
-                  const source = props.source();
-                  const snapshot = props.controller.snapshot();
-                  return value &&
-                    value.sessionId === source?.sessionId &&
-                    value.bindingId === snapshot?.bindingId &&
-                    value.targetId === target.id &&
-                    value.revision === target.revision
-                    ? value
-                    : undefined;
-                };
-                return (
-                  <ComputerStage
-                    controller={props.controller}
-                    viewport={props.viewport}
-                    frameSize={(id) => {
-                      const target = props.controller.targets().find((target) => target.id === id);
-                      return target ? frameFor(target) : undefined;
-                    }}
-                    frameReady={(id) => {
-                      const target = props.controller.targets().find((target) => target.id === id);
-                      const value = target && frameFor(target);
-                      return !!value && ready().get(id) === frameAuthority(value);
-                    }}
-                    frameError={(id) => failures().get(id) ?? live.errors().get(id)}
-                    onPresent={(target) => {
-                      if (!live.canPresent(target)) return;
-                      const state = parent.state();
-                      const content = state?.contentBounds;
-                      const area = !state?.nativeContentBounds
-                        ? undefined
-                        : target.kind === 'browser' && content
-                          ? {
-                              x: content.origin.x,
-                              y: content.origin.y,
-                              width: content.size.width,
-                              height: content.size.height,
-                            }
-                          : state?.nativeContentBounds;
-                      const action = area
-                        ? live.present(target, {
-                            x: area.x + 24,
-                            y: area.y + 24,
-                            width: area.width - 48,
-                            height: area.height - 48,
-                          })
-                        : Promise.reject(new Error(tr('computer.window_placement_unavailable')));
-                      void action.catch(props.report);
-                    }}
-                    renderFrame={(target) => {
-                      const id = target().id;
-                      return (
-                        <LiveFrame
-                          frame={() => frameFor(target())}
-                          error={() => live.errors().get(id)}
-                          ready={(value) => {
-                            const frame = frameFor(target());
-                            const identity = value && frame ? frameAuthority(frame) : undefined;
-                            if (ready().get(id) === identity) return;
-                            const next = new Map(ready());
-                            if (identity === undefined) next.delete(id);
-                            else next.set(id, identity);
-                            ready.set(next);
-                          }}
-                          failed={(message) => {
-                            if ((failures().get(id) ?? null) === message) return;
-                            const next = new Map(failures());
-                            if (message === null) next.delete(id);
-                            else next.set(id, message);
-                            failures.set(next);
-                          }}
-                          report={props.report}
-                        />
-                      );
-                    }}
-                  />
-                );
-              })
-            }
-          </Each>
-        )}
+        {() =>
+          untracked(() => {
+            const ready = signal<ReadonlyMap<string, string>>(new Map());
+            const failures = signal<ReadonlyMap<string, string>>(new Map());
+            const frameFor = (target: ComputerTarget) => {
+              const value = live.frames().get(target.id);
+              const source = props.source();
+              const snapshot = props.controller.snapshot();
+              return value &&
+                value.sessionId === source?.sessionId &&
+                value.bindingId === snapshot?.bindingId &&
+                value.targetId === target.id &&
+                value.revision === target.revision
+                ? value
+                : undefined;
+            };
+            return (
+              <ComputerStage
+                controller={props.controller}
+                viewport={props.viewport}
+                frameSize={(id) => {
+                  const target = props.controller.targets().find((target) => target.id === id);
+                  return target ? frameFor(target) : undefined;
+                }}
+                frameReady={(id) => {
+                  const target = props.controller.targets().find((target) => target.id === id);
+                  const value = target && frameFor(target);
+                  return !!value && ready().get(id) === frameAuthority(value);
+                }}
+                frameError={(id) => failures().get(id) ?? live.errors().get(id)}
+                onPresent={(target) => {
+                  if (!parent || !live.canPresent(target)) return;
+                  const state = parent.state();
+                  const content = state?.contentBounds;
+                  const area = !state?.nativeContentBounds
+                    ? undefined
+                    : target.kind === 'browser' && content
+                      ? {
+                          x: content.origin.x,
+                          y: content.origin.y,
+                          width: content.size.width,
+                          height: content.size.height,
+                        }
+                      : state?.nativeContentBounds;
+                  const action = area
+                    ? live.present(target, {
+                        x: area.x + 24,
+                        y: area.y + 24,
+                        width: area.width - 48,
+                        height: area.height - 48,
+                      })
+                    : Promise.reject(new Error(tr('computer.window_placement_unavailable')));
+                  void action.catch(props.report);
+                }}
+                renderFrame={(target) => {
+                  const id = target().id;
+                  return (
+                    <LiveFrame
+                      frame={() => frameFor(target())}
+                      error={() => live.errors().get(id)}
+                      ready={(value) => {
+                        const frame = frameFor(target());
+                        const identity = value && frame ? frameAuthority(frame) : undefined;
+                        if (ready().get(id) === identity) return;
+                        const next = new Map(ready());
+                        if (identity === undefined) next.delete(id);
+                        else next.set(id, identity);
+                        ready.set(next);
+                      }}
+                      failed={(message) => {
+                        if ((failures().get(id) ?? null) === message) return;
+                        const next = new Map(failures());
+                        if (message === null) next.delete(id);
+                        else next.set(id, message);
+                        failures.set(next);
+                      }}
+                      report={props.report}
+                    />
+                  );
+                }}
+              />
+            );
+          })
+        }
       </Each>
     </If>
   );

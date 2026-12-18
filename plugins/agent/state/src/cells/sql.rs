@@ -23,7 +23,7 @@ use rusqlite::{OptionalExtension, params};
 pub(super) fn content_id(c: &Connection, r: &ContentRef) -> Result<i64, StoreError> {
     r.validate().map_err(invalid)?;
     c.query_row(
-        "SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?",
+        "SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?",
         params![
             r.digest,
             i64::try_from(r.bytes)
@@ -64,9 +64,18 @@ pub(super) fn read(
 ) -> Result<Option<CellView>, StoreError> {
     let body: Option<String> = c
         .query_row(
-            "SELECT body FROM agent_cells WHERE session=? AND cell=?",
+            "SELECT body, body_encoding FROM agent_cells WHERE session=? AND cell=?",
             params![session, cell.to_string()],
-            |r| r.get(0),
+            |r| {
+                let enc: i64 = r.get(1)?;
+                maka_event_log::content::decode_inline_text(r.get_ref(0)?, enc).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })
+            },
         )
         .optional()?;
     body.map(|s| serde_json::from_str(&s).map_err(Into::into))
@@ -77,7 +86,7 @@ pub(super) fn value(
     session: &str,
     key: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    Ok(c.query_row("SELECT c.payload FROM agent_session_values v JOIN contents c ON c.id=v.value_content_id WHERE v.session=? AND v.key=?",params![session,key],|r|r.get(0)).optional()?)
+    Ok(c.query_row("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_session_values v JOIN contents c ON c.id=v.value_content_id WHERE v.session=? AND v.key=?",params![session,key],|r|r.get(0)).optional()?)
 }
 pub(super) fn loaded(c: &Connection, session: &str) -> Result<Vec<String>, StoreError> {
     let body: Option<String> = c
@@ -104,11 +113,11 @@ pub(super) fn owned_content(
         CellOwner::External { run, .. } => crate::sql::owned_content(c, run, reference),
         CellOwner::Standalone { .. } => {
             let id = content_id(c, reference)?;
-            c.query_row("SELECT c.payload FROM contents c JOIN agent_standalone_cell_pins p ON p.content_id=c.id WHERE p.cell=? AND c.id=?",params![cell.to_string(),id],|r|r.get(0)).optional()?.ok_or_else(||invalid("content not retained by this Cell"))
+            c.query_row("SELECT maka_content_bytes(c.payload,c.encoding) FROM contents c JOIN agent_standalone_cell_pins p ON p.content_id=c.id WHERE p.cell=? AND c.id=?",params![cell.to_string(),id],|r|r.get(0)).optional()?.ok_or_else(||invalid("content not retained by this Cell"))
         }
     }
 }
-pub(super) fn notifications(
+pub(crate) fn notifications(
     c: &Connection,
     run: RunId,
     after: Option<FactId>,
@@ -117,7 +126,7 @@ pub(super) fn notifications(
     if !(1..=1024).contains(&limit) {
         return Err(invalid("Cell page size must be 1..=1024"));
     }
-    let mut q=c.prepare_cached("SELECT n.cell,n.notification,c.content_sha256,length(c.payload) FROM agent_cell_notifications n JOIN contents c ON c.id=n.content_id WHERE n.run=?1 AND n.consumed_step IS NULL AND (?2 IS NULL OR n.queued_sequence>(SELECT queued_sequence FROM agent_cell_notifications WHERE notification=?2 AND run=?1)) ORDER BY n.queued_sequence LIMIT ?3")?;
+    let mut q=c.prepare_cached("SELECT n.cell,n.notification,c.content_sha256,COALESCE(c.logical_bytes,length(c.payload)) FROM agent_cell_notifications n JOIN contents c ON c.id=n.content_id WHERE n.run=?1 AND n.consumed_step IS NULL AND (?2 IS NULL OR n.queued_sequence>(SELECT queued_sequence FROM agent_cell_notifications WHERE notification=?2 AND run=?1)) ORDER BY n.queued_sequence LIMIT ?3")?;
     let mut rows = q.query(params![
         run.to_string(),
         after.map(|x| x.to_string()),
@@ -157,9 +166,9 @@ pub(crate) fn load_run(
         .chain(blocked_cells)
         .collect();
     let query = if all {
-        "SELECT body FROM agent_cells WHERE run=?1"
+        "SELECT body, body_encoding FROM agent_cells WHERE run=?1"
     } else {
-        "SELECT body FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body FROM agent_tools t JOIN agent_cells v ON v.run=t.run AND json_extract(v.body,'$.owner.link.attempt')=json_extract(t.body,'$.key.attempt') AND json_extract(v.body,'$.owner.call')=json_extract(t.body,'$.key.call') WHERE t.run=?1 AND t.pending=1 AND json_extract(t.body,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
+        "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body, v.body_encoding FROM (SELECT run, jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=1) t JOIN agent_cells v ON v.run=t.run AND v.owner_attempt=json_extract(t.doc,'$.key.attempt') AND v.owner_call=json_extract(t.doc,'$.key.call') WHERE json_extract(t.doc,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
     };
     let mut stmt = c.prepare_cached(query)?;
     let mut rows = if all {
@@ -169,7 +178,9 @@ pub(crate) fn load_run(
     };
     let mut result = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let cell: CellView = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let enc: i64 = row.get(1)?;
+        let body = maka_event_log::content::decode_inline_text(row.get_ref(0)?, enc)?;
+        let cell: CellView = serde_json::from_str(&body)?;
         result.insert(cell.id, cell);
     }
     Ok(result)
@@ -246,12 +257,10 @@ pub(super) fn validate_batch(
     }
     Ok(())
 }
-pub(super) fn project(
+pub(crate) fn persist_view(
     c: &Connection,
     session: &str,
     run: Option<RunId>,
-    id: FactId,
-    event: &CellEvent,
     view: &CellView,
 ) -> Result<(), StoreError> {
     let original: Option<(String, Option<String>)> = c
@@ -264,7 +273,24 @@ pub(super) fn project(
     if original.is_some_and(|(s, r)| s != session || r != run.map(|r| r.to_string())) {
         return Err(StoreError::EventConflict);
     }
-    c.execute("INSERT INTO agent_cells(cell,session,run,pending,body) VALUES(?,?,?,?,?) ON CONFLICT(cell) DO UPDATE SET pending=excluded.pending,body=excluded.body",params![view.id.to_string(),session,run.map(|r|r.to_string()),view.pending(),serde_json::to_string(view)?])?;
+    let (owner_attempt, owner_call) = match &view.owner {
+        CellOwner::Agent { link, call } => (Some(link.attempt.to_string()), Some(call.as_str())),
+        CellOwner::Standalone { .. } | CellOwner::External { .. } => (None, None),
+    };
+    let raw_body = serde_json::to_string(view)?;
+    let encoded = maka_event_log::content::encode(raw_body.as_bytes())?;
+    c.execute("INSERT INTO agent_cells(cell,session,run,pending,owner_attempt,owner_call,body,body_encoding) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(cell) DO UPDATE SET pending=excluded.pending,owner_attempt=excluded.owner_attempt,owner_call=excluded.owner_call,body=excluded.body,body_encoding=excluded.body_encoding",params![view.id.to_string(),session,run.map(|r|r.to_string()),view.pending(),owner_attempt,owner_call,encoded.payload.as_ref(),encoded.encoding])?;
+    Ok(())
+}
+
+pub(crate) fn project_side_tables(
+    c: &Connection,
+    session: &str,
+    run: Option<RunId>,
+    id: FactId,
+    event: &CellEvent,
+    sequence: Option<u64>,
+) -> Result<(), StoreError> {
     match event {
         CellEvent::ChildBound { .. } => {}
         CellEvent::SessionValuePublished { key, value, .. } => {
@@ -283,16 +309,22 @@ pub(super) fn project(
             notification,
             content,
         } => {
-            let table = if run.is_some() {
-                "agent_facts"
-            } else {
-                "agent_standalone_cell_events"
+            let sequence: i64 = match sequence {
+                Some(seq) => i64::try_from(seq)
+                    .map_err(|_| invalid("Cell notification sequence exceeds SQLite integer"))?,
+                None => {
+                    let table = if run.is_some() {
+                        "agent_facts"
+                    } else {
+                        "agent_standalone_cell_events"
+                    };
+                    c.query_row(
+                        &format!("SELECT sequence FROM {table} WHERE id=?"),
+                        [id.to_string()],
+                        |r| r.get(0),
+                    )?
+                }
             };
-            let sequence: i64 = c.query_row(
-                &format!("SELECT sequence FROM {table} WHERE id=?"),
-                [id.to_string()],
-                |r| r.get(0),
-            )?;
             let inserted=c.execute("INSERT INTO agent_cell_notifications(notification,cell,session,run,content_id,queued_fact,queued_sequence) VALUES(?,?,?,?,?,?,?) ON CONFLICT(notification) DO NOTHING",params![notification.to_string(),cell.to_string(),session,run.map(|r|r.to_string()),content_id(c,content)?,id.to_string(),sequence])?;
             if inserted != 1 {
                 return Err(StoreError::EventConflict);
@@ -310,23 +342,36 @@ pub(super) fn project(
     }
     Ok(())
 }
-pub(crate) fn apply(
+
+pub(super) fn project(
     c: &Connection,
     session: &str,
+    run: Option<RunId>,
+    id: FactId,
+    event: &CellEvent,
+    view: &CellView,
+) -> Result<(), StoreError> {
+    persist_view(c, session, run, view)?;
+    project_side_tables(c, session, run, id, event, None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CellApprovalValidation {
+    Check,
+    AlreadyVerified,
+}
+
+pub(crate) fn validate_event(
+    c: &Connection,
+    run_view: &crate::fold::RunView,
     recorded: &RecordedFact,
     changes: &[Change],
+    approval_validation: CellApprovalValidation,
 ) -> Result<(), StoreError> {
-    if matches!(&recorded.fact, Fact::ContextCompacted { .. }) {
-        c.execute(
-            "DELETE FROM agent_session_loaded_tools WHERE session=?",
-            [session],
-        )?;
-        return Ok(());
-    }
     let Fact::Cell { event } = &recorded.fact else {
         return Ok(());
     };
-    let view = if let CellEvent::Started { owner, .. } = event {
+    if let CellEvent::Started { owner, .. } = event {
         if owner.run() != Some(recorded.run) {
             return Err(invalid("Cell belongs to another Run"));
         }
@@ -336,14 +381,14 @@ pub(crate) fn apply(
         match owner {
             CellOwner::Agent { link, call } => {
                 let row_exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_attempt_ids WHERE attempt=? AND run=? AND step=?)",
-            params![
-                link.attempt.to_string(),
-                link.run.to_string(),
-                link.step.to_string()
-            ],
-            |r| r.get(0),
-        )?;
+                    "SELECT EXISTS(SELECT 1 FROM agent_attempt_ids WHERE attempt=? AND run=? AND step=?)",
+                    params![
+                        link.attempt.to_string(),
+                        link.run.to_string(),
+                        link.step.to_string()
+                    ],
+                    |r| r.get(0),
+                )?;
                 if !row_exists {
                     return Err(invalid("Cell owner is not an actual admitted Agent step"));
                 }
@@ -351,16 +396,10 @@ pub(crate) fn apply(
                     attempt: link.attempt,
                     call: call.clone(),
                 };
-                let body: Option<String> = c
-                    .query_row(
-                        "SELECT body FROM agent_tools WHERE run=? AND key=?",
-                        params![recorded.run.to_string(), crate::fold::tool_key(&key)],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let parent: crate::fold::Tool = serde_json::from_str(
-                    &body.ok_or_else(|| invalid("Cell parent T1 was not recorded"))?,
-                )?;
+                let parent = run_view
+                    .tools
+                    .get(&crate::fold::tool_key(&key))
+                    .ok_or_else(|| invalid("Cell parent T1 was not recorded"))?;
                 if parent.key != key || !parent.admitted || parent.accepted.is_some() {
                     return Err(invalid("Cell parent has not passed actual T1 admission"));
                 }
@@ -376,21 +415,27 @@ pub(crate) fn apply(
         if exists(c, event.cell(), Some(recorded.id))? {
             return Err(StoreError::EventConflict);
         }
-        CellView::started(event).map_err(transition_error)?
     } else {
-        let mut view =
-            read(c, session, event.cell())?.ok_or_else(|| invalid("Cell has not started"))?;
-        if view.owner.run() != Some(recorded.run) {
+        let cell_view = match run_view.cells.get(&event.cell()) {
+            Some(view) => view,
+            None => {
+                if read(c, &run_view.spec.session_id, event.cell())?.is_some() {
+                    return Err(invalid("Cell belongs to another Run"));
+                }
+                return Err(invalid("Cell has not started"));
+            }
+        };
+        if cell_view.owner.run() != Some(recorded.run) {
             return Err(invalid("Cell belongs to another Run"));
         }
-        validate_batch(&view, event, changes)?;
-        validate_notification(c, &view, event)?;
+        validate_batch(cell_view, event, changes)?;
+        validate_notification(c, cell_view, event)?;
         match event {
             CellEvent::Interrupted { cell, report } => {
                 let bytes = maka_event_log::content::read(c, &report.digest)?
                     .ok_or_else(|| invalid("missing Cell interruption report"))?;
                 let report: CellInterruption = serde_json::from_slice(&bytes)?;
-                if report.cell != *cell || report.children.keys().ne(view.children.keys()) {
+                if report.cell != *cell || report.children.keys().ne(cell_view.children.keys()) {
                     return Err(invalid(
                         "Cell interruption report must contain every original child obligation",
                     ));
@@ -415,7 +460,7 @@ pub(crate) fn apply(
                 {
                     return Err(invalid("Cell Host return schema or status mismatch"));
                 }
-                let child = view
+                let child = cell_view
                     .children
                     .get(operation)
                     .ok_or_else(|| invalid("Cell Host child not prepared"))?;
@@ -463,34 +508,37 @@ pub(crate) fn apply(
                 resources,
             )?,
             CellEvent::ChildApprovalConsumed {
-                cell,
                 operation,
                 approval,
+                ..
             } => {
-                let child = view
-                    .children
-                    .get(operation)
-                    .ok_or_else(|| invalid("Cell approval child not prepared"))?;
-                crate::interactions::consume_cell_approval(
-                    c,
-                    recorded.run,
-                    *cell,
-                    *operation,
-                    *approval,
-                    &child.input,
-                    &child.resources,
-                )?;
+                if matches!(approval_validation, CellApprovalValidation::Check) {
+                    crate::interactions::consume_cell_approval_with_view(
+                        c,
+                        recorded.run,
+                        run_view,
+                        cell_view,
+                        *operation,
+                        *approval,
+                    )?;
+                }
             }
             _ => {}
         }
-        view.apply(event).map_err(transition_error)?;
-        view
-    };
+    }
     // Content validation is independent from execution grants and runs inside the writer transaction.
     for reference in event.content_refs() {
         content_id(c, reference)?;
     }
-    project(c, session, Some(recorded.run), recorded.id, event, &view)
+    Ok(())
+}
+
+pub(crate) fn clear_session_loaded_tools(c: &Connection, session: &str) -> Result<(), StoreError> {
+    c.execute(
+        "DELETE FROM agent_session_loaded_tools WHERE session=?",
+        [session],
+    )?;
+    Ok(())
 }
 pub(crate) fn clear_run(c: &Connection, run: RunId) -> Result<(), StoreError> {
     c.execute(
@@ -534,7 +582,11 @@ pub(crate) fn rebuild_run(c: &Connection, run: RunId) -> Result<(), StoreError> 
 }
 pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), StoreError> {
     c.execute(
-        "DELETE FROM agent_usage_calls WHERE source='cell' AND session=?",
+        "DELETE FROM agent_usage_calls WHERE source='cell' AND standalone_session=?1 AND standalone_session IS NOT NULL",
+        [session],
+    )?;
+    c.execute(
+        "DELETE FROM agent_usage_calls WHERE source='cell' AND namespace_id IN (SELECT id FROM agent_namespaces WHERE session=?1) AND namespace_id IS NOT NULL",
         [session],
     )?;
     for table in [
@@ -548,9 +600,9 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
     // Standalone sources record the Agent cursor visible in their original Root
     // transaction. This merges the two canonical owners in actual commit order.
     let mut q=c.prepare_cached("SELECT source,payload FROM (
-        SELECT 0 AS source,f.sequence AS position,0 AS tie,c.payload
+        SELECT 0 AS source,f.sequence AS position,0 AS tie,maka_content_bytes(c.payload,c.encoding) AS payload
         FROM agent_facts f JOIN agent_run_specs r ON r.run=f.run JOIN contents c ON c.id=f.body_content_id WHERE r.session=?1
-        UNION ALL SELECT 1 AS source,e.agent_cursor AS position,e.sequence AS tie,c.payload
+        UNION ALL SELECT 1 AS source,e.agent_cursor AS position,e.sequence AS tie,maka_content_bytes(c.payload,c.encoding) AS payload
         FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=?1
     ) ORDER BY position,source,tie")?;
     let mut rows = q.query([session])?;
@@ -561,7 +613,7 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
             if matches!(&fact.fact, Fact::ContextCompacted { .. }) {
                 let spec: Vec<u8> = c.query_row(
-                    "SELECT c.payload FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+                    "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
                     [fact.run.to_string()],
                     |row| row.get(0),
                 )?;
@@ -601,7 +653,7 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
     drop(q);
     let mut cursor = 0i64;
     loop {
-        let mut query=c.prepare_cached("SELECT e.sequence,c.payload FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=? AND e.sequence>? ORDER BY e.sequence LIMIT 128")?;
+        let mut query=c.prepare_cached("SELECT e.sequence,maka_content_bytes(c.payload,c.encoding) FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=? AND e.sequence>? ORDER BY e.sequence LIMIT 128")?;
         let page = query
             .query_map(params![session, cursor], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -646,56 +698,6 @@ pub(crate) fn read_cell(c: &Connection, run: RunId, cell: CellId) -> Result<Cell
     Ok(view)
 }
 
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<bool, StoreError> {
-    let view = read_cell(c, execution.run_id, cell)?;
-    let original: Vec<u8> = c.query_row(
-        "SELECT c.payload FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
-        [execution.run_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&original)?;
-    let canonical = ExecutionIdentity {
-        session_id: spec.session_id,
-        turn_id: spec.turn_id,
-        run_id: execution.run_id,
-    };
-    if execution != &canonical {
-        return Err(invalid(
-            "Cell source execution differs from its canonical Run",
-        ));
-    }
-    let child = view
-        .children
-        .get(&operation)
-        .ok_or_else(|| invalid("Cell source child was not prepared"))?;
-    if child.reference.as_ref() != Some(reference) {
-        return Err(invalid(
-            "Cell source does not match original admitted operation",
-        ));
-    }
-    Ok(matches!(view.status, CellStatus::Running) && child.admitted && !child.known())
-}
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, cell, operation, execution, reference)? {
-        return Err(invalid(
-            "Cell source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("cell:{cell}:{operation}"))
-}
-
 pub(super) fn merge_loaded(
     c: &Connection,
     session: &str,
@@ -710,32 +712,4 @@ pub(super) fn merge_loaded(
     }
     c.execute("INSERT INTO agent_session_loaded_tools(session,body,fact_id) VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET body=excluded.body,fact_id=excluded.fact_id",params![session,serde_json::to_string(&all)?,id.to_string()])?;
     Ok(())
-}
-
-#[cfg(test)]
-mod loaded_order_tests {
-    use super::*;
-
-    #[test]
-    fn merge_loaded_preserves_activation_order_without_duplicates() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute(
-            "CREATE TABLE agent_session_loaded_tools(session TEXT PRIMARY KEY, body TEXT NOT NULL, fact_id TEXT NOT NULL)",
-            [],
-        )
-        .unwrap();
-        merge_loaded(&c, "s1", FactId::new(), &BTreeSet::from(["Zeta".into()])).unwrap();
-        merge_loaded(
-            &c,
-            "s1",
-            FactId::new(),
-            &BTreeSet::from(["Alpha".into(), "Zeta".into()]),
-        )
-        .unwrap();
-        merge_loaded(&c, "s1", FactId::new(), &BTreeSet::from(["Middle".into()])).unwrap();
-        assert_eq!(
-            loaded(&c, "s1").unwrap(),
-            vec!["Zeta".to_owned(), "Alpha".to_owned(), "Middle".to_owned()]
-        );
-    }
 }

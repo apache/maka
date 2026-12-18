@@ -17,13 +17,17 @@
  * under the License.
  */
 
-import { cleanup, signal } from 'nsh';
+import { cleanup, signal, untracked, type Signal } from 'nsh';
 import type { Host, Method, Input, Output } from './host';
+import { sameValue } from '../../../../plugins/shared/value';
+import { createPendingRecovery } from './pendingRecovery';
 import { createTransientText, createText, errorText, message, UiError } from './text';
 import type {
   ClientOperation,
   CredentialStatus,
   CredentialVersionBasis,
+  DeploymentRef,
+  ManagedInstance,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -67,46 +71,157 @@ export function settingsRejection(value: any): UiError {
     reason: value?.reason ?? value?.kind ?? message('unknown result'),
   });
 }
+export function readManagedInstances(
+  host: Pick<Host, 'query'>,
+): Promise<{ source: DeploymentRef; instances: ManagedInstance[] }>;
+export function readManagedInstances(
+  host: Pick<Host, 'query'>,
+  isCurrent: () => boolean,
+): Promise<{ source: DeploymentRef; instances: ManagedInstance[] } | null>;
+export async function readManagedInstances(
+  host: Pick<Host, 'query'>,
+  isCurrent: () => boolean = () => true,
+): Promise<{ source: DeploymentRef; instances: ManagedInstance[] } | null> {
+  const first = await host.query('management', 'instances', { kind: 'start' });
+  if (!isCurrent()) return null;
+  const instances = [...first.instances];
+  let after = first.next ?? null;
+  while (after !== null) {
+    const next = await host.query('management', 'instances', {
+      kind: 'continue',
+      source: first.source,
+      after,
+    });
+    if (!isCurrent()) return null;
+    if (!sameValue(next.source, first.source))
+      throw new UiError('Plugin inventory changed its source while reading.');
+    if (sameValue(next.next, after)) throw new UiError('Plugin inventory paging did not advance.');
+    instances.push(...next.instances);
+    after = next.next ?? null;
+  }
+  return { source: first.source, instances };
+}
+
+type RecoveryListener = (original: ClientOperation, value: unknown) => void | Promise<void>;
+type RecoveryErrorListener = (reason: unknown, original?: ClientOperation) => void;
+type RecoveryOwner = Record<string, never>;
+
+type SharedJournal = {
+  task: Signal<Promise<void> | null>;
+  backgroundTask: Signal<Promise<void> | null>;
+  pending: Signal<ClientOperation[]>;
+  pendingKnown: Signal<boolean>;
+  afterRecovered: Set<RecoveryListener>;
+  errorListeners: Set<RecoveryErrorListener>;
+  recoveryOwners: RecoveryOwner[];
+  recoveryLeader: Signal<RecoveryOwner | null>;
+  initialPending: Promise<void> | null;
+};
+
+// App (QuickTools) and Settings run in separate JS bundles inside one QuickJS isolate;
+// coordinate their presentation of the shared native settings journal via Symbol.for.
+const SETTINGS_JOURNAL_KEY = Symbol.for('maka.workbench.settingsJournal');
+
+type JournalRegistry = {
+  byRoot: Map<string, SharedJournal>;
+  byHost: WeakMap<object, SharedJournal>;
+};
+
+function sharedJournalFor(host: Host): SharedJournal {
+  const globalStore = globalThis as { [SETTINGS_JOURNAL_KEY]?: JournalRegistry };
+  const registry = (globalStore[SETTINGS_JOURNAL_KEY] ??= {
+    byRoot: new Map(),
+    byHost: new WeakMap(),
+  });
+  const rootId = typeof host.rootId === 'string' && host.rootId.length > 0 ? host.rootId : null;
+  let journal = rootId ? registry.byRoot.get(rootId) : registry.byHost.get(host);
+  if (!journal) {
+    journal = {
+      task: signal<Promise<void> | null>(null),
+      backgroundTask: signal<Promise<void> | null>(null),
+      pending: signal<ClientOperation[]>([]),
+      pendingKnown: signal(false),
+      afterRecovered: new Set(),
+      errorListeners: new Set(),
+      recoveryOwners: [],
+      recoveryLeader: signal<RecoveryOwner | null>(null),
+      initialPending: null,
+    };
+    if (rootId) registry.byRoot.set(rootId, journal);
+    else registry.byHost.set(host, journal);
+  }
+  return journal;
+}
+
 // One presentation owner for the existing native journal. The Client's
 // atomic reservation remains the write fence across pages and processes.
 export function createSettingsOperations(host: Host) {
-  const task = signal<Promise<void> | null>(null);
+  const journal = sharedJournalFor(host);
+  const { task, backgroundTask, pending, pendingKnown } = journal;
   const busy = () => task() !== null;
-  const backgroundTask = signal<Promise<void> | null>(null);
   const navigationBusy = () => busy() && task() !== backgroundTask();
   const whenIdle = () => task() ?? Promise.resolve();
   const error = createText();
   const notice = createTransientText();
-  const pending = signal<ClientOperation[]>([]);
-  const pendingKnown = signal(false);
-  const inlineErrorClaims = signal(0);
-  const claimInlineError = () => {
-    inlineErrorClaims.set(inlineErrorClaims() + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      inlineErrorClaims.set(Math.max(0, inlineErrorClaims() - 1));
-    };
-  };
-  const hasInlineError = () => inlineErrorClaims() > 0;
   let alive = true;
-  cleanup(() => {
-    alive = false;
-  });
   const report = (reason: unknown) => {
     if (alive) error.set(errorText(reason, 'Could not read or update settings.'));
   };
+  const onOwnerRecoveryError: RecoveryErrorListener = (reason) => {
+    report(reason);
+  };
+  journal.errorListeners.add(onOwnerRecoveryError);
+  cleanup(() => {
+    alive = false;
+    journal.errorListeners.delete(onOwnerRecoveryError);
+  });
   const refreshPending = async () => {
     try {
       const rows = await host.pendingSettings();
-      if (alive) {
-        pending.set(rows);
-        pendingKnown.set(true);
-      }
+      pending.set(rows);
+      pendingKnown.set(true);
     } catch (reason) {
-      if (alive) pendingKnown.set(false);
+      pendingKnown.set(false);
       throw reason;
+    }
+  };
+  const onRecovered = (listener: RecoveryListener) => {
+    journal.afterRecovered.add(listener);
+    const remove = () => {
+      journal.afterRecovered.delete(listener);
+    };
+    cleanup(remove);
+    return remove;
+  };
+  const onRecoveryError = (listener: RecoveryErrorListener) => {
+    journal.errorListeners.add(listener);
+    const remove = () => {
+      journal.errorListeners.delete(listener);
+    };
+    cleanup(remove);
+    return remove;
+  };
+  const reportRecoveryError = (reason: unknown, original?: ClientOperation) => {
+    if (journal.errorListeners.size === 0) {
+      report(reason);
+      return;
+    }
+    for (const listener of [...journal.errorListeners]) {
+      try {
+        listener(reason, original);
+      } catch (err) {
+        console.warn('Maka settings recovery error listener failed:', err);
+      }
+    }
+  };
+  const notifyRecovered = async (
+    original: ClientOperation,
+    value: unknown,
+    direct?: RecoveryListener,
+  ) => {
+    if (direct) await direct(original, value);
+    for (const listener of [...journal.afterRecovered]) {
+      if (listener !== direct) await listener(original, value);
     }
   };
   function mutate<E extends 'agent' | 'skills', M extends Method<E, 'mutation'>>(
@@ -115,13 +230,21 @@ export function createSettingsOperations(host: Host) {
     input: Input<E, M>,
   ): Promise<Output<E, M>>;
   function mutate(
-    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web',
+    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web' | 'decisions_api',
     method: string,
     input: unknown,
     secret?: string | null,
   ): Promise<any>;
   async function mutate(
-    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web' | 'agent' | 'skills',
+    endpoint:
+      | 'settings'
+      | 'setup'
+      | 'authentication'
+      | 'management'
+      | 'web'
+      | 'decisions_api'
+      | 'agent'
+      | 'skills',
     method: string,
     input: unknown,
     secret: string | null = null,
@@ -153,9 +276,7 @@ export function createSettingsOperations(host: Host) {
     task.set(completion);
     return completion;
   };
-  const recover = (
-    afterKnown: (original: ClientOperation, value: unknown) => void | Promise<void>,
-  ) => {
+  const recover = (afterKnown?: RecoveryListener) => {
     if (!alive || busy()) return;
     const completion = Promise.resolve()
       .then(async () => {
@@ -173,13 +294,15 @@ export function createSettingsOperations(host: Host) {
               )
                 continue;
               const value = settingsValue(reply);
-              if (!alive) return;
+              if (!alive && journal.errorListeners.size === 0) return;
               if (
                 original.endpoint === 'skills' ||
                 (original.endpoint === 'agent' &&
-                  ['selectWorkspace', 'manageMcpServer'].includes(original.method))
+                  ['selectWorkspace', 'manageMcpServer', 'setProjectMcpDecision'].includes(
+                    original.method,
+                  ))
               ) {
-                await afterKnown(original, value);
+                await notifyRecovered(original, value, afterKnown);
                 if (record(value) && (value.kind === 'rejected' || value.kind === 'changed'))
                   throw settingsRejection(value);
                 if (record(value) && Array.isArray(value.results)) {
@@ -193,21 +316,19 @@ export function createSettingsOperations(host: Host) {
               }
               if (
                 original.endpoint === 'agent' &&
-                [
-                  'updateGlobalInstructions',
-                  'createPreset',
-                  'updatePreset',
-                  'deletePreset',
-                ].includes(original.method)
+                ['updateGlobalInstructions', 'saveRole', 'deleteRole', 'changeMemory'].includes(
+                  original.method,
+                )
               ) {
                 // Editors preserve their drafts when an original receipt reports a conflict.
-                await afterKnown(original, value);
+                await notifyRecovered(original, value, afterKnown);
                 continue;
               }
-              if (
-                original.endpoint === 'management' ||
-                (original.endpoint === 'settings' && original.method === 'updateWorkspaceLocations')
-              ) {
+              if (original.endpoint === 'settings' && original.method === 'storageCleanup') {
+                await notifyRecovered(original, value, afterKnown);
+                continue;
+              }
+              if (original.endpoint === 'management') {
                 if (!record(value) || value.status !== 'committed') {
                   if (record(value) && value.status === 'conflict')
                     throw new UiError(
@@ -225,15 +346,15 @@ export function createSettingsOperations(host: Host) {
                 )
                   throw settingsRejection(outcome);
               }
-              await afterKnown(original, value);
+              await notifyRecovered(original, value, afterKnown);
             } catch (reason) {
-              report(reason);
+              reportRecoveryError(reason, original);
             }
           }
         } catch (reason) {
-          report(reason);
+          reportRecoveryError(reason);
         } finally {
-          await refreshPending().catch(report);
+          await refreshPending().catch((reason) => reportRecoveryError(reason));
         }
       })
       .finally(() => {
@@ -242,7 +363,43 @@ export function createSettingsOperations(host: Host) {
     task.set(completion);
     return completion;
   };
-  void refreshPending().catch(report);
+  const startPendingRecovery = (options?: {
+    blocked?: () => boolean;
+    recover?: () => Promise<unknown> | void;
+  }) => {
+    if (!alive) return;
+    const owner: RecoveryOwner = {};
+    journal.recoveryOwners.push(owner);
+    if (untracked(journal.recoveryLeader) === null) journal.recoveryLeader.set(owner);
+    createPendingRecovery({
+      pending: () =>
+        journal.recoveryLeader() === owner && (!pendingKnown() || pending().length > 0),
+      blocked: () => busy() || (options?.blocked?.() ?? false),
+      recover: () => (options?.recover ? options.recover() : recover()),
+    });
+    cleanup(() => {
+      const index = journal.recoveryOwners.indexOf(owner);
+      if (index !== -1) journal.recoveryOwners.splice(index, 1);
+      if (untracked(journal.recoveryLeader) === owner) {
+        journal.recoveryLeader.set(journal.recoveryOwners[0] ?? null);
+      }
+    });
+  };
+  const probePending = () => {
+    if (!journal.initialPending) {
+      const check = refreshPending().finally(() => {
+        if (journal.initialPending === check) journal.initialPending = null;
+      });
+      journal.initialPending = check;
+    }
+    return journal.initialPending.catch(report);
+  };
+  if (!untracked(pendingKnown) && !journal.initialPending) {
+    void probePending();
+  }
+  const ready = async () => {
+    if (!untracked(pendingKnown)) await probePending();
+  };
   return {
     busy,
     whenIdle,
@@ -251,8 +408,10 @@ export function createSettingsOperations(host: Host) {
     notice,
     pending,
     pendingKnown,
-    claimInlineError,
-    hasInlineError,
+    ready,
+    onRecovered,
+    onRecoveryError,
+    startPendingRecovery,
     report,
     mutate,
     run,

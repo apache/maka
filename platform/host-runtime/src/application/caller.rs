@@ -31,6 +31,7 @@ pub struct Caller {
     source: DeploymentRef,
     consumer: InstanceId,
     mount: Uuid,
+    authenticated_root: Option<String>,
 }
 impl Caller {
     /// A trusted policy derives these facts from its private channel evidence.
@@ -47,7 +48,19 @@ impl Caller {
             source,
             consumer,
             mount,
+            authenticated_root: None,
         }
+    }
+}
+impl Caller {
+    pub(super) fn with_authenticated_root(mut self, root: Option<String>) -> Self {
+        self.authenticated_root = root;
+        self
+    }
+
+    /// Directory-bound source Root of the authenticated Host peer.
+    pub fn authenticated_root(&self) -> Option<&str> {
+        self.authenticated_root.as_deref()
     }
 }
 impl PartialEq for Caller {

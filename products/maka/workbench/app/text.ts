@@ -19,9 +19,15 @@
 
 import { cleanup, signal } from 'nsh';
 import { tr, type MessageKey } from './locale';
-import { message, type UiText, type UiTextValues } from './text-value';
+import {
+  errorMessage,
+  isObservationCancelled,
+  message,
+  type UiText,
+  type UiTextValues,
+} from './text-value';
 
-export { message, type UiText } from './text-value';
+export { errorMessage, isObservationCancelled, message, type UiText } from './text-value';
 
 export function renderText(value: UiText): string {
   if (typeof value === 'string') return value;
@@ -64,24 +70,52 @@ export function createTransientText() {
   return text;
 }
 
+const UI_ERROR_BRAND = Symbol.for('maka.ui.UiError');
+const ACTION_PENDING_BRAND = Symbol.for('maka.ui.ActionPending');
+
+function hasBrand(value: unknown, brand: symbol): value is Record<PropertyKey, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[brand] === true
+  );
+}
+
 export class UiError extends Error {
+  readonly [UI_ERROR_BRAND] = true as const;
   readonly text: UiText;
   constructor(key: MessageKey, values?: UiTextValues) {
     const text = message(key, values);
     super(renderText(text));
     this.text = text;
   }
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== UiError) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      (hasBrand(value, UI_ERROR_BRAND) &&
+        (typeof value.text === 'string' ||
+          (typeof value.text === 'object' &&
+            value.text !== null &&
+            typeof (value.text as { key?: unknown }).key === 'string')))
+    );
+  }
 }
 
 /** The original action is still being checked by its owner. */
-export class ActionPending extends Error {}
-
-export const errorMessage = (reason: unknown): string =>
-  reason instanceof Error ? reason.message : String(reason);
-
-export function isObservationCancelled(reason: unknown): boolean {
-  const detail = errorMessage(reason);
-  return detail === 'client subscription cancelled' || detail.endsWith('_observation_cancelled');
+export class ActionPending extends Error {
+  readonly [ACTION_PENDING_BRAND] = true as const;
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== ActionPending) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      hasBrand(value, ACTION_PENDING_BRAND)
+    );
+  }
 }
 
 export function errorText(reason: unknown, fallback: MessageKey, values?: UiTextValues): UiText {
@@ -94,6 +128,8 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
     case 'client journal still has active preparation':
     case 'client operation ended before dispatch':
       return '';
+    case 'agent_reveal_missing':
+      return message('This file no longer exists.');
     case 'agent_files_private':
       return message('This conversation cannot read that path.');
     case 'files_hard_link':
@@ -108,9 +144,27 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
       return message(
         'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
       );
-    case 'agent_observation_closed':
-    case 'agent_closed':
-      return message('Connection interrupted. Your draft is kept.');
+
+    case 'scheduler_disabled':
+      return message('Automations are disabled in settings.');
+    case 'scheduler_authorization_changed':
+      return message('Target conversation settings changed. Edit and save to resume.');
+    case 'scheduler_task_missing':
+      return message('This automation no longer exists.');
+    case 'scheduler_trigger_pending':
+      return message('This automation is delivering a message. Try again in a moment.');
+    case 'scheduler_task_not_ready':
+      return message('This automation is not ready to run right now.');
+    case 'scheduler_execution_unavailable':
+      return message(
+        'The target conversation is unavailable. Edit to pick an active conversation.',
+      );
+    case 'scheduler_task_terminal':
+      return message('Finished automations cannot be edited.');
+    case 'one-shot trigger must be in the future':
+      return message('Automation time must be in the future');
+    case 'expiry must be a future timestamp':
+      return message('Expiry time must be in the future');
     case 'agent_store_unavailable':
       return message('Conversation data is temporarily unavailable. Try reconnecting.');
     case 'agent_catalog_unavailable':

@@ -26,12 +26,12 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
-import { resolvePullRequestBaseline } from './ci.mjs';
+import { plan as planCi } from './ci.mjs';
 import { executor, runSuites } from './ci/run.mjs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { checkResults, createPlan, documentation } from './ci/plan.mjs';
-import { suites } from './ci/suites.mjs';
+import { iosValidation, suites, workers } from './ci/suites.mjs';
 
 test('manual worker validation runs its suites without claiming full CI coverage', () => {
   const plan = createPlan({ root, revision: 'head', worker: 'native-windows' });
@@ -132,7 +132,7 @@ test('an embedded product Markdown change selects its actual runtime consumers',
   for (const path of [
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
-    'platform/computer-use/skills/computer.md',
+    'skills/maka-theme/SKILL.md',
   ]) {
     assert.equal(documentation(path), false);
     const plan = createPlan({
@@ -199,7 +199,7 @@ test('the embedded external protocol fixture cannot be classified as documentati
   assert.equal(plan.full, false);
   assert.equal(plan.suites.root.filter, 'package(=maka-cli)');
   assert.ok(plan.suites.desktop);
-  assert.ok(plan.suites['macos-agent-execution']);
+  assert.ok(plan.suites['agent-execution']);
   assert.match(plan.suites.root.reason, /external_codex_cli/);
 });
 
@@ -227,23 +227,32 @@ test('a shared input plans the maintained platform jobs rather than silently nar
   }
 });
 
-test('macOS-only external_jobs run on native-macos without duplicating Linux recovery suites', () => {
+test('external_jobs run on both native workers and the Linux workspace suite', () => {
   const plan = full();
   assert.equal(
     plan.workers.find((worker) => worker.id === 'native-macos-agent'),
     undefined,
   );
   const worker = plan.workers.find((worker) => worker.id === 'native-macos');
-  assert.ok(worker.suites.includes('macos-agent-execution'));
+  assert.ok(worker.suites.includes('agent-execution'));
+  assert.ok(
+    plan.workers
+      .find((worker) => worker.id === 'native-windows')
+      .suites.includes('agent-execution'),
+  );
+  assert.ok(plan.suites.root);
   assert.ok(!worker.suites.includes('macos-nsh'));
-  assert.ok(!suites['macos-agent-execution'].cargoArgs.includes('--workspace'));
-  assert.equal(plan.suites['macos-agent-execution'].filter, 'binary_id(=maka-cli::external_jobs)');
+  assert.ok(!suites['agent-execution'].cargoArgs.includes('--workspace'));
+  assert.equal(
+    plan.suites['agent-execution'].filter,
+    '(binary_id(=maka-cli::blackbox) & test(external_jobs::))',
+  );
 });
 
 test('Node tooling tests under scripts/ map to tooling instead of triggering full CI', () => {
   const plan = createPlan({
     root,
-    changes: ['scripts/rust/build-v8.test.mjs'],
+    changes: ['scripts/rust/build-v8.test.mjs', iosValidation.scriptTest],
     metadata: {},
     revision: 'test',
     baseline: 'base',
@@ -272,6 +281,7 @@ test('skill and product inputs still select the native Windows skills consumer',
   for (const path of [
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
+    'skills/maka-theme/SKILL.md',
   ]) {
     const plan = createPlan({
       root,
@@ -290,6 +300,8 @@ test('Windows process, sandbox and account-guard regressions are selected from t
   const packages = [
     ['maka-host-runtime', 'platform/host-runtime'],
     ['maka-process', 'platform/process'],
+    ['maka-cli', 'products/maka/cli'],
+    ['maka-agent-native', 'plugins/agent/native'],
     ['maka-sandbox', 'platform/sandbox'],
   ].map(([name, path]) => ({
     name,
@@ -301,12 +313,20 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     root: {
       packages,
       workspace_members: packages.map((pkg) => pkg.id),
-      resolve: { nodes: packages.map((pkg) => ({ id: pkg.id, deps: [] })) },
+      resolve: {
+        nodes: packages.map((pkg) => ({
+          id: pkg.id,
+          deps: pkg.id === 'maka-cli' ? [{ pkg: 'maka-agent-native' }] : [],
+        })),
+      },
     },
   };
   for (const path of [
     'platform/host-runtime/src/sandbox/windows/guards.rs',
+    'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
+    'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
+    'plugins/agent/native/src/executor/external/claude/interactive.rs',
     'platform/sandbox/src/lib.rs',
   ]) {
     const plan = createPlan({
@@ -325,9 +345,24 @@ test('Windows process, sandbox and account-guard regressions are selected from t
       plan.suites['windows-shell'].filter,
       /native_task_namespace_can_be_denied_by_policy/,
     );
+    assert.match(plan.suites['windows-shell'].filter, /sandbox::windows::policy::tests::/);
+    assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
+    assert.ok(
+      plan.suites['windows-shell'].filter.includes(
+        '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
+      ),
+    );
     assert.ok(!suites['windows-shell'].cargoArgs.includes('--workspace'));
+    assert.deepEqual(suites['windows-shell'].targetArgs, [
+      '--lib',
+      '--test',
+      'blackbox',
+      '--test',
+      'integration',
+    ]);
     for (const pkg of [
       'maka-process',
+      'maka-cli',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
@@ -423,15 +458,62 @@ test('native pixel and desktop regressions run only on their native OS workers',
   assert.equal(plan.suites.gpui, undefined);
 });
 
+test('NSH shader, GPU and AppKit changes reach the macOS rendering suite', () => {
+  const packages = ['nsh-gpu', 'nsh-engine', 'nsh-platform-macos'].map((name) => ({
+    name,
+    id: name,
+    source: null,
+    manifest_path: join(root, 'third-party/nsh/crates', name, 'Cargo.toml'),
+  }));
+  const metadata = {
+    root: { packages: [], workspace_members: [], resolve: { nodes: [] } },
+    nsh: {
+      packages,
+      workspace_members: packages.map(({ id }) => id),
+      resolve: {
+        nodes: packages.map(({ id }, i) => ({
+          id,
+          deps: i === 0 ? [] : [{ pkg: packages[i - 1].id }],
+        })),
+      },
+    },
+  };
+  for (const [pkg, file] of [
+    ['nsh-gpu', 'src/lib.rs'],
+    ['nsh-engine', 'src/shader.rs'],
+    ['nsh-platform-macos', 'tests/native/shader_content.rs'],
+  ]) {
+    const plan = createPlan({
+      root,
+      changes: [`third-party/nsh/crates/${pkg}/${file}`],
+      metadata,
+      revision: 'head',
+      baseline: 'base',
+    });
+    assert.equal(plan.full, false);
+    const worker = plan.workers.find(({ id }) => id === 'macos-nsh');
+    assert.ok(worker?.suites.includes('macos-nsh'), pkg);
+    assert.match(worker.runner, /^macos-/);
+    assert.match(plan.suites['macos-nsh'].reason, /nsh-platform-macos/);
+  }
+});
+
 test('non-archived native regressions fail empty selections and GTK runs under Xvfb', async () => {
   const calls = [];
+  const appKitModes = [];
   const nativeTarget = join(root, 'native-nsh-target');
   const exec = executor(
     root,
     {},
     {
-      run: async (exe, args) => {
+      run: async (exe, args, { env }) => {
         calls.push({ exe, args });
+        if (args.includes('native') && args.includes('--ignored'))
+          appKitModes.push([
+            env.NSH_MENU_LABELS_CHECK_ONLY,
+            env.NSH_SHADER_CONTENT_CHECK_ONLY,
+            env.NSH_INPUT_QUEUE_CHECK_ONLY,
+          ]);
         return args[0] === 'metadata' ? JSON.stringify({ target_directory: nativeTarget }) : '';
       },
     },
@@ -451,7 +533,19 @@ test('non-archived native regressions fail empty selections and GTK runs under X
   }
   assert(calls.some(({ args }) => args.includes('native-pixels')));
   assert(calls.some(({ args }) => args.includes('terminal_native') && !args.includes('--lib')));
-  assert(calls.some(({ args }) => args.includes('native') && args.includes('--ignored')));
+  assert.deepEqual(appKitModes, [
+    ['1', undefined, undefined],
+    [undefined, 'resize', undefined],
+    [undefined, undefined, '1'],
+  ]);
+  const macUnits = calls.find(
+    ({ args }) => args.includes('nextest') && args.includes('nsh-platform-macos'),
+  );
+  assert.ok(macUnits.args.includes('nsh-engine'));
+  assert.ok(macUnits.args.includes('--lib'));
+  assert.ok(
+    macUnits.args[macUnits.args.indexOf('--features') + 1].split(',').includes('nsh-engine/shader'),
+  );
   assert(
     calls.some(({ args }) => args.includes('crates/nsh-platform-macos/tests/host/Undo.test.tsx')),
   );
@@ -509,13 +603,39 @@ test('non-archived native regressions fail empty selections and GTK runs under X
   const nativeCheck = macCalls.find(({ args }) => args[0] === 'check');
   assert.equal(nativeCheck.exe, 'cargo');
   assert(nativeCheck.args.includes('--all-targets'));
-  assert(nativeCheck.args.includes('nsh-platform-macos/terminal'));
+  assert.ok(
+    nativeCheck.args[nativeCheck.args.indexOf('--features') + 1]
+      .split(',')
+      .includes('nsh-platform-macos/terminal'),
+  );
   assert(!nativeCheck.args.includes('--lib'));
   const hostBuild = macCalls.find(({ args }) => args[0] === 'build');
   assert.equal(hostBuild.exe, 'cargo');
   assert(hostBuild.args.includes('nsh-cli'));
   assert(hostBuild.args.includes('nsh-macos-host'));
   assert(hostBuild.args.includes('--bins'));
+});
+
+test('macOS host permits the CUA runtime but rejects shell dependencies and other QuickJS callers', async () => {
+  const tree = [
+    '0 maka-cli v1',
+    '1 nsh-updater v1',
+    '1 cua-driver-core v1',
+    '2 quickjs-jit v1',
+    '3 quickjs-jit-core v1',
+    '4 quickjs-jit-sys v1',
+  ];
+  const verify = (...extra) =>
+    executor(
+      root,
+      {},
+      {
+        run: async (_exe, args) => (args[0] === 'tree' ? [...tree, ...extra].join('\n') : ''),
+      },
+    ).verify('macos-host');
+  await verify();
+  await assert.rejects(verify('1 quickjs-jit v1 (*)'), /maka-cli -> quickjs-jit/);
+  await assert.rejects(verify('2 nsh-js v1'), /cua-driver-core -> nsh-js/);
 });
 
 test('NSH native failures do not mask browser compilation or independent checks', async () => {
@@ -919,7 +1039,7 @@ test('frontend workbench edits stay scoped to UI/product consumers and skip unre
   assert.match(plan.suites.root.filter, /package\(=maka-cli\)/);
   assert.doesNotMatch(plan.suites.root.filter, /package\(=maka-agent-native\)/);
   assert.equal(plan.suites.bridge, undefined);
-  assert.equal(plan.suites['macos-agent-execution'], undefined);
+  assert.equal(plan.suites['agent-execution'], undefined);
   assert.equal(plan.suites['windows-skills'], undefined);
   assert.equal(plan.suites.nsh, undefined);
   assert.equal(plan.suites.termina, undefined);
@@ -1009,13 +1129,11 @@ test('scoped native workers compile once with one unified Cargo feature scope', 
         '--bin',
         'maka',
         '--test',
-        'integration',
+        'blackbox',
         '--bin',
         'maka-desktop-shell',
         '--test',
         'open_directly',
-        '--test',
-        'external_jobs',
         '--test',
         'native-desktop',
         '--test',
@@ -1094,69 +1212,112 @@ test('every root suite package reference matches a real workspace crate', () => 
       if (!actual.has(pkg)) missing.push(`${id}:${pkg}`);
     }
   }
+  for (const pkg of iosValidation.packages) {
+    if (!actual.has(pkg)) missing.push(`ios:${pkg}`);
+  }
   assert.deepEqual(missing, []);
 });
 
-test('stacked PR baseline uses synthetic merge first parent to exclude unrelated trunk commits', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'maka-ci-stack-'));
-  const orig = join(dir, 'orig');
-  const depth2 = join(dir, 'depth2');
-  const depth1 = join(dir, 'depth1');
-  const git = (cwd, args) =>
-    execFileSync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: 'Test',
-        GIT_AUTHOR_EMAIL: 'test@example.com',
-        GIT_COMMITTER_NAME: 'Test',
-        GIT_COMMITTER_EMAIL: 'test@example.com',
+test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle guard, comment hygiene, and zero-dep script tests without npm dependencies', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('pr');
+  assert.deepEqual(calls.slice(0, 7), [
+    { exe: 'cargo', args: ['fmt', '--all', '--', '--check'] },
+    { exe: 'rustfmt', args: ['--check', '--edition', '2024', 'scripts/ci/archive-lock.rs'] },
+    { exe: process.execPath, args: ['scripts/asf-license-headers.mjs', 'check'] },
+    { exe: process.execPath, args: ['scripts/rust/migration-lock.mjs', 'check'] },
+    { exe: process.execPath, args: ['scripts/i18n/check.mjs'] },
+    { exe: process.execPath, args: ['scripts/ci/oracle-guard.mjs', 'check'] },
+    { exe: process.execPath, args: ['scripts/ci/comment-hygiene.mjs', 'check'] },
+  ]);
+  assert.equal(calls.length, 8);
+  assert.equal(calls[7].exe, process.execPath);
+  assert.equal(calls[7].args[0], '--test');
+  const testArgs = calls[7].args.map((arg) => arg.replaceAll('\\', '/'));
+  assert.ok(testArgs.includes('scripts/ci/oracle-guard.test.mjs'));
+  assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
+});
+
+test('scheduled CI events plan full validation across all maintained workers', {
+  skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
+}, async () => {
+  const planned = await planCi({ event: 'schedule' });
+  assert.equal(planned.full, true);
+  assert.equal(planned.baseline, null);
+  assert.ok(planned.suites.root);
+  assert.ok(planned.suites.tooling);
+  assert.deepEqual(
+    planned.workers.map((worker) => worker.id),
+    workers.map((worker) => worker.id),
+  );
+});
+
+test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
+  const selectsIos = (file) => {
+    const plan = createPlan({
+      root,
+      changes: ['products/maka/workbench/app/' + file],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+  };
+  assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('roomMessage.ts'));
+  assert.ok(selectsIos('skillTokenText.ts'));
+  assert.equal(selectsIos('Conversation.tsx'), false);
+});
+
+test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  for (const file of [app, iosValidation.scriptTest]) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), '');
+  }
+  for (const check of ['ios', 'tooling-tests']) {
+    const files = [];
+    await executor(
+      dir,
+      {},
+      {
+        run: async (exe, args) => {
+          if (exe === process.execPath && args[0] === '--test')
+            files.push(...args.slice(1).map((file) => file.replaceAll('\\', '/')));
+        },
       },
-    }).trim();
-  try {
-    mkdirSync(orig);
-    git(orig, ['init', '-b', 'main']);
-    writeFileSync(join(orig, 'base.txt'), 'base\n');
-    git(orig, ['add', 'base.txt']);
-    git(orig, ['commit', '-m', 'init']);
-    git(orig, ['checkout', '-b', 'pr1']);
-    writeFileSync(join(orig, 'lower.txt'), 'lower\n');
-    git(orig, ['add', 'lower.txt']);
-    git(orig, ['commit', '-m', 'lower PR']);
-    const pr1Head = git(orig, ['rev-parse', 'HEAD']);
-    git(orig, ['checkout', '-b', 'pr2']);
-    writeFileSync(join(orig, 'upper.txt'), 'upper\n');
-    git(orig, ['add', 'upper.txt']);
-    git(orig, ['commit', '-m', 'upper PR']);
-    const pr2Head = git(orig, ['rev-parse', 'HEAD']);
-    git(orig, ['checkout', 'main']);
-    writeFileSync(join(orig, 'trunk-only.txt'), 'trunk\n');
-    git(orig, ['add', 'trunk-only.txt']);
-    git(orig, ['commit', '-m', 'unrelated trunk commit']);
-    git(orig, ['merge', '--no-ff', 'pr1', '-m', 'merge pr1 into main']);
-    const pr1Merge = git(orig, ['rev-parse', 'HEAD']);
-    git(orig, ['merge', '--no-ff', 'pr2', '-m', 'merge pr2 into pr1 merge']);
+    ).check(check);
+    assert.deepEqual(files.sort(), [app, iosValidation.scriptTest], check);
+  }
+});
 
-    const remoteUrl = pathToFileURL(orig).href;
-    execFileSync('git', ['clone', '--depth=2', remoteUrl, depth2], { stdio: 'pipe' });
-    const resolved = await resolvePullRequestBaseline(depth2, {
-      base: { sha: pr1Head },
-      head: { sha: pr2Head },
+test('an iOS app-only change runs the TypeScript contracts suite', () => {
+  const pkg = {
+    id: 'ios',
+    name: 'maka-ios-shell',
+    manifest_path: join(root, 'products/maka/ios-shell/Cargo.toml'),
+  };
+  for (const input of [
+    'products/maka/ios-shell/app/Entry.tsx',
+    'products/maka/ios-shell/locales/en.json',
+  ]) {
+    const plan = createPlan({
+      root,
+      changes: [input],
+      metadata: {
+        root: {
+          packages: [pkg],
+          workspace_members: [pkg.id],
+          resolve: { nodes: [{ id: pkg.id, deps: [] }] },
+        },
+      },
+      revision: 'test',
+      baseline: 'base',
     });
-    assert.deepEqual(resolved, { baseline: pr1Merge, fetch: false });
-    assert.deepEqual(
-      git(depth2, ['diff', '--name-only', resolved.baseline, 'HEAD']).split('\n').filter(Boolean),
-      ['upper.txt'],
-    );
-
-    execFileSync('git', ['clone', '--depth=1', remoteUrl, depth1], { stdio: 'pipe' });
-    const fallback = await resolvePullRequestBaseline(depth1, {
-      base: { sha: pr1Head },
-      head: { sha: pr2Head },
-    });
-    assert.deepEqual(fallback, { baseline: pr1Head, fetch: true });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    assert.equal(plan.full, false);
+    assert.ok(plan.suites.contracts, input);
   }
 });

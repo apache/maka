@@ -48,7 +48,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。
+应用没有给它高度时，视图和它的行（加上 `contentInset`）一样高，最高到它的 `max-h-*`（`class="max-h-96"`），超过后滚动，就像多行 `Input` 随内容增高。否则它填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="two-texts-or-a-patch"></a>
 
@@ -134,6 +134,16 @@ const files = signal<DiffFile[]>([]);
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
 ```
 
+<a id="ignoring-whitespace"></a>
+
+## 忽略空白
+
+`ignoreWhitespace` 在比较行时去掉行内的空白，所以只在空格、制表符或缩进上有变化的行不算改动，与 `git diff -w` 和代码评审工具的 “Hide whitespace” 相同。这些行仍按原样显示，只有空白变化的行读起来像未改动的上下文。换行符不算空白：末尾缺少换行符仍然是一处改动。补丁中的每个 hunk 也按同样方式比较；只有空白变化的 hunk 保留它的标题和行，但不计入改动。
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
+```
+
 <a id="collapsed-lines"></a>
 
 ## 折叠的行
@@ -216,7 +226,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 
 ## 方法
 
-`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。
+`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk` 和 `scrollToFile`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|
@@ -232,6 +242,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 | `previousHunk()` | `Promise<number \| null>`：把上一处改动滚动到顶部，并给出它的序号（第一处之前是最后一处）。 |
 | `currentHunk()` | `Promise<number \| null>`：视图仍停在上次跳转到的改动时就是它，否则是视图顶部的改动，或视野中的第一处。 |
 | `selectedLines()` | `Promise<DiffLineRange \| null>`：在行号上选中的行。 |
+| `lineInfo(side, line)` | `Promise<DiffLine \| null>`：一侧第 `line` 行（从 0 开始）的行号 `number`，补丁还有它所在文件 `file`；用在 `DiffLineRange` 的两端。超出最后一行时为 `null`。 |
 | `setSelectedLines(range)` | 选中一侧的若干行（`null`：不选），不触发 `onLineSelectionChange`。 |
 | `selectedText()` | `Promise<string>`：选中各行的文本。 |
 | `files()` | `Promise<DiffFile[]>`：补丁中的文件，按顺序，带有各自的统计数字（两段文本时为空）。 |
@@ -257,6 +268,14 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+### 不挂载视图直接统计
+
+`DiffView.stats(oldText, newText, options?)`（Rust 为 `DiffView::stats(old_text, new_text, options)`）返回的 `DiffStats`，与显示这两段文本的视图所报告的一致，无需挂载视图，适合折叠行或变更文件列表里的“+12 −3”。`options.ignoreWhitespace` 与同名属性的含义相同。它在调用线程上同步计算差异。
+
+```tsx
+const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });
 ```
 
 <a id="an-overview-ruler"></a>
@@ -406,7 +425,7 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 
 ## 评审评论
 
-行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line }`）。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
+行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number, file }`，补丁中 `file` 是它所在文件在 `files()` 里的序号：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
 
 `annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度，所在的行显示时它也显示。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
 
@@ -490,6 +509,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `newValue` | `.new_value(..)` | `string` | | 新文本。 |
 | `patch` | `.patch(..)` | `string` | | 一个或多个文件的统一 diff，在未设置 `oldValue` 和 `newValue` 时显示。 |
 | `language` | `.language(..)` | `string` | 纯文本（补丁：每个文件的语言） | 语言的名称、别名、扩展名或文件名。 |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | 只有空白不同的行不算改动。 |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | 并排或一列。 |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | 改动行内高亮的内容。 |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | 在行号旁如何标记改动的行。 |
@@ -503,6 +523,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | 绘制折叠行的分隔行。 |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | 应用在每处改动上的操作。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在这一侧的宽度处换行。 |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动内容中差异行周围的额外留白（例如 `top` 让内容滚到半透明顶栏下方，`bottom` 为底部悬浮控件留白，`left`/`right` 为左右留白）。 |
+| `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | 点击代码时像点击行号一样选中该行并触发 `onLineNumberPress`（长按仍归文本选择）。 |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | 放在行下方的应用内容：`{ id, side, line }`。 |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | 应用用来添加批注的控件，在指针所在行和最后一个选中行旁边。 |
@@ -518,7 +540,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | 一处改动被保留或撤销：`{ change }`，现在的两段文本（`{ oldValue, newValue }`）。 |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号被点击：`{ line }`，一个 `{ side, line }`。 |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number, file }`。 |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | 选中的行变了：`{ range }`，一个 `{ side, start, end }` 或 `null`。 |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | 统计数字变了：`{ stats }`，一个 `{ added, deleted, hunks }`。视图创建时触发一次，之后每次比较文本得到不同的数字时再触发，用于显示“+8 −8 · 5 处改动”这样的一行。 |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |

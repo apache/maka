@@ -2,7 +2,7 @@ import { Animated, cleanup, createAnimatedValue, Easing, Image, ScreenEffect, Sh
 import { Dialog, NavPage } from "nsh/base";
 import logo from "../logo-dark.svg";
 import { nav } from "../nav";
-import { Button, Caption, Card, colors, DemoPage, header, isDark, mono, PageHeader, photoUrl, Press, Toggle } from "../ui";
+import { Button, Caption, Card, colors, DemoPage, header, isDark, mono, PageHeader, photoUrl, Press, Segmented, Toggle } from "../ui";
 
 // Every demo below is a WGSL `shade(uv)` function: the core checks it,
 // the platform renders it on the GPU under the view's children, clipped to
@@ -220,12 +220,14 @@ function Glow() {
 function Plasma() {
   const x = createAnimatedValue(0.5);
   const y = createAnimatedValue(0.5);
+  const scale = signal("1");
   return (
     <Card icon="canvas" title="Plasma" subtitle="Sums of sines through a cosine palette">
       <View style={{ gap: 10 }}>
         <Shader
           source={PLASMA}
           uniforms={{ pointer: [x, y] }}
+          renderScale={Number(scale())}
           style={{ height: 200, borderRadius: 14 }}
           {...drag((px, py) => {
             x.set(px);
@@ -233,6 +235,16 @@ function Plasma() {
           })}
         />
         <Caption label="Drag across it: the pointer is a second wave source." />
+        <Segmented
+          options={[
+            { value: "1", label: "Full" },
+            { value: "0.5", label: "½" },
+            { value: "0.25", label: "¼" },
+          ]}
+          value={scale()}
+          onChange={(v) => scale.set(v)}
+        />
+        <Caption label="renderScale: fewer pixels, stretched over the box" note="a soft shader looks the same" />
       </View>
     </Card>
   );

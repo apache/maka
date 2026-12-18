@@ -184,10 +184,20 @@ impl Owner {
         let stamp = candidate.stamp();
         let selected_workspace: Workspace =
             serde_json::from_value(candidate.workspace).map_err(|_| Failure::Invalid)?;
-        let policy = self
-            .creation_policy(scope)
+        let (incognito, parent_session_id, tools, mut permissions, caller_fence) = match self
+            .agent_caller(scope)
             .await
-            .map_err(|_| Failure::Unavailable)?;
+            .map_err(|_| Failure::Unavailable)?
+        {
+            None => (false, None, None, self.settings.permissions.clone(), None),
+            Some(caller) => (
+                caller.incognito,
+                Some(caller.session_id),
+                caller.tools,
+                caller.permissions,
+                Some(caller.fence),
+            ),
+        };
         let (labels, backend) = match input {
             CopySource::External(_) => (vec![], None),
             CopySource::Quick {
@@ -197,23 +207,32 @@ impl Owner {
                 backend,
             ),
         };
+        let mut native_access_before_external = None;
+        if parent_session_id.is_none()
+            && backend.as_ref().is_some_and(is_external_backend)
+            && permissions.access != WorkspaceAccess::DangerFullAccess
+        {
+            native_access_before_external = Some(permissions.access);
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
         let configuration = StoredSessionConfiguration {
-            incognito: policy.incognito,
-            parent_session_id: scope
-                .identity
-                .agent()
-                .map(|source| source.session_id.clone()),
+            incognito,
+            parent_session_id: parent_session_id.clone(),
             backend,
-            applied_preset: None,
+            applied_role: None,
             compaction_prompt: None,
+            system_prompt: None,
             collaboration_mode: CollaborationMode::Agent,
-            tools: policy.tools,
+            tools,
             title,
             title_is_manual: true,
             pinned: false,
             labels,
             workspace: binding,
-            permissions: policy.permissions,
+            permissions,
+            host_capabilities: maka_sandbox::workspace::HostCapabilities::ALL,
+            host_capability_ceiling: None,
+            native_access_before_external,
             boundary_revision: 0,
         };
         let resolved = configuration
@@ -247,10 +266,7 @@ impl Owner {
             session_id: target,
             creator: namespace(),
             fingerprint: operation.fingerprint.clone(),
-            authority_session_id: scope
-                .identity
-                .agent()
-                .map(|source| source.session_id.clone()),
+            authority_session_id: parent_session_id,
         };
         let configuration = serde_json::to_value(configuration).map_err(|_| Failure::Invalid)?;
         let statement = self
@@ -272,7 +288,7 @@ impl Owner {
                     statement,
                     planned,
                     source,
-                    caller: policy.caller,
+                    caller: caller_fence,
                 })
             })
             .map_err(Failure::from)?;
@@ -300,6 +316,9 @@ where
     type Value = ImportedResult;
     type Output = (Value, Option<S::Output>);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
@@ -310,7 +329,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let rejected = |reply: ImportResult| -> Result<Prepared<Self::Value>, StoreError> {

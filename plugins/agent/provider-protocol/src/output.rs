@@ -68,7 +68,6 @@ pub struct Usage {
     pub output: Option<u64>,
     pub reasoning: Option<u64>,
     pub text: Option<i128>,
-    pub raw: Option<Value>,
 }
 #[derive(Debug, Clone)]
 pub struct ToolCall {
@@ -186,7 +185,10 @@ pub enum Event {
     },
     Finish(Finish),
     Error(Error),
-    ProviderError(ProviderError),
+    ProviderError {
+        error: ProviderError,
+        usage: Option<Box<Usage>>,
+    },
 }
 #[derive(Debug)]
 pub enum Part {

@@ -118,6 +118,7 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
             | Inline::Strikethrough { content }
             | Inline::Underline { content }
             | Inline::Highlight { content, .. }
+            | Inline::SearchMatch { content, .. }
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
@@ -139,7 +140,7 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
 fn collect_blocks(blocks: &[Block], containers: &mut Vec<Container>, next_leaf: &mut usize) {
     for block in blocks {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 let mut container = Container::new();
                 collect_inlines(content, &mut container, next_leaf);
                 if !container.plain.is_empty() {
@@ -388,6 +389,21 @@ fn rewrite_inlines(
                     wrap_or_lift(content, |content| Inline::Highlight { content, color }),
                 );
             }
+            Inline::SearchMatch {
+                mut content,
+                index,
+                current,
+            } => {
+                rewrite_inlines(&mut content, next_leaf, leaf_marks, marks);
+                push_inline(
+                    &mut out,
+                    wrap_or_lift(content, |content| Inline::SearchMatch {
+                        content,
+                        index,
+                        current,
+                    }),
+                );
+            }
             Inline::TextStyle { mut content, color } => {
                 rewrite_inlines(&mut content, next_leaf, leaf_marks, marks);
                 push_inline(
@@ -430,7 +446,7 @@ fn rewrite_blocks(
 ) {
     for block in blocks {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 rewrite_inlines(content, next_leaf, leaf_marks, marks);
             }
             Block::Blockquote { children, .. } => {
@@ -595,6 +611,7 @@ mod tests {
                 | Inline::Strikethrough { content }
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
+                | Inline::SearchMatch { content, .. }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }
                 | Inline::Subscript { content }
@@ -609,7 +626,7 @@ mod tests {
         fn walk(blocks: &[Block], out: &mut Vec<(String, String, bool)>) {
             for block in blocks {
                 match block {
-                    Block::Paragraph { content } | Block::Heading { content, .. } => {
+                    Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                         collect_marked_texts(content, out);
                     }
                     Block::Blockquote { children, .. } => walk(children, out),

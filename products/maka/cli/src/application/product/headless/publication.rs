@@ -20,15 +20,25 @@
 //! Product routes may follow defaults; publication authority remains explicitly granted.
 use super::super::{Input, Package, baseline};
 use super::{HostError, LoadedDeployment, PreparedApplication, RootStore, Selection};
-use maka_host_runtime::application::{
-    host::Client,
-    transport::{HostEndpoint, NativeGrant},
-};
+use maka_host_runtime::application::{host::Client, transport::HostEndpoint};
 use maka_plugin_core::{
-    contract::{Contract, Interface, Transport},
+    contract::{Interface, Transport},
     plan::Plan,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// First-party product endpoints whose full service contract is managed by the
+/// product launcher. Explicit generic Host selections leave `product_methods`
+/// empty so none of these are auto-admitted or auto-expanded there.
+pub(super) const PRODUCT_METHOD_ENDPOINTS: &[&str] = &[
+    "agent",
+    "settings",
+    "authentication",
+    "setup",
+    "terminal",
+    "notes",
+    "decisions_api",
+];
 
 pub(super) fn rebase(
     selection: &mut Selection,
@@ -42,9 +52,11 @@ pub(super) fn rebase(
     let Some(target) = baseline_publication(target.input(), target.packages())? else {
         return Ok(Vec::new());
     };
-    let mut changes = rebase_endpoints(selection, &previous.endpoints, &target.endpoints);
-    changes.extend(rebase_native(selection, &previous.native, &target.native));
-    Ok(changes)
+    Ok(rebase_endpoints(
+        selection,
+        &previous.endpoints,
+        &target.endpoints,
+    ))
 }
 
 fn baseline_publication(
@@ -65,65 +77,6 @@ fn baseline_publication(
     Ok(Some(baseline::metadata(package)?))
 }
 
-fn same_native_route(left: &NativeGrant, right: &NativeGrant) -> bool {
-    left.origin == right.origin
-        && left.consumer == right.consumer
-        && left.provider == right.provider
-        && left.export == right.export
-}
-
-fn rebase_native(
-    selection: &mut Selection,
-    previous: &[NativeGrant],
-    target: &[NativeGrant],
-) -> Vec<String> {
-    let Selection::PublicHost { native, .. } = selection;
-    let mut changes = Vec::new();
-    // A new default is not a grant. Only untouched baseline grants follow their route.
-    for before in previous {
-        let export = before.export.replace('~', "~0").replace('/', "~1");
-        match target.iter().find(|after| same_native_route(before, after)) {
-            Some(after) if after != before => {
-                let mut updated = false;
-                let mut index = 0;
-                while index < native.len() {
-                    if &native[index] == before {
-                        if native
-                            .iter()
-                            .enumerate()
-                            .any(|(existing, grant)| existing != index && grant == after)
-                        {
-                            native.remove(index);
-                        } else {
-                            native[index] = after.clone();
-                            index += 1;
-                        }
-                        updated = true;
-                    } else {
-                        index += 1;
-                    }
-                }
-                if updated {
-                    changes.push(format!(
-                        "/publication/native/{export}: follow current product grant"
-                    ));
-                }
-            }
-            Some(_) => {}
-            None => {
-                let len = native.len();
-                native.retain(|grant| grant != before);
-                if native.len() != len {
-                    changes.push(format!(
-                        "/publication/native/{export}: remove obsolete product grant"
-                    ));
-                }
-            }
-        }
-    }
-    changes
-}
-
 fn rebase_endpoints(
     selection: &mut Selection,
     previous: &BTreeMap<String, HostEndpoint>,
@@ -134,6 +87,7 @@ fn rebase_endpoints(
         product_methods,
         ..
     } = selection;
+    let product_managed = !product_methods.is_empty();
     let mut changes = Vec::new();
     // A new default is not a grant. Only existing routes can follow their baseline.
     for (name, before) in previous {
@@ -163,12 +117,46 @@ fn rebase_endpoints(
             }
         }
     }
+    // Admit newly introduced first-party product endpoints on product-managed
+    // Hosts (non-empty product_methods) when absent from the previous baseline.
+    // Previously present endpoints removed by the user stay opted out.
+    if product_managed {
+        for &name in PRODUCT_METHOD_ENDPOINTS {
+            let Some(after) = target.get(name) else {
+                continue;
+            };
+            if let (Some(before), Some(current)) = (previous.get(name), endpoints.get(name)) {
+                // Only migrate decisions_api from pre-status baselines where it was not yet in PRODUCT_METHOD_ENDPOINTS.
+                if name == "decisions_api"
+                    && !product_methods.contains(name)
+                    && !before.grant.methods.contains("status")
+                    && after.grant.methods.contains("status")
+                    && current.consumer == after.consumer
+                    && current.import == after.import
+                    && current.grant.methods == before.grant.methods
+                    && current.grant.recovery == before.grant.recovery
+                {
+                    product_methods.insert(name.to_owned());
+                }
+                continue;
+            }
+            if previous.contains_key(name) || endpoints.contains_key(name) {
+                continue;
+            }
+            endpoints.insert(name.to_owned(), after.clone());
+            product_methods.insert(name.to_owned());
+            let path = name.replace('~', "~0").replace('/', "~1");
+            changes.push(format!(
+                "/publication/endpoints/{path}: publish new product endpoint"
+            ));
+        }
+    }
     changes
 }
 
-fn refresh_methods<'a>(
+fn refresh_methods(
     selection: &mut Selection,
-    mut contract: impl FnMut(&str, &HostEndpoint) -> Result<&'a Contract, HostError>,
+    mut authorized: impl FnMut(&str, &HostEndpoint) -> Result<BTreeSet<String>, HostError>,
 ) -> Result<Vec<String>, HostError> {
     selection.validate()?;
     let Selection::PublicHost {
@@ -178,11 +166,8 @@ fn refresh_methods<'a>(
     } = selection;
     let mut changes = Vec::new();
     for (name, endpoint) in endpoints {
-        let contract = contract(name, endpoint)?;
-        let Interface::Service { methods } = &contract.interface else {
-            return Err(format!("public Host endpoint {name:?} requires a service").into());
-        };
-        if contract.transport != Transport::Remote || methods.is_empty() {
+        let methods = authorized(name, endpoint)?;
+        if methods.is_empty() {
             return Err(format!("public Host endpoint {name:?} requires a public service").into());
         }
         if !product_methods.contains(name) {
@@ -190,7 +175,7 @@ fn refresh_methods<'a>(
                 .grant
                 .methods
                 .iter()
-                .any(|method| !methods.contains_key(method))
+                .any(|method| !methods.contains(method))
             {
                 return Err(format!(
                     "explicit Host endpoint grants an unavailable method: {name:?}"
@@ -199,7 +184,6 @@ fn refresh_methods<'a>(
             }
             continue;
         }
-        let methods = methods.keys().cloned().collect();
         if endpoint.grant.methods != methods {
             endpoint.grant.methods = methods;
             changes.push(format!(
@@ -216,18 +200,34 @@ pub(super) fn refresh_from_plan(
     plan: &Plan,
 ) -> Result<Vec<String>, HostError> {
     refresh_methods(selection, |name, endpoint| {
-        let bindings = plan
-            .instances()
-            .get(&endpoint.consumer)
-            .and_then(|consumer| consumer.bindings.get(&endpoint.import))
-            .filter(|bindings| bindings.len() == 1)
+        let consumer = plan.instances().get(&endpoint.consumer).ok_or_else(|| {
+            format!(
+                "public Host endpoint {name:?} requires one service binding for consumer {:?}, import {:?}",
+                endpoint.consumer, endpoint.import
+            )
+        })?;
+        let has_single_binding = consumer
+            .bindings
+            .get(&endpoint.import)
+            .is_some_and(|bindings| bindings.len() == 1);
+        let import = consumer
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(&endpoint.import))
+            .filter(|_| has_single_binding)
             .ok_or_else(|| {
                 format!(
                     "public Host endpoint {name:?} requires one service binding for consumer {:?}, import {:?}",
                     endpoint.consumer, endpoint.import
                 )
             })?;
-        Ok(&bindings[0].declaration.contract)
+        let Interface::Service { methods } = &import.contract.interface else {
+            return Err(format!("public Host endpoint {name:?} requires a service").into());
+        };
+        if import.contract.transport != Transport::Remote || methods.is_empty() {
+            return Err(format!("public Host endpoint {name:?} requires a public service").into());
+        }
+        Ok(methods.keys().cloned().collect())
     })
 }
 
@@ -244,16 +244,21 @@ pub(super) async fn synchronize(
     }
     let mut selection: Selection = serde_json::from_value(record.configuration.clone())?;
     let changes = refresh_from_plan(&mut selection, loaded.plan())?;
-    if !changes.is_empty()
-        && !store
+    if !changes.is_empty() {
+        let source = &loaded.source().reference;
+        let previous = serde_json::from_value(record.configuration.clone())?;
+        maka_host_runtime::application::host::migrate_host_peer_grants(store, source, &previous)
+            .await?;
+        if !store
             .compare_and_set_application_launch_configuration(
-                loaded.source().reference.clone(),
+                source.clone(),
                 record.configuration,
                 serde_json::to_value(&selection)?,
             )
             .await?
-    {
-        return Err("public Host source or publication changed during startup".into());
+        {
+            return Err("public Host source or publication changed during startup".into());
+        }
     }
     Ok(selection)
 }
@@ -282,7 +287,20 @@ pub(crate) async fn prepare_live_publication(
     }
     let mut desired = publication.configuration.clone();
     if refresh_methods(&mut desired, |name, _| {
-        Ok(&client.catalogue().describe(name)?.contract)
+        if let Some(authorized) = &publication.authorized_methods {
+            return authorized
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown public Host endpoint: {name:?}").into());
+        }
+        let contract = &client.catalogue().describe(name)?.contract;
+        let Interface::Service { methods } = &contract.interface else {
+            return Err(format!("public Host endpoint {name:?} requires a service").into());
+        };
+        if contract.transport != Transport::Remote || methods.is_empty() {
+            return Err(format!("public Host endpoint {name:?} requires a public service").into());
+        }
+        Ok(methods.keys().cloned().collect())
     })?
     .is_empty()
     {

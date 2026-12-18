@@ -117,6 +117,7 @@ export type Row = {
   attachments?: AgentHistoryAttachment[];
   hasReferences?: boolean;
   quotes?: (HistoryQuote | QuoteRef)[];
+  recommendations?: AgentHistoryChunk['recommendations'];
   /** The Host's attribution of a message it generated; absent when the user wrote it. */
   origin?: MessageOrigin;
   turnId?: string;
@@ -328,6 +329,10 @@ export function historyMetadata(
       'offset' in chunk && chunk.offset === 0
         ? (chunk.quotes ?? [])
         : (previous?.quotes ?? chunk.quotes),
+    recommendations:
+      'offset' in chunk && chunk.offset === 0
+        ? (chunk.recommendations ?? undefined)
+        : (previous?.recommendations ?? chunk.recommendations),
     hasReferences:
       'offset' in chunk && chunk.offset === 0
         ? (chunk.hasReferences ?? false)
@@ -366,6 +371,70 @@ export function replaceHistoryMetadata(
     JSON.stringify(historyMetadata(row, through, row)) === JSON.stringify(next)
     ? row
     : { ...row, ...next };
+}
+
+/** Apply a Host-bounded tailThought continuation update to the matching work summary row. */
+export function applyWorkTailThought(
+  row: Row,
+  update: NonNullable<ConversationHistoryPage['tailThought']>,
+): Row {
+  if (!row.work) return row;
+  const matchesEnd = sameHistoryRow(row.work.end.position, update.position);
+  const matchesLast =
+    row.work.lastThought != null && sameHistoryRow(row.work.lastThought.position, update.position);
+  if (!matchesEnd && !matchesLast) return row;
+  if (
+    matchesLast &&
+    row.work.lastThought!.offset >= update.offset &&
+    row.work.lastThought!.text === update.text &&
+    (!matchesEnd || row.work.end.offset >= update.offset)
+  )
+    return row;
+  return {
+    ...row,
+    work: {
+      ...row.work,
+      end: matchesEnd
+        ? { ...row.work.end, offset: Math.max(row.work.end.offset, update.offset) }
+        : row.work.end,
+      lastThought: {
+        position: update.position,
+        offset: Math.max(matchesLast ? row.work.lastThought!.offset : 0, update.offset),
+        text: update.text,
+      },
+    },
+  };
+}
+
+/** Advance a tail WorkGroup's checked metadata fence after a confirmed empty/tailThought follow. */
+export function advanceWorkMetadataThrough(row: Row, through: number): Row {
+  if (!row.work || (row.metadataThrough != null && row.metadataThrough >= through)) return row;
+  return { ...row, metadataThrough: through };
+}
+
+/** Return the next `after` cursor for an open steps window at tail, catching up stale thoughts before `window.last`. */
+export function groupStepsFollowCursor(
+  row: Pick<Row, 'work' | 'metadataThrough'>,
+  window: {
+    after: ConversationHistoryPage['after'];
+    last: ConversationHistoryPage['after'];
+    through: number;
+  },
+  through: number,
+  lookup: (key: string) => Pick<Row, 'fragments' | 'totalBytes'> | undefined,
+): NonNullable<ConversationHistoryPage['after']> | null {
+  if (window.after !== null) return null;
+  const thought = row.work?.lastThought;
+  if (thought && window.through < through) {
+    const loaded = lookup(historyRowKey(thought.position, 'thinking'));
+    if (loaded) {
+      const last = loaded.fragments?.at(-1);
+      const covered = last ? last.offset + messageBytes(last.text) : (loaded.totalBytes ?? 0);
+      if (covered < thought.offset)
+        return { position: thought.position, field: 'thinking', offset: covered };
+    }
+  }
+  return window.last && window.through < (row.metadataThrough ?? through) ? window.last : null;
 }
 
 // These are the Desktop transcript's position/fragment rules, independent of
@@ -491,6 +560,7 @@ export class HistoryRows {
   readonly missingAttachments = new Set<string>();
   readonly senderIds = new Set<string>();
   readonly userRows = new Map<string, Row>();
+  readonly pendingTools = new Map<string, Row>();
   readonly #senderCounts = new Map<string, number>();
   readonly #byStableId = new Map<string, Row[]>();
 
@@ -553,6 +623,16 @@ export class HistoryRows {
           else turn.splice(before, 0, row);
         }
       }
+      if (previous?.tool?.call && !previous.tool.result) {
+        if (this.pendingTools.get(previous.tool.toolUseId) === previous)
+          this.pendingTools.delete(previous.tool.toolUseId);
+      }
+      if (!row.work && row.position?.kind === 'live' && row.tool?.call) {
+        if (row.tool.result) this.pendingTools.delete(row.tool.toolUseId);
+        else this.pendingTools.set(row.tool.toolUseId, row);
+      } else if (row.tool?.result) {
+        this.pendingTools.delete(row.tool.toolUseId);
+      }
       if (row.role === 'user' && row.field === 'body' && row.attachments === undefined)
         this.missingAttachments.add(row.key);
       else this.missingAttachments.delete(row.key);
@@ -603,6 +683,128 @@ export class HistoryRows {
   }
 }
 
+/**
+ * Tracks tool settlements that may invalidate already-expanded earlier groups or
+ * in-flight step reads at older fences. Entries are pruned as soon as the window
+ * fence and all in-flight reads advance past them.
+ */
+export class PendingToolSettlements {
+  readonly #inFlightReads = new Set<{ through: number }>();
+  readonly #recent = new Map<string, number>();
+  readonly #stale = new Map<string, number>();
+
+  beginRead(through: number): { through: number } {
+    const read = { through };
+    this.#inFlightReads.add(read);
+    return read;
+  }
+
+  endRead(
+    read: { through: number },
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): void {
+    this.#inFlightReads.delete(read);
+    this.prune(windowThrough, tailFollowing);
+  }
+
+  recordSettlement(
+    toolUseId: string,
+    sequence: number,
+    pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): void {
+    if (!tailFollowing) return;
+    if (pendingTools.has(toolUseId)) {
+      const previous = this.#stale.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#stale.set(toolUseId, sequence);
+    }
+    if (this.#inFlightReads.size > 0 || (windowThrough ?? 0) < sequence) {
+      const previous = this.#recent.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#recent.set(toolUseId, sequence);
+    }
+  }
+
+  /** Reconcile unsettled calls loaded at an older fence when re-entering live tail. */
+  reconcilePending(pendingTools: ReadonlyMap<string, Row>, fence: number): void {
+    for (const [id, row] of pendingTools) {
+      if ((row.metadataThrough ?? 0) < fence) {
+        const previous = this.#stale.get(id) ?? 0;
+        if (fence > previous) this.#stale.set(id, fence);
+      }
+    }
+  }
+
+  observeMergedPage(
+    chunks: readonly AgentHistoryChunk[],
+    through: number,
+    pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): boolean {
+    if (!tailFollowing) return false;
+    let found = false;
+    for (const chunk of chunks) {
+      const id = chunk.tool?.toolUseId;
+      if (!id || !pendingTools.has(id)) continue;
+      const settledAt = this.#recent.get(id);
+      const target =
+        settledAt !== undefined && settledAt > through
+          ? settledAt
+          : windowThrough !== undefined && through < windowThrough
+            ? windowThrough
+            : undefined;
+      if (target !== undefined) {
+        const previous = this.#stale.get(id) ?? 0;
+        if (target > previous) this.#stale.set(id, target);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  prune(windowThrough: number | undefined, tailFollowing: boolean): void {
+    if (!tailFollowing) {
+      this.#recent.clear();
+      return;
+    }
+    if (this.#recent.size === 0) return;
+    let floor = windowThrough ?? Number.POSITIVE_INFINITY;
+    for (const read of this.#inFlightReads) floor = Math.min(floor, read.through);
+    for (const [id, seq] of this.#recent) {
+      if (seq <= floor) this.#recent.delete(id);
+    }
+  }
+
+  takeStalePending(pendingTools: ReadonlyMap<string, Row>, fence: number): Row[] {
+    const rows: Row[] = [];
+    for (const [id, settledAt] of this.#stale) {
+      const row = pendingTools.get(id);
+      if (!row) {
+        this.#stale.delete(id);
+        continue;
+      }
+      if (settledAt > fence) continue;
+      this.#stale.delete(id);
+      if (row.position?.kind === 'live' && (row.metadataThrough ?? 0) < fence) {
+        rows.push(row);
+      }
+    }
+    return rows;
+  }
+
+  clear(): void {
+    this.#inFlightReads.clear();
+    this.#recent.clear();
+    this.#stale.clear();
+  }
+
+  get recentSize(): number {
+    return this.#recent.size;
+  }
+}
+
 export function acceptedSend(reply: any, sessionId: string): any | null {
   const receipt = reply?.receipt;
   if (receipt?.kind !== 'recorded' || receipt.outcome?.kind !== 'returned') return null;
@@ -614,4 +816,84 @@ export function acceptedSend(reply: any, sessionId: string): any | null {
   if (result.kind === 'queued' && Number.isSafeInteger(result.revision) && result.revision >= 0)
     return result;
   return null;
+}
+
+export interface PrunableRowState {
+  expanded(): boolean;
+  sourceMode(): boolean;
+  edit?: () => unknown;
+}
+
+export interface PrunableTurnState {
+  expanded(): boolean | null;
+}
+
+export interface PrunableGroupState {
+  open(): boolean;
+  following(): boolean;
+  revealRow?: unknown;
+  list?: unknown;
+}
+
+export function pruneConversationWindowStates(input: {
+  rowStates: Map<string, PrunableRowState>;
+  turnStates: Map<string, PrunableTurnState>;
+  groupStates: Map<string, PrunableGroupState>;
+  history: Pick<HistoryRows, 'byId' | 'byKey' | 'byTurn'>;
+  liveById: ReadonlyMap<string, Row>;
+  liveRows: readonly Row[];
+  pendingIds: ReadonlySet<string>;
+  entriesByKey: ReadonlyMap<string, unknown>;
+  projectedTurns: ReadonlySet<string>;
+}): void {
+  const {
+    rowStates,
+    turnStates,
+    groupStates,
+    history,
+    liveById,
+    liveRows,
+    pendingIds,
+    entriesByKey,
+    projectedTurns,
+  } = input;
+
+  for (const [id, state] of rowStates) {
+    if (
+      !history.byId.has(id) &&
+      !history.byKey.has(id) &&
+      !liveById.has(id) &&
+      !pendingIds.has(id) &&
+      !entriesByKey.has(id) &&
+      !state.expanded() &&
+      !state.sourceMode() &&
+      (state.edit?.() ?? null) === null
+    ) {
+      rowStates.delete(id);
+    }
+  }
+
+  const activeTurns = new Set<string>(projectedTurns);
+  for (const key of history.byTurn.keys()) activeTurns.add(key);
+  for (const row of liveRows) {
+    const key = historyTurnKey(row);
+    if (key !== undefined) activeTurns.add(key);
+  }
+  for (const [key, state] of turnStates) {
+    if (!activeTurns.has(key) && state.expanded() === null) {
+      turnStates.delete(key);
+    }
+  }
+
+  for (const [key, state] of groupStates) {
+    if (
+      !entriesByKey.has(key) &&
+      !state.open() &&
+      !state.following() &&
+      state.revealRow === undefined &&
+      !state.list
+    ) {
+      groupStates.delete(key);
+    }
+  }
 }

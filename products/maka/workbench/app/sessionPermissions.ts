@@ -24,14 +24,12 @@ import type {
   AgentSession,
   AgentWorkspacePermissions,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { ComposerPermissions } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 import type { Host } from './host';
 import { createText, errorText, UiError } from './text';
 
-export type PermissionSelection = {
-  session: AgentSession;
-  settings: AgentWorkspacePermissions;
-};
+type PermissionSelection = Parameters<ComposerPermissions['select']>[0];
 export type SessionPermissions = ReturnType<typeof createSessionPermissions>;
 
 export function createSessionPermissions(host: Host, sessionId: string, control: Control) {
@@ -46,26 +44,41 @@ export function createSessionPermissions(host: Host, sessionId: string, control:
     // A read started before a committed mutation cannot restore its old policy.
     if (alive && session.revision >= (snapshot()?.revision ?? -1)) snapshot.set(session);
   };
-  const select = async ({ session, settings }: PermissionSelection) => {
-    if (
-      !alive ||
-      pending() ||
-      session.id !== sessionId ||
-      session.revision !== snapshot()?.revision
-    )
-      return;
+  const select = async ({ session, settings, capability }: PermissionSelection) => {
+    if (!alive || pending() || session.id !== sessionId) return;
+    const current = snapshot() ?? session;
+    const merged: AgentWorkspacePermissions = {
+      access:
+        settings.access !== session.permissions.access
+          ? settings.access
+          : current.permissions.access,
+      requestPermissions:
+        settings.requestPermissions !== session.permissions.requestPermissions
+          ? settings.requestPermissions
+          : current.permissions.requestPermissions,
+    };
     error.set('');
     if (
-      settings.access === session.permissions.access &&
-      settings.requestPermissions === session.permissions.requestPermissions
+      capability
+        ? (current.hostCapabilities?.[capability.name] ?? true) === capability.value
+        : merged.access === current.permissions.access &&
+          merged.requestPermissions === current.permissions.requestPermissions
     )
       return;
     const input: AgentMetadata = {
       sessionId,
-      expectedRevision: session.revision,
-      title: session.title,
-      labels: [...session.labels],
-      permissions: { settings, revokeGrants: false },
+      expectedRevision: current.revision,
+      title: current.title,
+      labels: [...current.labels],
+      ...(capability
+        ? {
+            hostCapabilities: {
+              desktop: current.hostCapabilities?.desktop ?? true,
+              browser: current.hostCapabilities?.browser ?? true,
+              [capability.name]: capability.value,
+            },
+          }
+        : { permissions: { settings: merged, revokeGrants: false } }),
     };
     pending.set(true);
     try {

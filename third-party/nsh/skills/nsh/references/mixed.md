@@ -98,7 +98,43 @@ Check a boundary with these questions:
 
 ### How one owner looks
 
-Rust owns the balance. TSX keeps a signal that only mirrors it, updated by a listener, and writes only through
+**App-wide state Rust owns: return a `Signal`.** A function with `cx` (or an `async` one) that returns a
+`Signal<T>` or `Memo<T>` gives TSX `Promise<Accessor<T>>`. The accessor, `() => T`, is tracked by TSX's
+reactive graph like one of its own signals, so JSX that reads it updates when Rust sets the value. It has no
+`set`: TSX writes through the module's functions. `global::<T>()` is the one `Signal<T>` of its type for the app.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct Copies { pub count: u32 }
+
+#[module]
+impl Ledger {
+    /// How many times `copy` ran.
+    pub fn copies(_cx: &mut ModuleCx) -> Signal<Copies> { global::<Copies>() }
+
+    pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
+        global::<Copies>().update(|copies| copies.count += 1);
+        // ...
+    }
+}
+```
+
+```tsx
+const copies = await Ledger.copies(); // Accessor<Copies>, once, at module level
+<Text>{`Copies so far: ${copies().count}`}</Text>
+```
+
+- TSX sees a change one JS turn after Rust makes it (Rust's change is posted), never in the same batch.
+- A synchronous function (no `cx`, not `async`) cannot return one: it runs outside Rust's reactive graph, and the
+  call throws.
+- Get the accessor once (module level, or a store module) and share it. Each call makes a Rust effect that lives
+  until TSX lets that accessor go and Rust changes the value twice.
+
+**High-frequency numeric streams (meters, shaders, scrubbers): bridge `AnimatedValue`.** Pass TSX `AnimatedValue`s
+into Rust as `AnimatedRef` (or return a Rust `AnimatedValue` from a `cx` / `async` call) and drive them with
+`target.set(value)` / `target.stop()` inside core tasks so updates commit natively without waking JS per frame.
+
+**Per-instance state: mirror it with a listener.** Rust owns the balance. TSX keeps a signal that only mirrors it, updated by a listener, and writes only through
 methods. The mirror is the one permitted copy: Rust state is invisible to the reactive graph, so TSX needs a signal to
 re-render a binding.
 
@@ -117,7 +153,7 @@ re-render a binding.
 
 Two failures to avoid:
 
-- **A getter in JSX does not update.** `<Text>{savings.balance}</Text>` reads a Rust value the graph cannot track, so it never changes on screen. Mirror it in a signal.
+- **A getter in JSX does not update.** `<Text>{savings.balance}</Text>` reads a Rust value the graph cannot track, so it never changes on screen. Return a `Signal` (above), or mirror it in a signal.
 - **A write from both sides.** A signal the TSX sets directly and Rust also tracks will drift. Call a method; let the listener or the return value update the signal.
 
 In the other direction, a component's state belongs to whoever renders it. `Gauge` is controlled: TSX owns `spent`
@@ -136,6 +172,11 @@ Choose a class over a module with hidden global state: instances free themselves
 A native component (`#[native_components(linux)]`, a platform view; `native/src/meter.rs`) is a fourth kind, for a
 view of the OS. TSX declares it with `nativeComponent`, and props cross as JSON. Where nothing registers it, it is an
 empty view. See `website/docs/native-components.md`.
+
+A GPU view is a box the crate draws with wgpu: implement `nsh_gpu::GpuRenderer`, register it with
+`registry.gpu_renderer("app/scene", Scene::new)` in the `#[native_module]` function, and declare it in TSX with
+`gpuView("app/scene", { props, events })` from `nsh`. It renders on a thread of its own, so 2D drawings of many
+primitives and 3D scenes keep the display's rate. See `gpuView` in `website/modules/nsh.md`.
 
 ### A component
 
@@ -176,6 +217,11 @@ TSX gets `value: number`, `max?: number`, `step?: number`, `label?: string | nul
 - Read props in a closure (`move || props.value.get()`). Read in the body, a prop is read once, as in TSX.
 - A prop of the wrong type at run time is a warning, not a throw: the prop keeps its value and the rest render.
 - A Rust component's own state stays private. TSX passes props and hears events; to call into it, add `#[methods]` ref methods (`docs/dev/components.md`).
+
+For a component that reads the string between its JSX tags, declare `pub children: Prop<SharedString>`. TSX gets
+`children: string`, and `<TextChild>**bold**</TextChild>` supplies the original string, including the asterisks.
+`<TextChild>{source()}</TextChild>` supplies the current value of a signal. Read `props.children.get()` in a
+reactive binding or computation to follow changes. Use `Prop<Children>` to place JSX nodes, as `Gauge` does.
 
 Two more prop kinds have no example in `rust-exports`:
 
@@ -248,6 +294,11 @@ All of these rows were compiled and called from TSX. A wrong argument names the 
 
 A synchronous call that blocks freezes the app too. A synchronous call costs about what a JS method call does, so crossing is rarely a reason to move code. Embedded under limits, a call over its budget (default 2 s) is cut off.
 
+In a Rust module function use `nsh_core::data_dir()` for the NSH app's persistent files and
+`nsh_core::cache_dir()` for files it can regenerate. These per-app paths are available in synchronous calls
+during startup. The data path matches `process.dataDir`. Read the paths on the engine thread and move them
+into background work if needed.
+
 ### Argument and result types
 
 | Rust | TS |
@@ -264,6 +315,7 @@ A synchronous call that blocks freezes the app too. A synchronous call costs abo
 | `Callback<f64>` | `(value: number) => void` |
 | `#[args(value, index)] Callback<(f64, u32), bool>` | `(value: number, index: number) => boolean` |
 | `Stop` | `() => void` |
+| `Signal<T>`, `Memo<T>` (from a function with `cx`, or `async`) | `Accessor<T>`: `() => T`, tracked, read-only |
 | A `#[class]` value, or `Instance<T>` | The class. One object per live instance: `a.badge === a.badge` |
 | `&T`, `&mut T` of a class, in a class's sync member | The class, borrowed for the call |
 
@@ -271,7 +323,7 @@ A synchronous call that blocks freezes the app too. A synchronous call costs abo
 `error: a module function takes values: an instance as Instance<T>`. Only class members borrow. `async` members also
 take `Instance<Other>`.
 
-`rust-exports` has no `JsObject`, `PropEnum`, `Stop` or `Renderer`. For compiled uses see `crates/nsh-base/src/select.rs` and `crates/nsh-base/src/data_table/mod.rs`.
+`rust-exports` has no `PropEnum`, `Stop` or `Renderer`; its `JsObject` is `Copies`, read through `Ledger.copies()`. For compiled uses see `crates/nsh-base/src/select.rs` and `crates/nsh-base/src/data_table/mod.rs`.
 
 ### Callbacks
 
@@ -376,6 +428,10 @@ nsh check                 # cargo check --all-targets for each crate, then tsc o
 See `examples/rust-exports/native/tests/rust_exports/`. Dev-dependencies: `nsh-core` with `declarations`, `nsh-engine`, and `nsh-testing` with `bundle`.
 
 To test TSX without the crate's side effects (a keychain, a device), give `open` stand-ins for the exports it imports: `open("./App.tsx", { modules: { "rust-exports/native": { "Ledger.format": "$9.99", "Ledger.fetchRate": async () => 0.25 } } })`. A value replaces the export (a function's stand-in returns it at once). A function answers each call with its arguments, and the app's call returns a promise of the answer. Headless runs only.
+
+Requests the crate makes with `nsh_core::fetch` use the engine's network, the one TS's `fetch` uses, so `open`'s `network` routes answer them while the real crate runs: `open("./App.tsx", { network: { "GET https://api.example.com/note": { body: "hi" } } })`. Stub the request, not the export, when the export's own parsing is worth testing.
+
+A stand-in cannot be an accessor: a value or a function's answer crosses as plain JSON, so an export returning `Promise<Accessor<T>>` (`Ledger.copies`) gives the app an object, and calling it throws `not a function`. Leave such exports to the real crate and change their state through the functions Rust offers for it (`Ledger.copy` updates `copies()`), as `examples/rust-exports/App.test.tsx` does.
 
 Test on a platform (`nsh test --target macos`) only what needs real input or a native component. Headless runs have no platform views, so a `#[native_components]` view is empty there.
 

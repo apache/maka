@@ -19,7 +19,6 @@
 
 import { LoadingState } from './Loading';
 import { cleanup, inputAction, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -29,13 +28,16 @@ import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   bodyTextStyle,
+  isTouchIdiom,
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
   controlDisabledStyle,
+  stateLayer,
 } from './ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
@@ -58,6 +60,7 @@ export function SessionCompactionPrompt(props: {
   const host = useHost();
   const target = props.session;
   const state = signal<State>({ kind: 'unloaded' });
+  const composing = signal(false);
   const error = createText();
   let alive = true;
   cleanup(() => {
@@ -126,7 +129,7 @@ export function SessionCompactionPrompt(props: {
     });
   };
   const close = () => {
-    if (current() && !pending()) props.close();
+    if (current() && !pending() && !composing()) props.close();
   };
   const save = async () => {
     const value = state();
@@ -167,8 +170,10 @@ export function SessionCompactionPrompt(props: {
             label={tr('Conversation compaction prompt')}
             value={editorText(value())}
             change={edit}
+            composing={composing.set}
             disabled={pending()}
-            autoFocus
+            autoFocus={!isTouchIdiom()}
+            selectedRange={{ start: 0 }}
           />
         )}
       </Each>
@@ -185,10 +190,9 @@ export function SessionCompactionPrompt(props: {
               selected={value().choice.kind === 'inherited'}
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
-              style={controlStyle}
-              selectedStyle={{ backgroundColor: C.raised }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              style={controlStyle()}
+              selectedStyle={{ backgroundColor: stateLayer('selected') }}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>

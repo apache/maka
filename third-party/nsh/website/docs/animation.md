@@ -922,6 +922,56 @@ region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).dam
 
 `configureNext`'s `onEnd` runs after the config's `duration`, so give it the spring's settle time when something waits for it.
 
+## Shared elements
+
+A view that leaves and a view that comes in the same update with the same `sharedElement` key are one element moving: the new view starts where the old one was on screen and moves to its own frame. Use it when a list thumbnail opens into a large view, or a card moves to another column. Both ends are live views, not snapshots, and the move runs natively like a layout animation.
+
+`sharedTransition` sets the curve with a layout animation phase (the same object as `ref.animateLayout`). Without it the move eases in and out over 300 ms.
+
+```tsx tabs
+import { signal, View } from "nsh";
+
+const open = signal<number | null>(null);
+const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+
+// In the grid
+<View sharedElement={`photo-${id}`} sharedTransition={spring} onPress={() => open.set(id)} />;
+// In the large view, rendered instead of the grid tile
+<View sharedElement={`photo-${id}`} sharedTransition={spring} style={{ height: 240 }} />;
+```
+
+```rust tabs
+use nsh_core::element::{LayoutTransition, Spring};
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
+```
+
+While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
+
+Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. Views pair within a `Dialog` or an overlay, but not across one: the core does not know where the platform puts it, so a view in a `Dialog` does not pair with one outside it. With reduced motion the new view is placed at once. Views without a key cost nothing.
+
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
+// The detail, rendered instead of the card
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ flex: 1, borderRadius: 6 }} />;
+```
+
+```rust tabs
+view().shared_bounds(Some(format!("card-{id}").into()))
+```
+
+Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
+
+```tsx
+<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+  <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
+</NavPage>
+```
+
 ## What runs where
 
 | | Runs on | Your code per frame |
@@ -959,7 +1009,7 @@ opacity.timing_with(1.0, Timing::new(600.0, Easing::Linear).frame_rate(30.0));
 glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], KeyframeTiming::new(1600.0).infinite().frame_rate(24.0));
 ```
 
-The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests; the other platforms run every animation at the screen's rate.
+The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests, and Android skips intermediate animation frames so views only redraw at the requested rate; the other platforms run every animation at the screen's rate.
 
 ## Reduced motion
 

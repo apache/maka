@@ -111,8 +111,7 @@ pub(crate) fn current_basis(
 fn basis(request: &InteractionRequest) -> Option<PermissionBasis> {
     match request {
         InteractionRequest::Permissions { basis, .. }
-        | InteractionRequest::SessionApproval { basis, .. }
-        | InteractionRequest::ComputerApp { basis, .. } => Some(*basis),
+        | InteractionRequest::SessionApproval { basis, .. } => Some(*basis),
         InteractionRequest::ClientCapability { basis, .. } => *basis,
         _ => None,
     }
@@ -139,11 +138,6 @@ fn positive(outcome: &InteractionOutcome) -> bool {
         } | InteractionOutcome::ClientCapabilityDecision {
             decision: Decision::Allow,
             ..
-        } | InteractionOutcome::ComputerAppDecision {
-            decision: ComputerAppDecision::Once
-                | ComputerAppDecision::Session
-                | ComputerAppDecision::Always,
-            ..
         }
     )
 }
@@ -159,7 +153,7 @@ fn tool_id(request: &InteractionRequest) -> Option<&str> {
         _ => None,
     }
 }
-fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), StoreError> {
+fn boundary_matches(c: &Connection, record: &InteractionRecord) -> Result<bool, StoreError> {
     let captured: Option<String> = c
         .query_row(
             "SELECT basis_json FROM agent_interaction_requests WHERE session=? AND request=?",
@@ -171,9 +165,12 @@ fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), St
     let captured: Option<PermissionBasis> =
         captured.map(|raw| serde_json::from_str(&raw)).transpose()?;
     let current = current_basis(c, &record.execution.session_id)?;
-    if captured.is_some_and(|expected| current != Some(expected))
-        || basis(&record.request).is_some_and(|expected| current != Some(expected))
-    {
+    Ok(!captured.is_some_and(|expected| current != Some(expected))
+        && !basis(&record.request).is_some_and(|expected| current != Some(expected)))
+}
+
+fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), StoreError> {
+    if !boundary_matches(c, record)? {
         return Err(invalid("interaction permission boundary changed"));
     }
     Ok(())
@@ -182,7 +179,7 @@ fn pin(c: &Connection, run: RunId, reference: &ContentRef) -> Result<(), StoreEr
     reference.validate().map_err(invalid)?;
     let content: i64 = c
         .query_row(
-            "SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?",
+            "SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?",
             params![reference.digest, bind_u64(reference.bytes)?],
             |r| r.get(0),
         )
@@ -237,7 +234,10 @@ pub(super) fn establish(
     contents: Vec<ContentBlob>,
 ) -> Result<(InteractionRecord, bool), StoreError> {
     record.validate().map_err(invalid)?;
-    if record.outcome.is_some() || record.execution.run_id != run {
+    if record.outcome.is_some()
+        || record.execution.run_id != run
+        || matches!(record.request, InteractionRequest::Historical { .. })
+    {
         return Err(invalid("invalid Agent interaction establishment"));
     }
     let session = &record.execution.session_id;
@@ -268,9 +268,6 @@ pub(super) fn establish(
         });
     }
     require_boundary(c, &record)?;
-    if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        crate::computer::sql::validate_request(c, &record)?;
-    }
     let captured_basis = current_basis(c, session)?;
     if approval.is_some() && captured_basis.is_none() {
         return Err(invalid(
@@ -412,15 +409,9 @@ pub(super) fn answer(
     } else {
         None
     };
-    let mut eligible = positive(&outcome) && live(&view) && pending_tool;
-    if eligible && matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        eligible = crate::computer::sql::eligible(c, &record)?;
-    }
+    let eligible = positive(&outcome) && live(&view) && pending_tool;
     if eligible {
         require_boundary(c, &record)?;
-        if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-            crate::computer::sql::validate_request(c, &record)?;
-        }
     }
     let revision = advance(c, session)?;
     c.execute(
@@ -452,8 +443,9 @@ pub(super) fn answer(
             Some(Head::from(&view)),
             &[change],
             crate::sql::AppendMaterial {
-                contents: vec![],
+                contents: &[],
                 artifacts: &crate::artifacts::ArtifactBatch::default(),
+                precomputed_facts: &[],
             },
             &Mode::Control,
             None,
@@ -473,9 +465,6 @@ fn fold_answer(
         "DELETE FROM agent_interaction_pending WHERE request=?",
         [&record.request_id],
     )?;
-    if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        crate::computer::sql::fold_outcome(c, record, eligible)?;
-    }
     if !eligible {
         return Ok(());
     }
@@ -587,6 +576,29 @@ pub(super) fn pending(
         records,
         next,
     })
+}
+pub(super) fn pending_all(
+    c: &Connection,
+    owner: &RunOwner,
+) -> Result<Vec<InteractionRecord>, StoreError> {
+    let owner = encode(owner)?;
+    let mut query = c.prepare_cached(
+        "SELECT p.session, p.request FROM agent_interaction_pending p
+        JOIN agent_interaction_requests q ON q.request=p.request JOIN agent_runs r ON r.run=q.run
+        WHERE r.owner=?1 AND r.terminal IS NULL
+        ORDER BY p.created_at, p.session, p.request",
+    )?;
+    let rows: Vec<(String, String)> = query
+        .query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (session, request) in rows {
+        records.push(
+            read(c, &session, &request)?
+                .ok_or_else(|| invalid("pending interaction disappeared"))?,
+        );
+    }
+    Ok(records)
 }
 fn unconsumed(
     c: &Connection,
@@ -760,14 +772,15 @@ pub(crate) fn consume(
     require_boundary(c, &record)?;
     Ok(())
 }
-fn approved(
+fn approved_decision(
     c: &Connection,
     run: RunId,
     approval: ApprovalId,
-) -> Result<(InteractionRecord, ApprovalBinding), StoreError> {
+) -> Result<Result<(InteractionRecord, ApprovalBinding), &'static str>, StoreError> {
     let row: Option<(String,String,String,bool)> = c.query_row("SELECT r.record_json,r.binding_json,o.outcome_json,o.eligible FROM agent_interaction_requests r JOIN agent_interaction_outcomes o ON o.request=r.request WHERE r.run=? AND r.approval=?",params![run.to_string(),approval.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (raw, binding, outcome, eligible) =
-        row.ok_or_else(|| invalid("approval has no canonical human answer"))?;
+    let Some((raw, binding, outcome, eligible)) = row else {
+        return Ok(Err("approval has no canonical human answer"));
+    };
     let mut record: InteractionRecord = serde_json::from_str(&raw)?;
     let binding: ApprovalBinding = serde_json::from_str(&binding)?;
     let outcome: InteractionOutcome = serde_json::from_str(&outcome)?;
@@ -777,10 +790,18 @@ fn approved(
         || record.execution.run_id != run
         || post_admission(&binding)
     {
-        return Err(invalid("approval is not an eligible answer"));
+        return Ok(Err("approval is not an eligible answer"));
     }
     record.outcome = Some(outcome);
-    Ok((record, binding))
+    Ok(Ok((record, binding)))
+}
+
+fn approved(
+    c: &Connection,
+    run: RunId,
+    approval: ApprovalId,
+) -> Result<(InteractionRecord, ApprovalBinding), StoreError> {
+    approved_decision(c, run, approval)?.map_err(invalid)
 }
 pub(crate) fn validate_approval_refusal(
     c: &Connection,
@@ -944,7 +965,7 @@ fn target_pending(
         AuthorizationObligation::Tool { tool: key } => {
             let raw: String = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![view.run.to_string(), fold::tool_key(key)],
                     |row| row.get(0),
                 )
@@ -1113,25 +1134,78 @@ pub(crate) fn validate_cell_approval(
     }
     require_boundary(c, &record)
 }
-pub(crate) fn consume_cell_approval(
+pub(crate) enum CellApprovalDecision {
+    Authorized,
+    Refused(String),
+}
+
+pub(crate) fn check_cell_approval_with_view(
     c: &Connection,
     run: RunId,
-    cell: CellId,
+    run_view: &RunView,
+    cell_view: &maka_agent_facts::cells::CellView,
     operation: Uuid,
     approval: ApprovalId,
-    input: &ContentRef,
-    resources: &[ResourceRecovery],
-) -> Result<(), StoreError> {
-    validate_cell_approval(c, run, cell, operation, approval, input, resources)?;
-    let view = crate::cells::read_cell(c, run, cell)?;
-    let child = view
+) -> Result<CellApprovalDecision, StoreError> {
+    if operation.is_nil() {
+        return Err(invalid("nil Cell child operation"));
+    }
+    let child = cell_view
         .children
         .get(&operation)
-        .ok_or_else(|| invalid("Cell child disappeared before approval consumption"))?;
-    if child.approvals.get(&approval) != Some(&false) {
-        return Err(invalid("Cell approval is absent or already consumed"));
+        .ok_or_else(|| invalid("Cell approval child not prepared"))?;
+    let (record, binding) = match approved_decision(c, run, approval)? {
+        Ok(approved) => approved,
+        Err(reason) => return Ok(CellApprovalDecision::Refused(reason.into())),
+    };
+    if binding.target
+        != (AuthorizationObligation::Cell {
+            cell: cell_view.id,
+            operation,
+        })
+        || binding.input != child.input
+        || binding.resources != child.resources
+    {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval differs from canonical human answer binding".into(),
+        ));
     }
-    Ok(())
+    if !live(run_view)
+        || !matches!(binding.phase, ApprovalPhase::Preparation)
+        || !matches!(cell_view.status, CellStatus::Running)
+        || child.admitted
+        || child.known()
+        || child.reference.is_some()
+    {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval cannot authorize a stopped or settled obligation".into(),
+        ));
+    }
+    if !boundary_matches(c, &record)? {
+        return Ok(CellApprovalDecision::Refused(
+            "interaction permission boundary changed".into(),
+        ));
+    }
+    if child.approvals.get(&approval) != Some(&false) {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval is absent or already consumed".into(),
+        ));
+    }
+    Ok(CellApprovalDecision::Authorized)
+}
+
+pub(crate) fn consume_cell_approval_with_view(
+    c: &Connection,
+    run: RunId,
+    run_view: &RunView,
+    cell_view: &maka_agent_facts::cells::CellView,
+    operation: Uuid,
+    approval: ApprovalId,
+) -> Result<(), StoreError> {
+    match check_cell_approval_with_view(c, run, run_view, cell_view, operation, approval)? {
+        CellApprovalDecision::Authorized => Ok(()),
+        CellApprovalDecision::Refused(reason) => Err(invalid(&reason)),
+    }
 }
 pub(crate) fn consume_external_approval(
     c: &Connection,

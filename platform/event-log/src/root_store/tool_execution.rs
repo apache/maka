@@ -79,11 +79,41 @@ impl RootStore {
         custody: &dyn WorkCustody,
         session_id: &str,
     ) -> Result<SessionStore, StoreError> {
-        let store = selected(custody)?;
+        Self::check_selected(&self.log, selected(custody)?, session_id)
+    }
+
+    pub async fn session_for_work_async(
+        &self,
+        custody: &dyn WorkCustody,
+        session_id: &str,
+    ) -> Result<SessionStore, StoreError> {
+        let store = selected(custody)?.clone();
+        let session_id = session_id.to_owned();
+        let log = self.log.clone();
+        tokio::task::spawn_blocking(move || Self::check_selected(&log, &store, &session_id))
+            .await
+            .map_err(|error| StoreError::Io(std::io::Error::other(error)))?
+    }
+
+    pub async fn fork_work_async(
+        &self,
+        custody: &dyn WorkCustody,
+        session_id: &str,
+    ) -> Result<super::SessionWorkLease, StoreError> {
+        self.session_for_work_async(custody, session_id)
+            .await?
+            .fork_work()
+    }
+
+    fn check_selected(
+        log: &crate::EventLog,
+        store: &SessionStore,
+        session_id: &str,
+    ) -> Result<SessionStore, StoreError> {
         store.check_session(session_id)?;
         let owner = store.owner()?;
         store.work_lifetime()?;
-        let root = self.log.owned_root()?;
+        let root = log.owned_root()?;
         if !Arc::ptr_eq(&root, owner.root_owner_ref()?) {
             return Err(StoreError::InvalidTransition(
                 "foreign Root work custody".into(),

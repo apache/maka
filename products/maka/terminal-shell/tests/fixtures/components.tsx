@@ -86,9 +86,9 @@ function Consent() {
         providerId: 'maka_workspace_computer',
         contractId: 'maka_workspace_computer_v1',
         serverId: 'maka_workspace_computer',
-        toolName: 'cua_repl',
-        capability: 'computer_use',
-        scope: { kind: 'capability' },
+        toolName: 'Browser',
+        capability: 'browser',
+        scope: { kind: 'browser_origin', origin: 'https://example.org' },
       },
       basis: {
         boundaryRevision: 3,
@@ -158,6 +158,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
   const owner: ComposerSession<JSX.Element> = {
     quotes: () => [],
     removeQuote: () => {},
+    setQuoteNote: () => true,
     sessionId: 'original-session',
     connected: () => true,
     draft,
@@ -166,7 +167,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
     loading: () => false,
     empty: () => false,
     workspace: () => '/workspace',
-    blockedReason: () => '',
+    sendBlock: () => null,
     error: () => '',
     dismissError: () => {},
     notice: () => '',
@@ -227,10 +228,6 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
       notice: () => '',
       trust: unexpected,
       dismiss: unexpected,
-    },
-    computerAccess: {
-      snapshot: () => ({ entries: [] }),
-      stop: unexpected,
     },
     checklist: {
       read: unexpected,
@@ -416,6 +413,11 @@ function WorkspacePages(props: { busy: boolean }) {
           }))
         : [],
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
+    sessionGroupsLoaded: () => true,
+    sessionGroupsError: () => '',
+    setGroupedSessionsActive: () => {},
     projectError: () => '',
     setScope() {},
     setFilter() {},
@@ -463,7 +465,7 @@ function WorkspacePages(props: { busy: boolean }) {
         attach={() => {}}
         close={() => {}}
         collapse={() => {}}
-        selectSession={async () => {}}
+        selectSession={async () => false}
         create={async () => {}}
         newConversation={() => {}}
         settings={() => {}}

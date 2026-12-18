@@ -32,9 +32,10 @@ pub use model_catalog::ModelCatalogEntry;
 pub use model_info::{ImageInput, ModelCapabilities, ModelInfo, ModelServiceTier};
 mod model_validation;
 pub mod policy;
+pub mod quick_tools;
 pub use model_override::{
-    ApiProtocol, CatalogModelReference, ModelModalities, ModelModality, ModelOverride,
-    ModelOverrideCapabilities, RelayServiceTier,
+    ApiProtocol, CatalogModelReference, InputModalities, MediaTransportCapabilities,
+    ModelModalities, ModelModality, ModelOverride, ModelOverrideCapabilities, RelayServiceTier,
 };
 pub mod validation;
 mod vault;
@@ -50,7 +51,7 @@ where
 }
 pub use vault::*;
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Patch<T> {
     #[default]
     Keep,
@@ -105,6 +106,8 @@ pub struct ConnectionVersionBasis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[schemars(length(min = 1))]
@@ -275,6 +278,27 @@ pub struct ConnectionCatalogEntry {
         deserialize_with = "present"
     )]
     pub last_test: Option<ConnectionTestSummary>,
+}
+
+impl ConnectionCatalogEntryDraft {
+    pub fn into_entry(self, connection_id: String) -> ConnectionCatalogEntry {
+        ConnectionCatalogEntry {
+            connection_id,
+            revision: 1,
+            slug: self.slug,
+            name: self.name,
+            provider: self.provider,
+            configuration: self.configuration,
+            enabled: self.enabled,
+            enabled_model_ids: self.enabled_model_ids,
+            model_overrides: self.model_overrides,
+            request_body_overlay: self.request_body_overlay,
+            models: Vec::new(),
+            model_source: None,
+            models_fetched_at: None,
+            last_test: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

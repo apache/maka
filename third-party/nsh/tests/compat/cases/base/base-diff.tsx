@@ -17,11 +17,13 @@
 // shows each under the app's header (`renderFileHeader`, told the file),
 // which collapses it through the ref (`toggleFile`), reported
 // (`onFileToggle`); the ref lists the files (`files`), whose changes
-// count across them. A longer diff reports where its rows are scrolled
+// count across them, and tells a line's file and file line (`lineInfo`,
+// `null` past the last). A longer diff reports where its rows are scrolled
 // (`onScroll`) and where each change is in them (`onHunkBoundsChange`,
 // as the ref's `hunkBounds` gives it), and the ref scrolls them to an
 // offset (`setScrollOffset`) and reads it (`scrollOffset`): an overview
-// ruler's parts.
+// ruler's parts. With `ignoreWhitespace`, a line that changed only in
+// whitespace counts no change.
 import { Text, View, signal } from "nsh";
 import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
 
@@ -73,12 +75,15 @@ export default function BaseDiff() {
   let files!: DiffViewRef;
   const listed = signal("none");
   const toggled = signal("none");
+  const lineInfos = signal("none");
   const wrapFiles = signal(false);
   let ruler!: DiffViewRef;
   const scrolled = signal("none");
   const marks = signal("none");
   const moved = signal("none");
   const offset = signal("none");
+  const whitespace = signal("none");
+  let whitespaceDiff!: DiffViewRef;
   const boxes = (list: DiffHunkBounds[]) =>
     list.map(({ index, bounds: b }) => `${index}@${b.origin.x},${b.origin.y} ${b.size.width}x${b.size.height}`).join(" ");
   const mark = async () => marks.set(boxes(await ruler.hunkBounds()));
@@ -134,7 +139,7 @@ export default function BaseDiff() {
           patch={ADDED}
           softWrap
           onLineSelectionChange={({ range: r }) => selection.set(r ? `${r.side} ${r.start}-${r.end}` : "none")}
-          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line}`)}
+          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line} #${l.number}`)}
           renderAddAnnotation={r => <Text>{`Add ${r.side} ${r.start}-${r.end}`}</Text>}
           style={{ flex: 1 }}
         />
@@ -184,6 +189,16 @@ export default function BaseDiff() {
       <View testID="wrap-files" style={{ height: 20 }} onPress={() => wrapFiles.set(!wrapFiles())} />
       <Text>{() => `Files: ${listed()}`}</Text>
       <Text>{() => `Toggled: ${toggled()}`}</Text>
+      <Text>{() => `Line info: ${lineInfos()}`}</Text>
+      <View
+        testID="line-info"
+        style={{ height: 20 }}
+        onPress={async () => {
+          const show = (line: { file?: number; number: number } | null) => (line ? `${line.file}:${line.number}` : "null");
+          const info = [await files.lineInfo("new", 2), await files.lineInfo("old", 1), await files.lineInfo("new", 9)];
+          lineInfos.set(info.map(show).join(" "));
+        }}
+      />
       <View testID="files" style={{ height: 20 }} onPress={list} />
       <View style={{ width: 390, height: 100 }}>
         <DiffView
@@ -210,6 +225,24 @@ export default function BaseDiff() {
         onPress={async () => {
           const { x, y } = await ruler.scrollOffset();
           offset.set(`${x} ${y}`);
+        }}
+      />
+      <View style={{ width: 390, height: 80 }}>
+        <DiffView
+          ref={r => (whitespaceDiff = r)}
+          oldValue={"let a = 1;\nlet b = 2;\n"}
+          newValue={"let a = 1;\nlet  b = 2;\n"}
+          ignoreWhitespace
+          style={{ flex: 1 }}
+        />
+      </View>
+      <Text>{() => `Whitespace: ${whitespace()}`}</Text>
+      <View
+        testID="whitespace"
+        style={{ height: 20 }}
+        onPress={async () => {
+          const stats = await whitespaceDiff.stats();
+          whitespace.set(`${stats.added} ${stats.deleted} ${stats.hunks}`);
         }}
       />
     </View>

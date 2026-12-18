@@ -526,24 +526,27 @@ impl Statement for ProjectWorkspacePlan {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![self.control.clone()]
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.control.connection.require_same_writer(connection)?;
         self.control.owned_root()?;
-        match self.kind {
+        match &self.kind {
             WorkspaceProject::Register {
                 registration,
                 expected,
             } => EventLog::prepare_available_project_registration(
-                registration,
+                registration.clone(),
                 self.now,
-                expected,
+                expected.clone(),
                 self.id,
             )?
             .execute(connection),
-            WorkspaceProject::Select { identity, path } => {
-                EventLog::prepare_project_selection(self.id, identity, path, self.now)?
-                    .execute(connection)
-            }
+            WorkspaceProject::Select { identity, path } => EventLog::prepare_project_selection(
+                self.id,
+                identity.clone(),
+                path.clone(),
+                self.now,
+            )?
+            .execute(connection),
         }
     }
     fn committed(value: Self::Value) -> Self::Output {
@@ -567,13 +570,16 @@ impl<S: Statement> Statement for ProjectStatement<S> {
         retained.push(self.control.clone());
         retained
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn prepare(self) -> Result<Self, StoreError> {
         Ok(Self {
             statement: self.statement.prepare()?,
             ..self
         })
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.control.connection.require_same_writer(connection)?;
         self.control.owned_root()?;
         self.statement.execute(connection)

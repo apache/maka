@@ -33,7 +33,7 @@ use maka_event_log::{
 };
 use maka_goal::goal::{Arm, Meter, Pending, Repository, Saved, Status};
 use maka_plugin_core::operation::RecoveryRef;
-use maka_plugin_core::storage::{Mutation, Namespace};
+use maka_plugin_core::storage::{Data, Mutation, Namespace, Record, Store as _};
 use std::sync::{
     OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
@@ -83,22 +83,31 @@ impl Goals {
         self.storage.finish().await
     }
     pub fn execution_changed(&self) {
-        self.wake.notify_one();
+        if self.keeps_host_awake() {
+            self.wake.notify_one();
+        }
     }
-    fn written(&self) {
+    pub(super) fn written(&self) {
         self.awake.store(true, Ordering::Release);
         self.changed.send_modify(|_| {});
         self.wake.notify_one();
     }
-    pub(super) async fn save(&self, saved: Saved<BackgroundGrant>) -> Result<(), String> {
-        self.repository.save(saved).await.map_err(reason)?;
+    pub(super) async fn save_typed(
+        &self,
+        saved: Saved<BackgroundGrant>,
+    ) -> Result<(), maka_goal::goal::Error> {
+        self.repository.save(saved).await?;
         self.written();
         Ok(())
+    }
+    pub(super) async fn save(&self, saved: Saved<BackgroundGrant>) -> Result<(), String> {
+        self.save_typed(saved).await.map_err(reason)
     }
 }
 fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
     let goal = saved.goal;
     let note = goal.display_note().to_owned();
+    let elapsed_seconds = goal.elapsed_seconds();
     GoalDetail {
         id: goal.id,
         revision: saved.revision,
@@ -111,11 +120,7 @@ fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
             .token_budget
             .filter(|_| goal.consumed.missing == 0)
             .map(|budget| budget.saturating_sub(goal.consumed.known)),
-        elapsed_seconds: (goal.elapsed_ms
-            + goal
-                .active_since
-                .map_or(0, |start| maka_goal::goal::now_ms().saturating_sub(start)))
-            / 1000,
+        elapsed_seconds,
         created_at: goal.created_at,
         retry_at: goal.retry_at,
         consumed: goal.consumed,
@@ -198,12 +203,14 @@ impl Owner {
         let kind = BackgroundKind::Goal(id);
         match approval.backend {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
                 let model = ModelSelection {
+                    host_root_id,
                     connection_id,
                     model_id,
                     service_tier,
@@ -249,7 +256,7 @@ impl Owner {
         }
         Ok(())
     }
-    async fn goal_session_idle(&self, session: &str) -> Result<bool, String> {
+    async fn goal_session_tree_idle(&self, session: &str) -> Result<bool, String> {
         let runs = self.runs.state().await;
         if runs.closing {
             return Err("agent_closed".into());
@@ -258,12 +265,91 @@ impl Owner {
             return Ok(false);
         }
         drop(runs);
-        Ok(self
-            .durable
-            .session_quiescence(self.run_owner(), session.to_owned())
+        self.durable
+            .session_tree_admits_run(self.run_owner(), session.to_owned(), self.prefix.clone())
             .await
-            .map_err(reason)?
-            .admits_run())
+            .map_err(reason)
+    }
+    pub(super) async fn retire_goal(&self, session: &str) -> Result<(), GoalRetirementError> {
+        let _gate = self.goals.gate.lock().await;
+        match self.goals.repository.read(session).await {
+            Ok(Some(mut saved)) => {
+                if saved.goal.status.terminal() && saved.goal.pending.is_none() {
+                    return Ok(());
+                }
+                if !saved.goal.status.terminal() {
+                    saved
+                        .goal
+                        .control(maka_goal::goal::Control::Cancel)
+                        .map_err(GoalRetirementError::permanent)?;
+                }
+                saved.goal.pending = None;
+                self.goals
+                    .save_typed(saved)
+                    .await
+                    .map_err(GoalRetirementError::from)
+            }
+            Ok(None) => self.forget_goal(session, None).await,
+            Err(maka_goal::goal::Error::Invalid(error)) => {
+                let record = self
+                    .goals
+                    .storage
+                    .read(maka_goal::goal::record_key(session))
+                    .await
+                    .map_err(GoalRetirementError::from)?
+                    .filter(|record| record.data.value().is_some());
+                let Some(record) = record else {
+                    return self.forget_goal(session, None).await;
+                };
+                tracing::warn!(
+                    %session,
+                    %error,
+                    "Goal record is absent or invalid after Session removal"
+                );
+                self.forget_goal(session, Some(record)).await
+            }
+            Err(maka_goal::goal::Error::Storage(error)) => Err(error.into()),
+        }
+    }
+    async fn forget_goal(
+        &self,
+        session: &str,
+        record: Option<Record>,
+    ) -> Result<(), GoalRetirementError> {
+        let (revision, mut index) = self
+            .goals
+            .repository
+            .schedule_snapshot()
+            .await
+            .map_err(GoalRetirementError::from)?;
+        let scheduled = index.sessions.remove(session).is_some();
+        if !scheduled && record.is_none() {
+            return Ok(());
+        }
+        let mut mutations = Vec::new();
+        if scheduled {
+            mutations.push(Mutation {
+                key: "schedule".into(),
+                expected_revision: revision,
+                data: Data::Present(
+                    serde_json::to_value(index).map_err(GoalRetirementError::permanent)?,
+                ),
+            });
+        }
+        if let Some(record) = record {
+            mutations.push(Mutation {
+                key: maka_goal::goal::record_key(session),
+                expected_revision: Some(record.revision),
+                data: Data::Deleted,
+            });
+        }
+        self.goals
+            .storage
+            .batch(mutations)
+            .await
+            .map_err(GoalRetirementError::from)?;
+        self.goals.written();
+        Ok(())
     }
 
     pub async fn goal_change(
@@ -542,7 +628,7 @@ impl Statement for GoalMutation {
         vec![self.admission.clone(), self.gate.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<GoalCompletion>, StoreError> {
         let old =
@@ -578,7 +664,7 @@ impl Statement for GoalMutation {
         Ok(Prepared {
             value: GoalCompletion {
                 result,
-                goals: self.goals,
+                goals: self.goals.clone(),
             },
             changed,
             notification,
@@ -601,6 +687,51 @@ impl Statement for GoalMutation {
         )
     }
 }
+
+#[derive(Debug)]
+pub(super) enum GoalRetirementError {
+    Permanent(String),
+    Retryable(String),
+}
+
+impl GoalRetirementError {
+    fn permanent(error: impl std::fmt::Display) -> Self {
+        Self::Permanent(error.to_string())
+    }
+
+    fn retryable(error: impl std::fmt::Display) -> Self {
+        Self::Retryable(error.to_string())
+    }
+}
+
+impl std::fmt::Display for GoalRetirementError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Permanent(error) | Self::Retryable(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for GoalRetirementError {}
+
+impl From<maka_goal::goal::Error> for GoalRetirementError {
+    fn from(error: maka_goal::goal::Error) -> Self {
+        match error {
+            maka_goal::goal::Error::Invalid(error) => Self::permanent(error),
+            maka_goal::goal::Error::Storage(error) => error.into(),
+        }
+    }
+}
+
+impl From<maka_plugin_core::storage::StoreError> for GoalRetirementError {
+    fn from(error: maka_plugin_core::storage::StoreError) -> Self {
+        match error {
+            maka_plugin_core::storage::StoreError::Retired => Self::permanent(error),
+            _ => Self::retryable(error),
+        }
+    }
+}
+
 fn reason(error: impl std::fmt::Display) -> String {
     error.to_string()
 }

@@ -35,8 +35,9 @@ use std::sync::Arc;
 
 pub(crate) mod sql;
 pub(crate) use sql::{
-    consume, consume_cell_approval, consume_external_approval, validate_approval,
-    validate_approval_refusal, validate_cell_approval,
+    CellApprovalDecision, check_cell_approval_with_view, consume, consume_cell_approval_with_view,
+    consume_external_approval, validate_approval, validate_approval_refusal,
+    validate_cell_approval,
 };
 
 #[expect(
@@ -94,9 +95,16 @@ impl InteractionsStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }
     }
-    /// Subscribe before reading pending; notifications are hints, SQL is truth.
+    /// Live authority monitors also depend on cross-Session profile revocations.
     pub fn subscribe(&self) -> Result<tokio::sync::watch::Receiver<()>, StoreError> {
         self.data.subscribe_changes()
+    }
+    /// Subscribe before reading pending; notifications are hints, SQL is truth.
+    pub fn subscribe_session(
+        &self,
+        session: &str,
+    ) -> Result<maka_event_log::SessionSubscription, StoreError> {
+        self.data.subscribe_session(session)
     }
     pub async fn read(
         &self,
@@ -130,6 +138,16 @@ impl InteractionsStore {
         self.data
             .query(ReadPending(session.to_owned(), after, limit))
             .await
+    }
+    pub async fn pending_all(&self, owner: RunOwner) -> Result<Vec<InteractionRecord>, StoreError> {
+        if owner.deployment.is_nil() {
+            return Err(crate::store::invalid("missing interaction owner"));
+        }
+        owner
+            .namespace
+            .validate()
+            .map_err(|error| crate::store::invalid(error.to_string()))?;
+        self.data.query(ReadPendingAll(owner)).await
     }
     pub async fn establish(
         &self,
@@ -172,7 +190,7 @@ impl InteractionsStore {
         result: F,
     ) -> Result<DataChange, StoreError>
     where
-        F: FnOnce(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
+        F: Fn(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
     {
         let answer = Answer(session.to_owned(), request.to_owned(), outcome);
         self.data.prepare_result(move |_| {
@@ -230,15 +248,15 @@ struct Establish {
 impl Statement for Establish {
     type Value = InteractionRecord;
     type Output = InteractionRecord;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.claim.with_current(&self.data, || {
             let (value, changed) = sql::establish(
                 c,
                 self.claim.run(),
                 self.head,
-                self.record,
-                self.approval,
-                self.contents,
+                self.record.clone(),
+                self.approval.clone(),
+                self.contents.clone(),
             )?;
             let session = value.execution.session_id.clone();
             Ok(prepared(value, changed, session))
@@ -260,23 +278,23 @@ struct AnswerResult<F> {
 }
 impl<F> Statement for AnswerResult<F>
 where
-    F: FnOnce(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
+    F: Fn(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
 {
     type Value = serde_json::Value;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![self.guard.clone()]
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let Answer(session, request, outcome) = self.answer;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let Answer(session, request, outcome) = &self.answer;
         let (value, changed) = sql::fenced_answer(
             connection,
-            &session,
-            &request,
-            outcome,
+            session,
+            request,
+            outcome.clone(),
             self.caller.as_ref(),
         )?;
-        let prepared = prepared(value, changed, session);
+        let prepared = answer_prepared(value, changed, session.clone());
         Ok(Prepared {
             value: (self.result)(prepared.value)?,
             changed: prepared.changed,
@@ -291,10 +309,10 @@ where
 impl Statement for Answer {
     type Value = InteractionRecord;
     type Output = InteractionRecord;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (value, changed) = sql::answer(c, &self.0, &self.1, self.2)?;
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let (value, changed) = sql::answer(c, &self.0, &self.1, self.2.clone())?;
         let session = value.execution.session_id.clone();
-        Ok(prepared(value, changed, session))
+        Ok(answer_prepared(value, changed, session))
     }
     fn committed(value: Self::Value) -> Self::Output {
         value
@@ -311,6 +329,18 @@ fn rejection(error: &StoreError) -> bool {
             | StoreError::EventConflict
     )
 }
+
+fn answer_prepared<T>(value: T, changed: bool, session: String) -> Prepared<T> {
+    let mut answer = prepared(value, changed, session);
+    // An answer can commit the approval fact that makes a parked Run runnable.
+    if changed {
+        answer.notification = answer
+            .notification
+            .with_topic(maka_event_log::CommitTopic::RunScheduling);
+    }
+    answer
+}
+
 fn prepared<T>(value: T, changed: bool, session: String) -> Prepared<T> {
     Prepared {
         value,
@@ -343,6 +373,13 @@ impl Query for ReadPending {
     type Output = Pending;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::pending(c, &self.0, self.1.as_ref(), self.2)
+    }
+}
+struct ReadPendingAll(RunOwner);
+impl Query for ReadPendingAll {
+    type Output = Vec<InteractionRecord>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::pending_all(c, &self.0)
     }
 }
 struct Grants(
@@ -379,9 +416,9 @@ struct Rebuild(String);
 impl Statement for Rebuild {
     type Value = u64;
     type Output = u64;
-    fn execute(self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
         let revision = sql::rebuild(c, &self.0)?;
-        Ok(prepared(revision, true, self.0))
+        Ok(prepared(revision, true, self.0.clone()))
     }
     fn committed(value: u64) -> u64 {
         value

@@ -16,10 +16,19 @@
 //! The touch selection remembers the range it made. As soon as the
 //! selection is something else (typing, a command, a tap elsewhere), the
 //! handles are gone and the menu closes, as the code `Editor`'s do.
+//!
+//! On Android a tap that places the caret also shows the insertion handle
+//! under it, as Android's own text views do (iOS has none): a finger
+//! drags it to move the caret, a tap on it opens the menu at the caret
+//! (Paste), and it goes as the caret moves any other way (typing, a
+//! command), the editor loses the focus, or after a few seconds untouched.
+//! Its knob is the `selectionHandle` part, as the selection's handles'.
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use nsh_core::{EditAction, PayloadValue, element::EventPayload, keymap::Modifiers, prelude::*};
+use nsh_core::{
+    EditAction, PayloadValue, element::EventPayload, keymap::Modifiers, platform::Os, prelude::*,
+};
 
 use super::{
     controller::{Rv, word_at},
@@ -46,6 +55,15 @@ const HANDLE_WIDTH: f32 = 32.0;
 const KNOB_ROOM: f32 = 16.0;
 /// The knob's default diameter.
 const KNOB: f32 = 10.0;
+/// The width of a selection handle's stem, the bar along the end's line
+/// (iOS's text views draw one, as a selectable view's handles do).
+const STEM: f32 = 2.0;
+/// How long the insertion handle stays untouched before it goes (Android's
+/// text views hide theirs after about four seconds).
+const CARET_HANDLE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How far, in points, the finger on the insertion handle moves before the
+/// touch is a drag rather than a tap.
+const CARET_DRAG_SLOP: f32 = 6.0;
 
 /// An end of the touch selection, and its handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +85,19 @@ struct HandleDrag {
     /// The scroll offset at the grant (the text moves under the finger as
     /// it scrolls).
     scroll: Points,
+}
+
+/// The insertion handle being dragged.
+#[derive(Debug, Clone, Copy)]
+struct CaretDrag {
+    /// The middle of the caret's line at the grant, in the content box.
+    anchor: Point<Points>,
+    /// The finger at the grant, in the root view.
+    origin: Point<Points>,
+    /// The scroll offset at the grant.
+    scroll: Points,
+    /// The finger went past the slop: it drags (else, lifted, it tapped).
+    moved: bool,
 }
 
 /// Where the edit menu was last opened.
@@ -92,11 +123,19 @@ struct Inner {
     last_tap: Option<Point<Points>>,
     tap_timer: Option<Spawned<()>>,
     menu: Menu,
+    /// The open menu came from a right click (a desktop's pointer), not a
+    /// touch: its actions leave no touch selection behind.
+    pointer_menu: bool,
     /// A long press selected: the menu opens as the finger lifts, as the
     /// platforms' text views open it.
     menu_on_lift: bool,
     /// The finger sweeps after a long press (the content has the touches).
     sweeping: bool,
+    /// The caret a tap placed while the insertion handle shows under it
+    /// (Android); `None` once the caret moved any other way.
+    caret: Option<usize>,
+    caret_drag: Option<CaretDrag>,
+    caret_timer: Option<Spawned<()>>,
 }
 
 impl Default for Inner {
@@ -108,8 +147,12 @@ impl Default for Inner {
             last_tap: None,
             tap_timer: None,
             menu: Menu::Closed,
+            pointer_menu: false,
             menu_on_lift: false,
             sweeping: false,
+            caret: None,
+            caret_drag: None,
+            caret_timer: None,
         }
     }
 }
@@ -153,6 +196,31 @@ impl Touch {
         false
     }
 
+    /// Drops the insertion handle; whether it was shown.
+    fn drop_caret_handle(&self) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(task) = inner.caret_timer.take() {
+            task.cancel();
+        }
+        inner.caret_drag = None;
+        inner.caret.take().is_some()
+    }
+
+    /// (Re)starts the insertion handle's timeout: untouched, it goes.
+    fn arm_caret_timer(&self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(task) = inner.caret_timer.take() {
+            task.cancel();
+        }
+        let touch = self.clone();
+        inner.caret_timer = Some(set_timeout(CARET_HANDLE_TIMEOUT, move || {
+            let dragging = touch.inner.borrow().caret_drag.is_some();
+            if !dragging && touch.drop_caret_handle() {
+                touch.bump();
+            }
+        }));
+    }
+
     fn forget_tap(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.last_tap = None;
@@ -174,6 +242,24 @@ fn contains(b: Bounds<Points>, p: Point<Points>, slop: f32) -> bool {
         && p.x <= b.origin.x + b.size.width + px(slop)
         && p.y >= b.origin.y - px(slop)
         && p.y <= b.origin.y + b.size.height + px(slop)
+}
+
+/// Whether the platform's text views carry an insertion handle under the
+/// caret a tap placed: Android's do, iOS's and the desktop's do not.
+fn has_caret_handle() -> bool {
+    os() == Os::Android
+}
+
+/// The hit area of the insertion handle under `caret` (the caret box in
+/// the content box): the line's height and the knob's room below it.
+pub(crate) fn caret_handle_box(caret: Bounds<Points>) -> Bounds<Points> {
+    handle_box(Edge::End, caret)
+}
+
+/// Whether the finger moved from `origin` to `page` far enough to drag.
+fn past_slop(origin: Point<Points>, page: Point<Points>) -> bool {
+    let (dx, dy) = ((page.x - origin.x).0, (page.y - origin.y).0);
+    dx * dx + dy * dy > CARET_DRAG_SLOP * CARET_DRAG_SLOP
 }
 
 /// The selection a long press's sweep makes from the word it selected
@@ -208,6 +294,32 @@ pub(crate) fn handle_box(edge: Edge, caret: Bounds<Points>) -> Bounds<Points> {
         Point::new(caret.origin.x - px(HANDLE_WIDTH / 2.0), top),
         Size::new(px(HANDLE_WIDTH), caret.size.height + px(KNOB_ROOM)),
     )
+}
+
+/// `handle` (a handle's hit area in the content box, as [`handle_box`]
+/// makes it for `edge`) in the viewport, `scroll_y` scrolled down a
+/// `viewport` tall: `None` once the middle of the end's line is out of
+/// it, so a handle goes with its line as the text scrolls away instead of
+/// being drawn over what is around the editor.
+pub(crate) fn handle_in_viewport(
+    edge: Edge,
+    handle: Bounds<Points>,
+    scroll_y: Points,
+    viewport: Size<Points>,
+) -> Option<Bounds<Points>> {
+    let line = handle.size.height - px(KNOB_ROOM);
+    let line_top = match edge {
+        Edge::Start => handle.origin.y + px(KNOB_ROOM),
+        Edge::End => handle.origin.y,
+    } - scroll_y;
+    let middle = line_top + line / 2.0;
+    if middle < px(0.0) || middle > viewport.height {
+        return None;
+    }
+    Some(Bounds::new(
+        Point::new(handle.origin.x, handle.origin.y - scroll_y),
+        handle.size,
+    ))
 }
 
 /// `selection`'s box grown by the room the handles' knobs hang in, above
@@ -265,6 +377,10 @@ impl Rv {
             }
             self.touch.bump();
         }
+        let caret = self.touch.inner.borrow().caret;
+        if caret.is_some_and(|at| !s.empty() || s.head() != at) && self.touch.drop_caret_handle() {
+            self.touch.bump();
+        }
         let stale = match menu {
             Menu::Closed => false,
             Menu::Selection(from, to) => (from, to) != (s.from(), s.to()),
@@ -303,6 +419,13 @@ impl Rv {
                 return;
             }
         }
+        // A tap on the insertion handle (when the press reaches the content
+        // too) opens the menu at the caret, as a tap on the handle does.
+        if self.caret_handle_at().is_some_and(|b| contains(b, at, 0.0)) {
+            self.touch.arm_caret_timer();
+            self.open_edit_menu();
+            return;
+        }
         let before = {
             let state = self.session.state();
             let s = state.selection();
@@ -315,6 +438,119 @@ impl Rv {
         let state = self.session.state();
         let s = state.selection();
         if !open && before.is_some() && s.empty() && Some(s.head()) == before {
+            self.open_edit_menu();
+        }
+        self.show_caret_handle();
+    }
+
+    /// Shows the insertion handle under the caret a tap placed (Android),
+    /// while the editor has the focus and the text can change.
+    fn show_caret_handle(&self) {
+        if !has_caret_handle() || !self.editable() {
+            return;
+        }
+        let head = {
+            let state = self.session.state();
+            let s = state.selection();
+            (s.empty() && s.as_text().is_some()).then(|| s.head())
+        };
+        let Some(head) = head else { return };
+        self.touch.inner.borrow_mut().caret = Some(head);
+        self.touch.arm_caret_timer();
+        self.touch.bump();
+    }
+
+    /// The hit area of the insertion handle, in the content box, while it
+    /// shows.
+    fn caret_handle_at(&self) -> Option<Bounds<Points>> {
+        let at = self.touch.inner.borrow().caret?;
+        if !self.focused.get_untracked() {
+            return None;
+        }
+        let state = self.session.state();
+        let s = state.selection();
+        if !s.empty() || s.head() != at {
+            return None;
+        }
+        self.geo
+            .borrow()
+            .caret_rect(s.head(), s.affinity())
+            .map(caret_handle_box)
+    }
+
+    /// A finger took the insertion handle, at `page` in the root view.
+    pub(crate) fn begin_caret_drag(&self, page: Point<Points>) {
+        let Some(b) = self.caret_handle_at() else {
+            return;
+        };
+        let line = b.size.height - px(KNOB_ROOM);
+        let mut inner = self.touch.inner.borrow_mut();
+        if let Some(task) = inner.caret_timer.take() {
+            task.cancel();
+        }
+        inner.caret_drag = Some(CaretDrag {
+            anchor: Point::new(b.origin.x + px(HANDLE_WIDTH / 2.0), b.origin.y + line / 2.0),
+            origin: page,
+            scroll: self.scroll_y.get_untracked(),
+            moved: false,
+        });
+    }
+
+    /// The finger holding the insertion handle moved to `page`: the caret
+    /// follows the text point under the caret's line.
+    pub(crate) fn caret_drag_to(&self, page: Point<Points>) {
+        let Some(mut drag) = self.touch.inner.borrow().caret_drag else {
+            return;
+        };
+        if !drag.moved {
+            if !past_slop(drag.origin, page) {
+                return;
+            }
+            drag.moved = true;
+            self.touch.inner.borrow_mut().caret_drag = Some(drag);
+            self.close_edit_menu();
+        }
+        let scrolled = self.scroll_y.get_untracked() - drag.scroll;
+        let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
+        let Some(Hit::Text(pos, side)) = self.hit(at) else {
+            return;
+        };
+        let state = self.session.state();
+        let s = state.selection();
+        if s.empty() && s.head() == pos {
+            return;
+        }
+        let Ok(head) = state.doc().resolve(pos) else {
+            return;
+        };
+        // The handle follows the caret: noted before the selection moves,
+        // so the change does not take the handle away.
+        self.touch.inner.borrow_mut().caret = Some(pos);
+        // Near the viewport's edge the caret scrolls into view.
+        self.set_pointer_selection(
+            TextSelection::with_affinity(head.clone(), head, side).into(),
+            true,
+        );
+        self.touch.bump();
+    }
+
+    /// The finger let the insertion handle go: a tap opens the menu at the
+    /// caret (or closes it), a drag leaves the handle at the new caret.
+    pub(crate) fn end_caret_drag(&self) {
+        let Some(drag) = self.touch.inner.borrow_mut().caret_drag.take() else {
+            return;
+        };
+        if self.touch.inner.borrow().caret.is_none() {
+            return;
+        }
+        self.touch.arm_caret_timer();
+        if drag.moved {
+            return;
+        }
+        let open = self.touch.inner.borrow().menu != Menu::Closed;
+        if open {
+            self.close_edit_menu();
+        } else {
             self.open_edit_menu();
         }
     }
@@ -611,6 +847,16 @@ impl Rv {
             (Menu::Selection(s.from(), s.to()), bounds)
         } else {
             let caret = self.geo.borrow().caret_rect(s.head(), s.affinity());
+            // Clear of the insertion handle's knob below the line.
+            let caret = match self.caret_handle_at() {
+                Some(_) => caret.map(|c| {
+                    Bounds::new(
+                        c.origin,
+                        Size::new(c.size.width, c.size.height + px(KNOB_ROOM)),
+                    )
+                }),
+                None => caret,
+            };
             (Menu::Caret(s.head()), caret)
         };
         let (Some(bounds), Some(shift)) = (bounds, self.page_shift()) else {
@@ -621,8 +867,58 @@ impl Rv {
             return self.close_edit_menu();
         }
         let page = Bounds::new(bounds.origin - shift, bounds.size);
-        self.touch.inner.borrow_mut().menu = menu;
+        {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = menu;
+            inner.pointer_menu = false;
+        }
         self.input.open_edit_menu(page, actions);
+    }
+
+    /// A secondary press (a right click) at `at` (in the content box),
+    /// `page` in the root view, on the desktops: the edit menu opens at the
+    /// pointer, as the platforms' text views open theirs. A press inside
+    /// the selection keeps it; one elsewhere moves the caret there first.
+    pub(crate) fn secondary_press(&self, at: Point<Points>, page: Point<Points>) {
+        self.focus();
+        let hit = self.hit(at);
+        let state = self.session.state();
+        let s = state.selection();
+        let inside = !s.empty()
+            && hit.is_some_and(|h| {
+                let pos = match h {
+                    Hit::Text(pos, _) | Hit::Node(pos) => pos,
+                };
+                (s.from()..=s.to()).contains(&pos)
+            });
+        if !inside
+            && let Some(Hit::Text(pos, side)) = hit
+            && let Ok(head) = state.doc().resolve(pos)
+        {
+            self.set_pointer_selection(
+                TextSelection::with_affinity(head.clone(), head, side).into(),
+                false,
+            );
+        }
+        let state = self.session.state();
+        let s = state.selection();
+        let all: Selection = AllSelection::new(state.doc()).into();
+        let all_selected =
+            (s.from(), s.to()) == (all.from(), all.to()) || state.doc().text_content().is_empty();
+        let actions = menu_actions(!s.empty(), self.editable(), all_selected);
+        if actions.is_empty() {
+            return self.close_edit_menu();
+        }
+        {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = match s.empty() {
+                true => Menu::Caret(s.head()),
+                false => Menu::Selection(s.from(), s.to()),
+            };
+            inner.pointer_menu = true;
+        }
+        self.input
+            .open_edit_menu(Bounds::new(page, Size::new(px(0.0), px(0.0))), actions);
     }
 
     /// Closes the edit menu, if the editor opened one.
@@ -673,7 +969,11 @@ impl Rv {
             _ => None,
         });
         // The platform closed its menu as the action was chosen.
-        self.touch.inner.borrow_mut().menu = Menu::Closed;
+        let pointer = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = Menu::Closed;
+            std::mem::take(&mut inner.pointer_menu)
+        };
         match action {
             Some(EditAction::Copy) => self.copy(),
             Some(EditAction::Cut) => {
@@ -684,7 +984,12 @@ impl Rv {
             }
             Some(EditAction::SelectAll) => {
                 self.select_all();
-                self.take_touch_selection();
+                // A touch selection takes handles and its menu again; a
+                // right click's menu stays closed, as the desktops' text
+                // views leave it.
+                if !pointer {
+                    self.take_touch_selection();
+                }
             }
             _ => {}
         }
@@ -711,8 +1016,117 @@ pub(crate) fn handles(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// The insertion handle, while a tap's caret has it (Android) and the
+/// editor has the focus.
+pub(crate) fn caret_handles(rv: Rv) -> impl IntoElement {
+    let shown = {
+        let rv = rv.clone();
+        move || {
+            rv.sel_rev.get();
+            rv.touch.rev.get();
+            rv.focused.get() && rv.touch.inner.borrow().caret.is_some()
+        }
+    };
+    when(shown, move || caret_handle(rv.clone()))
+}
+
+/// The insertion handle under the caret (Android): a hit area below the
+/// caret's line holding the knob (the `selectionHandle` part), placed in
+/// the viewport (the editor's handle layer).
+fn caret_handle(rv: Rv) -> impl IntoElement {
+    let at = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.sel_rev.get();
+            rv.layout_rev.get();
+            rv.doc_rev.get();
+            rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
+            rv.caret_handle_at()
+                .and_then(|b| handle_in_viewport(Edge::End, b, scroll_y, viewport))
+        })
+    };
+    let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
+    let knob = parts(
+        view()
+            .w(px(KNOB))
+            .h(px(KNOB))
+            .rounded_full()
+            .bg(move || theme().primary)
+            .pointer_events(PointerEvents::None),
+        &rv,
+        &[Part::SelectionHandle],
+    );
+    let slot = view()
+        .h(px(KNOB_ROOM))
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None)
+        .child(knob);
+    let line = view().h(height).pointer_events(PointerEvents::None);
+    let (grant, mov, release, terminate) = (rv.clone(), rv.clone(), rv.clone(), rv);
+    view()
+        .absolute()
+        .left(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.x)))
+        .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
+        .w(px(HANDLE_WIDTH))
+        .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
+        .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
+            if at.get_untracked().is_some() {
+                request.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |e: &ResponderEvent| grant.begin_caret_drag(e.page))
+        .on_responder_move(move |e: &ResponderEvent| mov.caret_drag_to(e.page))
+        .on_responder_release(move |_: &ResponderEvent| release.end_caret_drag())
+        .on_responder_terminate(move |_: &ResponderEvent| terminate.end_caret_drag())
+        .child(line)
+        .child(slot)
+}
+
+/// Whether a selection handle has a stem along the end's line under its
+/// knob: iOS's text views draw one; Android's handles are a knob alone.
+fn has_stem() -> bool {
+    os() != Os::Android
+}
+
+/// The paint a handle's knob and stem share: the tint, or the color the
+/// handle's parts give the knob.
+fn handle_paint() -> View {
+    view()
+        .bg(move || theme().primary)
+        .pointer_events(PointerEvents::None)
+}
+
+/// A selection handle's stem, the line's height, painted as `paint` (the
+/// knob's paint, so styling the knob's color styles the stem's too). Only
+/// the paint's color shows: its box is clipped to the stem's box.
+fn stem(paint: View, height: impl Fn() -> Length + Clone + 'static) -> View {
+    view()
+        .w(px(STEM))
+        .h(height.clone())
+        .items_center()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        // At least the line's height, whatever height the knob's parts give.
+        .child(
+            paint
+                .w(px(STEM))
+                .h(height.clone())
+                .min_h(height)
+                .flex_shrink_0(),
+        )
+}
+
 /// `edge`'s handle: a hit area around the end, holding the knob (the
-/// `selectionHandle` part).
+/// `selectionHandle` part) and, on iOS, the stem along the end's line,
+/// placed in the viewport (the editor's handle layer).
 fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
     let at = {
         let rv = rv.clone();
@@ -721,7 +1135,9 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
             rv.layout_rev.get();
             rv.doc_rev.get();
             rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
             rv.handle_at(edge)
+                .and_then(|b| handle_in_viewport(edge, b, scroll_y, viewport))
         })
     };
     let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
@@ -739,13 +1155,23 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
         &rv,
         list,
     );
+    let stem = has_stem().then(|| stem(parts(handle_paint(), &rv, list), height));
+    // With a stem, the knob ends it: above the start's, below the end's.
     let slot = view()
         .h(px(KNOB_ROOM))
         .items_center()
-        .justify_center()
         .pointer_events(PointerEvents::None)
         .child(knob);
-    let line = view().h(height).pointer_events(PointerEvents::None);
+    let slot = match (stem.is_some(), edge) {
+        (false, _) => slot.justify_center(),
+        (true, Edge::Start) => slot.justify_end(),
+        (true, Edge::End) => slot.justify_start(),
+    };
+    let line = view()
+        .h(height)
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .children(stem);
     let (grant, mov, release, terminate) = (rv.clone(), rv.clone(), rv.clone(), rv);
     let el = view()
         .absolute()
@@ -753,6 +1179,11 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
         .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
         .w(px(HANDLE_WIDTH))
         .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if at.get_untracked().is_some() {
                 request.claim();
@@ -827,6 +1258,31 @@ mod tests {
             0.0
         ));
         assert!(!contains(end, Point::new(px(48.0), px(19.0)), 0.0));
+    }
+
+    #[test]
+    fn the_insertion_handle_hangs_below_the_caret() {
+        let caret = Bounds::new(Point::new(px(48.0), px(20.0)), Size::new(px(0.0), px(20.0)));
+        let b = caret_handle_box(caret);
+        assert_eq!(b.origin.y, px(20.0));
+        assert_eq!(b.size.height, px(20.0 + KNOB_ROOM));
+        assert_eq!(b.origin.x + b.size.width / 2.0, px(48.0));
+        // The knob below the line takes the finger.
+        assert!(contains(
+            b,
+            Point::new(px(48.0), px(40.0 + KNOB_ROOM / 2.0)),
+            0.0
+        ));
+    }
+
+    #[test]
+    fn a_finger_on_the_insertion_handle_drags_only_past_the_slop() {
+        let o = Point::new(px(10.0), px(10.0));
+        assert!(!past_slop(o, Point::new(px(13.0), px(13.0))));
+        assert!(past_slop(
+            o,
+            Point::new(px(10.0), px(10.0 + CARET_DRAG_SLOP + 1.0))
+        ));
     }
 
     #[test]

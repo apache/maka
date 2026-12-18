@@ -17,9 +17,7 @@
  * under the License.
  */
 
-// Fixed projection called on the existing injected utility object. DOM handles
-// live only in the caller's CDP object group; stable references belong to Tab.
-function visibleDom(request) {
+function visibleDom(request, protectedInput) {
   const view = window.visualViewport;
   const viewport = view
     ? [view.offsetLeft, view.offsetTop, view.offsetLeft + view.width, view.offsetTop + view.height]
@@ -58,29 +56,9 @@ function visibleDom(request) {
     'tab',
     'textbox',
   ]);
-  const attributes = [
-    'aria-disabled',
-    'aria-label',
-    'contenteditable',
-    'href',
-    'name',
-    'placeholder',
-    'role',
-    'title',
-    'type',
-    'value',
-  ];
-  const booleans = ['checked', 'disabled', 'multiple', 'readonly', 'required', 'selected'];
   const omitted = new Set(['noscript', 'script', 'style', 'template']);
   const name = (element) => (element.localName || element.nodeName || '').toLowerCase();
   const space = (text) => text.replace(/\s+/g, ' ').trim();
-  const escape = (text) =>
-    text
-      .replace(/[\t\n\f\r]+/g, ' ')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;');
   const rectangle = (element) => {
     const style = window.getComputedStyle(element);
     if (
@@ -101,7 +79,7 @@ function visibleDom(request) {
       )
         return [rect.left, rect.top, rect.right, rect.bottom];
   };
-  const text = (root) => {
+  const text = (root, skip) => {
     const words = [];
     const pending = [root];
     let count = 0;
@@ -113,7 +91,10 @@ function visibleDom(request) {
           words.push(word);
           count += word.length + 1;
         }
-      } else if (node.nodeType !== 1 || !omitted.has(name(node))) {
+      } else if (
+        node.nodeType !== 1 ||
+        (node !== skip && !omitted.has(name(node)) && !protectedInput(node))
+      ) {
         const children = [...(node.childNodes || []), ...(node.shadowRoot?.childNodes || [])];
         pending.push(...children.reverse());
       }
@@ -156,30 +137,75 @@ function visibleDom(request) {
         frames.push({
           order: ordinal,
           element,
-          rect: bounds,
+          rect: [
+            bounds[0] + element.clientLeft,
+            bounds[1] + element.clientTop,
+            bounds[2] - element.clientLeft,
+            bounds[3] - element.clientTop,
+          ],
           size: [
             element.clientWidth > 0 ? element.clientWidth : bounds[2] - bounds[0],
             element.clientHeight > 0 ? element.clientHeight : bounds[3] - bounds[1],
           ],
         });
     }
-    if (interactive(element) && rectangle(element)) {
-      const values = [];
-      for (const attribute of attributes) {
-        if (attribute === 'value' && this.makaProtectedInput(element)) continue;
-        const value = element.getAttribute(attribute);
-        if (value !== null && value !== '') values.push(attribute + '="' + escape(value) + '"');
-      }
-      for (const attribute of booleans)
-        if (element.hasAttribute(attribute)) values.push(attribute + '="true"');
-      const label = text(element);
-      const prefix =
-        '<' + tag + ' node_id=__maka_dom_ref__' + (values.length ? ' ' + values.join(' ') : '');
-      const line = label ? prefix + '>' + escape(label) + '</' + tag + '>' : prefix + ' />';
-      const length = line.length + (items.length ? 1 : 0);
+    const rect = interactive(element) && rectangle(element);
+    if (rect) {
+      const inputType = tag === 'input' ? (element.getAttribute('type') || '').toLowerCase() : '';
+      const role =
+        element.getAttribute('role') ||
+        (tag === 'a' ? 'link' : inputType === 'file' ? 'file' : tag);
+      const labelText = () =>
+        element.labels?.length
+          ? space(Array.from(element.labels, (label) => text(label, element)).join(' ')).slice(
+              0,
+              160,
+            )
+          : '';
+      const description =
+        element.getAttribute('aria-label') ||
+        (tag !== 'button' && labelText()) ||
+        (!protectedInput(element) && text(element)) ||
+        labelText() ||
+        element.getAttribute('placeholder') ||
+        element.getAttribute('title') ||
+        element.getAttribute('alt') ||
+        (inputType === 'file' ? space(element.getAttribute('accept') || '') : '') ||
+        '';
+      const length = role.length + description.length;
       if (characters + length > request.maxChars) full = true;
       else {
-        items.push({ element, line, order: ordinal });
+        const point = [
+          (Math.max(rect[0], clip[0]) + Math.min(rect[2], clip[2])) / 2,
+          (Math.max(rect[1], clip[1]) + Math.min(rect[3], clip[3])) / 2,
+        ];
+        const row = {
+          element,
+          role,
+          name: description,
+          point,
+          order: ordinal,
+          bounds: [
+            Math.round(rect[0]),
+            Math.round(rect[1]),
+            Math.round(rect[2] - rect[0]),
+            Math.round(rect[3] - rect[1]),
+          ],
+        };
+        if (document.activeElement === element) row.focused = true;
+        if (inputType === 'checkbox' || inputType === 'radio') {
+          row.checked = Boolean(element.checked);
+        } else if (element.hasAttribute('aria-checked')) {
+          const ac = element.getAttribute('aria-checked');
+          if (ac === 'true' || ac === 'false') row.checked = ac === 'true';
+        } else if (
+          !protectedInput(element) &&
+          (tag === 'input' || tag === 'textarea' || tag === 'select')
+        ) {
+          const val = String(element.value ?? '').trim();
+          if (val) row.value = val.slice(0, 120);
+        }
+        items.push(row);
         characters += length;
       }
     }

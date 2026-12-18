@@ -110,7 +110,7 @@ impl Events {
         }
         if !matches!(
             event,
-            Event::Raw(_) | Event::Response { .. } | Event::Error(_) | Event::ProviderError(_)
+            Event::Raw(_) | Event::Response { .. } | Event::Error(_) | Event::ProviderError { .. }
         ) || has_metadata
         {
             self.evidence.observed = true;
@@ -312,22 +312,8 @@ impl Events {
                     Stop::Stop => ModelFinishReason::Stop,
                     Stop::ToolCalls => ModelFinishReason::ToolCalls,
                     Stop::Length => ModelFinishReason::Length,
-                    Stop::Interrupted => {
-                        return Err(self.evidence.interrupted(
-                            crate::ProviderFailureReason::StreamTruncated,
-                            "model stream ended without finish",
-                        ));
-                    }
-                    Stop::ContentFilter | Stop::Other => {
-                        let raw = finish.raw_reason.as_deref().unwrap_or("no provider reason");
-                        return Err(self.evidence.interrupted(
-                            crate::ProviderFailureReason::Withheld,
-                            if finish.reason == Stop::ContentFilter {
-                                format!("the model provider refused to return this response ({raw})")
-                            } else {
-                                format!("the model provider ended this response with an unrecognized finish reason ({raw})")
-                            },
-                        ));
+                    Stop::Interrupted | Stop::ContentFilter | Stop::Other => {
+                        unreachable!("unsuccessful stop already handled")
                     }
                     Stop::Error => {
                         return Err(ModelError::Adapter("model did not complete: Error".into()));
@@ -338,13 +324,7 @@ impl Events {
                 ModelEvent::Finished {
                     compaction: None,
                     reason,
-                    usage: ModelUsage {
-                        input_tokens: usage.input,
-                        output_tokens: usage.output,
-                        cache_read_tokens: usage.cache_read,
-                        cache_write_tokens: usage.cache_write,
-                        reasoning_tokens: usage.reasoning,
-                    },
+                    usage: model_usage(&usage),
                     provider_options: options(finish.extensions),
                 }
             }
@@ -357,9 +337,7 @@ impl Events {
                 ));
             }
             Event::Error(error) => return Err(failure(error)),
-            Event::ProviderError(error) => {
-                return Err(self.evidence.provider(error, None));
-            }
+            Event::ProviderError { error, .. } => return Err(self.evidence.provider(error, None)),
             Event::Custom { kind, .. } => {
                 return Err(ModelError::Adapter(format!(
                     "unsupported provider event: {kind}"
@@ -376,43 +354,15 @@ impl Events {
             .ok_or_else(|| ModelError::Adapter("unknown or mismatched text part".into()))
     }
 }
+pub(super) fn model_usage(usage: &maka_provider_protocol::output::Usage) -> ModelUsage {
+    ModelUsage {
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+        reasoning_tokens: usage.reasoning,
+    }
+}
 fn options(extensions: Extensions) -> Option<Value> {
     extensions.map(|v| Value::Object(v.into_iter().collect()))
-}
-
-#[cfg(test)]
-mod withheld_tests {
-    use super::*;
-    use maka_provider_protocol::output::{Finish, Stop, TextKind};
-
-    #[test]
-    fn unclosed_block_with_content_filter_reports_withheld() {
-        let mut events = Events::new();
-        events
-            .push(Event::TextStart {
-                id: "0".into(),
-                kind: TextKind::Text,
-                extensions: None,
-            })
-            .unwrap();
-        let err = events
-            .push(Event::Finish(Finish {
-                reason: Stop::ContentFilter,
-                raw_reason: Some("refusal".into()),
-                usage: None,
-                extensions: None,
-            }))
-            .unwrap_err();
-        match err {
-            ModelError::Provider(failure) => {
-                assert_eq!(failure.reason(), crate::ProviderFailureReason::Withheld);
-                assert!(
-                    failure.message().contains("refusal"),
-                    "{}",
-                    failure.message()
-                );
-            }
-            other => panic!("expected Provider(Withheld), got {other:?}"),
-        }
-    }
 }

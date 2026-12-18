@@ -32,19 +32,13 @@ impl DriverModel {
         target: ReplayTarget<'_>,
         snapshot: &Snapshot,
         path: &[RunId],
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: Language,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
         let mut after = None;
         loop {
             let page = snapshot.model_messages(after, 256).await?;
-            let restricted = match (page.items.first(), page.items.last()) {
-                (Some((first, _)), Some((last, _))) => {
-                    snapshot.restricted_imported_parts(*first, *last).await?
-                }
-                _ => Default::default(),
-            };
             for (ordinal, message) in page.items {
                 if self.cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
@@ -85,8 +79,7 @@ impl DriverModel {
                                 part_ordinal as u64,
                                 reference,
                                 language,
-                                vision,
-                                restricted.contains(&(ordinal, part_ordinal as u64)),
+                                modalities,
                             )
                             .await?
                     {
@@ -120,7 +113,7 @@ impl DriverModel {
                                 },
                                 &content,
                                 language,
-                                vision,
+                                self.media_projection(modalities),
                                 false,
                                 None,
                                 &self.resources,
@@ -149,21 +142,11 @@ impl DriverModel {
                             }
                             messages.append(projected).await?;
                         }
-                        ImportedPart::Model { mut part } => {
+                        ImportedPart::Model { part } => {
                             if message.role != HistoricalRole::Assistant {
                                 return Err(RunError::InvalidInput(
                                     "imported model part requires assistant historical role".into(),
                                 ));
-                            }
-                            if let maka_agent_facts::model::ModelPart::ToolResult {
-                                output,
-                                provider_options,
-                                ..
-                            } = &mut part
-                                && restricted.contains(&(ordinal, part_ordinal as u64))
-                            {
-                                *output = json!({"gap": "Archived history output requires a fresh authorized read"});
-                                *provider_options = None;
                             }
                             if let Some(part) = target.part(&part, "", None)? {
                                 assistant.push(part);
@@ -192,7 +175,7 @@ impl DriverModel {
                                 },
                                 &result.body,
                                 language,
-                                vision,
+                                self.media_projection(modalities),
                                 &self.resources,
                                 &self.cancellation,
                             )

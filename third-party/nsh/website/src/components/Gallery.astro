@@ -84,15 +84,17 @@ const t = zh
     const frame = root.querySelector<HTMLIFrameElement>('[data-frame]');
     const buttons = [...root.querySelectorAll<HTMLButtonElement>('[data-width]')];
     const KEY = 'nsh-gallery-width';
-    const set = (mode: string) => {
+    const set = (mode: string, save = false) => {
       stage.dataset.mode = mode;
       for (const b of buttons) {
         b.setAttribute('aria-checked', String(b.dataset.width === mode));
         b.tabIndex = b.dataset.width === mode ? 0 : -1;
       }
-      try {
-        localStorage.setItem(KEY, mode);
-      } catch {}
+      if (save) {
+        try {
+          localStorage.setItem(KEY, mode);
+        } catch {}
+      }
     };
     let saved: string | null = null;
     try {
@@ -103,13 +105,14 @@ const t = zh
     for (const [i, b] of buttons.entries()) {
       b.addEventListener('click', () => {
         if (b.getAttribute('aria-checked') !== 'true') playSelect();
-        set(b.dataset.width!);
+        set(b.dataset.width!, true);
       });
       // A radio group: the arrows move the choice.
       b.addEventListener('keydown', (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
         const next = buttons[(i + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length];
-        set(next.dataset.width!);
+        set(next.dataset.width!, true);
         next.focus();
         e.preventDefault();
       });

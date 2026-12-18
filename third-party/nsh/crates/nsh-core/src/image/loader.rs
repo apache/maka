@@ -10,7 +10,12 @@
 //! - **Dedup**: one read per source key in flight; later requests wait on it.
 //! - **Pools**: reads and downloads ([`DOWNLOADS`] at once, [`PER_HOST`] to
 //!   one host) apart from decodes ([`decoders`]), so a slow network never
-//!   holds a decode. Both take the highest [`Priority`] first.
+//!   holds a decode. The read threads start on the first read that is not
+//!   in memory, decode threads one at a time as decodes wait, so an app whose
+//!   images are all in memory runs no read thread. Both take the highest
+//!   [`Priority`] first; the read queue
+//!   is bounded ([`MAX_QUEUED`]), and a full one turns away its lowest
+//!   priority.
 //! - **Cancellation**: dropping a [`Ticket`] stops waiting; a load nobody
 //!   waits for any more is dropped from its queue, or stops between two
 //!   chunks of its download.
@@ -28,7 +33,7 @@
 //!   size, an SVG parsed again or `Image.getSize` reads nothing again. An
 //!   entry over a quarter of it is not kept.
 //!
-//! [`super::Images`] adds the decoded images (L4, [`super::MemoryCache`]) on top.
+//! [`Images`] adds the decoded images (L4, [`super::memory`]) on top.
 //!
 //! Callbacks run on the pools' threads: a backend hands their results to
 //! its main thread.
@@ -53,7 +58,10 @@ pub const DOWNLOADS: usize = 6;
 /// Downloads to one host at once.
 pub const PER_HOST: usize = 4;
 
-/// The largest HTTP response body read.
+/// Reads waiting at most: past it, the lowest priority is turned away.
+pub const MAX_QUEUED: usize = 512;
+
+/// The largest response or file read.
 pub const MAX_BYTES: u64 = 64 << 20;
 
 /// How long a request may take, start to end.
@@ -82,18 +90,9 @@ pub fn decoders() -> usize {
     cores.saturating_sub(1).clamp(1, 4)
 }
 
-/// Where a surface's bundled (`asset:/…`) files are.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum AssetBase {
-    /// Served over HTTP (the dev server): `http://host:port/assets/`.
-    Http(String),
-    /// A directory on disk.
-    Directory(PathBuf),
-    /// Directories on disk, looked in in order: a file is the first
-    /// directory's that has it (the app's own files, then an embedding
-    /// app's, say).
-    Directories(Vec<PathBuf>),
-}
+/// Of every target ([in `image`](super::AssetBase)); its files are read
+/// here.
+pub use super::AssetBase;
 
 impl AssetBase {
     /// The file of `path` (relative, `/`-separated) on disk: in the first
@@ -127,28 +126,28 @@ impl AssetBase {
         dirs.iter()
             .any(|dir| path.starts_with(crate::access::lexical(dir)))
     }
-}
 
-type AssetReader = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync;
-
-/// Reads an `asset:/…` URI for [`Context::read_asset`]: blocking.
-/// Clones share its identity; a new reader has its own cache entries.
-#[derive(Clone)]
-pub struct ReadAsset {
-    id: u64,
-    read: Arc<AssetReader>,
-}
-
-impl ReadAsset {
-    /// Creates a reader with its own cache identity.
-    pub fn new(read: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'static) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            read: Arc::new(read),
-        }
+    /// Whether `file`, a path [`file`](Self::file) gave, is one of the
+    /// files of its directories with the links of both resolved: a link
+    /// inside the directories that leads out of them is not (a directory
+    /// reached through a link still holds its own). `false` over HTTP, and
+    /// for what cannot be resolved.
+    pub(crate) fn confines(&self, file: &std::path::Path) -> bool {
+        let dirs = match self {
+            AssetBase::Http(_) => return false,
+            AssetBase::Directory(dir) => std::slice::from_ref(dir),
+            AssetBase::Directories(dirs) => dirs.as_slice(),
+        };
+        let Ok(file) = crate::access::canonicalize(file) else {
+            return false;
+        };
+        dirs.iter()
+            .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
 }
+
+/// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.
+pub type ReadAsset = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// What a surface's loads go through.
 #[derive(Clone, Default)]
@@ -313,9 +312,9 @@ impl Location {
             Location::Url(url) => url.clone(),
             Location::File(path) => format!("file://{}", path.display()),
             Location::Data(uri) => uri.clone(),
-            Location::Memory(uri, _) => format!("inline:{uri}"),
+            Location::Memory(uri, _) => uri.to_string(),
             // An engine's reader resolves for that engine's app alone.
-            Location::Asset(uri, read) => format!("{uri}#{}", read.id),
+            Location::Asset(uri, read) => format!("{uri}#{:p}", Arc::as_ptr(read)),
         }
     }
 
@@ -452,11 +451,11 @@ impl Drop for Ticket {
 pub struct Loader {
     reads: Mutex<Reads>,
     ready: Condvar,
-    decodes: Mutex<BTreeMap<(Priority, Reverse<u64>), Decode>>,
+    decodes: Mutex<Decodes>,
     decode_ready: Condvar,
     encoded: Mutex<Encoded>,
     failures: Mutex<HashMap<String, (Instant, String)>>,
-    started: OnceLock<()>,
+    reads_started: OnceLock<()>,
     seq: AtomicU64,
 }
 
@@ -475,7 +474,7 @@ impl Default for Loader {
             decode_ready: Condvar::new(),
             encoded: Mutex::new(Encoded::new(ENCODED_BYTES)),
             failures: Mutex::default(),
-            started: OnceLock::new(),
+            reads_started: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
     }
@@ -529,14 +528,24 @@ impl ReadJob {
 /// A decode waiting for a thread.
 type Decode = Box<dyn FnOnce() + Send>;
 
+/// The decodes waiting and the threads that run them: a thread starts only
+/// when the waiting outnumber the idle threads, up to [`decoders`].
+#[derive(Default)]
+struct Decodes {
+    queue: BTreeMap<(Priority, Reverse<u64>), Decode>,
+    /// Decode threads started (they stay).
+    threads: usize,
+    /// Of them, those not running a decode.
+    idle: usize,
+}
+
 impl Loader {
-    fn start(&'static self) {
-        self.started.get_or_init(|| {
+    /// Starts the read threads, on the first read that is not in memory:
+    /// an app whose images are all in memory never has them.
+    fn start_reads(&'static self) {
+        self.reads_started.get_or_init(|| {
             for i in 0..DOWNLOADS {
-                spawn_thread(format!("nsh-image-io-{i}"), move || self.read_loop());
-            }
-            for i in 0..decoders() {
-                spawn_thread(format!("nsh-image-decode-{i}"), move || self.decode_loop());
+                let _ = spawn_thread(format!("nsh-image-io-{i}"), move || self.read_loop());
             }
         });
     }
@@ -565,7 +574,7 @@ impl Loader {
             done(Err(error));
             return Ticket::done();
         }
-        self.start();
+        self.start_reads();
         let mut reads = lock(&self.reads);
         // A read of the key may have ended since: it kept its bytes (or its
         // failure) before it left the jobs.
@@ -597,6 +606,11 @@ impl Loader {
             job.waiters.push(waiter);
             job.reprioritize();
         } else {
+            let Some(turned_away) = self.make_room(&mut reads, priority) else {
+                drop(reads);
+                (waiter.done)(Err("too many images are loading".into()));
+                return Ticket::done();
+            };
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             reads.jobs.insert(
                 key.clone(),
@@ -612,11 +626,33 @@ impl Loader {
                 },
             );
             drop(reads);
+            for waiter in turned_away {
+                (waiter.done)(Err("too many images are loading".into()));
+            }
             self.ready.notify_all();
             return self.read_ticket(key, id);
         }
         drop(reads);
         self.read_ticket(key, id)
+    }
+
+    /// Makes room in the queue for a read of `priority`: turns away the
+    /// newest waiting read of a lower priority when it is full. `None`: the
+    /// new read is the one turned away.
+    fn make_room(&self, reads: &mut Reads, priority: Priority) -> Option<Vec<ReadWaiter>> {
+        let queued = reads.jobs.values().filter(|j| !j.running).count();
+        if queued < MAX_QUEUED {
+            return Some(Vec::new());
+        }
+        let lowest = reads
+            .jobs
+            .iter()
+            .filter(|(_, j)| !j.running && j.priority < priority)
+            .min_by_key(|(_, j)| (j.priority, Reverse(j.seq)))
+            .map(|(k, _)| k.clone())?;
+        let job = reads.jobs.remove(&lowest)?;
+        job.cancelled.store(true, Ordering::Relaxed);
+        Some(job.waiters)
     }
 
     fn read_ticket(&'static self, key: String, id: u64) -> Ticket {
@@ -744,13 +780,33 @@ impl Loader {
         priority: Priority,
         job: impl FnOnce() + Send + 'static,
     ) -> Ticket {
-        self.start();
         let key = (priority, Reverse(self.seq.fetch_add(1, Ordering::Relaxed)));
-        lock(&self.decodes).insert(key, Box::new(job));
-        self.decode_ready.notify_one();
+        let spawn = {
+            let mut decodes = lock(&self.decodes);
+            decodes.queue.insert(key, Box::new(job));
+            let spawn = decodes.queue.len() > decodes.idle && decodes.threads < decoders();
+            if spawn {
+                decodes.threads += 1;
+                decodes.idle += 1;
+            }
+            spawn.then_some(decodes.threads - 1)
+        };
+        match spawn {
+            Some(i) => {
+                if !spawn_thread(format!("nsh-image-decode-{i}"), move || self.decode_loop()) {
+                    // Not counted: a later decode tries again.
+                    let mut decodes = lock(&self.decodes);
+                    decodes.threads -= 1;
+                    decodes.idle -= 1;
+                    drop(decodes);
+                    self.decode_ready.notify_one();
+                }
+            }
+            None => self.decode_ready.notify_one(),
+        }
         Ticket::new(
             move || {
-                let job = lock(&self.decodes).remove(&key);
+                let job = lock(&self.decodes).queue.remove(&key);
                 // Captured values may drop other tickets; never drop them under
                 // the queue lock. A job already taken by a worker runs to its end.
                 drop(job);
@@ -762,20 +818,24 @@ impl Loader {
     fn decode_loop(&'static self) {
         loop {
             let job = {
-                let mut queue = lock(&self.decodes);
+                let mut decodes = lock(&self.decodes);
                 loop {
-                    match queue.pop_last() {
-                        Some((_, job)) => break job,
+                    match decodes.queue.pop_last() {
+                        Some((_, job)) => {
+                            decodes.idle -= 1;
+                            break job;
+                        }
                         None => {
-                            queue = self
+                            decodes = self
                                 .decode_ready
-                                .wait(queue)
+                                .wait(decodes)
                                 .unwrap_or_else(|e| e.into_inner());
                         }
                     }
                 }
             };
             job();
+            lock(&self.decodes).idle += 1;
         }
     }
 
@@ -838,9 +898,14 @@ fn next_read(reads: &Reads) -> Option<String> {
         .map(|(k, _)| k.clone())
 }
 
-fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name).spawn(f) {
-        log::error!("cannot start an image loader thread: {e}");
+/// Whether the thread started.
+fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool {
+    match std::thread::Builder::new().name(name).spawn(f) {
+        Ok(_) => true,
+        Err(e) => {
+            log::error!("cannot start an image loader thread: {e}");
+            false
+        }
     }
 }
 
@@ -870,7 +935,7 @@ fn read(
         }
         Location::Data(uri) => super::decode_data_uri(uri).map(|(_, bytes)| bytes.into()),
         Location::Memory(_, data) => Ok(data.clone()),
-        Location::Asset(uri, read) => (read.read)(uri).map(ImageData::from),
+        Location::Asset(uri, read) => read(uri).map(ImageData::from),
         Location::Url(url) => {
             fetch(url, context, cancelled, progress).map_err(|e| format!("{url}: {e}"))
         }
@@ -886,21 +951,31 @@ pub fn read_now(location: &Location, context: &Context) -> Result<ImageData, Str
     read(location, context, &AtomicBool::new(false), &mut |_, _| {})
 }
 
-/// Reads the file at `path`: for an app with `fs.read` roots, through the
+/// Reads up to [`MAX_BYTES`] from the file at `path`: for an app with `fs.read` roots, through the
 /// root that holds it, so a link made after the check is not followed out
 /// of it ([`crate::access::MediaFiles::open`]).
-fn read_file(
+pub fn read_file(
     path: &std::path::Path,
     files: &crate::access::MediaFiles,
 ) -> Result<ImageData, String> {
     use std::io::Read;
-    let mut file = match files.open(path) {
+    let file = match files.open(path) {
         Some(file) => file,
         None => std::fs::File::open(path),
     }
     .map_err(|e| e.to_string())?;
+    // Avoid allocating up to the limit for a known oversized file. The
+    // bounded read still covers growing files and streams of unknown size.
+    if file.metadata().is_ok_and(|info| info.len() > MAX_BYTES) {
+        return Err(format!("larger than {MAX_BYTES} bytes"));
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("larger than {MAX_BYTES} bytes"));
+    }
     Ok(bytes.into())
 }
 

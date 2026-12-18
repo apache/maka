@@ -7,7 +7,9 @@
 // whose `checked:` and `disabled:` classes follow the item.
 // Choosing one reports `onSelect` while the app owns the value, and closes
 // the menu unless `closeOnSelect` is false. An item's
-// `accessibilityDescription` is read after its name. Its script checks each.
+// `accessibilityDescription` is read after its name. A `destructive` item
+// has the attribute `data-destructive`, which its `data-destructive:`
+// classes read. Its script checks each.
 import { Text, View, signal } from "nsh";
 import { Menu, MenuItem } from "nsh/base";
 
@@ -65,8 +67,11 @@ function App() {
         <MenuItem testID="sort-size" role="menuitemradio" checked={sort() === "size"} onSelect={choose("size")}>
           <Text>SizeItem</Text>
         </MenuItem>
-        <MenuItem testID="plain">
+        <MenuItem testID="plain" class="data-destructive:bg-[#444444]">
           <Text>PlainItem</Text>
+        </MenuItem>
+        <MenuItem testID="delete" destructive class="data-destructive:bg-[#444444]">
+          <Text>DeleteItem</Text>
         </MenuItem>
       </Menu>
     </View>

@@ -27,7 +27,7 @@ use super::{
     NshOf,
     dep::{Dep, Origin, Ref},
     fetch::{Candidate, Fetch},
-    manifest::Manifest,
+    manifest::{Manifest, needs_later},
     relative,
 };
 use crate::rust_app::{NSH_REPOSITORY, Nsh, OWN_NSHM, VERSION};
@@ -65,7 +65,7 @@ impl Lock {
             Some(LOCK_VERSION) => serde_json::from_value(value)
                 .with_context(|| format!("{} is not valid", super::LOCK)),
             Some(v) if v > LOCK_VERSION => bail!(
-                "{} is of a newer nsh (format {v}): update nsh (`nsh update`)",
+                "{} is of a newer nsh (format {v}): update nsh (`nsh upgrade`)",
                 super::LOCK
             ),
             _ => Ok(Lock::default()),
@@ -191,6 +191,9 @@ pub(crate) fn resolve(
         dead_end: None,
         tries: 0,
     };
+    search
+        .fetch
+        .prefetch(&locked_downloads(deps, lock, fresh, search.fetch.root()));
     let mut chosen = BTreeMap::new();
     if !search.solve(&mut chosen)? {
         bail!(
@@ -203,6 +206,57 @@ pub(crate) fn resolve(
     let resolved: Vec<Resolved> = chosen.into_values().collect();
     check_specifiers(&resolved)?;
     Ok(resolved)
+}
+
+/// The crates.io packages of `lock` the search will install as locked and
+/// that are not installed: all the app reaches through the lock, which
+/// must hold each of them, else none (the search finds them one by one).
+fn locked_downloads(
+    deps: &[Dep],
+    lock: &Lock,
+    fresh: &dyn Fn(&str) -> bool,
+    root: &Path,
+) -> Vec<(String, Candidate)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut queue: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        if fresh(name) {
+            return Vec::new();
+        }
+        let Some(locked) = lock.find(name) else {
+            return Vec::new();
+        };
+        let Ok(candidate) = locked.candidate() else {
+            return Vec::new();
+        };
+        // The app asks for it elsewhere, or for another version: resolved
+        // anew, with what it depends on.
+        if let Some(dep) = deps.iter().find(|d| d.name == name)
+            && (locked.origin().ok().as_ref() != Some(&dep.origin)
+                || !candidate
+                    .version
+                    .as_ref()
+                    .is_some_and(|v| dep.version_req().matches(v)))
+            && !OWN_NSHM.contains(&name)
+        {
+            continue;
+        }
+        queue.extend(locked.dependencies.iter().map(String::as_str));
+        if !locked.origin().is_ok_and(|o| o == Origin::Registry)
+            // nsh's own nshm from crates.io is the version of this nsh.
+            || (OWN_NSHM.contains(&name) && locked.version != VERSION)
+            || locked.dir.as_ref().is_some_and(|d| root.join(d).is_dir())
+        {
+            continue;
+        }
+        out.push((name.to_owned(), candidate));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// A resolution in progress.
@@ -331,8 +385,8 @@ impl Search<'_> {
     /// Sends the requirements by version on nsh's own nshm (from crates.io,
     /// as written) to the nsh the app builds with ([`Self::own_origin`]),
     /// where the app does not say otherwise: one from crates.io is that
-    /// nsh's version. One with another version stops the resolution, naming
-    /// both.
+    /// nsh's version. A requirement for an earlier nsh takes this one's; one
+    /// for a later nsh stops the resolution.
     fn take_own(
         &mut self,
         required: &mut BTreeMap<String, Vec<Requirement>>,
@@ -351,22 +405,31 @@ impl Search<'_> {
                 continue;
             }
             self.own.insert(name.clone());
+            // It comes with this nsh: a requirement written for an earlier
+            // nsh (`"^0.7"` with nsh 0.8) takes this nsh's, as an nshm's
+            // crate written for one builds against this one. Only one
+            // for a later nsh stops the resolution.
+            let mut version = semver::Version::parse(VERSION).context("nsh's own version")?;
+            version.pre = semver::Prerelease::EMPTY;
+            for r in reqs.iter_mut() {
+                let req = r.dep.version_req();
+                if req.matches(&version) {
+                    continue;
+                }
+                if needs_later(&req, &version) {
+                    bail!(
+                        "{} asks for {name} {}, but {name} comes with nsh, and this app builds \
+                         with nsh {version}: update nsh (`nsh upgrade`)",
+                        r.by,
+                        r.dep.req.as_deref().unwrap_or("*"),
+                    );
+                }
+                r.dep.req = None;
+            }
             // From crates.io or Git, it is this nsh's version; a checkout's
             // crate says its own.
             if matches!(origin, Origin::Path(_)) {
                 continue;
-            }
-            let version = semver::Version::parse(VERSION).context("nsh's own version")?;
-            if let Some(r) = reqs.iter().find(|r| !r.dep.version_req().matches(&version)) {
-                bail!(
-                    "{} asks for {name} {}, but {name} comes with nsh, and this app builds with \
-                     nsh {version}: ask for {name} \"^{}.{}\", or build with an nsh that {} accepts",
-                    r.by,
-                    r.dep.req.as_deref().unwrap_or("*"),
-                    version.major,
-                    version.minor,
-                    r.dep.req.as_deref().unwrap_or("*"),
-                );
             }
             if origin == Origin::Registry {
                 reqs.push(Requirement {
@@ -376,6 +439,7 @@ impl Search<'_> {
                         origin: Origin::Registry,
                         req: Some(format!("={VERSION}")),
                         features: Vec::new(),
+                        targets: Vec::new(),
                     },
                 });
             }
@@ -750,6 +814,7 @@ mod tests {
             origin: Origin::Registry,
             req: Some(req.into()),
             features: Vec::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -758,6 +823,72 @@ mod tests {
             .iter()
             .map(|r| format!("{}@{}", r.locked.name, r.locked.version))
             .collect()
+    }
+
+    fn locked(name: &str, version: &str, deps: &[&str]) -> Locked {
+        Locked {
+            name: name.into(),
+            version: version.into(),
+            source: Origin::Registry.lock_source(),
+            path: None,
+            commit: None,
+            checksum: Some(format!("sha256-{name}")),
+            dir: Some(format!("{name}/{version}")),
+            module: None,
+            exports: BTreeMap::new(),
+            platform: None,
+            dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
+        }
+    }
+
+    /// What a full lock has and is not installed is downloaded ahead; a
+    /// lock without a package the app reaches leaves the search to it.
+    #[test]
+    fn a_full_locks_missing_packages_are_downloaded_ahead() {
+        let root = std::env::temp_dir().join(format!("nsh-resolve-ahead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("chart/0.1.0")).unwrap();
+        let lock = Lock {
+            version: LOCK_VERSION,
+            packages: vec![
+                locked("ui", "1.1.0", &["icons"]),
+                locked("icons", "1.3.0", &[]),
+                locked("chart", "0.1.0", &["icons"]),
+                locked("unused", "1.0.0", &[]),
+            ],
+        };
+        let deps = [dep("ui", "^1"), dep("chart", "*")];
+        let names = |list: Vec<(String, Candidate)>| -> Vec<String> {
+            list.into_iter()
+                .map(|(n, c)| format!("{n}@{}", c.version.unwrap()))
+                .collect()
+        };
+        // chart is installed, unused not reached.
+        assert_eq!(
+            names(locked_downloads(&deps, &lock, &|_| false, &root)),
+            ["icons@1.3.0", "ui@1.1.0"]
+        );
+        assert_eq!(
+            locked_downloads(&deps, &lock, &|_| false, &root)[1]
+                .1
+                .checksum
+                .as_deref(),
+            Some("sha256-ui")
+        );
+        // The app asks for another version: resolved anew.
+        assert_eq!(
+            names(locked_downloads(
+                &[dep("ui", "^2")],
+                &lock,
+                &|_| false,
+                &root
+            )),
+            Vec::<String>::new()
+        );
+        // Not in the lock, or to update: one by one.
+        assert!(locked_downloads(&[dep("new", "*")], &lock, &|_| false, &root).is_empty());
+        assert!(locked_downloads(&deps, &lock, &|n| n == "ui", &root).is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -868,6 +999,7 @@ mod tests {
             origin: Origin::Path("../icons-local".into()),
             req: None,
             features: Vec::new(),
+            targets: Vec::new(),
         };
         let r = resolve(
             &app,
@@ -1077,6 +1209,31 @@ mod tests {
         fs::remove_dir_all(&f.root).unwrap();
     }
 
+    /// An app written for an earlier nsh (`"^0.7"` with nsh 0.8) takes the
+    /// nsh-extra of the nsh it builds with, without changing its nsh.json.
+    #[test]
+    fn nsh_extra_asked_for_an_earlier_nsh_is_the_one_of_its_nsh() {
+        let mut f = nshs("earlier");
+        let app = f.root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let this = semver::Version::parse(VERSION).unwrap();
+        let earlier = if this.minor > 0 {
+            format!("^{}.{}", this.major, this.minor - 1)
+        } else {
+            "^0.0.1".to_owned()
+        };
+        let deps = [dep("nsh-extra", &earlier)];
+        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &registry, &mut f).unwrap();
+        assert_eq!(versions(&r), [format!("nsh-extra@{VERSION}")]);
+        assert!(r[0].own);
+        let checkout = f.root.join("nsh");
+        nsh_checkout(&checkout, VERSION);
+        let source = || Ok(Nsh::Source(checkout.clone()));
+        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &source, &mut f).unwrap();
+        assert_eq!(r[0].locked.path.as_deref(), Some("../nsh/crates/nsh-extra"));
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
     #[test]
     fn nsh_extra_of_another_version_than_its_nsh_names_both() {
         let mut f = nshs("mismatch");
@@ -1090,7 +1247,8 @@ mod tests {
             .to_string();
         assert!(
             err.contains(&format!("nsh.json asks for nsh-extra {other}"))
-                && err.contains(&format!("builds with nsh {VERSION}")),
+                && err.contains(&format!("builds with nsh {VERSION}"))
+                && err.contains("update nsh (`nsh upgrade`)"),
             "{err}"
         );
         // A checkout's crate of another version is a dead end naming both.

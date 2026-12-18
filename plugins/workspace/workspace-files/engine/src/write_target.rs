@@ -32,7 +32,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 mod delete;
-#[cfg(unix)]
 mod publication;
 #[cfg(windows)]
 mod windows;
@@ -43,13 +42,12 @@ pub(crate) enum ReadMode {
     None,
     Required,
     Preview,
-    #[cfg(unix)]
     Permissions,
 }
 fn identity(metadata: &Metadata) -> Identity {
     (metadata.dev(), metadata.ino())
 }
-fn io_error(error: io::Error) -> ToolError {
+pub(crate) fn io_error(error: io::Error) -> ToolError {
     ToolError::Io {
         kind: error.kind(),
         message: format!("Write filesystem error: {error}"),
@@ -88,6 +86,24 @@ impl Target {
         Err(error)
     }
 
+    pub(crate) fn capture_in_route(
+        route: crate::scoped::Route,
+        read: ReadMode,
+        create_parents: bool,
+    ) -> Result<Self, ToolError> {
+        if create_parents {
+            route
+                .root
+                .ensure_write_parents(&route.relative)
+                .map_err(io_error)?;
+        }
+        let (root, managed) = route
+            .root
+            .authorize_write(&route.relative)
+            .map_err(io_error)?;
+        Self::capture_route(root, &route.relative, read, managed)
+    }
+
     fn capture_route(
         root: Dir,
         relative: &Path,
@@ -113,9 +129,16 @@ impl Target {
                 }
                 let mut options = file_options(false);
                 options.read(!matches!(read, ReadMode::None));
-                #[cfg(unix)]
                 if matches!(read, ReadMode::Permissions) {
                     options.write(false);
+                    #[cfg(windows)]
+                    {
+                        use cap_std::fs::OpenOptionsExt;
+                        use windows_sys::Win32::{
+                            Foundation::GENERIC_READ, Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+                        };
+                        options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+                    }
                 }
                 let file = parent
                     .open_with(&name, &options)

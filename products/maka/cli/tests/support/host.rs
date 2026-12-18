@@ -20,8 +20,6 @@
 use maka_host_runtime::application::host::Client;
 use serde_json::Value;
 use std::{
-    os::unix::fs::PermissionsExt,
-    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{ExitStatus, Stdio},
 };
@@ -44,9 +42,13 @@ impl Sandbox {
     #[allow(dead_code)]
     pub async fn new() -> Result<Self> {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        tokio::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let root = directory.path().join("root");
         let home = directory.path().join("home");
         let workspace = home.join("workspace");
@@ -54,6 +56,12 @@ impl Sandbox {
         tokio::fs::create_dir_all(&workspace)
             .await
             .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        for folder in ["Local", "Roaming"] {
+            tokio::fs::create_dir_all(home.join("AppData").join(folder))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Self {
             directory,
             root,
@@ -83,6 +91,7 @@ pub fn command_for(
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
         .env("ZDOTDIR", home)
         .env("LC_ALL", "en_US.UTF-8")
+        .env("MAKA_LOCALE", "en")
         // Keep public model metadata out of the loopback fixture catalog.
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("NO_PROXY", "127.0.0.1,localhost")
@@ -90,6 +99,47 @@ pub fn command_for(
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
+    if let Some(temp) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", temp);
+    }
+    #[cfg(windows)]
+    {
+        command
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"));
+        for key in [
+            "SystemRoot",
+            "SystemDrive",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    command
+}
+
+#[allow(dead_code)]
+pub fn command_for_in(
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    workspace: &std::path::Path,
+    temp_root: &std::path::Path,
+) -> Command {
+    // The enclosing sandbox owns cleanup even if the child is killed.
+    let temp = tempfile::Builder::new()
+        .prefix("t")
+        .tempdir_in(temp_root)
+        .unwrap()
+        .keep();
+    let mut command = command_for(executable, home, workspace);
+    command.kill_on_drop(true).env("TMPDIR", &temp);
+    #[cfg(windows)]
+    command.env("TEMP", &temp).env("TMP", &temp);
     command
 }
 
@@ -109,6 +159,7 @@ pub fn command(sandbox: &Sandbox) -> Result<Command> {
 pub struct Host {
     child: Child,
     stdout: BufReader<ChildStdout>,
+    root: Option<PathBuf>,
     status: Option<ExitStatus>,
 }
 impl Host {
@@ -128,10 +179,16 @@ impl Host {
         Self::spawn_command(command_for(executable, home, workspace), root)
     }
 
-    fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
+    pub fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
+        command.args(["host", "serve", "--root"]).arg(root);
+        let mut host = Self::spawn_service(command)?;
+        host.root = Some(root.to_path_buf());
+        Ok(host)
+    }
+
+    pub fn spawn_service(mut command: Command) -> Result<Self> {
         let mut child = command
-            .args(["host", "serve", "--root"])
-            .arg(root)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -141,6 +198,7 @@ impl Host {
         Ok(Self {
             child,
             stdout,
+            root: None,
             status: None,
         })
     }
@@ -159,7 +217,19 @@ impl Host {
             .map_err(|error| error.to_string())?
             == 0
         {
-            return Err("original Host exited before ready".into());
+            let status = self.child.wait().await.map_err(|error| {
+                format!("original Host exited before ready (wait failed: {error})")
+            })?;
+            self.status = Some(status);
+            let diagnostics = self
+                .root
+                .as_deref()
+                .and_then(read_host_diagnostics_tail)
+                .map(|tail| format!("\nHost diagnostics:\n{tail}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "original Host exited before ready ({status}){diagnostics}"
+            ));
         }
         let ready: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
         if ready["kind"] != "ready" {
@@ -218,10 +288,19 @@ impl Host {
             .start_kill()
             .map_err(|error| format!("SIGKILL original Host: {error}"))?;
         let status = self.wait_and_eof().await?;
-        if status.signal() != Some(libc::SIGKILL) {
+        #[cfg(unix)]
+        let killed = std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL);
+        #[cfg(windows)]
+        let killed = status.code() == Some(1);
+        if !killed {
             return Err(format!("Host was not killed by SIGKILL: {status}"));
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_exit(&mut self) -> Result<ExitStatus> {
+        self.wait_and_eof().await
     }
 
     pub async fn quit(&mut self, client: &mut Client) -> Result<()> {
@@ -229,6 +308,20 @@ impl Host {
         let status = self.wait_and_eof().await?;
         if !status.success() {
             return Err(format!("Host quit exit: {status}"));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn retire(&mut self, client: &mut Client, address: &std::path::Path) -> Result<()> {
+        let epoch = client.epoch();
+        client.close().await?;
+        if !Client::retire_with_options(address, epoch, true, true).await? {
+            return Err("Host retirement was not accepted".into());
+        }
+        let status = self.wait_and_eof().await?;
+        if !status.success() {
+            return Err(format!("Host retire exit: {status}"));
         }
         Ok(())
     }
@@ -247,4 +340,15 @@ impl Host {
         self.wait_and_eof().await?;
         Ok(())
     }
+}
+
+fn read_host_diagnostics_tail(root: &std::path::Path) -> Option<String> {
+    const MAX_BYTES: usize = 4096;
+    let resolved = maka_event_log::root::resolve(root).ok()?;
+    let namespaces = maka_event_log::root::RootNamespaces::for_current_account().ok()?;
+    let source = maka_host_runtime::logs::Source::for_root(resolved.root_id(), &namespaces).ok()?;
+    let bytes = std::fs::read(source.path()).ok()?;
+    let start = bytes.len().saturating_sub(MAX_BYTES);
+    let tail = String::from_utf8_lossy(&bytes[start..]).trim().to_owned();
+    (!tail.is_empty()).then_some(tail)
 }

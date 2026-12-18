@@ -21,7 +21,7 @@ The **host elements** are each backed by a native view. Rust makes them with the
 | `image(src)` | `<Image>` | An image view (local assets and URLs) | [Image](../elements/image.md) |
 | `scroll()` | `<Scroll>` | `UIScrollView` / `ScrollView` | [Scroll](../elements/scroll.md) |
 | `input()` | `<Input>` | `UITextField` / `UITextView` / `EditText` | [Input](../elements/input.md) |
-| `virtual_list(count, row)` | `<List>` | A virtualized, recycling list | [List](../elements/list.md) |
+| `list(count, row)` | `<List>` | A virtualized, recycling list | [List](../elements/list.md) |
 | `canvas(..)`, `web_view(url)`, `video(url)` | `<Canvas>`, `<WebView>`, `<Video>` | A drawing, a web page, a video player | [Elements](../elements/index.md) |
 | `nsh_base::dialog()` | `<Dialog>` from `nsh/base` | A presented layer | [Elements](../elements/index.md) |
 | `when(..)`, `each(..)` | `<If>`, `<Each>` | Control flow, no view of its own | [Control flow](../elements/control-flow.md) |
@@ -31,7 +31,7 @@ import { Image, mount, Text, View } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*;   // view, text, image, scroll, input, virtual_list, ..., when, each
+use nsh_core::prelude::*;   // view, text, image, scroll, input, list, ..., when, each
 ```
 
 In Rust, styles are typed methods named as Tailwind's utilities are (`.px_4()`, `.rounded_lg()`, `.bg(..)`), and
@@ -315,7 +315,7 @@ each(todos, |todo| todo.id, |todo, index| {
 
 A choice made in a closure (`dynamic(move || if busy.get() { … } else { … })` in Rust, a ternary or `&&` in TSX) builds its branch again every time anything it reads changes. Prefer `when` / `<If>` when a branch is more than a few elements.
 
-For long or infinite lists, use [`List`](./lists.md) (`virtual_list` in Rust): it creates views only for the rows on screen and recycles them. See [Control flow](../elements/control-flow.md) for the details.
+For long or infinite lists, use [`List`](./lists.md) (`list` in Rust): it creates views only for the rows on screen and recycles them. See [Control flow](../elements/control-flow.md) for the details.
 
 ## Refs
 
@@ -363,7 +363,7 @@ The ref is set when the element is created, before the component returns, so it 
 
 In Rust, a parent calls the setters of the props it needs and the rest keep their defaults, and a wrapper passes its own `Prop`s on as they are (`card().title(props.title)`): a `Prop` keeps following what it was given.
 
-In TSX, spread an object of props onto an element or a component with `{...props}`. Getters stay getters, so spread props keep following what they read. To take some props for yourself and pass the rest on, use `split`:
+In TSX, spread an object of props onto an element or a component with `{...props}`. Getters stay getters, so spread props keep following what they read. A spread that calls something or reads a member, such as `{...props()}` or `{...p.inner}`, is read again on every access, so it follows what changes as an expression prop does. To take some props for yourself and pass the rest on, use `split`:
 
 ```tsx
 import { split, Text, View } from "nsh";

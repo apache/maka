@@ -3,7 +3,13 @@
 //! AVKit are loaded on first use (`dlopen`), so apps without videos do not
 //! pay for them at launch.
 
-use std::{cell::Cell, ffi::CStr, ptr::NonNull, rc::Rc, sync::OnceLock};
+use std::{
+    cell::Cell,
+    ffi::CStr,
+    ptr::NonNull,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -19,7 +25,7 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, NSURL,
 };
-use objc2_ui_kit::{UIView, UIViewAutoresizing};
+use objc2_ui_kit::{UIImage, UIView, UIViewAutoresizing};
 
 use crate::{image::AssetBase, native_view::NshView};
 
@@ -39,6 +45,11 @@ unsafe impl Encode for CMTime {
         "?",
         &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING],
     );
+}
+
+// SAFETY: pointer encoding for CoreMedia's `CMTime*`.
+unsafe impl objc2::RefEncode for CMTime {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
 }
 
 impl CMTime {
@@ -217,6 +228,8 @@ struct Status {
     loaded: Cell<bool>,
     failed: Cell<bool>,
     buffering: Cell<bool>,
+    /// The poster layer, until the video's first frame is ready.
+    poster: std::cell::RefCell<Option<Retained<objc2_quartz_core::CALayer>>>,
 }
 
 /// One video.
@@ -228,6 +241,10 @@ pub(crate) struct VideoHost {
     player: Option<Retained<AnyObject>>,
     layer: Option<Retained<AnyObject>>,
     controller: Option<Retained<AnyObject>>,
+    /// The image shown until the first frame loads.
+    poster: Option<Retained<objc2_quartz_core::CALayer>>,
+    /// The poster's URL, when it is to be loaded.
+    poster_request: Option<Arc<str>>,
     time_observer: Option<Retained<AnyObject>>,
     end_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     status: Rc<Status>,
@@ -256,6 +273,8 @@ impl VideoHost {
             player: None,
             layer: None,
             controller: None,
+            poster: None,
+            poster_request: None,
             time_observer: None,
             end_observer: None,
             status: Rc::default(),
@@ -266,7 +285,9 @@ impl VideoHost {
         }
     }
 
-    /// The URL of `source`: `asset:/` URIs resolve against the app's assets.
+    /// The URL of `source`: `asset:/` URIs resolve against the app's
+    /// assets, a source with a scheme is that URL, and any other is a file
+    /// path (as on macOS, and as `AudioPlayer` reads one here).
     fn url(&self, source: &str) -> Option<Retained<NSURL>> {
         let resolved = match (source.strip_prefix("asset:/"), &self.asset_base) {
             (Some(path), Some(AssetBase::Http(base))) => format!("{base}{path}"),
@@ -274,6 +295,9 @@ impl VideoHost {
                 return Some(NSURL::fileURLWithPath(&NSString::from_str(
                     &dir.join(path).to_string_lossy(),
                 )));
+            }
+            (None, _) if !source.contains("://") => {
+                return Some(NSURL::fileURLWithPath(&NSString::from_str(source)));
             }
             _ => source.to_owned(),
         };
@@ -287,6 +311,16 @@ impl VideoHost {
         let reopened = p.source != self.props.source || self.player.is_none();
         if reopened {
             self.open(p.source.as_deref());
+        }
+        if reopened || p.poster != self.props.poster {
+            self.clear_poster();
+            self.poster_request = p.poster.clone();
+        }
+        if p.resize_mode != self.props.resize_mode
+            && let Some(poster) = &self.poster
+        {
+            // SAFETY: a Core Animation setter.
+            poster.setContentsGravity(gravity(p.resize_mode));
         }
         if p.controls != self.props.controls || self.layer.is_none() && self.controller.is_none() {
             self.attach(p.controls);
@@ -367,11 +401,71 @@ impl VideoHost {
         self.props = p;
     }
 
+    /// The poster URL to load, once (`configure` found a new one).
+    pub(crate) fn take_poster_request(&mut self) -> Option<Arc<str>> {
+        self.poster_request.take()
+    }
+
+    /// How the poster fits the video's box.
+    pub(crate) fn poster_mode(&self) -> ResizeMode {
+        self.props.resize_mode
+    }
+
+    /// Shows `image` under the player until its first frame is ready.
+    pub(crate) fn show_poster(&mut self, image: Retained<UIImage>, mode: ResizeMode) {
+        // The first frame is there: it replaces the poster.
+        if self.status.loaded.get() {
+            return;
+        }
+        // SAFETY: a plain getter on a valid image.
+        let Some(contents) = (unsafe { image.CGImage() }) else {
+            return;
+        };
+        self.clear_poster();
+        let layer = objc2_quartz_core::CALayer::new();
+        // SAFETY: Core Animation setters on a fresh layer.
+        unsafe {
+            layer.setContentsGravity(gravity(mode));
+            layer.setContents(Some(
+                &*(&*contents as *const objc2_core_graphics::CGImage as *const AnyObject),
+            ));
+        }
+        let bounds = self.view.bounds();
+        layer.setFrame(bounds);
+        layer.setAutoresizingMask(
+            objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
+                | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
+        );
+        self.view.layer().insertSublayer_atIndex(&layer, 0);
+        self.poster = Some(layer.clone());
+        *self.status.poster.borrow_mut() = Some(layer);
+    }
+
+    /// Removes the poster, if one shows.
+    fn clear_poster(&mut self) {
+        self.status.poster.take();
+        if let Some(layer) = self.poster.take() {
+            layer.removeFromSuperlayer();
+        }
+    }
+
     /// Starts playing `source` (or nothing).
     fn open(&mut self, source: Option<&str>) {
         self.close();
         self.ended.set(false);
-        let Some(url) = source.and_then(|s| self.url(s)) else {
+        let Some(source) = source.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(url) = self.url(source) else {
+            // Nothing AVPlayer can open: say so, as macOS does.
+            self.control.dispatch_event(
+                self.id,
+                EventKind::Error,
+                EventPayload::Map(vec![(
+                    "message",
+                    PayloadValue::Str(format!("{source}: cannot resolve the video's location")),
+                )]),
+            );
             return;
         };
         let Some(cls) = class(c"AVPlayer") else {
@@ -427,6 +521,7 @@ impl VideoHost {
 
     fn close(&mut self) {
         audio_playing(self.audio_key, None);
+        self.clear_poster();
         if let (Some(player), Some(token)) = (&self.player, self.time_observer.take()) {
             // SAFETY: removes the observer this host added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
@@ -568,6 +663,155 @@ impl VideoHost {
             audio_playing(self.audio_key, Some(self.props.audio_session));
         }
     }
+
+    pub(crate) fn capture_frame(&self, request: &str, time: Option<f64>) {
+        let emit_err = |msg: &str| {
+            self.control.dispatch_event(
+                self.id,
+                EventKind::FrameCapture,
+                frame_capture_error(request.to_owned(), msg.to_owned()),
+            );
+        };
+        let Some(player) = &self.player else {
+            emit_err("video player is not ready");
+            return;
+        };
+        // SAFETY: AVPlayer's documented properties.
+        let item: Option<Retained<AnyObject>> = unsafe { msg_send![player, currentItem] };
+        let Some(item) = item else {
+            emit_err("video has no loaded item");
+            return;
+        };
+        let asset: Option<Retained<AnyObject>> = unsafe { msg_send![&*item, asset] };
+        let Some(asset) = asset else {
+            emit_err("video has no asset");
+            return;
+        };
+        let target = match time {
+            Some(secs) => CMTime::from_seconds(secs.max(0.0)),
+            None => unsafe { msg_send![player, currentTime] },
+        };
+        let Some(cls) = class(c"AVAssetImageGenerator") else {
+            emit_err("AVAssetImageGenerator is unavailable");
+            return;
+        };
+        // SAFETY: AVAssetImageGenerator factory & configuration on main thread.
+        let generator: Option<Retained<AnyObject>> =
+            unsafe { msg_send![cls, assetImageGeneratorWithAsset: &*asset] };
+        let Some(generator) = generator else {
+            emit_err("failed to create AVAssetImageGenerator");
+            return;
+        };
+        let zero = CMTime::from_seconds(0.0);
+        unsafe {
+            let _: () = msg_send![&*generator, setAppliesPreferredTrackTransform: true];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
+        }
+        let control = self.control.clone();
+        let id = self.id;
+        let req = request.to_owned();
+        let generator = SendObj(generator);
+        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
+            dispatch2::DispatchQueueGlobalPriority::Default,
+        ))
+        .exec_async(move || {
+            let generator = generator;
+            objc2::rc::autoreleasepool(|_| {
+                let payload = capture_av_frame(&generator.0, target, req);
+                control.dispatch_event(id, EventKind::FrameCapture, payload);
+            });
+        });
+    }
+}
+
+struct SendObj(Retained<AnyObject>);
+// SAFETY: AVAssetImageGenerator is configured before transfer and is
+// exclusively owned and used on one background dispatch task.
+unsafe impl Send for SendObj {}
+
+fn frame_capture_error(request: String, message: String) -> EventPayload {
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("error", PayloadValue::Str(message)),
+    ])
+}
+
+fn cg_image_to_png(image: &objc2_core_graphics::CGImage) -> Option<Vec<u8>> {
+    use objc2_core_foundation::{CFMutableData, CFString};
+    use objc2_image_io::CGImageDestination;
+    let out = CFMutableData::new(None, 0)?;
+    // SAFETY: valid mutable PNG image destination for 1 CGImage.
+    let writer =
+        unsafe { CGImageDestination::with_data(&out, &CFString::from_str("public.png"), 1, None) }?;
+    unsafe {
+        writer.add_image(image, None);
+        if !writer.finalize() {
+            return None;
+        }
+    }
+    Some(out.to_vec())
+}
+
+fn capture_av_frame(generator: &AnyObject, target: CMTime, request: String) -> EventPayload {
+    let mut err: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: AVAssetImageGenerator::copyCGImageAtTime:actualTime:error: returns
+    // a +1 retained CGImageRef (or null) and writes an autoreleased NSError on failure.
+    let mut raw: *mut objc2_core_graphics::CGImage = unsafe {
+        msg_send![
+            generator,
+            copyCGImageAtTime: target,
+            actualTime: std::ptr::null_mut::<CMTime>(),
+            error: &mut err
+        ]
+    };
+    if raw.is_null() {
+        let relaxed = CMTime::from_seconds(1.0);
+        err = std::ptr::null_mut();
+        unsafe {
+            let _: () = msg_send![generator, setRequestedTimeToleranceBefore: relaxed];
+            let _: () = msg_send![generator, setRequestedTimeToleranceAfter: relaxed];
+            raw = msg_send![
+                generator,
+                copyCGImageAtTime: target,
+                actualTime: std::ptr::null_mut::<CMTime>(),
+                error: &mut err
+            ];
+        }
+    }
+    let Some(ptr) = std::ptr::NonNull::new(raw) else {
+        let message = if !err.is_null() {
+            // SAFETY: err is a valid NSError pointer returned by copyCGImageAtTime.
+            let desc: Retained<NSString> = unsafe { msg_send![err, localizedDescription] };
+            desc.to_string()
+        } else {
+            "failed to extract video frame".to_owned()
+        };
+        return frame_capture_error(request, message);
+    };
+    // SAFETY: copyCGImageAtTime follows the Create rule (+1 retained CGImageRef).
+    let cg = unsafe { objc2_core_foundation::CFRetained::from_raw(ptr) };
+    let width = objc2_core_graphics::CGImage::width(Some(&cg)) as f64;
+    let height = objc2_core_graphics::CGImage::height(Some(&cg)) as f64;
+    let Some(png) = cg_image_to_png(&cg) else {
+        return frame_capture_error(request, "failed to encode video frame as PNG".to_owned());
+    };
+    let uri = nsh_core::platform::clipboard::data_uri("image/png", &png);
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("uri", PayloadValue::Str(uri)),
+        ("width", PayloadValue::Number(width)),
+        ("height", PayloadValue::Number(height)),
+    ])
+}
+
+/// How a poster fits its box, as the video's own gravity does.
+fn gravity(mode: ResizeMode) -> &'static objc2_quartz_core::CALayerContentsGravity {
+    match mode {
+        ResizeMode::Cover => unsafe { objc2_quartz_core::kCAGravityResizeAspectFill },
+        ResizeMode::Stretch => unsafe { objc2_quartz_core::kCAGravityResize },
+        _ => unsafe { objc2_quartz_core::kCAGravityResizeAspect },
+    }
 }
 
 /// Seeks `player` to `seconds`, to the frame.
@@ -629,6 +873,9 @@ fn report(player: &AnyObject, control: &EngineControl, id: NodeId, status: &Stat
         let Some(item) = item else { return };
         let state: isize = msg_send![&item, status];
         if state == 1 && !status.loaded.replace(true) {
+            if let Some(poster) = status.poster.take() {
+                poster.removeFromSuperlayer();
+            }
             let size: CGSize = msg_send![&item, presentationSize];
             control.dispatch_event(
                 id,

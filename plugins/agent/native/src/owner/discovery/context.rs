@@ -31,7 +31,11 @@ pub(super) fn timestamp(ms: u64) -> Option<String> {
 pub(super) fn local_timestamp(ms: u64, timezone: &str) -> Option<String> {
     let time = Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
     let zone = TimeZone::get(timezone).ok()?;
-    Some(time.to_zoned(zone).strftime("%FT%T%:z").to_string())
+    Some(
+        time.to_zoned_datetime(zone)
+            .strftime("%FT%T%:z")
+            .to_string(),
+    )
 }
 
 pub(super) fn environment(language: Language, workspace: &str, timezone: &str) -> String {
@@ -78,9 +82,11 @@ impl Owner {
                             archived_only: false,
                             include_archived: true,
                         },
-                        needs_you_only: false,
+                        activity: maka_agent_state::session_catalog::ActivityFilter::All,
                         room: Some(false),
                         side: maka_agent_state::session_catalog::SideQuestions::Hidden,
+                        exclude_incognito: false,
+                        grouped_only: false,
                     },
                     MAX_SESSION_PAGE as u32,
                 )

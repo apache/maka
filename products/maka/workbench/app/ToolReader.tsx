@@ -17,14 +17,24 @@
  * under the License.
  */
 
-import { formatCount } from './numberFormat';
 import { tr } from './locale';
 import { platform, Scroll, signal, Text, View } from 'nsh';
-import { Button, DiffView } from 'nsh/base';
+import { DiffView } from 'nsh/base';
 import { ToolCopyButton as Copy, ToolFieldDivider, type ToolSource } from './ToolSource';
 import { TokenCount } from './TokenCount';
 import type { ToolChange, ToolProcess, ToolProjection, ToolRead, ToolSection } from './toolCards';
-import { C, bodyTextStyle, captionTextStyle, codeTextStyle, isDark, quietFocusStyle } from './ui';
+import {
+  Button,
+  bodyTextStyle,
+  C,
+  captionTextStyle,
+  codeTextStyle,
+  layered,
+  PILL,
+  quietFocusStyle,
+  radius,
+  fontWeights,
+} from './ui';
 import { Icon } from './Icon';
 import { codePieces, foldCodeLines } from './codePieces';
 
@@ -117,7 +127,7 @@ function CodeText(props: {
             </Text>
             <View
               style={[
-                { width: 1, alignSelf: 'stretch', backgroundColor: C.line },
+                { width: 1, alignSelf: 'stretch', backgroundColor: C.lineSoft },
                 { pointerEvents: 'none' },
               ]}
             />
@@ -177,8 +187,8 @@ function Read(props: {
     value.partialLine
       ? tr('Read lines · partial line · {total} total', { total: value.totalLines })
       : tr('Read lines {first}–{last} / {total}', {
-          first: value.returnedLines ? value.offset + 1 : value.offset,
-          last: value.offset + value.returnedLines,
+          first: String(value.returnedLines ? value.offset + 1 : value.offset),
+          last: String(value.offset + value.returnedLines),
           total: value.totalLines,
         });
   return (
@@ -397,7 +407,7 @@ function FileDiff(props: {
           fontSize={codeTextStyle.fontSize}
           lineHeight={codeTextStyle.lineHeight}
           softWrap
-          style={{ height: height(), borderRadius: 6, overflow: 'hidden' }}
+          style={{ height: height(), borderRadius: radius(6), overflow: 'hidden' }}
           onScroll={({ offset, contentSize }) => {
             if (contentSize.height > 0)
               height.set(Math.min(240, Math.max(codeTextStyle.lineHeight, contentSize.height)));
@@ -494,27 +504,27 @@ function Change(props: { value: ToolChange; source: ToolSource; userScroll(): vo
         {tr('Patch applied')}
       </Text>
     );
-  const summary =
+  const summary = () =>
     value.operation === 'write'
-      ? [tr('Recorded write'), tr('{count} bytes', { count: formatCount(value.bytes) })]
+      ? [tr('Recorded write'), tr('{count} bytes', { count: value.bytes })]
       : [
           tr('Recorded edit'),
-          tr('tool.replacements_count', {
-            count: value.replacements,
-            formatted: formatCount(value.replacements),
-          }),
+          tr('tool.replacements_count', { count: value.replacements }),
           value.startLine !== null && value.endLine !== null
             ? value.startLine === value.endLine
-              ? tr('Recorded line {line}', { line: value.startLine })
-              : tr('Recorded lines {first}–{last}', { first: value.startLine, last: value.endLine })
+              ? tr('Recorded line {line}', { line: String(value.startLine) })
+              : tr('Recorded lines {first}–{last}', {
+                  first: String(value.startLine),
+                  last: String(value.endLine),
+                })
             : '',
         ];
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Icon name="check" color={C.accent} />
+        <Icon name="check" color={C.accentText} />
         <Text style={[{ ...captionTextStyle, color: C.secondary }, { userSelect: 'none' }]}>
-          {summary.filter(Boolean).join(' · ')}
+          {summary().filter(Boolean).join(' · ')}
         </Text>
       </View>
       <If when={value.operation === 'write' && value.previous === null}>
@@ -637,17 +647,17 @@ function Sections(props: {
                       minHeight: 28,
                       paddingHorizontal: 10,
                       paddingVertical: 4,
-                      borderRadius: 8,
+                      borderRadius: radius(PILL),
                       backgroundColor: C.cardRaised,
                       marginTop: 8,
                     }}
-                    hoverStyle={isDark() ? { opacity: 0.82 } : { backgroundColor: C.line }}
-                    activeStyle={{ opacity: 0.68 }}
+                    hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                    activeStyle={{ backgroundColor: layered(C.cardRaised, 'press') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, fontWeight: '500' },
+                        { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
                         { userSelect: 'none' },
                       ]}
                     >

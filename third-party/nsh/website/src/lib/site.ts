@@ -8,6 +8,10 @@ export const SITE_DESCRIPTION =
 
 export const REPO_URL = 'https://github.com/longbridge/nsh';
 
+/** The project's X (Twitter) account. */
+export const X_HANDLE = '@native_shell';
+export const X_URL = 'https://x.com/native_shell';
+
 /** The App Stories catalog, where apps are submitted. */
 export const SHOWCASES_URL = 'https://github.com/longbridge/nsh-showcases';
 

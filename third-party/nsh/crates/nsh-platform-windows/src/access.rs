@@ -83,6 +83,8 @@ pub(crate) struct FieldValue {
     pub(crate) read_only: bool,
     /// A secure (password) field.
     pub(crate) password: bool,
+    /// The selection (UTF-16 offsets; the caret when empty).
+    pub(crate) selection: (u32, u32),
 }
 
 /// The UIA control types nsh's elements take.
@@ -275,6 +277,8 @@ struct Spec {
     invalid: bool,
     /// The current value of a range.
     now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    controls: Vec<NodeId>,
     live: LiveRegion,
 }
 
@@ -307,7 +311,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Text => Control::Text,
         Role::Adjustable => Control::Slider,
         Role::Header => Control::Heading,
-        Role::Summary => Control::Status,
+        Role::Summary | Role::Status => Control::Status,
         Role::Alert => Control::Alert,
         Role::Checkbox => Control::CheckBox,
         Role::Combobox => Control::ComboBox,
@@ -570,12 +574,33 @@ fn spec_of(s: &ViewState) -> Spec {
         busy: a.state.busy,
         invalid: a.state.invalid,
         now: a.value.as_ref().and_then(|v| v.now),
+        controls: a.controls.clone(),
         live: a.live_region,
     }
 }
 
+/// The element that sets the live region `view` is in.
+fn live_root(view: &NshView) -> Option<NshView> {
+    let mut v = Some(view.clone());
+    while let Some(cur) = v {
+        let live = cur
+            .try_state()
+            .map_or(LiveRegion::None, |s| s.props.accessibility.live_region);
+        if live != LiveRegion::None
+            && let Ok(Some(e)) = exposed(&cur)
+            && e == cur
+        {
+            return Some(e);
+        }
+        v = cur.parent_view();
+    }
+    // A region without an element of its own (a plain view): the element
+    // that changed in it.
+    exposed(view).ok().flatten()
+}
+
 /// The live region a view is in.
-fn live_region(view: &NshView) -> LiveRegion {
+pub(crate) fn live_region(view: &NshView) -> LiveRegion {
     let mut at = Some(view.clone());
     while let Some(v) = at {
         let live = v
@@ -726,6 +751,12 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
         if live != LiveRegion::None {
             let said = text.or_else(|| spec.name.as_deref().map(str::to_owned));
             if let Some(said) = said.filter(|s| !s.is_empty()) {
+                // UIA's own live region event, which Narrator and NVDA
+                // read from the element, and the notification for clients
+                // that only follow those.
+                if let Some(e) = live_root(view) {
+                    uia::live_region_changed(surface, &e);
+                }
                 uia::notify(surface, Some(view), &said, live == LiveRegion::Assertive);
             }
         }
@@ -756,6 +787,8 @@ pub(crate) struct Exposed {
     pub(crate) invalid: bool,
     /// A range's value.
     pub(crate) now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
@@ -770,6 +803,7 @@ fn exposed_of(s: &Spec) -> Exposed {
         busy: s.busy,
         invalid: s.invalid,
         now: s.now,
+        controls: s.controls.clone(),
     }
 }
 
@@ -812,6 +846,20 @@ pub(crate) fn label(view: &NshView, label: &Option<Arc<str>>) {
         s.props.accessibility.label = label.clone();
     }
     mark(view);
+}
+
+/// An input's text changed (an edit, a commit, a value set).
+pub(crate) fn field_text_changed(surface: &Rc<Surface>, view: &NshView, value: &str) {
+    if clients_listening() {
+        uia::field_text_changed(surface, view, value);
+    }
+}
+
+/// An input's caret or selection moved.
+pub(crate) fn field_selection_changed(surface: &Rc<Surface>, view: &NshView) {
+    if clients_listening() {
+        uia::field_selection_changed(surface, view);
+    }
 }
 
 /// `AccessibilityFocus`: the view gets the accessibility focus.
@@ -862,6 +910,48 @@ pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
     if clients_listening() {
         uia::notify(surface, None, text, false);
     }
+}
+
+/// The dev host's update prompt showed: it is the window's last element,
+/// and assistive technologies read that a build waits.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_shown(surface: &Rc<Surface>) {
+    if clients_listening() {
+        uia::prompt_shown(surface);
+    }
+}
+
+/// The dev host's update prompt went away; `focused` when it had the focus,
+/// which goes back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_hidden(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if focused {
+        dev_prompt_focus(surface, false);
+    }
+}
+
+/// The dev host's update prompt took the keyboard focus (F6), or gave it
+/// back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    if focused {
+        uia::prompt_focused(surface);
+    } else if let Some(view) = focused_view(surface) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+#[cfg(feature = "dev")]
+fn focused_view(surface: &Surface) -> Option<NshView> {
+    let view = focused(surface)?;
+    exposed(&view).ok().flatten()
 }
 
 /// Activates an element as a tap would: its `activate` action when it
@@ -1032,6 +1122,7 @@ mod tests {
             (Role::Tablist, Control::TabList),
             (Role::Search, Control::SearchBox),
             (Role::Textbox, Control::Edit),
+            (Role::Status, Control::Status),
             (Role::Progressbar, Control::ProgressBar),
             (Role::List, Control::List),
             (Role::Radio, Control::RadioButton),
@@ -1101,7 +1192,7 @@ mod tests {
     ///   └ 22 text "Footer"
     fn tree() -> (NshView, Vec<NshView>) {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let plain = view(2, ViewKind::View, Accessibility::default());
         let title = text(4, "Title");
         let button = pressable(6, Accessibility::default());
@@ -1202,7 +1293,7 @@ mod tests {
     #[test]
     fn a_scroll_views_content_is_read_in_screen_order() {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let list = view(2, ViewKind::Scroll, Accessibility::default());
         list.insert_before(&root, None);
         for (id, y) in [(4, 160.0), (6, 200.0), (8, 80.0), (10, 120.0)] {
@@ -1249,6 +1340,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let slider = Accessibility {
             role: Role::Adjustable,

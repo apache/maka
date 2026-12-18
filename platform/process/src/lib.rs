@@ -28,6 +28,8 @@ mod directory;
 mod environment;
 pub mod isolated;
 pub mod lifetime;
+#[cfg(unix)]
+pub mod login_path;
 pub mod pipe;
 pub use command::Command;
 #[cfg(target_os = "linux")]
@@ -44,6 +46,8 @@ mod tail;
 pub mod terminal;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::cmd_shim;
 
 use maka_agent_facts::tools::ToolError;
 use maka_agent_facts::tools::ToolExecutor;
@@ -299,21 +303,44 @@ impl ShellExecutor {
 }
 
 impl Command {
-    /// Run a program with standard input and collect its output after its process tree exits.
+    /// Run a pipe-backed shell to completion, returning bounded output without
+    /// streaming observations.
+    pub async fn run_shell(
+        self,
+        timeout_ms: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<PipeResult, ToolError> {
+        if timeout_ms.is_some_and(|ms| validate_timeout(ms).is_err()) {
+            return Err(failed("invalid background shell command or timeout"));
+        }
+        self.run_captured(process::Mode::Shell, timeout_ms, cancellation, None)
+            .await
+    }
+
+    /// Run a protocol program with standard input, bounded stdout tail, and full process-tree wait.
     pub async fn run_with_input(
         self,
         input: Vec<u8>,
+        stdout_limit: usize,
         timeout_ms: u64,
         cancellation: CancellationToken,
     ) -> Result<PipeResult, ToolError> {
         validate_timeout(timeout_ms)?;
-        self.run_captured(Some(input), Some(timeout_ms), cancellation, None)
-            .await
+        self.run_captured(
+            process::Mode::Protocol {
+                input,
+                stdout_limit,
+            },
+            Some(timeout_ms),
+            cancellation,
+            None,
+        )
+        .await
     }
 
     async fn run_captured(
         self,
-        input: Option<Vec<u8>>,
+        mode: process::Mode,
         timeout_ms: Option<u64>,
         cancellation: CancellationToken,
         observer: Option<tokio::sync::mpsc::Sender<PipeEvent>>,
@@ -321,15 +348,9 @@ impl Command {
         // The worker owns termination even if its caller drops the future.
         let cancellation = cancellation.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
-        tokio::spawn(process::run(
-            self,
-            input,
-            timeout_ms,
-            cancellation,
-            observer,
-        ))
-        .await
-        .map_err(|e| ToolError::CleanupUnconfirmed(format!("Process worker lost: {e}")))?
+        tokio::spawn(process::run(self, mode, timeout_ms, cancellation, observer))
+            .await
+            .map_err(|e| ToolError::CleanupUnconfirmed(format!("Process worker lost: {e}")))?
     }
 
     /// No native resources exist until completion is polled. The accepted worker
@@ -343,8 +364,12 @@ impl Command {
             return Err(failed("invalid background shell command or timeout"));
         }
         let (observer, events) = tokio::sync::mpsc::channel(8);
-        let completion =
-            Box::pin(self.run_captured(None, timeout_ms, cancellation, Some(observer)));
+        let completion = Box::pin(self.run_captured(
+            process::Mode::Shell,
+            timeout_ms,
+            cancellation,
+            Some(observer),
+        ));
         Ok(ObservedProcess { events, completion })
     }
 }
@@ -370,7 +395,12 @@ impl ToolExecutor for ShellExecutor {
             let executor = executor.with_login_shell(input.login);
             let plan = executor.prepare(&input.command, false)?;
             let captured = plan
-                .run_captured(None, Some(input.timeout_ms), cancellation, None)
+                .run_captured(
+                    process::Mode::Shell,
+                    Some(input.timeout_ms),
+                    cancellation,
+                    None,
+                )
                 .await?;
             Ok(captured.into_output(executor.cwd, input.command))
         })

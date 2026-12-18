@@ -20,7 +20,10 @@
 //! The AppKit workbench follows the Root's admitted Host. Utility windows
 //! belong to that connection and close before a replacement client is loaded.
 
+pub(crate) mod key_mapping;
 mod permissions;
+pub(crate) mod relaunch;
+pub(crate) mod status_items;
 
 use crate::{
     host::{self, Connection, Root},
@@ -33,7 +36,8 @@ use maka_workbench::{
 use nsh_engine::JsonValue;
 use nsh_platform_macos::{
     AppOptions,
-    objc2::{ClassType, MainThreadMarker, runtime::NSObjectProtocol},
+    objc2::{ClassType, MainThreadMarker, rc::Retained, runtime::NSObjectProtocol},
+    objc2_app_kit::NSWindow,
     quit_app, run_app_with_config, with_running_view,
 };
 use std::{
@@ -49,23 +53,216 @@ use tokio::{
 };
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
-    use maka_host_runtime::application::host::Client as HostClient;
-    let root = host::Root::find(target.root, target.launcher)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let first = runtime.block_on(async {
-        let host = HostClient::connect(&target.endpoint, Some(target.epoch)).await?;
-        Connection::admit(
-            host,
-            target.endpoint,
-            root.path(),
-            tokio::runtime::Handle::current(),
+    let root_path = target.root.clone();
+    let started = Instant::now();
+    let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
+    let handle = runtime.handle().clone();
+    runtime.spawn(async move {
+        let _ = connect_tx.send(host::connect_initial(target, handle).await);
+    });
+    if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
+        &root_path,
+        &mut connect_rx,
+    )) {
+        let (first, root) = result?;
+        return run(first, root, runtime);
+    }
+    run_deferred(root_path, started, connect_rx, runtime)
+}
+
+fn run_deferred(
+    root_path: std::path::PathBuf,
+    started: Instant,
+    connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
+    runtime: Runtime,
+) -> Result<(), String> {
+    relaunch::remember_executable();
+    let (active, foreground) = watch::channel(false);
+    let (shell, requests) = Shell::new(foreground);
+    let (quit, mut quitting) = watch::channel(false);
+    let (startup_config, startup_host, view_ready_rx) =
+        crate::startup_progress::build_startup_config(
+            &root_path,
+            started,
+            runtime.handle().clone(),
+            shell.exit_sender(),
+        );
+    let events = shell.events.clone();
+    let flags_changed =
+        block2::RcBlock::new(move |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
+            // SAFETY: AppKit supplies a live event for the duration of this callback.
+            let flags = unsafe { event.as_ref() }.modifierFlags();
+            if let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = host.send(
+                    "quickLauncher.commandChanged",
+                    JsonValue::Bool(command_only(flags)),
+                );
+            }
+            event.as_ptr()
+        });
+    // SAFETY: the monitor returns each event unchanged and is removed after the event loop.
+    let monitor = unsafe {
+        objc2_app_kit::NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            objc2_app_kit::NSEventMask::FlagsChanged,
+            &flags_changed,
+        )
+    };
+    carry_out(requests, &runtime);
+    let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
+        Arc::default();
+    let updater_store = Arc::clone(&updater_slot);
+    let startup_error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let startup_error_store = Arc::clone(&startup_error);
+    let coordinator_root = root_path.clone();
+    let handle = runtime.handle().clone();
+    let following = runtime.spawn(async move {
+        let Some(outcome) = crate::startup_progress::await_with_progress(
+            coordinator_root,
+            started,
+            startup_host,
+            view_ready_rx,
+            connect_rx,
+            &mut quitting,
         )
         .await
-    })?;
-    run(first, root, runtime)
+        else {
+            return;
+        };
+        let (first, root) = match outcome {
+            Ok(connected) => connected,
+            Err(error) => {
+                eprintln!("maka-desktop-shell: startup failed: {error}");
+                *startup_error_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(error);
+                return;
+            }
+        };
+        let directory = first
+            .config
+            .data_dir
+            .as_ref()
+            .expect("Host admission sets the client directory");
+        let frame_autosave_name = format!("{TITLE} {}", directory.display());
+        let (active_host_tx, active_host_rx) =
+            watch::channel((first.endpoint.clone(), first.epoch));
+        let (updating_tx, updating_rx) = watch::channel(false);
+        let updater = crate::updater::Controller::new(
+            root.path().to_path_buf(),
+            directory.to_path_buf(),
+            active_host_rx,
+            updating_tx,
+            shell.exit_sender(),
+            shell.events.clone(),
+            handle,
+        );
+        *updater_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&updater));
+        let shell = shell.with_updater(updater);
+        shell.enable_permission_restart(&first.bindings);
+        let windows = permission_requests(&first);
+        let reloading = first
+            .config
+            .context
+            .get::<UiReload>()
+            .expect("the admitted workbench owns its UI reload channel")
+            .take_requests();
+        let Connection {
+            bindings,
+            endpoint,
+            epoch,
+            config,
+        } = first;
+        let config = shell.attach(config);
+        let reload_config = config.clone();
+        let permission_storage = permissions::ParentStorage::from(&config);
+        with_running_view(move |view| {
+            if let Some(window) = view.view().window() {
+                let name = objc2_foundation::NSString::from_str(&frame_autosave_name);
+                window.setFrameUsingName(&name);
+                window.setFrameAutosaveName(&name);
+            }
+            view.load_with_config(config);
+        });
+        follow(
+            bindings,
+            endpoint,
+            epoch,
+            reload_config,
+            reloading,
+            permission_storage,
+            root,
+            shell,
+            windows,
+            quitting,
+            active_host_tx,
+            updating_rx,
+        )
+        .await;
+    });
+    let options = AppOptions {
+        app_id: APP_ID.into(),
+        title: TITLE.into(),
+        size: SIZE,
+        min_size: Some((MIN_SIZE.0 as i32, MIN_SIZE.1 as i32)),
+        ..Default::default()
+    };
+    crate::screenshot::register(
+        &options.components,
+        MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),
+    );
+    let admitted_root = root_path;
+    nsh_platform_macos::on_external_quit(MainThreadMarker::new().unwrap(), move |pid| {
+        if let Some(sender) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleIdentifier())
+            && let Ok(shell) = std::env::current_exe().and_then(|p| p.canonicalize())
+            && let Some(marker) = crate::reopen_marker(&shell)
+            && let Err(error) =
+                crate::record_settings_reopen(&marker, &admitted_root, Some(&sender.to_string()))
+        {
+            eprintln!("maka-desktop-shell: saving permission restart: {error}");
+        }
+    });
+    let result = run_app_with_config(startup_config, options, move |is_active| {
+        active.send_replace(is_active);
+    });
+    if let Some(monitor) = monitor {
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
+    }
+    permissions::close_all();
+    key_mapping::clear_all();
+    status_items::clear_all();
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+    quit.send_replace(true);
+    runtime
+        .block_on(following)
+        .map_err(|error| error.to_string())?;
+    let updater_exit = updater_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(updater) = updater_exit {
+        updater.wait_for_in_flight_swap();
+    }
+    runtime.shutdown_background();
+    if let Some(error) = startup_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        return Err(error);
+    }
+    if result == std::process::ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err("the AppKit window failed".into())
+    }
 }
 
 pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String> {
+    relaunch::remember_executable();
+    let admitted_root = root.path().to_owned();
     let directory = first
         .config
         .data_dir
@@ -78,6 +275,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     let (updating_tx, updating_rx) = watch::channel(false);
     let updater = crate::updater::Controller::new(
         root.path().to_path_buf(),
+        directory.to_path_buf(),
         active_host_rx,
         updating_tx,
         shell.exit_sender(),
@@ -86,7 +284,22 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     );
     let updater_exit = Arc::clone(&updater);
     let shell = shell.with_updater(updater);
-    let config = shell.attach(first.config.clone());
+    let windows = permission_requests(&first);
+    let reloading = first
+        .config
+        .context
+        .get::<UiReload>()
+        .expect("the admitted workbench owns its UI reload channel")
+        .take_requests();
+    let Connection {
+        bindings,
+        endpoint,
+        epoch,
+        config,
+    } = first;
+    let config = shell.attach(config);
+    let reload_config = config.clone();
+    let permission_storage = permissions::ParentStorage::from(&config);
     // Keyboard-only navigation also works when the pointer is outside the panel.
     let events = shell.events.clone();
     let flags_changed =
@@ -109,19 +322,15 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         )
     };
     carry_out(requests, &runtime);
-    let windows = permission_requests(&first);
-    refuse_reloads(
-        first
-            .config
-            .context
-            .get::<UiReload>()
-            .expect("the admitted workbench owns its UI reload channel")
-            .take_requests(),
-        runtime.handle(),
-    );
+    shell.enable_permission_restart(&bindings);
     let (quit, quitting) = watch::channel(false);
     let following = runtime.spawn(follow(
-        first,
+        bindings,
+        endpoint,
+        epoch,
+        reload_config,
+        reloading,
+        permission_storage,
         root,
         shell,
         windows,
@@ -141,6 +350,18 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         &options.components,
         MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),
     );
+    nsh_platform_macos::on_external_quit(MainThreadMarker::new().unwrap(), move |pid| {
+        if let Some(sender) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleIdentifier())
+            && let Ok(shell) = std::env::current_exe().and_then(|p| p.canonicalize())
+            && let Some(marker) = crate::reopen_marker(&shell)
+            && let Err(error) =
+                crate::record_settings_reopen(&marker, &admitted_root, Some(&sender.to_string()))
+        {
+            eprintln!("maka-desktop-shell: saving permission restart: {error}");
+        }
+    });
     let result = run_app_with_config(config, options, move |is_active| {
         active.send_replace(is_active);
     });
@@ -148,6 +369,9 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
     }
     permissions::close_all();
+    key_mapping::clear_all();
+    status_items::clear_all();
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     quit.send_replace(true);
     runtime
         .block_on(following)
@@ -161,11 +385,9 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     }
 }
 
-/// Returns the frame of a visible standard workbench window (excluding the
+/// Finds a visible standard workbench window (excluding the
 /// hidden host window, panels, and AppKit's status-bar tray window).
-fn visible_main_frame(
-    host_window: Option<&objc2_app_kit::NSWindow>,
-) -> Option<objc2_foundation::NSRect> {
+fn visible_main_window(host_window: Option<&NSWindow>) -> Option<Retained<NSWindow>> {
     let mtm = MainThreadMarker::new()?;
     let windows = objc2_app_kit::NSApplication::sharedApplication(mtm).windows();
     let mut fallback = None;
@@ -178,11 +400,10 @@ fn visible_main_frame(
         {
             continue;
         }
-        let frame = window.frame();
         if window.isKeyWindow() || window.isMainWindow() {
-            return Some(frame);
+            return Some(window);
         }
-        fallback.get_or_insert(frame);
+        fallback.get_or_insert(window);
     }
     fallback
 }
@@ -210,8 +431,14 @@ async fn wait_while_updating(
     *quit.borrow()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn follow(
-    current: Connection,
+    bindings: maka_workbench::bindings::Bindings,
+    mut endpoint: std::path::PathBuf,
+    mut epoch: uuid::Uuid,
+    mut reload_config: nsh_engine::EngineConfig,
+    mut reloading: mpsc::UnboundedReceiver<Request>,
+    mut permission_storage: permissions::ParentStorage,
     root: Root,
     shell: Shell,
     mut windows: mpsc::UnboundedReceiver<SystemPermissionWindow>,
@@ -219,12 +446,6 @@ async fn follow(
     active_host: watch::Sender<(std::path::PathBuf, uuid::Uuid)>,
     mut updating: watch::Receiver<bool>,
 ) {
-    let Connection {
-        bindings,
-        mut endpoint,
-        mut epoch,
-        config: mut configuration,
-    } = current;
     let mut bindings = Some(bindings);
     let mut pause = Duration::from_secs(1);
     'connected: loop {
@@ -233,6 +454,7 @@ async fn follow(
         let stopped = host::stopped(endpoint.clone(), epoch);
         tokio::pin!(stopped);
         let mut accepting_windows = true;
+        let mut accepting_reloads = true;
         loop {
             tokio::select! {
                 biased;
@@ -241,18 +463,40 @@ async fn follow(
                     break 'connected;
                 }
                 _ = &mut stopped => break,
+                request = reloading.recv(), if accepting_reloads => {
+                    if let Some(request) = request {
+                        handle_reload(request, &reload_config, &alive);
+                    } else {
+                        accepting_reloads = false;
+                    }
+                }
                 request = windows.recv(), if accepting_windows => {
                     if let Some(request) = request {
                         let alive = alive.clone();
-                        let configuration = configuration.clone();
-                        with_running_view(move |_| {
-                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &configuration); }
+                        let storage = permission_storage.clone();
+                        if let Some(guide) = request.guide.clone() {
+                            tokio::spawn(async move {
+                                guide.closed().await;
+                                with_running_view(move |_| {
+                                    permissions::close_guide(Some(guide.id))
+                                });
+                            });
+                        }
+                        with_running_view(move |view| {
+                            if alive.load(Ordering::Acquire) {
+                                let host_window = view.view().window();
+                                let workbench = visible_main_window(host_window.as_deref());
+                                permissions::open(request, alive, &storage, workbench.as_deref());
+                            }
                         });
                     } else { accepting_windows = false; }
                 }
             }
         }
         alive.store(false, Ordering::Release);
+        if let Some(current) = bindings.as_ref() {
+            current.close_permission_guide();
+        }
         if wait_while_updating(&mut updating, &mut quit).await {
             break 'connected;
         }
@@ -262,8 +506,12 @@ async fn follow(
         with_running_view(move |view| {
             permissions::close_all();
             let host_window = view.view().window();
-            let visible_frame = visible_main_frame(host_window.as_deref());
+            let visible_frame =
+                visible_main_window(host_window.as_deref()).map(|window| window.frame());
             view.stop();
+            key_mapping::clear_all();
+            status_items::clear_all();
+            crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
             if let (Some(frame), Some(window)) = (visible_frame, host_window.as_deref()) {
                 // Keep the host window in the main window's place while reconnecting
                 // without stealing focus from another app.
@@ -319,6 +567,7 @@ async fn follow(
                 break 'connected;
             }
         };
+        shell.enable_permission_restart(&next.bindings);
         windows = permission_requests(&next);
         let Connection {
             bindings: admitted,
@@ -333,14 +582,14 @@ async fn follow(
         if wait_while_updating(&mut updating, &mut quit).await {
             break;
         }
-        let reloading = config
+        reloading = config
             .context
             .get::<UiReload>()
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
-        refuse_reloads(reloading, &tokio::runtime::Handle::current());
-        configuration = shell.attach(config);
-        let config = configuration.clone();
+        let config = shell.attach(config);
+        reload_config = config.clone();
+        permission_storage = permissions::ParentStorage::from(&config);
         if !was_shown {
             let mut params = config.host.params();
             params.insert("startHidden".into(), JsonValue::Bool(true));
@@ -354,7 +603,9 @@ async fn follow(
         });
     }
     if let Some(bindings) = bindings {
-        if !*updating.borrow() {
+        if relaunch::RESTARTING.load(Ordering::Acquire) {
+            host::detach(bindings, &endpoint, epoch).await;
+        } else if !*updating.borrow() {
             host::quit(bindings).await;
         }
     }
@@ -365,6 +616,7 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
         mut exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     runtime.spawn(async move {
         if exits.recv().await.is_some() {
@@ -389,58 +641,62 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
             with_running_view(move |view| view.set_font_scale(Some(scale)));
         }
     });
-}
-
-fn refuse_reloads(
-    mut reloading: tokio::sync::mpsc::UnboundedReceiver<Request>,
-    runtime: &tokio::runtime::Handle,
-) {
     runtime.spawn(async move {
-        while let Some(request) = reloading.recv().await {
-            if let Request::Pause(ready) = request {
-                let _ = ready.send(Err("the AppKit window cannot reload its UI".into()));
-            }
+        while let Some(offset) = font_weights.recv().await {
+            with_running_view(move |view| view.set_font_weight_offset(Some(offset)));
         }
     });
+}
+
+fn handle_reload(request: Request, config: &nsh_engine::EngineConfig, alive: &Arc<AtomicBool>) {
+    match request {
+        Request::Pause(ready) => {
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if !alive.load(Ordering::Acquire) {
+                    let _ = ready.send(Err("the AppKit window is reconnecting".into()));
+                    return;
+                }
+                view.pause_input(move |result| {
+                    let _ = ready.send(result);
+                });
+            });
+        }
+        Request::Resume => {
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if alive.load(Ordering::Acquire) {
+                    view.resume_input();
+                }
+            });
+        }
+        Request::Reload => {
+            let config = config.clone();
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                let visible = visible_main_window(view.view().window().as_deref()).is_some();
+                let mut params = config.host.params();
+                if visible {
+                    params.remove("startHidden");
+                } else {
+                    params.insert("startHidden".into(), JsonValue::Bool(true));
+                }
+                config.host.set_params(params);
+                view.stop();
+                key_mapping::clear_all();
+                status_items::clear_all();
+                crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
+                view.load_with_config(config);
+            });
+        }
+    }
 }
 
 pub(crate) fn command_only(flags: objc2_app_kit::NSEventModifierFlags) -> bool {
     use objc2_app_kit::NSEventModifierFlags as Flags;
     flags.contains(Flags::Command)
         && !flags.intersects(Flags::Shift | Flags::Control | Flags::Option)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::wait_while_updating;
-    use tokio::sync::watch;
-
-    #[tokio::test]
-    async fn wait_while_updating_resumes_reconnect_when_update_aborts_and_exits_on_quit() {
-        let (updating_tx, mut updating_rx) = watch::channel(true);
-        let (_quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        assert!(
-            !handle.is_finished(),
-            "reconnect must stay paused while updating"
-        );
-        updating_tx.send_replace(false);
-        assert!(
-            !handle.await.unwrap(),
-            "clearing updating must resume reconnect rather than exiting"
-        );
-
-        let (_updating_tx, mut updating_rx) = watch::channel(true);
-        let (quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        quit_tx.send_replace(true);
-        assert!(
-            handle.await.unwrap(),
-            "quitting during an update must exit the follow loop"
-        );
-    }
 }

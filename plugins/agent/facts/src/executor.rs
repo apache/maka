@@ -86,6 +86,8 @@ fn selector(value: &str) -> Result<(), &'static str> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentExecutorSelection")]
 pub struct Selection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
     #[schemars(length(min = 1))]
     pub executor: String,
     pub settings: Settings,
@@ -157,6 +159,8 @@ impl From<ExecutorId> for String {
 #[schemars(rename = "AgentBackendPreference")]
 pub enum BackendPreference {
     Model {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_root_id: Option<String>,
         #[schemars(length(min = 1))]
         connection_id: String,
         #[schemars(length(min = 1))]
@@ -176,10 +180,18 @@ impl BackendPreference {
         thinking_level: Option<crate::execution::ThinkingLevel>,
     ) -> Self {
         Self::Model {
+            host_root_id: model.host_root_id,
             connection_id: model.connection_id,
             model_id: model.model_id,
             service_tier: model.service_tier,
             thinking_level,
+        }
+    }
+
+    pub fn host_root_id(&self) -> Option<&str> {
+        match self {
+            Self::Model { host_root_id, .. } => host_root_id.as_deref(),
+            Self::Executor { selection } => selection.host_root_id.as_deref(),
         }
     }
 }

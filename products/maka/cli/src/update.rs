@@ -47,7 +47,7 @@ pub(super) struct Args {
 }
 
 enum HostState {
-    Live(discovery::Discovery, HostStatus),
+    Live(Box<discovery::Discovery>, HostStatus),
     Closing,
     None,
 }
@@ -57,7 +57,9 @@ async fn probe_host(root: &Path) -> HostState {
         return HostState::None;
     };
     match HostClient::status(&registered.endpoint, Some(registered.host_epoch)).await {
-        Ok(status) if !status.closed && !status.closing => HostState::Live(registered, status),
+        Ok(status) if !status.closed && !status.closing => {
+            HostState::Live(Box::new(registered), status)
+        }
         _ => HostState::Closing,
     }
 }
@@ -105,15 +107,12 @@ impl Args {
             println!("Download: {}", available.url);
             return Ok(());
         }
-        let installation = maka_updater::current_installation()
-            .map_err(|error| HostError::from(error.to_string()))?;
-        if !installation.can_install() {
-            return Err(format!(
-                "This installation directory is not writable; download manually from {}",
-                available.url
-            )
-            .into());
-        }
+        let installation = tokio::task::spawn_blocking(|| {
+            let installation = maka_updater::current_installation()?;
+            installation.check_installable()?;
+            Ok::<_, maka_updater::Error>(installation)
+        })
+        .await??;
 
         let root = crate::application::root_path(self.root)?;
         // Fast check before downloading; authoritative state is re-probed after staging.
@@ -123,18 +122,28 @@ impl Args {
             return Err(active_sessions_error(status.sessions));
         }
 
+        struct ArchiveGuard(Option<PathBuf>);
+        impl Drop for ArchiveGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
         println!("Downloading {}...", available.url);
         let download_dir = std::env::temp_dir().join("maka-updates");
         let archive = maka_updater::download(&available, &download_dir, |_| {})
             .await
             .map_err(|error| HostError::from(error.to_string()))?;
-        let staged = match maka_updater::stage(installation, archive.clone()).await {
-            Ok(staged) => staged,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&archive).await;
-                return Err(error.to_string().into());
-            }
-        };
+        let mut archive_guard = ArchiveGuard(Some(archive.clone()));
+        let staged_result = maka_updater::stage(installation, archive.clone()).await;
+        // stage() unpacks into its own scratch directory and no longer reads the archive;
+        // remove the private download file unconditionally right away.
+        let _ = tokio::fs::remove_file(&archive).await;
+        archive_guard.0 = None;
+        let staged = staged_result?.lock().await?;
+        let original_executable = std::env::current_exe()?;
 
         let fence_deadline = Instant::now() + maka_updater::HOST_STOP_TIMEOUT;
         let (lease, launch_lock, stopped_host) = loop {
@@ -142,7 +151,6 @@ impl Args {
                 HostState::Live(registered, status) => {
                     if status.sessions > 0 {
                         drop(staged);
-                        let _ = tokio::fs::remove_file(&archive).await;
                         return Err(active_sessions_error(status.sessions));
                     }
                     if self.force {
@@ -161,7 +169,6 @@ impl Args {
                         Ok(Some(lease)) => break (Some(lease), None, true),
                         Ok(None) => {
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(if self.force {
                                 "Maka Host now has an active session (such as an open Maka desktop window). \
                                  Apply the update from the Maka desktop window so it restarts cleanly, \
@@ -177,7 +184,6 @@ impl Args {
                         }
                         Err(error) => {
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(error.to_string().into());
                         }
                     }
@@ -193,7 +199,6 @@ impl Args {
                         Ok(lease) => break (Some(lease), None, false),
                         Err(error) => {
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(error.to_string().into());
                         }
                     }
@@ -214,7 +219,6 @@ impl Args {
                         Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             if Instant::now() >= fence_deadline {
                                 drop(staged);
-                                let _ = tokio::fs::remove_file(&archive).await;
                                 return Err(
                                     "Another Maka Host is starting up or holding the State Root; \
                                      wait a moment and re-run `maka update`."
@@ -226,25 +230,22 @@ impl Args {
                         }
                         Ok(Err(error)) => {
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(error.to_string().into());
                         }
                         Err(error) => {
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(error);
                         }
                     };
                     match maka_updater::try_acquire_root_lease(&root).await {
                         Ok(RootLeaseAttempt::Absent) => break (None, Some(launch), false),
                         Ok(RootLeaseAttempt::Acquired(lease)) => {
-                            break (Some(lease), Some(launch), false);
+                            break (Some(*lease), Some(launch), false);
                         }
                         Ok(RootLeaseAttempt::Busy) => {
                             drop(launch);
                             if Instant::now() >= fence_deadline {
                                 drop(staged);
-                                let _ = tokio::fs::remove_file(&archive).await;
                                 return Err(
                                     "Another Maka Host is starting up or holding the State Root; \
                                      wait a moment and re-run `maka update`."
@@ -256,7 +257,6 @@ impl Args {
                         Err(error) => {
                             drop(launch);
                             drop(staged);
-                            let _ = tokio::fs::remove_file(&archive).await;
                             return Err(error.to_string().into());
                         }
                     }
@@ -264,29 +264,33 @@ impl Args {
             }
         };
 
-        // Move the Root lease and launch lock into the blocking swap thread so
-        // they remain held until staged.finish() actually returns.
-        let new_executable = maka_updater::finish_with_guard(staged, (lease, launch_lock))
-            .await
-            .map_err(|error| HostError::from(error.to_string()))?;
-        let _ = tokio::fs::remove_file(&archive).await;
-
+        let swap = staged.finish_with_guard((lease, launch_lock)).await;
         if stopped_host {
-            println!("Starting updated Maka Host to resume durable runs...");
-            match startup::connect_root(&new_executable, &root).await {
-                Ok(mut client) => {
-                    let _ = client.close().await;
-                    println!("Updated Maka to {} and restarted Host.", available.version);
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "Updated Maka to {}, but failed to restart Host: {error}",
-                        available.version
-                    )
-                    .into());
-                }
+            let executable = swap.as_ref().unwrap_or(&original_executable);
+            let restart = async {
+                let mut client = startup::connect_root(executable, &root)
+                    .await
+                    .map_err(|error| format!("failed to restart Host: {error}"))?;
+                client.close().await.map_err(|error| {
+                    format!("Host restarted but closing the startup session failed: {error}")
+                })
             }
+            .await;
+            if let Err(error) = restart {
+                let outcome = match swap {
+                    Ok(_) => format!("Updated Maka to {}", available.version),
+                    Err(reason) => format!("Maka update failed: {reason}"),
+                };
+                return Err(format!("{outcome}; {error}").into());
+            }
+            if let Err(error) = swap {
+                return Err(
+                    format!("Maka update failed: {error}. Restarted the existing Host.").into(),
+                );
+            }
+            println!("Updated Maka to {} and restarted Host.", available.version);
         } else {
+            swap?;
             println!("Updated Maka to {}.", available.version);
         }
         Ok(())

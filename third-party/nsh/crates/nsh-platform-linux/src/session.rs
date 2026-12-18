@@ -76,7 +76,11 @@ pub(crate) fn leave() {
 pub(crate) fn focus_changed(focused: bool) {
     ENDING.with(|e| {
         if let Some(before) = e.get() {
-            e.set((!resumed(before, focused)).then_some(focused));
+            let back = resumed(before, focused);
+            e.set((!back).then_some(focused));
+            if back {
+                crate::quit_request::resumed();
+            }
         }
     });
 }

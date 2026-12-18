@@ -82,7 +82,9 @@ impl HostValue for ImageSource {
             .as_ref()
             .map(|e| (number(e, "width"), number(e, "height")))
         {
-            Some((Some(w), Some(h))) => Some(size(Points(w), Points(h))),
+            Some((Some(w), Some(h))) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+                Some(size(Points(w), Points(h)))
+            }
             _ => None,
         };
         Some(ImageSource {
@@ -389,8 +391,9 @@ impl HostValue for StatusBarSetting {
 }
 
 impl HostValue for Viewability {
-    fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
+    fn decode<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Self> {
         Some(Viewability {
+            viewport_inset: field(input, "viewportInset", cx).unwrap_or_default(),
             view_area_coverage_threshold: number(input, "viewAreaCoverageThreshold")
                 .map(Percentage),
             item_visible_threshold: number(input, "itemVisibleThreshold").map(Percentage),
@@ -518,6 +521,7 @@ impl HostValue for AccessibilityValue {
             max: number(input, "max"),
             now: number(input, "now"),
             text: field(input, "text", cx),
+            ..AccessibilityValue::default()
         })
     }
 
@@ -663,7 +667,7 @@ impl HostValue for Ripple {
     }
 }
 
-/// A trailing iOS bar button: `{ key?, systemItem | symbol | label,
+/// An iOS bar button: `{ key?, systemItem | symbol (title?) | label,
 /// disabled?, menu? }`. Handlers (`onPress`, menu `onSelect`) are taken by
 /// the JS runtime when it sets the prop; this decode leaves their ids at 0.
 impl HostValue for HeaderItem {
@@ -674,12 +678,19 @@ impl HostValue for HeaderItem {
         let system = field::<HeaderSystemItem, _>(input, "systemItem", cx);
         let symbol = field::<std::sync::Arc<str>, _>(input, "symbol", cx);
         let label_content = field::<std::sync::Arc<str>, _>(input, "label", cx);
-        let content = match (system, symbol, label_content.clone()) {
-            (Some(item), None, _) => HeaderItemContent::SystemItem(item),
-            (None, Some(name), _) => HeaderItemContent::Symbol(name),
-            (None, None, Some(text)) => HeaderItemContent::Label(text),
+        let title = field::<std::sync::Arc<str>, _>(input, "title", cx);
+        let content = match (system, symbol, label_content.clone(), title) {
+            (Some(item), None, _, None) => HeaderItemContent::SystemItem(item),
+            (None, Some(name), _, None) => HeaderItemContent::Symbol(name),
+            (None, Some(symbol), _, Some(title)) => {
+                HeaderItemContent::SymbolTitle { symbol, title }
+            }
+            (None, None, Some(text), None) => HeaderItemContent::Label(text),
             _ => {
-                cx.warn("headerRightItems entry needs exactly one of systemItem, symbol, or label");
+                cx.warn(
+                    "header item needs exactly one of systemItem, symbol, or label \
+                     (title only with symbol)",
+                );
                 return None;
             }
         };
@@ -699,13 +710,32 @@ impl HostValue for HeaderItem {
                     .collect::<Vec<_>>(),
             )
         });
+        // A text (`""`: a dot); left out, none. Anything else is a wrong
+        // use, and the item is dropped as for a wrong content.
+        let badge = match input.field("badge") {
+            Some(badge) if !badge.is_nullish() => match badge.as_string() {
+                Some(text) => Some(std::sync::Arc::from(text)),
+                None => {
+                    cx.warn("a header item's badge is a string (`\"\"`: a dot)");
+                    return None;
+                }
+            },
+            _ => None,
+        };
         Some(HeaderItem {
             key: field(input, "key", cx),
+            transition_id: field(input, "transitionId", cx),
             content,
             label,
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            menu_lifetime: None,
+            shares_background: input
+                .field("sharesBackground")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            badge,
         })
     }
 
@@ -713,22 +743,31 @@ impl HostValue for HeaderItem {
         let system = <HeaderSystemItem as HostValue>::ts_type(types);
         types.declare("HeaderItem", |_| {
             format!(
-                "/** A trailing iOS navigation-bar button (`ios.headerRightItems`).\n\
+                "/** An iOS navigation-bar button (`ios.headerLeftItems`,\n\
+                 * `ios.headerRightItems`). `title` shows after `symbol` in one\n\
+                 * button (VoiceOver reads it unless `label` is set).\n\
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
-                 * `onPress` runs when the button has no menu. */\n\
+                 * `onPress` runs when the button has no menu. `sharesBackground:\n\
+                 * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * `transitionId` matches buttons across iOS 26+ transitions, independently of `key`.\n\
+                 * `badge` is its badge: a text (`\"3\"`, `\"New\"`), or `\"\"` for a badge\n\
+                 * with no text, a dot (iOS 26+; earlier versions show a symbol's\n\
+                 * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
+                 transitionId?: string;\n  sharesBackground?: boolean;\n  badge?: string;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
-                 {{ systemItem: {system}; symbol?: never; label?: string }} \
-                 | {{ symbol: string; systemItem?: never; label?: string }} \
-                 | {{ label: string; systemItem?: never; symbol?: never }}\n);"
+                 {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
+                 | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
+                 | {{ label: string; systemItem?: never; symbol?: never; title?: never }}\n);"
             )
         })
     }
 }
 
 /// One `nsh/desktop` menu item without its handlers (ids stay 0); JS's
-/// special path for `headerRightItems` assigns ids and keeps the functions.
+/// special path for `headerLeftItems` / `headerRightItems` assigns ids and
+/// keeps the functions.
 fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::desktop::MenuItem> {
     use crate::{
         desktop::{MenuAction, MenuItem},
@@ -775,29 +814,12 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
         icon,
         symbol,
         destructive: flag("destructive").unwrap_or(false),
+        subtitle: None,
     }))
 }
 
 fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
-    use crate::desktop::MenuRole;
-    Some(match name {
-        "about" => MenuRole::About,
-        "hide" => MenuRole::Hide,
-        "hideOthers" => MenuRole::HideOthers,
-        "showAll" => MenuRole::ShowAll,
-        "quit" => MenuRole::Quit,
-        "undo" => MenuRole::Undo,
-        "redo" => MenuRole::Redo,
-        "cut" => MenuRole::Cut,
-        "copy" => MenuRole::Copy,
-        "paste" => MenuRole::Paste,
-        "selectAll" => MenuRole::SelectAll,
-        "minimize" => MenuRole::Minimize,
-        "zoom" => MenuRole::Zoom,
-        "toggleFullScreen" => MenuRole::ToggleFullScreen,
-        "close" => MenuRole::Close,
-        _ => return None,
-    })
+    crate::desktop::MenuRole::from_name(name)
 }
 
 // --- Whole variants ---------------------------------------------------------
@@ -979,14 +1001,27 @@ pub(crate) fn active_descendant<I: HostInput>(
     ))
 }
 
-/// `accessibilityControls`: an element (a ref), or nothing.
+/// `accessibilityControls`: a ref, an ordered list of refs, or nothing.
 pub(crate) fn accessibility_controls<I: HostInput>(
     input: &I,
-    _: &mut HostCx,
+    cx: &mut HostCx,
 ) -> Option<AccessibilityProp> {
-    Some(AccessibilityProp::Controls(
-        input.node().map(ElementTarget::of_node),
-    ))
+    let mut targets = Vec::new();
+    if let Some(list) = input.as_list() {
+        let len = list.len();
+        targets.reserve(len.min(64));
+        for i in 0..len {
+            match list.item(i).and_then(|value| value.node()) {
+                Some(id) => targets.push(ElementTarget::of_node(id)),
+                None => cx.warn(format!("accessibilityControls[{i}]: expected a view ref")),
+            }
+        }
+    } else if let Some(id) = input.node() {
+        targets.push(ElementTarget::of_node(id));
+    } else if !input.is_nullish() {
+        cx.warn("accessibilityControls: expected a view ref or an array of view refs");
+    }
+    Some(AccessibilityProp::Controls(targets))
 }
 
 /// `accessibilityDescribedBy`: an element (a ref), or nothing.
@@ -999,7 +1034,7 @@ pub(crate) fn accessibility_described_by<I: HostInput>(
     ))
 }
 
-/// `tooltip`: a string, an element (a node JS made), or nothing.
+/// `tooltip`: an element (a node JS made), or nothing.
 pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     let content = input
         .node()
@@ -1042,6 +1077,13 @@ pub(crate) fn hit_slop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop>
     }))
 }
 
+/// `sharedTransition`: a layout animation's phase, or `null`.
+pub(crate) fn shared_transition<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    Some(Prop::SharedTransition(
+        (!input.is_nullish()).then(|| crate::js::animation::transition(input, 300.0, cx)),
+    ))
+}
+
 /// `classList`: the names whose value is truthy.
 pub(crate) fn class_list<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::ClassList(
@@ -1057,6 +1099,12 @@ pub(crate) fn class_list<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop
 /// `tailwindTheme`: JSON; nothing without it.
 pub(crate) fn tailwind_theme<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::TailwindTheme(input.as_string()?.into()))
+}
+
+/// `snapToWindowMargin`: points, finite and not negative.
+pub(crate) fn snap_to_window_margin<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    let n = input.as_number()?;
+    (n.is_finite() && n >= 0.0).then(|| Prop::SnapToWindowMargin(Points(n as f32)))
 }
 
 /// `uiTheme`: JSON; nothing without it.
@@ -1111,10 +1159,14 @@ pub(crate) fn deceleration<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Sc
     }))
 }
 
-/// `maintainVisibleContentPosition`: `{ autoscrollToBottomThreshold }`.
+/// `maintainVisibleContentPosition`: `{ autoscrollToBottomThreshold, animated }`.
 pub(crate) fn visible_content<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::FollowEnd(
         points(input, "autoscrollToBottomThreshold").map(|t| t.max(Points::ZERO)),
+        input
+            .field("animated")
+            .and_then(|a| a.as_bool())
+            .unwrap_or(false),
     ))
 }
 

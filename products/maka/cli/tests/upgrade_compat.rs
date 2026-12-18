@@ -41,15 +41,22 @@
 
 #![cfg(unix)]
 
+#[path = "support/activation_compat.rs"]
+mod activation_compat;
 #[path = "support/execution_compat.rs"]
 mod execution_compat;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/maka_server_compat.rs"]
+mod maka_server_compat;
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_config::{ConfigurationStore, access::PeerId};
+use maka_config::{
+    ConfigurationStore,
+    access::{PeerAccessSync, PeerId},
+};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_mock_ai::{
@@ -58,11 +65,17 @@ use maka_mock_ai::{
 };
 use maka_plugin_core::{
     contract::ResourceType,
+    deployment::DeploymentRef,
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
+};
+use maka_remote_client::{
+    FleetRouter, OperationState, PendingOperationJournal, PreparedRootMutation, RemoteClientError,
+    RootId, RootTransport,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -77,14 +90,80 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+use uuid::Uuid;
 
 const PRODUCE_ENV: &str = "MAKA_COMPAT_PRODUCE_CAPSULE";
 const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
 const BIN_ENV: &str = "MAKA_COMPAT_BIN";
 const ATTACHMENT_BYTES: &[u8] = "compat capsule attachment — 兼容性附件\n".as_bytes();
 const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across restarts.";
+const SESSION_SYSTEM_PROMPT: &str = "Preserve session system prompt markers across restarts.";
+const AUTOMATIC_MEMORY_PROMPT: &str = "Compatibility fixture for automatic memory.";
+const AUTOMATIC_USAGE_PROMPT: &str = "Record this preference for the upgrade usage check.";
+const COMPACT_MEMORY_INPUT: &str = "Use cobalt for this project's diagrams.";
+const MANUAL_COMPACT_PROMPT: &str = "Produce the manual compatibility checkpoint.";
+const AUTOMATIC_COMPACT_PROMPT: &str = "PR7-CUT";
+const AUTOMATIC_CHECKPOINT: &str = "The model summary of the overflow compatibility checkpoint.";
 const PRESET_NAME: &str = "Compat Reviewer";
 const COMPAT_PEER_GRANT: &str = "compat-host-publication";
+const COMPAT_PAIRING_HASH: [u8; 32] = [31; 32];
+const COMPAT_MCP_OWNER: &str = "compat-mcp-owner";
+const COMPAT_MCP_WORKSPACE: &str =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COMPAT_MCP_REVISION: &str =
+    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const COMPAT_MCP_NEXT_REVISION: &str =
+    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+const COMPAT_RELAY_TOKEN: &str = "compat-test-relay-token";
+
+async fn save_compat_relay(
+    settings: &ConfigurationStore,
+    auth: maka_config::remote_access::RelayAuthUpdate,
+) {
+    use maka_config::remote_access::{RemoteAccessUpdate, RemoteRelayUpdate};
+    let config = settings
+        .update_remote_access(
+            RemoteAccessUpdate {
+                enabled: false,
+                relay_only: true,
+                relays: vec![RemoteRelayUpdate {
+                    endpoint: maka_remote_pairing::RelayEndpoint {
+                        url: "https://relay.example.test/".into(),
+                        quic_port: Some(8443),
+                        cert_sha256: None,
+                    },
+                    ca_der_path: None,
+                    auth,
+                }],
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&config)
+            .unwrap()
+            .contains(COMPAT_RELAY_TOKEN)
+    );
+}
+
+async fn seed_pairing_invite(settings: &ConfigurationStore) {
+    settings
+        .create_host_peer_pairing_invite(
+            maka_config::access::NewHostPeerPairingInvite {
+                invite_id: "compat-pairing-invite".into(),
+                secret_hash: COMPAT_PAIRING_HASH,
+                host_grant: COMPAT_PEER_GRANT.into(),
+                label: Some("Compat device".into()),
+                expires_at_ms: i64::MAX as u64,
+                created_at: "2026-09-12T00:00:00Z".into(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,25 +176,72 @@ struct CapsuleManifest {
     connection_id: String,
     connection_slug: String,
     primary_session_id: String,
+    #[serde(default)]
+    session_system_prompt: Option<String>,
+    #[serde(default)]
+    keyed_message_id: Option<String>,
     forked_session_id: String,
     /// Capsules sealed before side questions existed have none.
     #[serde(default)]
     side_session_id: Option<String>,
+    /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
+    #[serde(default)]
+    annotated_quote_note: Option<String>,
     room_id: String,
     room_pre_message: String,
+    #[serde(default)]
+    room_pre_remote_op: Option<String>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
+    #[serde(default)]
+    automatic_memory: Option<AutomaticMemoryCapsule>,
     checkpoint_revision: Value,
     portable_archive: String,
     session_data_key: String,
     #[serde(default)]
     operation_ref: Option<Value>,
     #[serde(default)]
+    script_task_id: Option<String>,
+    #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    goal_objective: Option<String>,
+    #[serde(default)]
     execution_authority: Option<execution_compat::Capsule>,
+    #[serde(default)]
+    activation: Option<activation_compat::Capsule>,
     migrations: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
     host_peer_id: Option<String>,
+    #[serde(default)]
+    legacy_paired_peer_id: Option<String>,
+    #[serde(default)]
+    legacy_pairing_revision: Option<u64>,
+    #[serde(default)]
+    locally_revoked_peer_id: Option<String>,
+    #[serde(default)]
+    directory_peer_id: Option<String>,
+    #[serde(default)]
+    host_pairing_invite: bool,
+    #[serde(default)]
+    project_mcp_trusted: bool,
+    #[serde(default)]
+    remote_relay_configured: bool,
+    #[serde(default)]
+    maka_server: Option<maka_server_compat::Fixture>,
+    #[serde(default)]
+    session_group_id: Option<String>,
+    #[serde(default)]
+    session_group_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomaticMemoryCapsule {
+    session_id: String,
+    status: Value,
+    authorization: Value,
 }
 
 struct FixtureSecret;
@@ -140,6 +266,26 @@ impl ReadResource for FixtureSecret {
             .get(range)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| "invalid fixture secret range".into())
+    }
+}
+
+const AUDIO_ATTACHMENT_BYTES: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+struct FixtureAudioAttachment;
+impl ReadResource for FixtureAudioAttachment {
+    fn resource_type(&self) -> ResourceType {
+        maka_plugin_core::contract::binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        AUDIO_ATTACHMENT_BYTES.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        AUDIO_ATTACHMENT_BYTES
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid fixture audio range".into())
     }
 }
 
@@ -176,6 +322,7 @@ struct EnvDirs {
     root: PathBuf,
     home: PathBuf,
     workspace: PathBuf,
+    temp: tempfile::TempDir,
 }
 
 impl EnvDirs {
@@ -187,6 +334,7 @@ impl EnvDirs {
             root,
             home,
             workspace,
+            temp: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -199,7 +347,7 @@ impl EnvDirs {
 }
 
 fn build_command(bin: &Path, dirs: &EnvDirs) -> Command {
-    host::command_for(bin, &dirs.home, &dirs.workspace)
+    host::command_for_in(bin, &dirs.home, &dirs.workspace, dirs.temp.path())
 }
 
 async fn call_with_ref(
@@ -274,12 +422,20 @@ async fn call(
 }
 
 async fn wait_run_completed(client: &Client, session: &str, message_id: &str) -> Value {
-    let target = json!({"kind": "message", "messageId": message_id});
+    wait_work_completed(
+        client,
+        session,
+        json!({"kind": "message", "messageId": message_id}),
+    )
+    .await
+}
+
+async fn wait_work_completed(client: &Client, session: &str, target: Value) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let run_id = loop {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timeout waiting for run completion on {session}/{message_id}"
+            "timeout waiting for run completion on {session}/{target}"
         );
         let w = call(
             client,
@@ -324,6 +480,131 @@ async fn wait_run_completed(client: &Client, session: &str, message_id: &str) ->
             other => panic!("unexpected workReadiness {other}: {readiness}"),
         }
     }
+}
+
+async fn set_global_memory(client: &Client, enabled: bool) {
+    let prefs = call(
+        client,
+        "settings",
+        "assistantPreferences",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    let result = call(
+        client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": prefs["revision"],
+            "mutation": {"kind": "memory", "value": {"enabled": enabled, "agentReadEnabled": enabled}}
+        }),
+        Attachments::new(),
+    ).await;
+    assert_eq!(result["kind"], "committed", "{result}");
+}
+
+async fn seed_automatic_memory(
+    client: &Client,
+    workspace: &Path,
+    connection_id: &str,
+) -> AutomaticMemoryCapsule {
+    set_global_memory(client, false).await;
+    let automatic_session = call(
+            client,
+            "agent",
+            "create",
+            json!({
+                "title": "Compat automatic memory", "automaticTitle": false, "labels": [],
+                "workspace": {"kind": "directory", "path": workspace},
+                "backend": {"kind":"model", "connectionId":connection_id, "modelId":"gpt-4.1", "thinkingLevel":null}
+            }),
+            Attachments::new(),
+        ).await;
+    assert_eq!(automatic_session["kind"], "created", "{automatic_session}");
+    let session_id = automatic_session["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seeded = call(
+        client,
+        "agent",
+        "submitMessage",
+        json!({"sessionId": session_id, "message": AUTOMATIC_MEMORY_PROMPT}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(seeded["kind"], "queued", "{seeded}");
+    wait_run_completed(client, &session_id, seeded["messageId"].as_str().unwrap()).await;
+    let before = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId":session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(before["enabled"], false, "{before}");
+    assert_eq!(before["epoch"], 0, "{before}");
+    set_global_memory(client, true).await;
+    let inherited = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId": session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(inherited["enabled"], true, "{inherited}");
+    assert_eq!(inherited["epoch"], 0, "{inherited}");
+    assert_eq!(inherited["receipts"], json!([]), "{inherited}");
+    let (status, authorization) = call_with_ref(
+        client,
+        "agent",
+        "setAutomaticMemory",
+        json!({"sessionId": session_id, "enabled": true}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(status["enabled"], true, "{status}");
+    assert!(status["settledThrough"].as_u64().unwrap() > 0, "{status}");
+    assert!(status["pendingThrough"].is_null(), "{status}");
+    assert_eq!(
+        status["receipts"][0]["outcome"]["kind"], "skipped",
+        "{status}"
+    );
+    AutomaticMemoryCapsule {
+        session_id,
+        status,
+        authorization: authorization.unwrap(),
+    }
+}
+
+async fn wait_successful_script_check(client: &Client, task_id: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut first_due = None;
+        loop {
+            let detail = call(
+                client,
+                "agent",
+                "schedules",
+                json!({"kind":"get","taskId":task_id}),
+                Attachments::new(),
+            )
+            .await;
+            let task = &detail["detail"]["task"];
+            assert_eq!(task["status"], "active", "{detail}");
+            assert_eq!(task["fireCount"], 0, "{detail}");
+            assert!(task["lastError"].is_null(), "{detail}");
+            let next = task["nextFireAt"].as_i64().unwrap();
+            if next > *first_due.get_or_insert(next) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("script did not complete its next check");
 }
 
 async fn recall_search(client: &Client, term: &str) -> Value {
@@ -378,11 +659,123 @@ enum MockMode {
         tool_called: Arc<AtomicBool>,
         saw_pre_context: Arc<AtomicBool>,
         saw_session_data: Arc<AtomicBool>,
+        computer: bool,
     },
 }
 
 fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
     let messages = body["messages"].as_array().expect("messages array");
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user");
+    if messages
+        .iter()
+        .any(|m| m["content"].to_string().contains(MANUAL_COMPACT_PROMPT))
+    {
+        return TurnPlan::new()
+            .push_text("Manual compatibility summary.")
+            .finish(FinishReason::Stop);
+    }
+    if body["tools"].as_array().is_none_or(Vec::is_empty)
+        && messages
+            .iter()
+            .any(|m| m["content"].to_string().contains(AUTOMATIC_COMPACT_PROMPT))
+    {
+        return TurnPlan::new()
+            .push_text(AUTOMATIC_CHECKPOINT)
+            .finish(FinishReason::Stop);
+    }
+    if messages
+        .iter()
+        .any(|m| m["content"].to_string().contains(AUTOMATIC_CHECKPOINT))
+    {
+        return TurnPlan::new()
+            .push_text("Continued after the automatic checkpoint.")
+            .finish(FinishReason::Stop);
+    }
+    if let Some(message) =
+        last_user.filter(|m| m["content"].to_string().contains(COMPACT_MEMORY_INPUT))
+    {
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            let proposal: Value =
+                serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                proposal["sources"],
+                json!([COMPACT_MEMORY_INPUT]),
+                "{proposal}"
+            );
+            return TurnPlan::new()
+                .push_text(r#"{"candidates":[]}"#)
+                .finish(FinishReason::Stop);
+        }
+        if messages
+            .iter()
+            .any(|m| m["tool_call_id"] == "compat-before-overflow")
+        {
+            return TurnPlan::http_error(maka_mock_ai::context_overflow_error(
+                Protocol::OpenaiChatCompletions,
+                400_000,
+                240_000,
+            ));
+        }
+        return TurnPlan::new()
+            .push_tool_call(
+                "compat-before-overflow",
+                "exec",
+                json!({
+                    "code":"text('ready');","yield_time_ms":15000,"max_output_tokens":1000
+                }),
+            )
+            .finish(FinishReason::ToolCalls);
+    }
+    if let Some(message) = last_user.filter(|message| {
+        message["content"]
+            .to_string()
+            .contains(AUTOMATIC_USAGE_PROMPT)
+    }) {
+        let response = TurnPlan::new().with_response_id("compat-memory-usage");
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            let proposal: Value =
+                serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert!(
+                proposal["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| source == AUTOMATIC_USAGE_PROMPT)
+            );
+            return response
+                .push_text(r#"{"candidates":[]}"#)
+                .with_usage(Usage::new(23, 6))
+                .finish(FinishReason::Stop);
+        }
+        if let Some(result) = messages
+            .iter()
+            .find(|message| message["tool_call_id"] == "compat-memory-marker")
+        {
+            assert!(
+                result["content"].as_str().unwrap().ends_with("true"),
+                "{result}"
+            );
+            return response.push_text("Done.").finish(FinishReason::Stop);
+        }
+        return response.push_tool_call("compat-memory-marker", "exec", json!({
+            "code":"text(await tools.RequestMemoryExtraction({}));","yield_time_ms":15000,"max_output_tokens":1000
+        })).finish(FinishReason::ToolCalls);
+    }
+    if messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .to_string()
+                .contains(AUTOMATIC_MEMORY_PROMPT)
+    }) {
+        return TurnPlan::new()
+            .with_response_id("compat-automatic-memory")
+            .push_text("Automatic memory compatibility answer.")
+            .with_usage(Usage::new(120, 20))
+            .finish(FinishReason::Stop);
+    }
     let has_exec = body["tools"]
         .as_array()
         .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "exec"));
@@ -391,6 +784,20 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
         return TurnPlan::new()
             .with_response_id("compat")
             .push_text("auxiliary ok")
+            .with_usage(Usage::new(120, 20))
+            .finish(FinishReason::Stop);
+    }
+
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .unwrap_or_default();
+    if last_user_text.contains("<annotated_excerpt") {
+        return TurnPlan::new()
+            .with_response_id("compat")
+            .push_text("Annotated quote acknowledged.")
             .with_usage(Usage::new(120, 20))
             .finish(FinishReason::Stop);
     }
@@ -444,7 +851,18 @@ text("pre-cell-ok:{nonce}");
             tool_called,
             saw_pre_context,
             saw_session_data,
+            computer,
         } => {
+            let continuation = format!("Continue upgraded session {post_nonce}.");
+            let is_continuation = messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains(&continuation));
+            assert!(
+                is_continuation,
+                "unmatched upgrade fixture request, post_nonce_present={}, latest_user={:?}",
+                last_user_text.contains(post_nonce),
+                last_user_text.chars().take(220).collect::<String>()
+            );
             let call_id = format!("compat-post-{post_nonce}");
             // Verify pre-upgrade conversation context strictly on the FIRST
             // post-upgrade request, before this mock emits any post-upgrade tool
@@ -456,8 +874,30 @@ text("pre-cell-ok:{nonce}");
                             .unwrap_or_default()
                             .contains(pre_nonce)
                 });
-                if has_pre_turn {
-                    saw_pre_context.store(true, Ordering::SeqCst);
+                assert!(has_pre_turn, "pre-upgrade context missing on continuation");
+                saw_pre_context.store(true, Ordering::SeqCst);
+            }
+            let mut nested = String::new();
+            if *computer {
+                let tools = body["tools"].as_array().unwrap();
+                let exec = tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "exec")
+                    .expect("upgraded Code Mode session must advertise exec");
+                let inventory = exec["function"]["description"].as_str().unwrap();
+                for name in ["Browser", "Desktop"] {
+                    assert!(
+                        !tools.iter().any(|tool| tool["function"]["name"] == name),
+                        "{name} leaked into top-level tools after upgrade"
+                    );
+                    assert!(
+                        inventory.contains(name),
+                        "exec must list {name} after upgrade"
+                    );
+                }
+                nested.push_str("const tabs = await tools.Browser({steps:[{op:'tabs'}], observe:'none'}); if (tabs.executed!==1 || !Array.isArray(tabs.results[0]) || tabs.frame) throw Error(JSON.stringify(tabs));");
+                if cfg!(all(target_os = "macos", feature = "native-desktop")) {
+                    nested.push_str("const apps = await tools.Desktop({steps:[{op:'apps'}], observe:'none'}); if (apps.executed!==1 || !Array.isArray(apps.results[0]) || apps.frame) throw Error(JSON.stringify(apps));");
                 }
             }
             if let Some(tool_msg) = messages
@@ -467,7 +907,9 @@ text("pre-cell-ok:{nonce}");
                 let content = tool_msg["content"].to_string();
                 assert!(
                     content.contains(&format!("post-session-data-ok:{pre_nonce}")),
-                    "Code Mode failed to load pre-upgrade SessionData after upgrade: {content}"
+                    "Code Mode failed to load pre-upgrade SessionData after upgrade (post_nonce_present={}, latest_user={:?}): {content}",
+                    last_user_text.contains(post_nonce),
+                    last_user_text.chars().take(220).collect::<String>()
                 );
                 saw_session_data.store(true, Ordering::SeqCst);
                 return TurnPlan::new()
@@ -482,6 +924,7 @@ text("pre-cell-ok:{nonce}");
             );
             let code = format!(
                 r#"
+{nested}
 const prev = await load("{session_data_key}");
 if (!prev || prev.nonce !== "{pre_nonce}") {{
   throw new Error("Missing or mismatched pre-upgrade SessionData: " + JSON.stringify(prev));
@@ -554,6 +997,8 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
     for db_path in dbs {
         let conn = Connection::open(&db_path)
             .unwrap_or_else(|e| panic!("open SQLite {}: {e}", db_path.display()));
+        maka_event_log::content::register_sql_functions(&conn)
+            .unwrap_or_else(|e| panic!("register content UDFs {}: {e}", db_path.display()));
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .unwrap_or_else(|e| panic!("integrity_check {}: {e}", db_path.display()));
@@ -591,6 +1036,139 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&100) {
+                let (rev, msg_rev): (i64, i64) = conn
+                    .query_row(
+                        "SELECT revision, message_revision FROM agent_catalog_revision WHERE singleton=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(
+                    rev >= 0 && msg_rev >= 0,
+                    "invalid catalog revision in {rel}"
+                );
+                let bad_activity: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions WHERE activity_at < 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bad_activity, 0,
+                    "negative activity_at after v100 upgrade in {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&98) {
+                let retired: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_memories WHERE state='unresolved')
+                        OR EXISTS(SELECT 1 FROM agent_memory_relations WHERE kind='conflict')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !retired,
+                    "memory conflict candidates survived upgrade in {rel}"
+                );
+                let mut receipts = conn.prepare(
+                    "SELECT result FROM agent_memory_automatic_receipts WHERE result IS NOT NULL",
+                ).unwrap();
+                let mut rows = receipts.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    serde_json::from_str::<maka_agent_facts::memory::MemoryBatchResult>(
+                        row.get_ref(0).unwrap().as_str().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            if has_runs > 0 && versions.contains(&72) {
+                // v72 installs an empty preparation journal on old Roots, without
+                // treating any existing Session or inspection archive as activated.
+                let mut handoffs = conn
+                    .prepare(
+                        "SELECT prepared_json,directory_identity_json,activation_id FROM checkpoint_handoffs",
+                    )
+                    .unwrap();
+                let rows = handoffs
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .unwrap();
+                for row in rows {
+                    let (prepared, identity, activation) = row.unwrap();
+                    let _: uuid::Uuid = activation.parse().unwrap();
+                    let _: maka_event_log::root_store::handoff::PreparedHandoff =
+                        serde_json::from_str(&prepared).unwrap();
+                    if let Some(identity) = identity {
+                        let _: maka_sandbox::workspace::DirectoryIdentity =
+                            serde_json::from_str(&identity).unwrap();
+                    }
+                }
+            }
+            let has_encoding = maka_event_log::content::has_encoding_column(&conn).unwrap();
+            if has_runs > 0 && versions.contains(&17) {
+                use maka_agent_facts::external_publication::PublicationManifest;
+                use maka_fs_tools::publication::{PublicationChange, SourceIdentity};
+                let payload_expr = if has_encoding {
+                    "maka_content_bytes(c.payload, c.encoding)"
+                } else {
+                    "c.payload"
+                };
+                let mut manifests = conn.prepare(&format!(
+                    "SELECT p.publication,{payload_expr} FROM agent_external_publications p
+                     LEFT JOIN contents c ON c.content_sha256=json_extract(p.body,'$.manifest.digest')
+                     WHERE json_extract(p.body,'$.manifest') IS NOT NULL",
+                )).unwrap();
+                let mut rows = manifests.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let id: String = row.get(0).unwrap();
+                    let bytes: Vec<u8> = row.get(1).expect("missing publication manifest");
+                    let manifest: PublicationManifest<SourceIdentity, PublicationChange> =
+                        serde_json::from_slice(&bytes).expect("invalid publication manifest");
+                    assert_eq!(manifest.publication.to_string(), id);
+                }
+            }
+            if has_runs > 0 && versions.contains(&76) {
+                let remaining: u32 = conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    remaining, 0,
+                    "unexpected automatic memory triggers in {rel}"
+                );
+                let idle_deadlines: u64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_memory_automatic_sessions
+                     WHERE pending_through IS NULL AND retry_at != 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    idle_deadlines, 0,
+                    "idle automatic memory has a retry deadline in {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&70) {
+                let mismatches: i64 = conn.query_row(
+                    "SELECT count(*) FROM agent_catalog_runs k JOIN agent_run_specs s ON s.run=k.run
+                     JOIN contents b ON b.id=s.spec_content_id WHERE k.message_backend IS NOT
+                     (maka_content_text(b.payload,b.encoding)->>'$.origin.kind'='local' AND maka_content_text(b.payload,b.encoding)->>'$.trigger.kind' IN ('message','checkpoint_handoff'))",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    mismatches, 0,
+                    "message backend index differs from admitted RunSpecs in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&53) {
                 let mut streaks = conn
                     .prepare("SELECT run, retry_streak FROM agent_runs")
@@ -618,31 +1196,501 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
-            if has_runs > 0 && versions.contains(&55) {
-                for view in [
-                    "agent_memory_operation_field_source",
-                    "agent_memory_termination_receipts",
-                    "agent_memory_recall_outputs",
-                ] {
-                    let _: i64 = conn
-                        .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
-                            row.get(0)
-                        })
-                        .unwrap_or_else(|e| panic!("v55 view {view} failed on {rel}: {e}"));
+            if versions.contains(&58) {
+                let wrapped_recaps: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM plugin_data
+                         WHERE package_id='maka.session-recap' AND scope_id='profile'
+                           AND json_type(value_json,'$.receipt')='object'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    wrapped_recaps, 0,
+                    "migration 58 left wrapped recap receipts on {rel}"
+                );
+            }
+            if versions.contains(&68) {
+                let recap_rows: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM plugin_data WHERE package_id='maka.session-recap'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    recap_rows, 0,
+                    "migration 68 left session-recap plugin_data rows on {rel}"
+                );
+                let mut stmt = conn
+                    .prepare(r#"SELECT input_json FROM application_sources WHERE instr(input_json, '"recaps"') > 0"#)
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if let Some(instances) = parsed.get("instances").and_then(|v| v.as_object()) {
+                        for node in instances.values() {
+                            if node.pointer("/package/id").and_then(|v| v.as_str())
+                                == Some("maka.agent")
+                            {
+                                assert!(
+                                    node.pointer("/configuration/values/recaps").is_none(),
+                                    "migration 68 left agent recaps config on {rel}"
+                                );
+                            }
+                        }
+                    }
                 }
+            }
+            if versions.contains(&79) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.id, f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.path = 'maka.extension.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_id: String = row.get(0).unwrap();
+                    let pkg_rev: String = row.get(1).unwrap();
+                    let bytes: Vec<u8> = row.get(2).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if let Some(contributions) = parsed
+                        .pointer("/application/ui/contributions")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (contrib_id, contrib) in contributions {
+                            assert_ne!(
+                                contrib.get("kind").and_then(|v| v.as_str()),
+                                Some("panel"),
+                                "migration 79 left legacy panel contribution {contrib_id} in {pkg_id}@{pkg_rev} on {rel}"
+                            );
+                        }
+                    }
+                }
+            }
+            if versions.contains(&82) {
+                let mut stmt = conn
+                    .prepare("SELECT configuration FROM application_launch")
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    assert!(
+                        parsed.get("native").is_none(),
+                        "migration 82 left retired native grants in application_launch.configuration on {rel}"
+                    );
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.id = 'maka.product.installation' AND f.path = 'installation.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_rev: String = row.get(0).unwrap();
+                    let bytes: Vec<u8> = row.get(1).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(
+                        parsed.get("native").is_none(),
+                        "migration 82 left retired native grants in installation.json@{pkg_rev} on {rel}"
+                    );
+                }
+            }
+            if versions.contains(&84) {
+                let has_watch_store: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'table' AND name = 'plugin_data'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_watch_store > 0 {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT key, value_json FROM plugin_data
+                             WHERE package_id = 'maka.bot' AND scope_id = 'profile'
+                               AND key GLOB 'ma_*_watch/*' AND value_json IS NOT NULL",
+                        )
+                        .unwrap();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let key: String = row.get(0).unwrap();
+                        let raw: String = row.get(1).unwrap();
+                        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        let object = parsed.as_object().unwrap_or_else(|| {
+                            panic!("migration 84 left invalid Bot watch {key} on {rel}: {raw}")
+                        });
+                        assert!(
+                            ["model", "thinkingLevel", "workspace", "binding"]
+                                .iter()
+                                .all(|field| object.get(*field).is_none()),
+                            "migration 84 left a cached route in Bot watch {key} on {rel}: {raw}"
+                        );
+                        match object.get("notified") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(run)) => assert!(
+                                Uuid::parse_str(run).is_ok_and(|uuid| !uuid.is_nil()),
+                                "migration 84 left a non-Run identifier in Bot watch {key} on {rel}: {raw}"
+                            ),
+                            Some(other) => panic!(
+                                "migration 84 left a non-string Run in Bot watch {key} on {rel}: {other}"
+                            ),
+                        }
+                    }
+                }
+            }
+            if versions.contains(&85) {
+                let mut stmt = conn
+                    .prepare("SELECT configuration FROM application_launch")
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    assert!(
+                        !raw.contains("workspaceLocations")
+                            && !raw.contains("updateWorkspaceLocations"),
+                        "migration 85 left retired workspaceLocations references in application_launch.configuration on {rel}"
+                    );
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.id = 'maka.product.installation' AND f.path = 'installation.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_rev: String = row.get(0).unwrap();
+                    let bytes: Vec<u8> = row.get(1).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(
+                        parsed
+                            .get("environment")
+                            .and_then(|e| e.get("roots"))
+                            .is_none(),
+                        "migration 85 left retired environment.roots in installation.json@{pkg_rev} on {rel}"
+                    );
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.id, f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.path = 'maka.extension.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                let mut total_manifests = 0usize;
+                let mut checked_native_entries = 0usize;
+                while let Some(row) = rows.next().unwrap() {
+                    total_manifests += 1;
+                    let pkg_id: String = row.get(0).unwrap();
+                    let pkg_rev: String = row.get(1).unwrap();
+                    let bytes: Vec<u8> = row.get(2).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let mut entries = Vec::new();
+                    if let Some(host) = parsed.pointer("/application/host") {
+                        entries.push(host);
+                    }
+                    if let Some(hosts) = parsed
+                        .pointer("/application/hosts")
+                        .and_then(|v| v.as_object())
+                    {
+                        entries.extend(hosts.values());
+                    }
+                    for entry in entries {
+                        let Some(impl_id) = entry
+                            .pointer("/implementation/implementation")
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let retired = match impl_id {
+                            "maka.agent.api" => "workspaceRoots",
+                            "maka.skills.library" => "projectRoots",
+                            "maka.settings" => "workspaceLocations",
+                            _ => continue,
+                        };
+                        checked_native_entries += 1;
+                        let props = entry
+                            .pointer("/configuration/properties")
+                            .and_then(|v| v.as_object());
+                        assert!(
+                            props.is_none_or(|p| !p.contains_key(retired)),
+                            "migration 85 left retired {retired} in {pkg_id}@{pkg_rev} ({impl_id}) on {rel}"
+                        );
+                        let required = entry
+                            .pointer("/configuration/required")
+                            .and_then(|v| v.as_array());
+                        assert!(
+                            required
+                                .is_none_or(|req| !req.iter().any(|v| v.as_str() == Some(retired))),
+                            "migration 85 left retired {retired} in required of {pkg_id}@{pkg_rev} ({impl_id}) on {rel}"
+                        );
+                    }
+                }
+                if total_manifests > 0 {
+                    assert!(
+                        checked_native_entries > 0,
+                        "migration 85 native schema check matched 0 entries across {total_manifests} manifests on {rel}"
+                    );
+                }
+            }
+            if versions.contains(&86) {
+                let stale_outbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_outbox
+                         WHERE receipt_json IS NOT NULL
+                           AND json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_outbox, 0,
+                    "migration 86 left retired not_your_worker outbox receipts on {rel}"
+                );
+                let stale_inbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_inbox
+                         WHERE json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_inbox, 0,
+                    "migration 86 left retired not_your_worker inbox receipts on {rel}"
+                );
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT body_json FROM agent_room_messages
+                         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let body: Value = serde_json::from_str(&raw).unwrap();
+                    let has_retired = body
+                        .get("deliveries")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|d| {
+                                d.get("kind").and_then(Value::as_str) == Some("rejected")
+                                    && d.get("reason").and_then(Value::as_str)
+                                        == Some("agent_not_your_worker")
+                            })
+                        });
+                    assert!(
+                        !has_retired,
+                        "migration 86 left retired agent_not_your_worker room delivery on {rel}"
+                    );
+                }
+                let has_req_enc: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let op_select_sql = if has_req_enc {
+                    "SELECT request_json, request_encoding, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
+                } else {
+                    "SELECT request_json, 0, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
+                };
+                let content_select_sql = if has_encoding {
+                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1"
+                } else {
+                    "SELECT payload FROM contents WHERE id = ?1"
+                };
+                let mut stmt = conn.prepare(op_select_sql).unwrap();
+                let mut content_stmt = conn.prepare(content_select_sql).unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let req_enc: i64 = row.get(1).unwrap();
+                    let req_raw = maka_event_log::content::decode_inline_text_with_conn(
+                        &conn,
+                        row.get_ref(0).unwrap(),
+                        req_enc,
+                    )
+                    .unwrap();
+                    let req: Value = serde_json::from_str(&req_raw).unwrap();
+                    if !matches!(
+                        req.get("method").and_then(Value::as_str),
+                        Some("send" | "sessionSend")
+                    ) || req.pointer("/contract/name").and_then(Value::as_str)
+                        != Some("maka.agent.Agent")
+                    {
+                        continue;
+                    }
+                    let outcome_content_id: i64 = row.get(2).unwrap();
+                    let outcome_bytes: Vec<u8> = content_stmt
+                        .query_row([outcome_content_id], |r| r.get(0))
+                        .unwrap();
+                    if let Ok(outcome) = serde_json::from_slice::<Value>(&outcome_bytes) {
+                        assert_ne!(
+                            outcome.pointer("/value/kind").and_then(Value::as_str),
+                            Some("not_your_worker"),
+                            "migration 86 left retired not_your_worker operation receipt on {rel}"
+                        );
+                    }
+                }
+            }
+            if versions.contains(&87) && has_runs > 0 {
+                let mut expected_former = std::collections::BTreeSet::new();
+                let mut existing_former = std::collections::BTreeSet::new();
+                let mut bot_stmt = conn
+                    .prepare(
+                        "SELECT key, CASE WHEN key = 'bot' OR key LIKE '%_bot' THEN value_json ELSE NULL END
+                         FROM plugin_data
+                         WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND value_json IS NOT NULL
+                           AND (key = 'bot' OR key LIKE '%_bot' OR instr(key, 'former/') > 0 OR instr(key, 'outbox/') > 0)",
+                    )
+                    .unwrap();
+                let mut rows = bot_stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let key: String = row.get(0).unwrap();
+                    if let Some((prefix, session_id)) = key.split_once("former/") {
+                        if !session_id.is_empty() && session_id.starts_with(prefix) {
+                            existing_former.insert(key);
+                        }
+                    } else if let Some((prefix, rest)) = key.split_once("outbox/") {
+                        if let Some((session_id, _)) = rest.split_once('/')
+                            && !session_id.is_empty()
+                            && session_id.starts_with(prefix)
+                        {
+                            expected_former.insert(format!("{prefix}former/{session_id}"));
+                        }
+                    } else if key == "bot" || key.ends_with("_bot") {
+                        let prefix = &key[..key.len() - "bot".len()];
+                        if let Some(value_json) = row.get::<_, Option<String>>(1).unwrap()
+                            && let Ok(value) = serde_json::from_str::<Value>(&value_json)
+                            && let Some(session_id) = value.get("sessionId").and_then(Value::as_str)
+                            && !session_id.is_empty()
+                            && session_id.starts_with(prefix)
+                        {
+                            expected_former.insert(format!("{prefix}former/{session_id}"));
+                        }
+                    }
+                }
+                if let Some(missing) = expected_former.difference(&existing_former).next() {
+                    panic!(
+                        "migration 87 left Bot identity without former/ marker {missing} on {rel}"
+                    );
+                }
+            }
+            if has_runs > 0 && versions.contains(&57) {
+                let body_text = if has_encoding {
+                    "maka_content_text(b.payload, b.encoding)"
+                } else {
+                    "CAST(b.payload AS TEXT)"
+                };
+                let inconsistent: i64 = conn.query_row(
+                    &format!(
+                        "WITH pending AS (
+                           SELECT session,request,coalesce(entry_json->>'$.request.spec.memoryAdmission','unknown') AS admission
+                           FROM agent_queue_items WHERE state='pending'
+                         ), last_edit AS (
+                           SELECT p.session,p.request,max(e.revision) AS revision
+                           FROM (SELECT DISTINCT session FROM pending) affected
+                           CROSS JOIN agent_queue_events e ON e.session=affected.session
+                           CROSS JOIN contents b ON b.id=e.body_content_id
+                           CROSS JOIN pending p ON p.session=e.session AND p.request={body_text}->>'$.edit.request.id'
+                           WHERE {body_text}->>'$.kind'='command' AND {body_text}->>'$.edit.kind' IN ('enqueue','update')
+                           GROUP BY p.session,p.request
+                         )
+                         SELECT count(*) FROM pending p LEFT JOIN last_edit l USING(session,request)
+                         LEFT JOIN agent_queue_events e ON e.session=l.session AND e.revision=l.revision
+                         LEFT JOIN contents b ON b.id=e.body_content_id
+                         WHERE l.revision IS NULL OR p.admission IS NOT coalesce(
+                           e.memory_admission,{body_text}->>'$.edit.request.spec.memoryAdmission','unknown')"
+                    ),
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "pending admission differs from queue history on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&55) {
+                if !versions.contains(&71) {
+                    for view in [
+                        "agent_memory_operation_field_source",
+                        "agent_memory_termination_receipts",
+                        "agent_memory_recall_outputs",
+                    ] {
+                        let _: i64 = conn
+                            .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
+                                row.get(0)
+                            })
+                            .unwrap_or_else(|e| panic!("v55 view {view} failed on {rel}: {e}"));
+                    }
+                } else {
+                    for (kind, name) in [
+                        ("table", "agent_memory_tool_inputs"),
+                        ("table", "agent_memory_run_restrictions"),
+                        ("table", "agent_memory_shared_fields"),
+                        ("view", "agent_memory_hidden_spans"),
+                        ("view", "agent_memory_operation_field_source"),
+                        ("view", "agent_memory_termination_receipts"),
+                        ("view", "agent_memory_recall_outputs"),
+                        ("index", "agent_memory_interruption_attempt"),
+                    ] {
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+                                [kind, name],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        assert!(!exists, "v71 must drop {kind} {name} on {rel}");
+                    }
+                }
+                let ns_join = if versions.contains(&62) {
+                    "m.namespace_id=h.namespace_id"
+                } else {
+                    "m.owner=h.owner AND m.session=h.session"
+                };
+                let body_text = if has_encoding {
+                    "maka_content_text(b.payload, b.encoding)"
+                } else {
+                    "CAST(b.payload AS TEXT)"
+                };
                 let missing_ended_unknown: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM agent_session_history h
-                         JOIN agent_facts f ON f.sequence=h.sequence
-                         JOIN contents b ON b.id=f.body_content_id
-                         WHERE h.kind='external_effect' AND h.tool_start=0 AND h.result_source=0
-                           AND CAST(b.payload AS TEXT)->>'$.fact.event.kind'='observed'
-                           AND CAST(b.payload AS TEXT)->>'$.fact.event.observation.receipt.outcome.kind'='unknown'
-                           AND CAST(b.payload AS TEXT)->>'$.fact.event.observation.receipt.cleanup.kind'='confirmed'
-                           AND NOT EXISTS (
-                             SELECT 1 FROM agent_recall_messages m
-                             WHERE m.owner=h.owner AND m.session=h.session AND m.sequence=h.sequence
-                           )",
+                        &format!(
+                            "SELECT COUNT(*) FROM agent_session_history h
+                             JOIN agent_facts f ON f.sequence=h.sequence
+                             JOIN contents b ON b.id=f.body_content_id
+                             WHERE h.kind='external_effect' AND h.tool_start=0 AND h.result_source=0
+                               AND {body_text}->>'$.fact.event.kind'='observed'
+                               AND {body_text}->>'$.fact.event.observation.receipt.outcome.kind'='unknown'
+                               AND {body_text}->>'$.fact.event.observation.receipt.cleanup.kind'='confirmed'
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM agent_recall_messages m
+                                 WHERE {ns_join} AND m.sequence=h.sequence
+                               )"
+                        ),
                         [],
                         |row| row.get(0),
                     )
@@ -651,6 +1699,587 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     missing_ended_unknown, 0,
                     "v55 must index every ended-unknown external observation on {rel}"
                 );
+            }
+            if has_runs > 0 && versions.contains(&59) {
+                for dropped in [
+                    "agent_recall_message_order",
+                    "agent_recall_scope_runs",
+                    "agent_run_specs_history",
+                    "agent_interaction_requests_session",
+                    "agent_interaction_outcomes_session",
+                    "agent_continuation_successors_run",
+                ] {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                            [dropped],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(!exists, "v59 must drop duplicate index {dropped} on {rel}");
+                }
+            }
+            if has_runs > 0 && versions.contains(&60) {
+                let has_folded: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_recall_messages') WHERE name='folded')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !has_folded,
+                    "v60 must drop agent_recall_messages.folded on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&61) {
+                let has_legacy_table: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='agent_recall_legacy_evidenced'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    has_legacy_table, 1,
+                    "v61 must create agent_recall_legacy_evidenced on {rel}"
+                );
+                let ns_join = if versions.contains(&62) {
+                    "h.namespace_id = d.namespace_id"
+                } else {
+                    "h.owner = d.owner AND h.session = d.session"
+                };
+                let body_text = if has_encoding {
+                    "maka_content_text(c.payload, c.encoding)"
+                } else {
+                    "CAST(c.payload AS TEXT)"
+                };
+                let bookkeeping: i64 = conn
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM agent_recall_messages d
+                             JOIN agent_session_history h
+                               ON {ns_join} AND h.sequence = d.sequence
+                             JOIN agent_facts f ON f.sequence = h.sequence
+                             JOIN contents c ON c.id = f.body_content_id
+                             WHERE h.kind = 'cell'
+                               AND json_extract({body_text}, '$.fact.event.kind') IN (
+                                 'vm_bound', 'loaded_tools_published', 'child_admitted',
+                                 'child_approval_consumed', 'child_bound',
+                                 'result_accepted', 'final_notification_queued', 'notification_consumed'
+                               )
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM agent_recall_legacy_evidenced e
+                                 WHERE e.fact_id = h.fact_id
+                               )"
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bookkeeping, 0,
+                    "v61 must omit unreferenced pure cell bookkeeping rows from agent_recall_messages on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&62) {
+                let ns_rows: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM agent_namespaces", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert!(ns_rows > 0, "v62 must populate agent_namespaces on {rel}");
+                for table in [
+                    "agent_session_history",
+                    "agent_recall_messages",
+                    "agent_usage_calls",
+                ] {
+                    let has_ns: bool = conn
+                        .query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='namespace_id')"
+                            ),
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let has_legacy: bool = conn
+                        .query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name IN ('owner','session'))"
+                            ),
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(
+                        has_ns && !has_legacy,
+                        "v62 must replace (owner,session) with namespace_id on {table} in {rel}"
+                    );
+                }
+                for dropped in [
+                    "agent_session_history_run_fk",
+                    "agent_session_history_result",
+                    "agent_memory_run_termination",
+                    "agent_usage_call_session_time",
+                ] {
+                    if dropped == "agent_session_history_run_fk" && versions.contains(&93) {
+                        continue;
+                    }
+                    let present: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                            [dropped],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(!present, "v62 must drop redundant index {dropped} on {rel}");
+                }
+            }
+            if has_runs > 0 && versions.contains(&63) {
+                for col in ["encoding", "logical_bytes"] {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contents') WHERE name=?)",
+                            [col],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(exists, "v63 must add contents.{col} on {rel}");
+                }
+                let has_packs = versions.contains(&91);
+                let has_loose = versions.contains(&94);
+                let invalid_rows: i64 = conn
+                    .query_row(
+                        if has_loose {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3, 4, 5)
+                                OR (encoding = 0 AND (logical_bytes IS NOT NULL OR pack_id IS NOT NULL OR loose_id IS NOT NULL))
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL OR loose_id IS NOT NULL))
+                                OR (encoding = 4 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NULL OR loose_id IS NOT NULL OR length(payload) != 20))
+                                OR (encoding = 5 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL OR loose_id IS NULL OR length(payload) != 8))"
+                        } else if has_packs {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3, 4)
+                                OR (encoding = 0 AND (logical_bytes IS NOT NULL OR pack_id IS NOT NULL))
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL))
+                                OR (encoding = 4 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NULL OR length(payload) != 20))"
+                        } else {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3)
+                                OR (encoding = 0 AND logical_bytes IS NOT NULL)
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0))"
+                        },
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let recomp_rows: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM content_recompression_state WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    recomp_rows, 1,
+                    "v63 must initialize content_recompression_state on {rel}"
+                );
+                assert_eq!(
+                    invalid_rows, 0,
+                    "v63 contents encoding/logical_bytes invariant violated on {rel}"
+                );
+                let dict_decoded_ok: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM contents
+                         WHERE encoding = 3
+                           AND length(maka_content_bytes(payload, encoding)) = logical_bytes",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let dict_total: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM contents WHERE encoding = 3",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_loose {
+                    let loose_decoded_ok: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding = 5
+                               AND length(maka_content_bytes(payload, encoding)) = logical_bytes",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let loose_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents WHERE encoding = 5",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        loose_decoded_ok, loose_total,
+                        "v94 loose_contents rows must decode to exact logical_bytes on {rel}"
+                    );
+                }
+                assert_eq!(
+                    dict_decoded_ok, dict_total,
+                    "v63 dictionary-compressed (encoding=3) rows must decode to logical_bytes on {rel}"
+                );
+                if has_packs {
+                    let packed_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents WHERE encoding = 4",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let packed_decoded_ok: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding = 4
+                               AND length(maka_content_bytes(payload, encoding)) = logical_bytes",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        packed_decoded_ok, packed_total,
+                        "v91 solid-packed (encoding=4) rows must decode to exact logical_bytes on {rel}"
+                    );
+                }
+            }
+            if has_runs > 0 && versions.contains(&90) {
+                for dropped in [
+                    "agent_memory_cell_tool",
+                    "agent_facts_diagnostics_tail",
+                    "agent_session_history_session",
+                ] {
+                    if dropped == "agent_session_history_session" && versions.contains(&93) {
+                        continue;
+                    }
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                            [dropped],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(!exists, "v90 must drop redundant index {dropped} on {rel}");
+                }
+                let dup_pins: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_content_pins p
+                         WHERE EXISTS(SELECT 1 FROM agent_facts f WHERE f.run = p.run AND f.body_content_id = p.content_id)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    dup_pins, 0,
+                    "v90 must deduplicate agent_facts.body_content_id from agent_content_pins on {rel}"
+                );
+                let non_blob_digests: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_session_history
+                         WHERE typeof(prefix_digest) != 'blob' OR length(prefix_digest) != 32",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    non_blob_digests, 0,
+                    "v90 must store agent_session_history.prefix_digest as 32-byte binary BLOB on {rel}"
+                );
+                let bad_usage_origins: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_usage_calls
+                         WHERE origin_encoding NOT IN (0, 1, 2, 3)
+                            OR NOT json_valid(maka_content_text(origin_json, origin_encoding))",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bad_usage_origins, 0,
+                    "v90 agent_usage_calls.origin_json decode invariant violated on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&93) {
+                for (index_name, expected_col) in [
+                    ("agent_session_history_session", "namespace_id"),
+                    ("agent_session_history_run_fk", "run"),
+                ] {
+                    let cols: Vec<String> = conn
+                        .prepare(&format!("PRAGMA index_info('{index_name}')"))
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(2))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    assert_eq!(
+                        cols,
+                        vec![expected_col.to_string()],
+                        "v93 must restore {index_name}({expected_col}) on {rel}"
+                    );
+                }
+            }
+            if versions.contains(&94) {
+                let has_loose_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='loose_contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_table,
+                    "v94 must create loose_contents table on {rel}"
+                );
+                let has_loose_idx: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='contents_loose_id')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_idx,
+                    "v94 must create contents_loose_id index on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v94 foreign key integrity violated on {rel}"
+                );
+            }
+            if versions.contains(&99) {
+                let partial: Option<i64> = conn
+                    .query_row(
+                        "SELECT partial FROM pragma_index_list('content_packs') WHERE name = 'content_packs_gc'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                assert_eq!(
+                    partial,
+                    Some(1),
+                    "v99 must create partial index content_packs_gc on content_packs ({rel})"
+                );
+            }
+            if has_runs > 0 && versions.contains(&95) {
+                let coarse_trigger: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='agent_catalog_fact_insert')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !coarse_trigger,
+                    "v95 must drop coarse agent_catalog_fact_insert trigger on {rel}"
+                );
+                for trigger_name in [
+                    "agent_catalog_runs_insert",
+                    "agent_catalog_runs_update",
+                    "agent_catalog_messages_insert",
+                    "agent_interaction_pending_insert",
+                    "agent_history_snapshot_adoptions_insert",
+                ] {
+                    let present: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                            [trigger_name],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(present, "v95 must install trigger {trigger_name} on {rel}");
+                }
+            }
+            if has_runs > 0 && versions.contains(&92) {
+                let has_archives_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_session_archives')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_archives_table,
+                    "v92 must create agent_session_archives on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v92 foreign key integrity violated on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&64) {
+                let views: &[&str] = if versions.contains(&71) {
+                    &["agent_history_tool_metadata_source"]
+                } else {
+                    &[
+                        "agent_history_tool_metadata_source",
+                        "agent_memory_cell_accept_source",
+                        "agent_memory_cell_code_source",
+                        "agent_memory_cell_event_source",
+                        "agent_memory_cell_publication_source",
+                        "agent_memory_cell_return_source",
+                        "agent_memory_failed_terminations",
+                        "agent_memory_imported_tool_source",
+                        "agent_memory_operation_field_source",
+                        "agent_memory_recall_call_source",
+                        "agent_memory_selected_readers",
+                        "agent_memory_termination_receipts",
+                    ]
+                };
+                for view in views {
+                    let _: i64 = conn
+                        .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap_or_else(|e| panic!("v64 view {view} failed on {rel}: {e}"));
+                }
+            }
+            if has_runs > 0 && versions.contains(&65) {
+                for (table, col, enc) in [
+                    (
+                        "application_operation_contracts",
+                        "contract_json",
+                        "contract_encoding",
+                    ),
+                    ("application_operations", "request_json", "request_encoding"),
+                    (
+                        "application_intents",
+                        "reference_json",
+                        "reference_encoding",
+                    ),
+                    ("application_intents", "recovery_json", "recovery_encoding"),
+                ] {
+                    let allowed = if versions.contains(&91) {
+                        "(0, 1, 2, 3, 4)"
+                    } else {
+                        "(0, 1, 2, 3)"
+                    };
+                    let invalid_json: i64 = conn
+                        .query_row(
+                            &format!(
+                                "SELECT COUNT(*) FROM {table}
+                                 WHERE {enc} NOT IN {allowed}
+                                    OR NOT json_valid(maka_content_text({col}, {enc}))"
+                            ),
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        invalid_json, 0,
+                        "v65 inline JSON decode invariant violated on {table}.{col} ({rel})"
+                    );
+                }
+            }
+            if has_runs > 0 && versions.contains(&66) {
+                let invalid_cells: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_cells
+                         WHERE body_encoding NOT IN (0, 1, 2, 3)
+                            OR NOT json_valid(maka_content_text(body, body_encoding))",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    invalid_cells, 0,
+                    "v66 agent_cells decode invariant violated on {rel}"
+                );
+                for dropped in ["binding_json", "quote_json"] {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_usage_calls') WHERE name=?)",
+                            [dropped],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(
+                        !exists,
+                        "v66 must replace agent_usage_calls.{dropped} with interned FK on {rel}"
+                    );
+                }
+                let invalid_blobs: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_usage_json_blobs WHERE NOT json_valid(body)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    invalid_blobs, 0,
+                    "v66 agent_usage_json_blobs JSON validity violated on {rel}"
+                );
+            }
+            if versions.contains(&77) {
+                let has_contents: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_contents {
+                    let mismatched: i64 = conn
+                        .query_row(
+                            if versions.contains(&94) {
+                                "SELECT COUNT(*) FROM contents c
+                                 LEFT JOIN content_payload_sizes s ON s.id = c.id
+                                 WHERE s.payload_bytes IS NULL
+                                    OR s.payload_bytes != CASE
+                                        WHEN c.encoding = 5 AND c.loose_id IS NOT NULL
+                                        THEN (SELECT length(l.payload) FROM loose_contents l WHERE l.id = c.loose_id)
+                                        ELSE length(c.payload)
+                                    END"
+                            } else {
+                                "SELECT COUNT(*) FROM contents c
+                                 LEFT JOIN content_payload_sizes s ON s.id = c.id
+                                 WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)"
+                            },
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let extra: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM content_payload_sizes s
+                             LEFT JOIN contents c ON c.id = s.id
+                             WHERE c.id IS NULL",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mismatched, 0,
+                        "v77 content_payload_sizes must match every contents row on {rel}"
+                    );
+                    assert_eq!(
+                        extra, 0,
+                        "v77 content_payload_sizes must not contain orphan rows on {rel}"
+                    );
+                }
             }
             ledgers.insert(rel, versions);
         }
@@ -676,6 +2305,7 @@ fn capture_queued_before_upgrade(root: &Path, session: &str) -> QueuedBeforeUpgr
     let mut found = Vec::new();
     for db in dbs {
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        maka_event_log::content::register_sql_functions(&conn).unwrap();
         let has_queue: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_queue_events')",
@@ -686,17 +2316,24 @@ fn capture_queued_before_upgrade(root: &Path, session: &str) -> QueuedBeforeUpgr
         if !has_queue {
             continue;
         }
+        let body_text = if maka_event_log::content::has_encoding_column(&conn).unwrap() {
+            "maka_content_text(b.payload, b.encoding)"
+        } else {
+            "CAST(b.payload AS TEXT)"
+        };
         let row: Option<(String, i64)> = conn
             .query_row(
-                "SELECT q.request, e.at FROM agent_queue_events e
-                 JOIN contents b ON b.id=e.body_content_id
-                 JOIN agent_queue_items q ON q.session=e.session
-                   AND q.request=json_extract(CAST(b.payload AS TEXT), '$.edit.request.id')
-                 WHERE e.session=? AND q.state='delivered'
-                   AND json_extract(CAST(b.payload AS TEXT), '$.kind')='command'
-                   AND json_extract(CAST(b.payload AS TEXT), '$.edit.kind')='enqueue'
-                   AND json_extract(CAST(b.payload AS TEXT), '$.resume_after_interrupt') IS NULL
-                 ORDER BY e.revision LIMIT 1",
+                &format!(
+                    "SELECT q.request, e.at FROM agent_queue_events e
+                     JOIN contents b ON b.id=e.body_content_id
+                     JOIN agent_queue_items q ON q.session=e.session
+                       AND q.request=json_extract({body_text}, '$.edit.request.id')
+                     WHERE e.session=? AND q.state='delivered'
+                       AND json_extract({body_text}, '$.kind')='command'
+                       AND json_extract({body_text}, '$.edit.kind')='enqueue'
+                       AND json_extract({body_text}, '$.resume_after_interrupt') IS NULL
+                     ORDER BY e.revision LIMIT 1"
+                ),
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -744,18 +2381,100 @@ fn verify_queued_after_upgrade(item: &QueuedBeforeUpgrade) {
     );
 }
 
-// Only open settings directly with the real Root lease after the child exits.
-async fn open_compat_settings(root: &Path) -> ConfigurationStore {
+// Only open stores directly with the real Root lease after the child exits.
+async fn open_compat_root_owner(root: &Path) -> Arc<RootOwner> {
     let root = root.to_owned();
     let owner = tokio::task::spawn_blocking(move || {
         RootOwner::open_existing(&root, &RootNamespaces::for_current_account().unwrap()).unwrap()
     })
     .await
     .unwrap();
-    ConfigurationStore::for_root(Arc::new(owner)).await.unwrap()
+    Arc::new(owner)
 }
 
-async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
+// The release CLI takes the OS account lease even with a fixture HOME. Reap only
+// the scratch Root's entries, after its Host and all CLI children have exited.
+async fn remove_fixture_control(root: &Path) {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if !root.join(maka_event_log::root::ROOT_MARKER).try_exists()? {
+            return Ok(());
+        }
+        let location = maka_event_log::root::resolve(&root)?;
+        let namespaces = RootNamespaces::for_current_account()?;
+        let control = namespaces.control.join(location.root_id());
+        let lock = namespaces
+            .ownership
+            .join(format!("{}.lock", location.root_id()));
+        if control.try_exists()? && lock.try_exists()? {
+            let owner = RootOwner::open_existing(&root, &namespaces)?;
+            drop(owner);
+        }
+        if control.try_exists()? {
+            fs::remove_dir_all(control)?;
+        }
+        if lock.try_exists()? {
+            fs::remove_file(lock)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("fixture control cleanup worker")
+    .expect("remove fixture control directories");
+}
+
+async fn open_compat_settings(root: &Path) -> ConfigurationStore {
+    ConfigurationStore::for_root(open_compat_root_owner(root).await)
+        .await
+        .unwrap()
+}
+
+// Make the real cold-start bundle updater replace the source, even with one binary.
+async fn install_outdated_baseline(root: &Path, source: &DeploymentRef) -> DeploymentRef {
+    let store = maka_transport::open_store(
+        open_compat_root_owner(root).await,
+        &maka_product_native::root_migrations(),
+    )
+    .await
+    .unwrap();
+    let loaded = store
+        .load_application(source.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&loaded.source().reference, source);
+    let (mut deployment, mut packages, _, _) = loaded.into_parts();
+    let base = deployment.input.base.as_mut().unwrap();
+    let package = packages
+        .iter_mut()
+        .find(|package| package.application_ref() == base.package)
+        .unwrap();
+    let mut files = package.files().clone();
+    let metadata = files.get_mut("installation.json").unwrap();
+    let mut installation: Value = serde_json::from_slice(metadata).unwrap();
+    installation["release"] = json!("compat-outdated-bundle");
+    *metadata = serde_json::to_vec(&installation).unwrap();
+    *package = maka_packages::Package::new(files).unwrap();
+    base.package = package.application_ref();
+    let outdated = store
+        .commit_application(
+            source.deployment,
+            source.revision,
+            deployment.input,
+            deployment.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    outdated
+}
+
+async fn produce_capsule(
+    bin: &Path,
+    capsule_dir: &Path,
+    force_bundle_update: bool,
+) -> CapsuleManifest {
     fs::create_dir_all(capsule_dir).unwrap();
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
@@ -779,7 +2498,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
     .await;
     let base_url = server.base_url();
 
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
@@ -882,7 +2601,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
                 "title": format!("Compat Primary {nonce}"),
                 "automaticTitle": false,
                 "labels": ["compat"],
-                "tools": ["Shell"],
+                "tools": ["Read", "Shell", "GoalStatus", "Desktop", "Browser"],
                 "workspace": {"kind": "directory", "path": dirs.workspace},
                 "backend": {
                     "kind": "model",
@@ -899,6 +2618,21 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             .as_str()
             .unwrap()
             .to_owned();
+
+        let set_prompt = call(
+            &client,
+            "agent",
+            "setSystemPrompt",
+            json!({
+                "sessionId": primary_session_id,
+                "expectedRevision": created_session["session"]["revision"],
+                "prompt": SESSION_SYSTEM_PROMPT,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(set_prompt["kind"], "committed", "{set_prompt}");
+        assert_eq!(set_prompt["session"]["hasSystemPrompt"], true, "{set_prompt}");
 
         let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
         let uploaded = call(
@@ -917,15 +2651,36 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
         let attachment_id = uploaded["attachment"]["id"].as_str().unwrap().to_owned();
 
+        let audio_payload: Arc<dyn ReadResource> = Arc::new(FixtureAudioAttachment);
+        let audio_uploaded = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId": primary_session_id,
+                "name": "compat.wav",
+                "bytes": AUDIO_ATTACHMENT_BYTES.len(),
+                "digest": maka_agent_facts::artifact::content_digest(AUDIO_ATTACHMENT_BYTES),
+            }),
+            Attachments::from([("file".into(), audio_payload)]),
+        )
+        .await;
+        assert_eq!(audio_uploaded["kind"], "uploaded", "{audio_uploaded}");
+        assert_eq!(audio_uploaded["attachment"]["mimeType"], "audio/wav", "{audio_uploaded}");
+        let audio_attachment_id = audio_uploaded["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
         let sent = call(
             &client,
             "agent",
-            "send",
+            "submitMessage",
             json!({
                 "sessionId": primary_session_id,
                 "message": format!("Run pre-upgrade verification {nonce}."),
-                "attachments": [attachment_id],
-                "delivery": "queue"
+                "attachments": [attachment_id, audio_attachment_id],
+                "idempotencyKey": nonce
             }),
             Attachments::new(),
         )
@@ -966,6 +2721,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         )
         .await;
         assert_eq!(forked["kind"], "forked", "{forked}");
+        assert_eq!(forked["session"]["hasSystemPrompt"], true, "{forked}");
         let forked_session_id = forked["session"]["id"].as_str().unwrap().to_owned();
 
         // 3b. Side question (a fork whose lineage carries `side`).
@@ -995,6 +2751,29 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(side["kind"], "forked", "{side}");
         assert_eq!(side["session"]["branch"]["side"], true, "{side}");
         let side_session_id = side["session"]["id"].as_str().unwrap().to_owned();
+        let annotated_quote_note = format!("compat annotation note {nonce}");
+        let annotated_send = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": side_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": format!("compat quoted excerpt {nonce}"),
+                    "note": annotated_quote_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(annotated_send["kind"], "queued", "{annotated_send}");
+        wait_run_completed(
+            &client,
+            &side_session_id,
+            annotated_send["messageId"].as_str().unwrap(),
+        )
+        .await;
 
         // 4. Multi-participant Room + persisted message.
         let room = call(
@@ -1012,37 +2791,64 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         .await;
         assert_eq!(room["kind"], "created", "{room}");
         let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let remote_member = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(remote_member["kind"], "members_added", "{remote_member}");
         let room_pre_message = format!("compat-room-pre-{nonce}");
         let room_post = call(
             &client,
             "agent",
             "send",
-            json!({"sessionId": room_id, "message": room_pre_message}),
-            Attachments::new(),
-        )
-        .await;
-        assert_eq!(room_post["kind"], "posted", "{room_post}");
-
-        // 5. Subagent Preset.
-        let preset = call(
-            &client,
-            "agent",
-            "createPreset",
             json!({
-                "name": PRESET_NAME,
-                "description": "Review upgrade compatibility capsules",
-                "instruction": "Inspect persisted schema upgrades carefully.",
-                "model": {
-                    "connectionId": connection_id,
-                    "modelId": "gpt-4.1"
-                },
-                "thinkingLevel": null
+                "sessionId": room_id,
+                "message": room_pre_message,
+                "mentions": ["maka://root/compat-offline-root/session/compat-worker"]
             }),
             Attachments::new(),
         )
         .await;
-        assert_eq!(preset["kind"], "saved", "{preset}");
-        let preset_id = preset["preset"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(room_post["kind"], "posted", "{room_post}");
+        let remote_delivery = &room_post["deliveries"][0];
+        assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
+        let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
+
+        // 5. File-driven Agent Role.
+        let role = call(
+            &client,
+            "agent",
+            "saveRole",
+            json!({
+                "slug": "upgrade-reviewer",
+                "location": "user:maka",
+                "name": PRESET_NAME,
+                "description": "Review upgrade compatibility capsules",
+                "instruction": "Inspect persisted schema upgrades carefully.",
+                "backend": {
+                    "kind": "model",
+                    "connection": connection_id,
+                    "modelId": "gpt-4.1"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(role["kind"], "saved", "{role}");
+        let preset_id = role["role"]["summary"]["slug"].as_str().unwrap().to_owned();
 
         // 6. Personal Memory assertion + Recall index warmup.
         let memory_body = format!("Compat persisted memory assertion {nonce}");
@@ -1063,6 +2869,8 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(memory["kind"], "saved", "{memory}");
         let memory_id = memory["id"].as_str().unwrap().to_owned();
         let _ = recall_search(&client, &nonce).await;
+
+        let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
         let preview = call(
@@ -1115,12 +2923,124 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             "checkpoint export failed: {}",
             String::from_utf8_lossy(&export_out.stderr)
         );
+        let seed = dirs.workspace.join("compat-script-seed");
+        tokio::fs::write(&seed, &nonce).await.unwrap();
+        let session = &observed["session"];
+        let script = call(&client, "agent", "schedule", json!({"kind":"create","input":{
+            "timezone":"UTC","misfire":"skip","task":{"title":"Compat script cursor","intentBody":"Report a match",
+                "schedule":{"kind":"script","everySeconds":1,"startAt":0,
+                    "source":format!(r#"const prior = load("state");
+                        if (prior === undefined) {{
+                            const file = await tools.Read({{ path: "compat-script-seed" }});
+                            if (file.kind !== "completed") throw Error(file.message);
+                            return {{ trigger: false, state: file.value.content }};
+                        }}
+                        if (prior === "{nonce}") return false;
+                        throw Error("Wrong persisted script cursor");"#)},
+                "effect":{"kind":"session","target":{"sessionId":primary_session_id,
+                    "workspace":session["workspace"],"permissions":session["permissions"],
+                    "binding":session["binding"],"boundaryRevision":session["boundaryRevision"]},
+                    "model":{"connectionId":connection_id,"modelId":"gpt-4.1"}}}
+        }}), Attachments::new()).await;
+        assert_eq!(script["kind"], "committed", "{script}");
+        let script_task_id = script["taskId"].as_str().unwrap().to_owned();
+        wait_successful_script_check(&client, &script_task_id).await;
 
+        let forked_obs = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": forked_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_session = &forked_obs["session"];
+        let goal_objective = format!("Compat persisted goal {nonce}");
+        let goal_created = call(
+            &client,
+            "agent",
+            "changeGoal",
+            json!({
+                "kind": "create",
+                "sessionId": forked_session_id,
+                "objective": goal_objective,
+                "tokenBudget": 100_000,
+                "start": false,
+                "approval": {
+                    "target": {
+                        "sessionId": forked_session_id,
+                        "workspace": forked_session["workspace"],
+                        "permissions": forked_session["permissions"],
+                        "binding": forked_session["binding"],
+                        "boundaryRevision": forked_session["boundaryRevision"],
+                    },
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": connection_id,
+                        "modelId": "gpt-4.1",
+                        "thinkingLevel": null,
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(goal_created["kind"], "committed", "{goal_created}");
+        let goal_id = goal_created["goalId"].as_str().unwrap().to_owned();
+        let session_group_name = format!("Compat Group {nonce}");
+        let group_created = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "create", "name": &session_group_name }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(group_created["kind"], "group", "{group_created}");
+        let session_group_id = group_created["group"]["id"].as_str().unwrap().to_owned();
+        let group_assigned = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "assign_session",
+                "sessionId": &primary_session_id,
+                "groupId": &session_group_id,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(group_assigned["kind"], "session_updated", "{group_assigned}");
+        let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
+        let legacy_pairing_revision = if force_bundle_update {
+            publication.source = install_outdated_baseline(&dirs.root, &publication.source).await;
+            Some(publication.source.revision)
+        } else {
+            None
+        };
+        let legacy_grant = format!(
+            "application.owner:{}",
+            hex::encode(Sha256::digest(serde_json::to_vec(&(
+                &publication.source, &publication.configuration,
+            )).unwrap()))
+        );
+        // Only the persisted cursor can satisfy the first check after upgrading.
+        tokio::fs::remove_file(seed).await.unwrap();
 
         let execution_authority = Some(execution_compat::produce(capsule_dir).await);
+        let activation = Some(activation_compat::produce(bin, capsule_dir, &dirs).await);
         let host_peer_id = format!("compat-peer-{nonce}");
+        let legacy_paired_peer_id = maka_remote_pairing::DeviceIdentity::generate()
+            .unwrap().public_key().to_string();
         let settings = open_compat_settings(&dirs.root).await;
+        settings.grant_host_peer_access(
+            PeerId::new(legacy_paired_peer_id.clone()).unwrap(), legacy_grant,
+        ).await.unwrap();
+        settings.grant_host_peer_access(
+            PeerId::new("obsolete-legacy-device".into()).unwrap(),
+            format!("application.owner:{}", "0".repeat(64)),
+        ).await.unwrap();
         settings
             .grant_host_peer_access(
                 PeerId::new(host_peer_id.clone()).unwrap(),
@@ -1128,7 +3048,37 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             )
             .await
             .unwrap();
+        let locally_revoked_peer_id = format!("compat-locally-revoked-{nonce}");
+        let locally_revoked = PeerId::new(locally_revoked_peer_id.clone()).unwrap();
+        settings
+            .grant_host_peer_access(locally_revoked.clone(), COMPAT_PEER_GRANT.into())
+            .await
+            .unwrap();
+        assert!(settings.revoke_host_peer_access(locally_revoked).await.unwrap());
+        let directory_peer_id = format!("compat-directory-peer-{nonce}");
+        settings.sync_host_peer_access(
+            COMPAT_PEER_GRANT.into(),
+            PeerAccessSync::Delta,
+            vec![PeerId::new(host_peer_id.clone()).unwrap()],
+            [(PeerId::new(directory_peer_id.clone()).unwrap(), "compat-peer-root".into())].into(),
+            Vec::new(),
+        ).await.unwrap();
+        save_compat_relay(
+            &settings,
+            maka_config::remote_access::RelayAuthUpdate::Replace(COMPAT_RELAY_TOKEN.into()),
+        )
+        .await;
+        seed_pairing_invite(&settings).await;
+        settings
+            .trust_project_mcp(
+                COMPAT_MCP_OWNER.into(),
+                COMPAT_MCP_WORKSPACE.into(),
+                COMPAT_MCP_REVISION.into(),
+            )
+            .await
+            .unwrap();
         settings.close().await.unwrap();
+        let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         CapsuleManifest {
             format_version: 1,
@@ -1139,26 +3089,48 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             connection_id,
             connection_slug: "compat-loopback".into(),
             primary_session_id,
+            session_system_prompt: Some(SESSION_SYSTEM_PROMPT.into()),
+            keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
+            annotated_quote_note: Some(annotated_quote_note),
             room_id,
             room_pre_message,
+            room_pre_remote_op: Some(room_pre_remote_op),
             preset_id,
             memory_id,
             memory_body,
+            automatic_memory,
             checkpoint_revision,
             portable_archive: portable_archive_name,
             session_data_key: "compat_capsule_state".into(),
             operation_ref,
+            script_task_id: Some(script_task_id),
+            goal_id: Some(goal_id),
+            goal_objective: Some(goal_objective),
             execution_authority,
+            activation,
             migrations,
             host_peer_id: Some(host_peer_id),
+            legacy_paired_peer_id: Some(legacy_paired_peer_id),
+            legacy_pairing_revision,
+            locally_revoked_peer_id: Some(locally_revoked_peer_id),
+            directory_peer_id: Some(directory_peer_id),
+            host_pairing_invite: true,
+            project_mcp_trusted: true,
+            remote_relay_configured: true,
+            maka_server,
+            session_group_id: Some(session_group_id),
+            session_group_name: Some(session_group_name),
         }
     })
     .catch_unwind()
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
     let manifest = match outcome {
         Ok(m) => {
             server.shutdown().await;
@@ -1171,6 +3143,16 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         }
     };
     fs::write(
+        capsule_dir.join("hosts.json"),
+        legacy_saved_hosts().to_string(),
+    )
+    .unwrap();
+    let journal = PendingOperationJournal::open(capsule_dir.join("operations.sqlite"))
+        .await
+        .unwrap();
+    record_client_operation(&client_journal_fleet(journal.clone()), Uuid::from_u128(1)).await;
+    journal.close().await.unwrap();
+    fs::write(
         capsule_dir.join("capsule-manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
@@ -1178,7 +3160,324 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
     manifest
 }
 
+fn legacy_saved_hosts() -> Value {
+    json!([{
+        "rootId": "compat-root",
+        "hostName": "Compat Mac",
+        "hostPeerId": "compat-peer",
+        "relays": [{"url":"https://relay.example.com","quicPort":null,"certSha256":null}],
+        "directEndpoints": ["hostLogs"],
+    }])
+}
+
+fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
+    use maka_remote_client::SavedHosts;
+
+    // Mobile application support is separate from the Host root. Historical
+    // capsules without this fixture still exercise the oldest client shape.
+    let path = work_dir.join("hosts.json");
+    let old = match fs::read(capsule_dir.join("hosts.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => legacy_saved_hosts(),
+        Err(error) => panic!("read historical saved Hosts: {error}"),
+    };
+    fs::write(&path, old.to_string()).unwrap();
+    let mut saved = SavedHosts::load(&path).unwrap();
+    let mut host = saved.get("compat-root").unwrap().clone();
+    let pairing_id = host.pairing_id();
+    assert!(!pairing_id.is_nil());
+    let migrated: Value = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(migrated[0]["pairingId"], json!(pairing_id));
+    assert_eq!(host.host_name(), "Compat Mac");
+    assert_eq!(host.platform(), None);
+    assert!(!host.reconnect_paused());
+    host.set_host_name("Studio Mac").unwrap();
+    host.set_reconnect_paused(true);
+    saved.save(host).unwrap();
+
+    let upgraded: Value = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+    let mut expected = old;
+    expected[0]["pairingId"] = json!(pairing_id);
+    expected[0]["hostName"] = json!("Studio Mac");
+    expected[0]["reconnectPaused"] = json!(true);
+    assert_eq!(upgraded, expected);
+
+    let reopened = SavedHosts::load(path).unwrap();
+    let host = reopened.get("compat-root").unwrap();
+    assert_eq!(host.pairing_id(), pairing_id);
+    assert_eq!(host.host_name(), "Studio Mac");
+    assert_eq!(host.platform(), None);
+    assert!(host.reconnect_paused());
+}
+
+struct CapsuleRoot(RootId);
+
+impl RootTransport for CapsuleRoot {
+    fn root_id(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        reference: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        assert_eq!((endpoint, method), ("receipts", "read"));
+        Box::pin(std::future::ready(Ok(json!({
+            "reference": reference,
+            "receipt": {
+                "kind": "recorded",
+                "outcome": {
+                    "kind": "returned",
+                    "result": { "kind": "success", "value": { "recorded": true } }
+                },
+                "cleanup": { "kind": "confirmed" }
+            }
+        }))))
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        _: &'a str,
+        _: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        let prepared: Box<dyn PreparedRootMutation> =
+            Box::new(CapsuleMutation(json!({ "operation": op_id })));
+        Box::pin(std::future::ready(Ok(prepared)))
+    }
+}
+
+struct CapsuleMutation(Value);
+
+impl PreparedRootMutation for CapsuleMutation {
+    fn reference(&self) -> &Value {
+        &self.0
+    }
+
+    fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        Box::pin(std::future::ready(Err(
+            RemoteClientError::MutationCleanupUnconfirmed {
+                reference: self.0,
+                result: Box::new(Ok(json!({ "recorded": true }))),
+            },
+        )))
+    }
+}
+
+fn client_journal_root() -> RootId {
+    "compat-root".parse().unwrap()
+}
+
+fn client_journal_fleet(journal: PendingOperationJournal) -> FleetRouter {
+    let root = client_journal_root();
+    let fleet = FleetRouter::new(journal);
+    fleet
+        .register(root.clone(), Arc::new(CapsuleRoot(root)))
+        .unwrap();
+    fleet
+}
+
+async fn record_client_operation(fleet: &FleetRouter, op_id: Uuid) {
+    let result = fleet
+        .call_idempotent(
+            &client_journal_root(),
+            op_id,
+            "compat-session",
+            "agent",
+            "send",
+            json!({ "message": "retain this intent" }),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoteClientError::MutationCleanupUnconfirmed { result, .. })
+            if matches!(result.as_ref(), Ok(value) if value == &json!({ "recorded": true }))
+    ));
+}
+
+async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
+    let path = work_dir.join("operations.sqlite");
+    let first = Uuid::from_u128(1);
+    let source = capsule_dir.join("operations.sqlite");
+    let destination = path.clone();
+    match tokio::task::spawn_blocking(move || fs::copy(source, destination))
+        .await
+        .unwrap()
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let journal = PendingOperationJournal::open(&path).await.unwrap();
+            record_client_operation(&client_journal_fleet(journal.clone()), first).await;
+            journal.close().await.unwrap();
+        }
+        Err(error) => panic!("copy historical client journal: {error}"),
+    }
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let root = client_journal_root();
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .expect("one unsettled operation in the capsule");
+    assert_eq!(operation.op_id, first);
+    assert_eq!(operation.state, OperationState::Uncertain);
+    assert_eq!(operation.cleanup_confirmed, Some(false));
+    assert!(operation.unconfirmed_receipt_json.is_some());
+    assert_eq!(
+        operation.payload_json,
+        r#"{"message":"retain this intent"}"#
+    );
+
+    let fleet = client_journal_fleet(journal.clone());
+    assert_eq!(
+        fleet.reconcile(&root, first, "receipts").await.unwrap(),
+        json!({ "recorded": true })
+    );
+    let settled = journal.get(first).await.unwrap().unwrap();
+    assert_eq!(settled.state, OperationState::Settled);
+    assert_eq!(settled.cleanup_confirmed, Some(true));
+    assert!(settled.unconfirmed_receipt_json.is_none());
+
+    let next = Uuid::from_u128(2);
+    record_client_operation(&fleet, next).await;
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(operation.op_id, next);
+    journal.close().await.unwrap();
+}
+
+async fn verify_legacy_computer() -> Result<(), Box<dyn std::error::Error>> {
+    use maka_agent_facts::interaction::{InteractionOutcome, InteractionRequest};
+    use maka_agent_state::{DriverDomain, Store};
+    use maka_event_log::{ROOT_MIGRATIONS, RootStore, content, root::ROOT_DATABASE};
+
+    let tmp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &tmp.path().join("root"),
+        &RootNamespaces {
+            ownership: tmp.path().join("owners"),
+            control: tmp.path().join("control"),
+        },
+    )?);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    migrations.sort_by_key(|m| m.version);
+    let root = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 101)],
+    )
+    .await?;
+    root.create_session(
+        "legacy",
+        "legacy",
+        &json!({
+            "tools":["cua_repl","cua_reset"],
+            "permissions":{"access":"danger_full_access","requestPermissions":true}
+        }),
+        1,
+    )
+    .await?;
+    root.shutdown().await?;
+    drop(root);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let operation = Uuid::new_v4().to_string();
+    let request = serde_json::to_vec(
+        &json!({"contract":{"name":"maka.workspace.Computer","version":1},"export":"computer","method":"evaluate","input":{"code":"throw Error('must never run')"}}),
+    )?;
+    {
+        let c = Connection::open(&db)?;
+        content::register_sql_functions(&c)?;
+        let run = Uuid::new_v4().to_string();
+        let spec = content::put(
+            &c,
+            &maka_agent_facts::artifact::content_digest(b"{}"),
+            b"{}",
+        )?;
+        c.execute("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,1,'{}','legacy',?)",params![run,spec])?;
+        let record = json!({
+            "requestId":"legacy-app",
+            "execution":{"runId":run,"turnId":"turn","sessionId":"legacy"},
+            "createdAt":1,
+            "request":{
+                "kind":"computer_app","toolUseId":"cua_repl",
+                "display":{"name":"Notes","appPath":"/Notes.app"},
+                "target":{"scope":{"platform":"macos","applicationId":"compat.notes"}},
+                "nativeOperationId":"native"
+            },
+            "outcome":null
+        });
+        c.execute("INSERT INTO agent_interaction_requests(request,session,run,created_at,revision,record_json) VALUES('legacy-app','legacy',?,1,1,?)",params![run,record.to_string()])?;
+        c.execute_batch(r#"
+            INSERT INTO agent_interaction_outcomes VALUES('legacy-app','legacy',2,'{"kind":"computer_app_decision","decision":"always","committedAt":4}',1);
+            INSERT INTO agent_interaction_heads VALUES('legacy',2);
+            INSERT INTO agent_computer_grants SELECT request,'{}',session,run,'{}','native','{}','profile',0 FROM agent_interaction_requests;
+            INSERT INTO application_operation_contracts VALUES('digest',CAST('{}' AS BLOB),0);
+        "#)?;
+        c.execute(r#"INSERT INTO application_operations(deployment,namespace,operation,source_revision,request_json,request_encoding,outcome_json,cleanup_json,contract_digest)
+            VALUES('legacy','[]',?,1,?,0,'{"kind":"unresolved"}','{"kind":"unconfirmed"}','digest')"#,params![operation,request])?;
+    }
+    for _ in 0..2 {
+        let root = RootStore::open(owner.clone(), &migrations).await?;
+        let writer = root.data_writer()?;
+        let store = Store::new(writer.clone(), DriverDomain::new(writer)?)?;
+        let history = store.interactions();
+        assert!(history.pending("legacy").await?.records.is_empty());
+        let old = history.read("legacy", "legacy-app").await?.unwrap();
+        assert!(
+            matches!(old.request,InteractionRequest::Historical{summary,..} if summary.contains("compat.notes"))
+        );
+        assert!(
+            matches!(old.outcome,Some(InteractionOutcome::HistoricalDecision{decision,committed_at:4}) if decision=="always")
+        );
+        let c = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let config: String = c.query_row(
+            "SELECT configuration FROM session_control WHERE id='legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        let config: Value = serde_json::from_str(&config)?;
+        assert_eq!(config["tools"], json!(["Desktop", "Browser"]));
+        assert!(config.get("hostCapabilities").is_none());
+        let eligible: i64 = c.query_row(
+            "SELECT eligible FROM agent_interaction_outcomes WHERE request='legacy-app'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(eligible, 0);
+        let (outcome, cleanup, original): (String, String, Vec<u8>) = c.query_row(
+            "SELECT outcome_json,cleanup_json,request_json FROM application_operations
+             WHERE operation=? AND outcome_content_id IS NULL",
+            [&operation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&outcome)?["kind"], "unknown");
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleanup)?["kind"],
+            "confirmed"
+        );
+        assert_eq!(original, request);
+        root.shutdown().await?;
+    }
+    Ok(())
+}
+
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
+    verify_legacy_computer()
+        .await
+        .expect("cold Computer migration");
     let manifest_raw = fs::read_to_string(capsule_dir.join("capsule-manifest.json"))
         .unwrap_or_else(|e| {
             panic!(
@@ -1193,6 +3492,23 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     // tarball extract a fresh copy at manifest.base_dir before calling verify,
     // matching a real user upgrading Maka at the same HOME and State Root path).
     let work_tmp = tempfile::tempdir().unwrap();
+    verify_saved_host_upgrade(capsule_dir, work_tmp.path());
+    let membership = work_tmp.path().join("maka-server.json");
+    fs::write(
+        &membership,
+        json!({"serverUrl":"https://example.com/", "deviceToken":"compat-device"}).to_string(),
+    )
+    .unwrap();
+    let load = async || {
+        maka_remote_client::ServerConnection::load(&membership)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let enrollment_id = load().await.enrollment_id();
+    assert!(!enrollment_id.is_nil());
+    assert_eq!(load().await.enrollment_id(), enrollment_id);
+    verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();
@@ -1203,7 +3519,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let post_nonce = uuid::Uuid::new_v4().simple().to_string();
     let saw_pre_context = Arc::new(AtomicBool::new(false));
     let saw_session_data = Arc::new(AtomicBool::new(false));
+    let computer = manifest.migrations["runtime-rust.sqlite"].contains(&101);
     let server = start_mock_server(MockMode::Verify {
+        computer,
         pre_nonce: manifest.nonce.clone(),
         post_nonce: post_nonce.clone(),
         session_data_key: manifest.session_data_key.clone(),
@@ -1214,15 +3532,234 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     .await;
     let new_base_url = server.base_url();
 
+    // Record pre-upgrade contents.id high-water marks so Stage 3 proves live continuation
+    // newly inserted compressed contents rows (not merely re-pinning pre-existing digests).
+    let pre_upgrade_max_content_id: BTreeMap<PathBuf, i64> = {
+        let mut dbs = Vec::new();
+        collect_sqlite_files(&dirs.root, &mut dbs);
+        let mut marks = BTreeMap::new();
+        for db in dbs {
+            let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let has_contents: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_contents {
+                let max_id: i64 = conn
+                    .query_row("SELECT COALESCE(MAX(id), 0) FROM contents", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                marks.insert(db, max_id);
+            }
+        }
+        marks
+    };
+
+    let v78_external_before: Vec<(PathBuf, Vec<String>)> = {
+        let mut dbs = Vec::new();
+        collect_sqlite_files(&dirs.root, &mut dbs);
+        let mut candidates = Vec::new();
+        for db in dbs {
+            let conn = Connection::open(&db).unwrap();
+            let has_migrations: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let has_sessions: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_control'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_migrations == 0 || has_sessions == 0 {
+                continue;
+            }
+            let has_v78: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM _sqlx_migrations WHERE version = 78 AND success = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_v78 > 0 {
+                continue;
+            }
+            let has_inbox: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='agent_cross_root_inbox'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let sql = if has_inbox > 0 {
+                "SELECT id FROM session_control
+                 WHERE json_extract(configuration, '$.backend.kind') = 'executor'
+                   AND json_extract(configuration, '$.backend.selection.executor') = 'external'
+                   AND COALESCE(json_extract(configuration, '$.backend.selection.settings.runtime'), '') != ''
+                   AND json_extract(configuration, '$.parentSessionId') IS NULL
+                   AND COALESCE(json_extract(configuration, '$.appliedRole.permissions'), 'inherit') = 'inherit'
+                   AND json_extract(configuration, '$.permissions.access') = 'workspace_write'
+                   AND id NOT IN (
+                       SELECT json_extract(receipt_json, '$.session.id')
+                       FROM agent_cross_root_inbox
+                       WHERE json_extract(receipt_json, '$.session.id') IS NOT NULL
+                   )"
+            } else {
+                "SELECT id FROM session_control
+                 WHERE json_extract(configuration, '$.backend.kind') = 'executor'
+                   AND json_extract(configuration, '$.backend.selection.executor') = 'external'
+                   AND COALESCE(json_extract(configuration, '$.backend.selection.settings.runtime'), '') != ''
+                   AND json_extract(configuration, '$.parentSessionId') IS NULL
+                   AND COALESCE(json_extract(configuration, '$.appliedRole.permissions'), 'inherit') = 'inherit'
+                   AND json_extract(configuration, '$.permissions.access') = 'workspace_write'"
+            };
+            let mut stmt = conn.prepare(sql).unwrap();
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            if !ids.is_empty() {
+                candidates.push((db, ids));
+            }
+        }
+        candidates
+    };
+
     // Stage 1: Cold startup & in-place schema/data migrations.
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let maka_server = if let Some(fixture) = &manifest.maka_server {
+        let (server, client, config_revision) =
+            maka_server_compat::reopen(bin, capsule_dir, &dirs, fixture).await;
+        Some((server, client, fixture, config_revision))
+    } else {
+        None
+    };
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
-        let (mut client, _) = host.ready().await.expect("Host ready");
+        let (mut client, address) = host.ready().await.expect("Host ready");
+        if let Some(previous_revision) = manifest.legacy_pairing_revision {
+            assert_eq!(client.publication().await.unwrap().source.revision, previous_revision + 1,
+                "cold startup did not replace the outdated bundled application");
+        }
+        if let Some(peer) = &manifest.legacy_paired_peer_id {
+            let devices = Client::list_peer_access(&address, client.epoch()).await.unwrap();
+            assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
+                "cold upgrade did not preserve exactly the valid legacy pairing");
+        }
+        if let Some((_, directory, fixture, config_revision)) = &maka_server {
+            maka_server_compat::verify_live(directory, fixture, &manifest, &dirs).await;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match tokio::fs::read(dirs.root.join("shared-config.json")).await {
+                        Ok(data) => {
+                            let adopted: Value = serde_json::from_slice(&data).unwrap();
+                            if adopted["adopted"]["revision"] == *config_revision {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => panic!("read adopted shared configuration: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("reopened Host did not adopt a new configuration revision");
+            let preferences = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
+            assert_eq!(preferences["displayName"], maka_server_compat::CONTINUATION_NAME);
+        }
+
+
+        let notes = call(&client, "notes", "list", json!({}), Attachments::new()).await;
+        assert!(
+            notes["notes"].is_array(),
+            "upgraded Host must publish the built-in notes endpoint: {notes}"
+        );
+        let notes_search = call(
+            &client,
+            "notes",
+            "search",
+            json!({ "query": "upgrade", "limit": 5 }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            notes_search["notes"].is_array(),
+            "upgraded Host must expose notes.search to UI clients: {notes_search}"
+        );
 
         verify_queued_after_upgrade(&queued_before);
+        for (db, ids) in &v78_external_before {
+            let conn = Connection::open(db).unwrap();
+            for id in ids {
+                let raw: String = conn
+                    .query_row(
+                        "SELECT configuration FROM session_control WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let cfg: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    cfg["permissions"]["access"], "danger_full_access",
+                    "v78 must promote pre-v78 workspace_write external session {id}"
+                );
+                assert_eq!(
+                    cfg["nativeAccessBeforeExternal"], "workspace_write",
+                    "v78 must preserve restorable native access for session {id}"
+                );
+            }
+        }
+        let found = call(
+            &client, "agent", "lookupSubmission",
+            json!({"sessionId":manifest.primary_session_id, "idempotencyKey":manifest.nonce}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(found, json!(manifest.keyed_message_id));
+        if let Some(original) = &manifest.keyed_message_id {
+            let retried = call(
+                &client, "agent", "submitMessage",
+                json!({"sessionId":manifest.primary_session_id, "idempotencyKey":manifest.nonce,
+                    "message":"Must not be inserted after upgrade."}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(retried, json!({"kind":"duplicate","messageId":original}));
+        }
 
         // Stage 2: Exhaustive read/deserialization sweep across every persisted domain.
+        if let Some(id) = &manifest.script_task_id {
+            let sealed_with_codemode = manifest
+                .migrations
+                .values()
+                .any(|versions| versions.contains(&80));
+            if sealed_with_codemode {
+                wait_successful_script_check(&client, id).await;
+            } else {
+                let detail = call(
+                    &client,
+                    "agent",
+                    "schedules",
+                    json!({ "kind": "get", "taskId": id }),
+                    Attachments::new(),
+                )
+                .await;
+                let task = &detail["detail"]["task"];
+                assert_eq!(task["status"], "paused", "{detail}");
+                assert!(
+                    task["lastError"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("Code Mode")),
+                    "legacy Deno script task should be paused with upgrade notice: {detail}"
+                );
+            }
+        }
         let catalog = call(
             &client,
             "settings",
@@ -1259,9 +3796,27 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             Attachments::new(),
         )
         .await;
+        let global_memory_policy = manifest.migrations["configuration-rust.sqlite"].contains(&12);
+        assert_eq!(prefs["memory"]["enabled"], global_memory_policy, "{prefs}");
+        assert_eq!(prefs["memory"]["agentReadEnabled"], global_memory_policy, "{prefs}");
         assert_eq!(
             prefs["compactionPrompt"], COMPACTION_PROMPT,
             "assistantPreferences lost across upgrade: {prefs}"
+        );
+        assert!(
+            prefs["decisions"]["recommendTools"].is_boolean()
+                && prefs["decisions"]["recommendSkills"].is_boolean()
+                && prefs["decisions"]["computerRisk"]==false,
+            "assistantPreferences missing decisions policy after upgrade: {prefs}"
+        );
+        assert!(
+            prefs["promptTemplates"].is_array(),
+            "assistantPreferences missing promptTemplates after upgrade: {prefs}"
+        );
+        assert!(
+            prefs["imageGeneration"]["mode"].is_string()
+                && prefs["imageGenerationChoices"].is_array(),
+            "assistantPreferences missing imageGeneration policy after upgrade: {prefs}"
         );
 
         // Sessions & full history deserialization.
@@ -1299,6 +3854,36 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
         }
 
+        // Session system prompt persistence & fork inheritance across upgrade.
+        for session_id in [&manifest.primary_session_id, &manifest.forked_session_id] {
+            let prompt_view = call(
+                &client,
+                "agent",
+                "systemPrompt",
+                json!({"sessionId": session_id}),
+                Attachments::new(),
+            )
+            .await;
+            let obs = call(
+                &client,
+                "agent",
+                "observe",
+                json!({"sessionId": session_id}),
+                Attachments::new(),
+            )
+            .await;
+            if let Some(expected) = &manifest.session_system_prompt {
+                assert_eq!(
+                    prompt_view["prompt"],
+                    json!(expected),
+                    "StoredSessionConfiguration.systemPrompt lost across upgrade for {session_id}: {prompt_view}"
+                );
+                assert_eq!(obs["session"]["hasSystemPrompt"], true, "{obs}");
+            } else {
+                assert_eq!(prompt_view["prompt"], Value::Null, "{prompt_view}");
+            }
+        }
+
         // A side question stays one: listed under its conversation, not among the others.
         if let Some(side_session_id) = &manifest.side_session_id {
             let ids = |page: &Value| {
@@ -1321,7 +3906,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 Attachments::new(),
             )
             .await;
-            assert_eq!(ids(&beside), [side_session_id.clone()], "{beside}");
+            assert_eq!(ids(&beside), std::slice::from_ref(side_session_id), "{beside}");
             let all = call(
                 &client,
                 "agent",
@@ -1343,12 +3928,80 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(observed["session"]["branch"]["side"], true, "{observed}");
         }
 
-        // Presets sweep.
-        let presets = call(&client, "agent", "presets", json!({}), Attachments::new()).await;
-        let presets_json = serde_json::to_string(&presets).unwrap();
+        // Persisted Goal sweep + live budget/cancel control after upgrade.
+        if let Some(goal_id) = &manifest.goal_id {
+            let goal_view = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(goal_view["enabled"], true, "{goal_view}");
+            let current = &goal_view["current"];
+            assert_eq!(current["id"].as_str(), Some(goal_id.as_str()), "{goal_view}");
+            assert_eq!(
+                current["objective"].as_str(),
+                manifest.goal_objective.as_deref(),
+                "{goal_view}"
+            );
+            assert_eq!(current["status"], "armed", "{goal_view}");
+            assert_eq!(current["tokenBudget"], 100_000, "{goal_view}");
+            let rev = current["revision"].as_u64().unwrap();
+
+            let budgeted = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "set_budget",
+                    "budget": { "tokenBudget": 200_000 }
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(budgeted["kind"], "committed", "{budgeted}");
+            let rev = budgeted["revision"].as_u64().unwrap();
+
+            let cancelled = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "cancel"
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cancelled["kind"], "committed", "{cancelled}");
+
+            let updated = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(updated["current"]["status"], "cancelled", "{updated}");
+            assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
+        }
+
+        // Roles sweep (covers both new file-driven roles and legacy SQLite presets auto-migrated on boot).
+        let roles = call(&client, "agent", "roles", json!({}), Attachments::new()).await;
+        let roles_json = serde_json::to_string(&roles).unwrap();
         assert!(
-            presets_json.contains(&manifest.preset_id) && presets_json.contains(PRESET_NAME),
-            "preset missing after upgrade: {presets}"
+            roles_json.contains(PRESET_NAME),
+            "role missing after upgrade: {roles}"
         );
 
         // Persisted operation receipt sweep (application_operations).
@@ -1387,6 +4040,43 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             Some(manifest.memory_body.as_str()),
             "persisted personal memory body mismatch after upgrade: {memory}"
         );
+
+        let history = call(
+            &client, "agent", "memoryHistory",
+            json!({"scope": {"kind":"personal"}, "id":manifest.memory_id, "limit":1}),
+            Attachments::new(),
+        ).await;
+        let version = &history["versions"][0];
+        assert_eq!(version["generation"], "user_input");
+        assert_eq!(version["source"]["kind"], "user_operation");
+        let evidence = call(
+            &client, "agent", "memoryEvidence",
+            json!({"scope":{"kind":"personal"}, "id":manifest.memory_id, "assertion":memory["assertion"], "limit":1}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(evidence["evidence"][0]["source"], version["source"]);
+
+        if let Some(automatic) = &manifest.automatic_memory {
+            let restored = call(
+                &client,
+                "agent",
+                "automaticMemory",
+                json!({"sessionId": automatic.session_id}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(restored["enabled"], global_memory_policy, "{restored}");
+            for field in ["epoch", "settledThrough", "pendingThrough", "receipts"] {
+                assert_eq!(restored[field], automatic.status[field], "{restored}");
+            }
+            let authorization = call(
+                &client,
+                "receipts",
+                "read",
+                automatic.authorization.clone(),
+                Attachments::new(),
+            ).await;
+            assert_eq!(authorization["receipt"]["outcome"]["result"]["value"], automatic.status);
+        }
 
         // Recall sweep.
         let pre_recall = recall_search(&client, &manifest.nonce).await;
@@ -1439,6 +4129,115 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(prefs_after["language"], "zh-HK", "{prefs_after}");
         assert_eq!(prefs_after["resolvedLanguage"], "zh-HK", "{prefs_after}");
 
+        let decisions_updated = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_after["revision"],
+                "mutation": {
+                    "kind": "decisions",
+                    "value": { "recommendTools": false, "recommendSkills": true, "computerRisk": true }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(decisions_updated["kind"], "committed", "{decisions_updated}");
+        let prefs_decisions = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_decisions["decisions"],
+            json!({ "recommendTools": false, "recommendSkills": true, "computerRisk": true }),
+            "{prefs_decisions}"
+        );
+
+        let prompt_templates_updated = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_decisions["revision"],
+                "mutation": {
+                    "kind": "prompt_templates",
+                    "templates": [
+                        {
+                            "id": "compat-tpl-1",
+                            "name": "/Review_PR",
+                            "title": "Code review",
+                            "content": "Review the diff carefully.",
+                            "updatedAt": 1_700_000_000_000u64
+                        },
+                        {
+                            "id": "compat-tpl-2",
+                            "name": "daily-brief",
+                            "title": "Daily brief",
+                            "content": "Summarize today's progress.",
+                            "updatedAt": 1_700_000_000_001u64,
+                            "pinAction": "send"
+                        },
+                        {
+                            "id": "compat-tpl-3",
+                            "name": "translate_zh",
+                            "title": "Translate",
+                            "content": "Translate into Simplified Chinese.",
+                            "updatedAt": 1_700_000_000_002u64,
+                            "pinAction": "insert"
+                        }
+                    ]
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prompt_templates_updated["kind"], "committed",
+            "{prompt_templates_updated}"
+        );
+        let prefs_prompt_templates = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_prompt_templates["promptTemplates"],
+            json!([
+                {
+                    "id": "compat-tpl-2",
+                    "name": "daily-brief",
+                    "title": "Daily brief",
+                    "content": "Summarize today's progress.",
+                    "updatedAt": 1_700_000_000_001u64,
+                    "pinAction": "send"
+                },
+                {
+                    "id": "compat-tpl-1",
+                    "name": "review_pr",
+                    "title": "Code review",
+                    "content": "Review the diff carefully.",
+                    "updatedAt": 1_700_000_000_000u64
+                },
+                {
+                    "id": "compat-tpl-3",
+                    "name": "translate_zh",
+                    "title": "Translate",
+                    "content": "Translate into Simplified Chinese.",
+                    "updatedAt": 1_700_000_000_002u64,
+                    "pinAction": "insert"
+                }
+            ]),
+            "{prefs_prompt_templates}"
+        );
+
         let updated_conn = call(
             &client,
             "settings",
@@ -1457,25 +4256,370 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(updated_conn["kind"], "committed", "{updated_conn}");
 
+        let decisions_status = call(
+            &client,
+            "decisions_api",
+            "status",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(decisions_status, json!({ "available": false }), "{decisions_status}");
+
+        let channels_snapshot = call(
+            &client,
+            "settings",
+            "channelQuery",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert!(channels_snapshot["channels"].is_array(), "{channels_snapshot}");
+        assert!(channels_snapshot["installations"].is_array(), "{channels_snapshot}");
+
+        let image_gen_disabled = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_prompt_templates["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": { "mode": "disabled" }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            image_gen_disabled["kind"], "committed",
+            "{image_gen_disabled}"
+        );
+        let prefs_image_gen = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen["imageGeneration"],
+            json!({ "mode": "disabled" }),
+            "{prefs_image_gen}"
+        );
+        assert!(
+            prefs_image_gen["imageGenerationResolved"].is_null(),
+            "{prefs_image_gen}"
+        );
+
+        let image_gen_target = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": {
+                        "mode": "target",
+                        "connectionId": detail["target"]["connectionId"],
+                        "modelId": "gpt-image-2"
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(image_gen_target["kind"], "committed", "{image_gen_target}");
+        let prefs_image_gen_target = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen_target["imageGeneration"],
+            json!({
+                "mode": "target",
+                "connectionId": detail["target"]["connectionId"],
+                "modelId": "gpt-image-2"
+            }),
+            "{prefs_image_gen_target}"
+        );
+
+        let image_gen_auto = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen_target["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": { "mode": "auto" }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(image_gen_auto["kind"], "committed", "{image_gen_auto}");
+        let prefs_image_gen_auto = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen_auto["imageGeneration"],
+            json!({ "mode": "auto" }),
+            "{prefs_image_gen_auto}"
+        );
+
+        let enabled = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen_auto["revision"],
+                "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(enabled["kind"], "committed", "{enabled}");
+        let legacy_automatic = call(
+            &client,
+            "agent",
+            "automaticMemory",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(legacy_automatic["enabled"], false);
+        assert!(legacy_automatic["pendingThrough"].is_null());
+        assert_eq!(legacy_automatic["receipts"], json!([]));
+        {
+            let automatic = match &manifest.automatic_memory {
+                Some(automatic) => automatic.clone(),
+                None => seed_automatic_memory(&client, &dirs.workspace, &manifest.connection_id).await,
+            };
+            let continued = call(
+                &client, "agent", "submitMessage",
+                json!({"sessionId": automatic.session_id, "message": format!("{AUTOMATIC_MEMORY_PROMPT} Continue after upgrade.")}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(continued["kind"], "queued", "{continued}");
+            wait_run_completed(&client, &automatic.session_id, continued["messageId"].as_str().unwrap()).await;
+            let after_continuation = call(
+                &client, "agent", "automaticMemory",
+                json!({"sessionId": automatic.session_id}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(after_continuation["enabled"], true, "{after_continuation}");
+            assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
+            assert!(after_continuation["pendingThrough"].is_null());
+            let manual = call(&client, "agent", "compact", json!({
+                "sessionId":automatic.session_id,
+                "model":{"connectionId":manifest.connection_id,"modelId":"gpt-4.1"},
+                "prompt":MANUAL_COMPACT_PROMPT
+            }), Attachments::new()).await;
+            assert_eq!(manual["kind"], "started", "{manual}");
+            wait_work_completed(&client, &automatic.session_id, json!({"kind":"run","runId":manual["execution"]["runId"]})).await;
+            let after_manual = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+            assert_eq!(after_manual, after_continuation, "manual compaction changed automatic coverage");
+            let marked = call(
+                &client, "agent", "submitMessage",
+                json!({"sessionId": automatic.session_id, "message": AUTOMATIC_USAGE_PROMPT}), Attachments::new(),
+            ).await;
+            wait_run_completed(&client, &automatic.session_id, marked["messageId"].as_str().unwrap()).await;
+            let receipt = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["operationId"].is_string()
+                        && r["throughSequence"].as_u64().unwrap() > after_continuation["settledThrough"].as_u64().unwrap()) {
+                        break row.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("automatic usage did not settle after upgrade");
+            assert_eq!(receipt["outcome"]["kind"], "empty", "{receipt}");
+            let range = json!({"from":0,"to":9_007_199_254_740_991_u64,"sessionId":automatic.session_id,"through":null});
+            let usage = call(&client, "settings", "usage", json!({
+                "range":range, "selection":{"kind":"model","status":null,"search":""}, "cursor":null
+            }), Attachments::new()).await;
+            let attempts: Vec<_> = usage["attempts"].as_array().unwrap().iter().map(|row| &row["attempt"])
+                .filter(|row| row["origin"]["source"]["operation"] == receipt["operationId"]).collect();
+            assert_eq!(attempts.len(), 1, "{usage}");
+            assert_eq!(attempts[0]["outcome"], "success");
+            assert_eq!(attempts[0]["usage"]["input_tokens"], 23);
+            let report = call(&client, "settings", "usageSummary", json!({
+                "range":range, "group":"byModel", "cursor":null
+            }), Attachments::new()).await;
+            assert_eq!(report["summary"]["pending"]["models"], 0, "{report}");
+            let preference = call(&client, "agent", "compactionPrompt", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+            let updated = call(&client, "agent", "setCompactionPrompt", json!({
+                "sessionId":automatic.session_id,"expectedRevision":preference["revision"],"prompt":AUTOMATIC_COMPACT_PROMPT
+            }), Attachments::new()).await;
+            assert_eq!(updated["kind"], "committed", "{updated}");
+            let unmarked = call(&client, "agent", "submitMessage", json!({
+                "sessionId":automatic.session_id,"message":COMPACT_MEMORY_INPUT
+            }), Attachments::new()).await;
+            assert_eq!(unmarked["kind"], "queued", "{unmarked}");
+            wait_run_completed(&client, &automatic.session_id, unmarked["messageId"].as_str().unwrap()).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["afterSequence"] == receipt["throughSequence"]) {
+                        assert_eq!(row["outcome"]["kind"], "empty", "{state}");
+                        assert!(row["operationId"].is_string(), "{state}");
+                        assert_eq!(state["settledThrough"], row["throughSequence"], "{state}");
+                        assert!(state["pendingThrough"].is_null(), "{state}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("the unmarked overflow checkpoint did not extend automatic coverage");
+            let disabled = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId": automatic.session_id, "enabled": false}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(disabled["enabled"], false);
+            assert!(disabled["epoch"].as_u64().unwrap() > automatic.status["epoch"].as_u64().unwrap());
+            assert!(disabled["settledThrough"].as_u64().unwrap() > automatic.status["settledThrough"].as_u64().unwrap());
+        }
+        let extraction_session = call(
+            &client, "agent", "create",
+            json!({
+                "title": "Compat memory extraction", "automaticTitle": false, "labels": [],
+                "workspace": {"kind": "directory", "path": dirs.workspace}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(extraction_session["kind"], "created", "{extraction_session}");
+        let (empty, reference) = call_with_ref(
+            &client, "agent", "extractMemories",
+            json!({
+                "sessionId": extraction_session["session"]["id"],
+                "model": {"connectionId": manifest.connection_id, "modelId": "gpt-4.1"},
+                "scope": {"kind": "personal"},
+                "range": {"afterSequence": 0, "throughSequence": 0},
+                "intent": {"kind": "organize"}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(empty, json!({"kind":"committed","results":[]}));
+        let recovered = call(&client, "receipts", "read", reference.unwrap(), Attachments::new()).await;
+        assert_eq!(recovered["receipt"]["outcome"]["result"]["value"], empty);
+        let pin = call(
+            &client,
+            "agent",
+            "changeMemory",
+            json!({
+                "scope": {"kind": "personal"},
+                "edit": {"kind": "set_always", "id": manifest.memory_id,
+                    "expectedRevision": memory["revision"], "always": true}
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(pin["kind"], "saved", "{pin}");
+        let pinned = call(
+            &client,
+            "agent",
+            "memory",
+            json!({"scope": {"kind": "personal"}, "id": manifest.memory_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(pinned["mode"], "user_always", "{pinned}");
+        assert_eq!(pinned["assertion"], memory["assertion"]);
+        assert_eq!(pinned["revision"], pin["revision"]);
+
+        let observed = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        let original = call(
+            &client,
+            "agent",
+            "loadedMemories",
+            json!({"sessionId": manifest.primary_session_id, "runId": observed["latestRunId"].as_str().unwrap()}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(original, json!([]), "later pin changed historical Run admission");
+
+        let session=&observed["session"];
+        let expected_default = if session["permissions"]["access"] == "read_only" {
+            json!({"desktop":false,"browser":false})
+        } else {
+            json!({"desktop":true,"browser":true})
+        };
+        assert_eq!(session["hostCapabilities"], expected_default);
+        if computer && session["permissions"]["access"] != "read_only" {
+            let disabled=call(&client,"agent","metadata",json!({
+                "sessionId":manifest.primary_session_id,"expectedRevision":session["revision"],
+                "title":session["title"],"labels":session["labels"],
+                "hostCapabilities":{"desktop":false,"browser":true}
+            }), Attachments::new()).await;
+            assert_eq!(disabled["kind"],"committed","{disabled}");
+            assert_eq!(disabled["session"]["hostCapabilities"],json!({"desktop":false,"browser":true}));
+            assert_eq!(disabled["session"]["permissions"],session["permissions"]);
+            let reenabled=call(&client,"agent","metadata",json!({
+                "sessionId":manifest.primary_session_id,"expectedRevision":disabled["session"]["revision"],
+                "title":session["title"],"labels":session["labels"],
+                "hostCapabilities":{"desktop":true,"browser":true}
+            }), Attachments::new()).await;
+            assert_eq!(reenabled["kind"],"committed","{reenabled}");
+            assert_eq!(reenabled["session"]["hostCapabilities"],json!({"desktop":true,"browser":true}));
+            assert_eq!(reenabled["session"]["permissions"],session["permissions"]);
+        }
+
         let followup = call(
             &client,
             "agent",
-            "send",
+            "submitMessage",
             json!({
                 "sessionId": manifest.primary_session_id,
                 "message": format!("Continue upgraded session {post_nonce}."),
-                "delivery": "queue"
+                "idempotencyKey": post_nonce
             }),
             Attachments::new(),
         )
         .await;
         assert_eq!(followup["kind"], "queued", "{followup}");
-        wait_run_completed(
+        let continuation_run_id = wait_run_completed(
             &client,
             &manifest.primary_session_id,
             followup["messageId"].as_str().unwrap(),
         )
         .await;
+        if let Some((server, mirror, fixture, _)) = maka_server {
+            maka_server_compat::verify_continuation(&mirror, fixture, &manifest, &post_nonce).await;
+            server.shutdown().await.unwrap();
+        }
+        let loaded = call(
+            &client,
+            "agent",
+            "loadedMemories",
+            json!({"sessionId": manifest.primary_session_id, "runId": continuation_run_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(loaded, json!([]), "tool-restricted session loaded a pin");
+        let continuation_run_id = continuation_run_id
+            .as_str()
+            .expect("wait_run_completed must return continuation runId")
+            .to_owned();
         assert!(
             saw_pre_context.load(Ordering::SeqCst),
             "post-upgrade model request did not retain pre-upgrade conversation context"
@@ -1484,6 +4628,194 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             saw_session_data.load(Ordering::SeqCst),
             "post-upgrade Code Mode cell did not observe pre-upgrade SessionData"
         );
+        let pre_continuation_through = observed["through"].as_u64().unwrap();
+        let continuation_history = call(
+            &client,
+            "agent",
+            "history",
+            json!({"sessionId": manifest.primary_session_id,
+                "position":{"kind":"after_event","sequence":pre_continuation_through}}),
+            Attachments::new(),
+        )
+        .await;
+        let first = &continuation_history["chunks"][0];
+        assert_eq!(first["runId"], continuation_run_id);
+        assert_eq!(first["role"], "user");
+        assert_eq!(first["offset"], 0);
+        assert!(first["position"]["sequence"].as_u64().unwrap() > pre_continuation_through);
+
+        // Verify pre-upgrade annotated quote survived cold migration on side_session_id.
+        if let (Some(side_id), Some(expected_note)) = (
+            manifest.side_session_id.as_deref(),
+            manifest.annotated_quote_note.as_deref(),
+        ) {
+            let side_history = call(
+                &client,
+                "agent",
+                "history",
+                json!({"sessionId": side_id, "position": {"kind": "tail"}}),
+                Attachments::new(),
+            )
+            .await;
+            let pre_chunks = side_history["chunks"].as_array().expect("side chunks");
+            let found_pre_note = pre_chunks.iter().any(|chunk| {
+                chunk["role"] == "user"
+                    && chunk["quotes"]
+                        .as_array()
+                        .is_some_and(|qs| qs.iter().any(|q| q["note"]["text"] == expected_note))
+            });
+            assert!(
+                found_pre_note,
+                "pre-upgrade annotated quote note missing after upgrade: {side_history}"
+            );
+        }
+
+        // Verify post-upgrade annotated quote send & history projection on forked_session_id.
+        let post_note = format!("post-upgrade annotation note {post_nonce}");
+        let post_excerpt = format!("post-upgrade quoted excerpt {post_nonce}");
+        let post_annotated = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": manifest.forked_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": post_excerpt,
+                    "note": post_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(post_annotated["kind"], "queued", "{post_annotated}");
+        wait_run_completed(
+            &client,
+            &manifest.forked_session_id,
+            post_annotated["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let forked_history = call(
+            &client,
+            "agent",
+            "history",
+            json!({"sessionId": manifest.forked_session_id, "position": {"kind": "tail"}}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_chunks = forked_history["chunks"].as_array().expect("forked chunks");
+        let found_post_note = forked_chunks.iter().any(|chunk| {
+            chunk["role"] == "user"
+                && chunk["quotes"].as_array().is_some_and(|qs| {
+                    qs.iter().any(|q| {
+                        q["text"] == post_excerpt && q["note"]["text"] == post_note
+                    })
+                })
+        });
+        assert!(
+            found_post_note,
+            "post-upgrade annotated quote missing from history projection: {forked_history}"
+        );
+
+        // Exercise maka-app-client setSystemPrompt control journal persistence and CONTROLS recovery.
+        {
+            let obs_before = call(
+                &client,
+                "agent",
+                "observe",
+                json!({"sessionId": manifest.primary_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            let rev_before = obs_before["session"]["revision"].as_u64().unwrap();
+            let app_journal_path = work_tmp.path().join("app-controls-compat.sqlite");
+            let post_system_prompt = format!("Post-upgrade session instructions {post_nonce}.");
+            let pending_op_id = Uuid::new_v4();
+            {
+                let app_client = maka_app_client::Client::new(
+                    Client::connect(&address, Some(client.epoch())).await.unwrap(),
+                    maka_app_client::Journal::open(&app_journal_path).await.unwrap(),
+                    "receipts".into(),
+                )
+                .unwrap();
+                let mutation = app_client
+                    .control(
+                        pending_op_id,
+                        "setSystemPrompt",
+                        json!({
+                            "sessionId": manifest.primary_session_id,
+                            "expectedRevision": rev_before,
+                            "prompt": post_system_prompt,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                mutation.prepare().await.unwrap();
+            }
+
+            let reopened_client = maka_app_client::Client::new(
+                Client::connect(&address, Some(client.epoch())).await.unwrap(),
+                maka_app_client::Journal::open(&app_journal_path).await.unwrap(),
+                "receipts".into(),
+            )
+            .unwrap();
+            let recovered = reopened_client.pending_controls().await.unwrap();
+            assert_eq!(recovered.len(), 1, "expected one recovered setSystemPrompt control: {recovered:?}");
+            assert_eq!(recovered[0].id, pending_op_id);
+            assert_eq!(recovered[0].endpoint, "agent");
+            assert_eq!(recovered[0].method, "setSystemPrompt");
+            assert_eq!(
+                recovered[0].session_id.as_deref(),
+                Some(manifest.primary_session_id.as_str())
+            );
+            assert_eq!(recovered[0].correlation["expectedRevision"], json!(rev_before));
+            reopened_client.dismiss_control(pending_op_id).await.unwrap();
+            assert!(
+                reopened_client.pending_controls().await.unwrap().is_empty(),
+                "dismissed setSystemPrompt control must leave pending_controls empty"
+            );
+
+            let commit_op_id = Uuid::new_v4();
+            let mutation = reopened_client
+                .control(
+                    commit_op_id,
+                    "setSystemPrompt",
+                    json!({
+                        "sessionId": manifest.primary_session_id,
+                        "expectedRevision": rev_before,
+                        "prompt": post_system_prompt,
+                    }),
+                )
+                .await
+                .unwrap();
+            mutation.prepare().await.unwrap();
+            let reply = mutation.confirm().await.unwrap();
+            let committed = match reply.receipt {
+                Receipt::Recorded {
+                    outcome:
+                        OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                    ..
+                } => value,
+                other => panic!("unexpected setSystemPrompt client receipt: {other:?}"),
+            };
+            assert_eq!(committed["kind"], "committed", "{committed}");
+            assert_eq!(committed["session"]["hasSystemPrompt"], true, "{committed}");
+            assert!(
+                reopened_client.pending_controls().await.unwrap().is_empty(),
+                "settled setSystemPrompt control must leave pending_controls empty"
+            );
+            let prompt_after = call(
+                &client,
+                "agent",
+                "systemPrompt",
+                json!({"sessionId": manifest.primary_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(prompt_after["prompt"], json!(post_system_prompt), "{prompt_after}");
+        }
 
         let destination = dirs.workspace.join("post-upgrade-workspace");
         fs::create_dir_all(&destination).unwrap();
@@ -1509,13 +4841,103 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(rebound["kind"], "changed", "{rebound}");
 
+        // Exercise real project MCP consent proposal + Settings decision on the upgraded Host.
+        let mcp_dir = destination.join(".maka");
+        fs::create_dir_all(&mcp_dir).unwrap();
+        fs::write(
+            mcp_dir.join("mcp.json"),
+            r#"{"mcpServers":{"compat-demo":{"command":"echo","args":["ok"],"disabled":true}}}"#,
+        )
+        .unwrap();
+        let rebound_observed = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        let project_view = call(
+            &client,
+            "agent",
+            "projectMcp",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(project_view["kind"], "configuration", "{project_view}");
+        assert_eq!(project_view["trusted"], false, "{project_view}");
+        assert_eq!(project_view["declined"], false, "{project_view}");
+        let project_revision = project_view["revision"].as_str().unwrap().to_owned();
+        let saved_trust = call(
+            &client,
+            "agent",
+            "setProjectMcpDecision",
+            json!({
+                "workspace": rebound_observed["session"]["workspace"],
+                "revision": project_revision,
+                "decision": "trusted",
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(saved_trust["kind"], "saved", "{saved_trust}");
+        let trusted_view = call(
+            &client,
+            "agent",
+            "projectMcp",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(trusted_view["trusted"], true, "{trusted_view}");
+        assert_eq!(trusted_view["declined"], false, "{trusted_view}");
+        let saved_decline = call(
+            &client,
+            "agent",
+            "setProjectMcpDecision",
+            json!({
+                "workspace": rebound_observed["session"]["workspace"],
+                "revision": project_revision,
+                "decision": "declined",
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(saved_decline["kind"], "saved", "{saved_decline}");
+        let declined_view = call(
+            &client,
+            "agent",
+            "projectMcp",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(declined_view["trusted"], false, "{declined_view}");
+        assert_eq!(declined_view["declined"], true, "{declined_view}");
+
+        let evidence_digest = maka_agent_facts::artifact::content_digest(ATTACHMENT_BYTES);
+        let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
+        let evidence = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId":manifest.room_id,"name":"upgraded-room.txt",
+                "bytes":ATTACHMENT_BYTES.len(),"digest":evidence_digest,
+            }),
+            Attachments::from([("file".into(), payload)]),
+        )
+        .await;
+        assert_eq!(evidence["kind"], "uploaded", "{evidence}");
         let room_post = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": manifest.room_id,
-                "message": format!("compat-room-post-{post_nonce}")
+                "message": format!("compat-room-post-{post_nonce}"),
+                "attachments": [evidence["attachment"]["id"]]
             }),
             Attachments::new(),
         )
@@ -1539,20 +4961,494 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && room_hist_str.contains(&format!("compat-room-post-{post_nonce}")),
             "upgraded Room history missing pre or post message: {room_hist}"
         );
+        let room_items = room_hist["page"]["items"].as_array().unwrap();
+        if let Some(op_id) = &manifest.room_pre_remote_op {
+            let pre = room_items.iter()
+                .find(|post| post["content"]["text"] == manifest.room_pre_message).unwrap();
+            assert_eq!(pre["deliveries"][0], json!({
+                "kind": "remote_pending",
+                "rootId": "compat-offline-root",
+                "sessionId": "compat-worker",
+                "opId": op_id,
+            }));
+            assert_eq!(
+                pre["deliveryStates"][0]["kind"],
+                "queued",
+                "RemotePending outbox item must project into deliveryStates after migration 0074: {pre}"
+            );
+            assert_eq!(
+                pre["deliveryStates"][0]["sessionId"],
+                "maka://root/compat-offline-root/session/compat-worker",
+                "{pre}"
+            );
+        }
+        let remote_meta_update = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": manifest.room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker Upgraded",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            remote_meta_update["kind"], "members_added",
+            "{remote_meta_update}"
+        );
+        let upgraded_room_state = call(
+            &client,
+            "agent",
+            "roomState",
+            json!({ "sessionId": manifest.room_id }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            upgraded_room_state["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m["rootId"] == "compat-offline-root"
+                        && m["sessionId"] == "compat-worker"
+                        && m["title"] == "Compat Worker Upgraded"
+                        && m["rootName"] == "Compat Offline Host"
+                }),
+            "migration 0074 remote member metadata missing from roomState: {upgraded_room_state}"
+        );
+        let publication = room_items.iter()
+            .find(|post| post["id"] == room_post["messageId"]).unwrap();
+        assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
+        assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
         assert!(
-            serde_json::to_string(&post_recall)
-                .unwrap()
-                .contains(&post_nonce),
+            post_recall["passages"].as_array().unwrap().iter().any(|passage| {
+                passage["session"]["id"] == manifest.primary_session_id
+                    && passage["through"].as_u64().is_some_and(|cut| cut > pre_continuation_through)
+                    && passage["excerpt"].as_str().is_some_and(|excerpt| excerpt.contains(&post_nonce))
+            }),
             "recall did not index post-upgrade continuation: {post_recall}"
         );
 
-        host.quit(&mut client).await.expect("Host quit");
+        if let Some(automatic) = &manifest.automatic_memory {
+            let grant = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId": automatic.session_id, "enabled": true}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(grant["enabled"], true, "{grant}");
+            let project = call(
+                &client, "agent", "projects",
+                json!({"kind":"directory","path":dirs.workspace}), Attachments::new(),
+            ).await;
+            assert_eq!(project["kind"], "directory", "{project}");
+            let destination = dirs.workspace.join(format!("relocated-{post_nonce}"));
+            fs::create_dir(&destination).unwrap();
+            let relocated = call(
+                &client, "agent", "project",
+                json!({"kind":"relocate","project":project["location"]["project"]["reference"],
+                       "path":destination,"destination":null}), Attachments::new(),
+            ).await;
+            assert_eq!(relocated["kind"], "committed", "{relocated}");
+            let revoked = call(
+                &client, "agent", "automaticMemory",
+                json!({"sessionId":automatic.session_id}), Attachments::new(),
+            ).await;
+            assert_eq!(revoked["enabled"], false, "{revoked}");
+            assert!(revoked["pendingThrough"].is_null(), "{revoked}");
+            assert_eq!(revoked["receipts"], grant["receipts"]);
+            let rebound = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId":automatic.session_id,"enabled":true}), Attachments::new(),
+            ).await;
+            assert_eq!(rebound["enabled"], true, "{rebound}");
+            assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
+        }
 
-        // Old capsules have no transport grants; new ones must keep the exact
-        // binding. Both must support live mutations after cold startup.
+        let groups_view = call(
+            &client,
+            "agent",
+            "sessionGroups",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        let groups_list = groups_view["groups"].as_array().expect("groups array");
+        if let Some(expected_group_id) = &manifest.session_group_id {
+            let found = groups_list
+                .iter()
+                .find(|g| g["id"].as_str() == Some(expected_group_id.as_str()))
+                .expect("persisted session group survives upgrade");
+            if let Some(expected_name) = &manifest.session_group_name {
+                assert_eq!(found["name"].as_str(), Some(expected_name.as_str()));
+            }
+            let grouped_page = call(
+                &client,
+                "agent",
+                "list",
+                json!({
+                    "kind": "agent",
+                    "filter": "all",
+                    "rootsOnly": true,
+                    "scope": { "kind": "grouped" },
+                    "position": { "kind": "start" },
+                }),
+                Attachments::new(),
+            )
+            .await;
+            let grouped_rows = grouped_page["sessions"].as_array().expect("grouped sessions");
+            let primary_row = grouped_rows
+                .iter()
+                .find(|s| s["id"].as_str() == Some(manifest.primary_session_id.as_str()))
+                .expect("primary session preserved in grouped scope after upgrade");
+            assert_eq!(
+                primary_row["groupId"].as_str(),
+                Some(expected_group_id.as_str())
+            );
+        }
+        let post_group_name = format!("Post Upgrade Group {post_nonce}");
+        let post_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "create", "name": &post_group_name }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(post_group["kind"], "group", "{post_group}");
+        let post_group_id = post_group["group"]["id"].as_str().unwrap().to_owned();
+        let moved = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "assign_session",
+                "sessionId": &manifest.primary_session_id,
+                "groupId": &post_group_id,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(moved["kind"], "session_updated", "{moved}");
+        let renamed_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "rename",
+                "groupId": &post_group_id,
+                "name": format!("{post_group_name} Renamed"),
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(renamed_group["kind"], "group", "{renamed_group}");
+        let deleted_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "delete", "groupId": &post_group_id }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(deleted_group["kind"], "deleted", "{deleted_group}");
+
+        // The mirror can briefly hold its own local session during replay.
+        host.retire(&mut client, &address).await.expect("Host retire");
+
+        // Verify the exact post-upgrade continuation run newly inserted PR 5 zstd-compressed
+        // contents rows (id > pre_upgrade_max_content_id), wrote PR 6 out-of-line toolContracts,
+        // and emitted PR 8 Layout v3 FrozenInput payloads after upgrading legacy v2 capsules.
+        {
+            let mut dbs = Vec::new();
+            collect_sqlite_files(&dirs.root, &mut dbs);
+            let mut matched_continuation_run = false;
+            let mut saw_newly_inserted_compressed = false;
+            let mut saw_compact_request_spec = false;
+            let mut saw_layout_v3_request = false;
+            let mut saw_historical_provenance = false;
+            let mut saw_continuation_provenance = false;
+            let mut saw_continuation_source = false;
+            for db in dbs {
+                let conn =
+                    Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let has_req: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_request_specs')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !has_req {
+                    continue;
+                }
+                let has_run: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_run_specs WHERE run = ?1)",
+                        [&continuation_run_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !has_run {
+                    continue;
+                }
+                matched_continuation_run = true;
+                if let Some(op_id) = &manifest.room_pre_remote_op {
+                    let (target_root, attempts, remote_status): (Option<String>, i64, Option<String>) = conn
+                        .query_row(
+                            "SELECT target_root, attempts, remote_status FROM agent_cross_root_outbox WHERE op_id = ?1",
+                            [op_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .expect("migration 0074 outbox columns must exist and backfill target_root");
+                    assert_eq!(target_root.as_deref(), Some("compat-offline-root"));
+                    assert!(attempts >= 0);
+                    assert_eq!(remote_status, None);
+                }
+                let max_id_before = pre_upgrade_max_content_id.get(&db).copied().unwrap_or(0);
+                let newly_compressed: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*)
+                         FROM agent_content_pins p
+                         JOIN contents c ON c.id = p.content_id
+                         LEFT JOIN loose_contents l ON l.id = c.loose_id
+                         WHERE p.run = ?1
+                           AND c.id > ?2
+                           AND (
+                               c.encoding IN (1, 2, 3, 4)
+                               OR (c.encoding = 5 AND l.inner_encoding IN (1, 2, 3))
+                           )
+                           AND c.logical_bytes IS NOT NULL",
+                        rusqlite::params![&continuation_run_id, max_id_before],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if newly_compressed > 0 {
+                    saw_newly_inserted_compressed = true;
+                }
+                let mut hist_stmt = conn
+                    .prepare(
+                        "SELECT maka_content_text(c.payload, c.encoding)
+                         FROM agent_request_specs r
+                         JOIN contents c ON c.id = r.content_id
+                         WHERE r.run != ?1",
+                    )
+                    .unwrap();
+                let historical_specs: Vec<String> = hist_stmt
+                    .query_map([&continuation_run_id], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                for raw in historical_specs {
+                    let parsed: Value = serde_json::from_str(&raw).unwrap();
+                    let provenance_digest = parsed
+                        .get("provenance")
+                        .and_then(|v| v.get("digest"))
+                        .and_then(Value::as_str)
+                        .expect("historical RequestSpec.provenance.digest must be present");
+                    let provenance_raw: String = conn
+                        .query_row(
+                            "SELECT maka_content_text(payload, encoding)
+                             FROM contents
+                             WHERE content_sha256 = ?1",
+                            [provenance_digest],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let _provenance: maka_agent_facts::context::RequestContextEvidence =
+                        serde_json::from_str(&provenance_raw).unwrap_or_else(|e| {
+                            panic!(
+                                "historical RequestContextEvidence provenance must remain readable after upgrade: {e}: {provenance_raw}"
+                            )
+                        });
+                    saw_historical_provenance = true;
+                }
+                let mut input_stmt = conn
+                    .prepare(
+                        "SELECT r.run, maka_content_text(i.payload, i.encoding)
+                         FROM agent_run_specs r
+                         JOIN contents s ON s.id = r.spec_content_id
+                         JOIN contents i ON i.content_sha256 =
+                           json_extract(maka_content_text(s.payload, s.encoding), '$.input.digest')",
+                    )
+                    .unwrap();
+                let run_inputs: Vec<(String, String)> = input_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                for (run, raw) in run_inputs {
+                    let input: Value = serde_json::from_str(&raw).unwrap();
+                    for source in input
+                        .get("source_messages")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let decoded: maka_agent_facts::message::RootSourceMessage =
+                            serde_json::from_value(source.clone()).unwrap_or_else(|e| {
+                                panic!("run {run} RootSourceMessage must decode after upgrade: {e}: {source}")
+                            });
+                        assert!(
+                            !decoded.from_channel
+                                && serde_json::to_value(&decoded).unwrap().get("from_channel").is_none(),
+                            "run {run} non-channel RootSourceMessage must keep its persisted shape: {source}"
+                        );
+                        saw_continuation_source |= run == continuation_run_id;
+                    }
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT maka_content_text(c.payload, c.encoding)
+                         FROM agent_request_specs r
+                         JOIN contents c ON c.id = r.content_id
+                         WHERE r.run = ?1",
+                    )
+                    .unwrap();
+                let specs: Vec<String> = stmt
+                    .query_map([&continuation_run_id], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(
+                    !specs.is_empty(),
+                    "continuation run {continuation_run_id} must record at least one RequestSpec"
+                );
+                for raw in specs {
+                    let parsed: Value = serde_json::from_str(&raw).unwrap();
+                    if parsed
+                        .get("toolContracts")
+                        .and_then(|v| v.get("digest"))
+                        .is_some()
+                    {
+                        saw_compact_request_spec = true;
+                    }
+                    let provenance_digest = parsed
+                        .get("provenance")
+                        .and_then(|v| v.get("digest"))
+                        .and_then(Value::as_str)
+                        .expect("RequestSpec.provenance.digest must be present");
+                    let provenance_raw: String = conn
+                        .query_row(
+                            "SELECT maka_content_text(payload, encoding)
+                             FROM contents
+                             WHERE content_sha256 = ?1",
+                            [provenance_digest],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let provenance: maka_agent_facts::context::RequestContextEvidence =
+                        serde_json::from_str(&provenance_raw).unwrap_or_else(|e| {
+                            panic!(
+                                "continuation RequestContextEvidence provenance must decode cleanly: {e}: {provenance_raw}"
+                            )
+                        });
+                    assert!(
+                        provenance.route_identity.is_some(),
+                        "post-upgrade continuation run {continuation_run_id} must record RequestContextEvidence.routeIdentity"
+                    );
+                    assert!(
+                        provenance.request_compression.is_some(),
+                        "post-upgrade continuation run {continuation_run_id} must record RequestContextEvidence.requestCompression"
+                    );
+                    saw_continuation_provenance = true;
+                    let req_digest = parsed
+                        .get("request")
+                        .and_then(|v| v.get("digest"))
+                        .and_then(Value::as_str)
+                        .expect("RequestSpec.request.digest must be present");
+                    let frozen_raw: String = conn
+                        .query_row(
+                            "SELECT maka_content_text(payload, encoding)
+                             FROM contents
+                             WHERE content_sha256 = ?1",
+                            [req_digest],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let frozen: Value = serde_json::from_str(&frozen_raw).unwrap();
+                    let layout_version = frozen
+                        .get("layout")
+                        .and_then(|v| v.get("version"))
+                        .and_then(Value::as_u64);
+                    assert_eq!(
+                        layout_version,
+                        Some(3),
+                        "post-upgrade continuation run {continuation_run_id} must emit Layout v3 FrozenInput"
+                    );
+                    saw_layout_v3_request = true;
+                }
+            }
+            assert!(
+                matched_continuation_run,
+                "could not locate post-upgrade continuation run {continuation_run_id}"
+            );
+            assert!(
+                saw_newly_inserted_compressed,
+                "post-upgrade continuation run {continuation_run_id} must newly insert zstd-compressed contents blobs"
+            );
+            assert!(
+                saw_compact_request_spec,
+                "post-upgrade continuation run {continuation_run_id} must write out-of-line RequestSpec.toolContracts"
+            );
+            assert!(
+                saw_layout_v3_request,
+                "post-upgrade continuation run {continuation_run_id} must record at least one Layout v3 FrozenInput"
+            );
+            assert!(
+                saw_historical_provenance,
+                "historical capsule must retain readable RequestContextEvidence provenance across upgrade"
+            );
+            assert!(
+                saw_continuation_source,
+                "post-upgrade continuation run {continuation_run_id} must record and decode its RootSourceMessage"
+            );
+            assert!(
+                saw_continuation_provenance,
+                "post-upgrade continuation run {continuation_run_id} must emit and read back RequestContextEvidence provenance"
+            );
+        }
+
+        // Cold startup preserves historical device rows but must prune
+        // invitations for a publication this Host is not serving.
         let settings = open_compat_settings(&dirs.root).await;
+        use maka_config::remote_access::RelayAuthUpdate;
+        let config = settings.remote_access_config().await.unwrap();
+        assert!(!config.enabled);
+        if manifest.remote_relay_configured {
+            assert!(config.relays[0].has_auth_token);
+            assert_eq!(config.relays[0].endpoint.quic_port, Some(8443));
+            let transport = settings.remote_transport().await.unwrap();
+            assert!(transport.relays[0].auth_token.as_deref() == Some(COMPAT_RELAY_TOKEN));
+        } else {
+            assert!(config.relays.is_empty());
+        }
+        save_compat_relay(&settings, RelayAuthUpdate::Clear).await;
+        assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
+
+        if let Some(peer_id) = &manifest.directory_peer_id {
+            // The first heartbeat from the reopened Host applied an empty peer snapshot.
+            assert!(settings.host_peer_grant(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap().is_none());
+        }
+        if let Some(peer_id) = &manifest.locally_revoked_peer_id {
+            let peer = PeerId::new(peer_id.clone()).unwrap();
+            settings
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Default::default(), Vec::new())
+                .await
+                .unwrap();
+            assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
+
         let peer = PeerId::new(
             manifest
                 .host_peer_id
@@ -1565,20 +5461,105 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             .await
             .unwrap();
         assert_eq!(granted, manifest.host_peer_id.is_some());
-        if !granted {
-            settings
-                .grant_host_peer_access(peer.clone(), COMPAT_PEER_GRANT.into())
-                .await
-                .unwrap();
+        if granted {
+            let devices = settings.list_host_peer_access().await.unwrap();
+            let device = devices.iter().find(|device| device.peer_id == peer.as_str()).unwrap();
+            assert!(device.label.is_empty() && device.created_at.is_empty());
+            assert!(settings.revoke_host_peer_access(peer.clone()).await.unwrap());
         }
-        assert!(settings.revoke_host_peer_access(peer.clone()).await.unwrap());
+        let redeem = async |settings: &ConfigurationStore| {
+                settings
+                    .redeem_host_peer_pairing_invite(
+                        COMPAT_PAIRING_HASH,
+                        peer.clone(),
+                        COMPAT_PEER_GRANT.into(),
+                        COMPAT_PEER_GRANT.into(),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+        };
+        if manifest.host_pairing_invite {
+            assert!(!redeem(&settings).await, "cold startup kept a foreign-grant invitation");
+        }
+        seed_pairing_invite(&settings).await;
+        assert!(redeem(&settings).await);
         settings.close().await.unwrap();
         let settings = open_compat_settings(&dirs.root).await;
-        assert!(
-            !settings
-                .has_host_peer_access(peer, COMPAT_PEER_GRANT.into())
+        assert!(!redeem(&settings).await, "reopen revived a consumed invitation");
+        let devices = settings.list_host_peer_access().await.unwrap();
+        let device = devices.iter().find(|device| device.peer_id == peer.as_str()).unwrap();
+        assert_eq!(device.grant, COMPAT_PEER_GRANT);
+        assert_eq!(device.label, "Compat device");
+        assert!(!device.created_at.is_empty());
+        assert_eq!(device.last_active_at.as_deref(), Some(device.created_at.as_str()));
+        assert!(settings.revoke_host_peer_access(peer).await.unwrap());
+        if manifest.project_mcp_trusted {
+            assert_eq!(
+                settings
+                    .project_mcp_decision(
+                        COMPAT_MCP_OWNER.into(),
+                        COMPAT_MCP_WORKSPACE.into(),
+                        COMPAT_MCP_REVISION.into(),
+                    )
+                    .await
+                    .unwrap(),
+                Some(maka_config::ProjectMcpDecision::Trusted)
+            );
+            assert!(
+                settings
+                    .advance_project_mcp_trust(
+                        COMPAT_MCP_OWNER.into(),
+                        COMPAT_MCP_WORKSPACE.into(),
+                        COMPAT_MCP_REVISION.into(),
+                        COMPAT_MCP_NEXT_REVISION.into(),
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                settings
+                    .project_mcp_decision(
+                        COMPAT_MCP_OWNER.into(),
+                        COMPAT_MCP_WORKSPACE.into(),
+                        COMPAT_MCP_NEXT_REVISION.into(),
+                    )
+                    .await
+                    .unwrap(),
+                Some(maka_config::ProjectMcpDecision::Trusted)
+            );
+        }
+        settings
+            .decline_project_mcp(
+                COMPAT_MCP_OWNER.into(),
+                COMPAT_MCP_WORKSPACE.into(),
+                COMPAT_MCP_REVISION.into(),
+            )
+            .await
+            .unwrap();
+        settings.close().await.unwrap();
+        let settings = open_compat_settings(&dirs.root).await;
+        assert_eq!(
+            settings
+                .project_mcp_decision(
+                    COMPAT_MCP_OWNER.into(),
+                    COMPAT_MCP_WORKSPACE.into(),
+                    COMPAT_MCP_REVISION.into(),
+                )
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(maka_config::ProjectMcpDecision::Declined)
+        );
+        assert_eq!(
+            settings
+                .project_mcp_decision(
+                    COMPAT_MCP_OWNER.into(),
+                    COMPAT_MCP_WORKSPACE.into(),
+                    COMPAT_MCP_NEXT_REVISION.into(),
+                )
+                .await
+                .unwrap(),
+            None
         );
         settings.close().await.unwrap();
 
@@ -1639,8 +5620,286 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             execution_compat::verify(capsule_dir, execution).await;
         }
 
+        if let Some(activation) = &manifest.activation {
+            activation_compat::verify(bin, capsule_dir, &dirs, activation).await;
+        }
+
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&98),
+            "cold startup must retire pending memory candidates",
+        );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&7),
+            "cold startup must apply the unified Settings migration",
+        );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&12),
+            "cold startup must migrate global memory consent",
+        );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&10),
+            "cold startup must apply the channels migration (0010)",
+        );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&97),
+            "cold startup must converge legacy archive retirements (0097)",
+        );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&99),
+            "cold startup must install content_packs_gc partial index (0099)",
+        );
+        {
+            use maka_config::channels::{
+                Admission, BumpGeneration, CredentialAction, CredentialReadResult,
+                FeedbackStage, FenceResult, InboxFinalStatus, Incoming, OutboxAckOutcome,
+                OutboxAckResult, OutboxPullResult, Pair, PairingDecision, Remove, Save, Updated,
+            };
+            use maka_plugin_core::composition::InstanceId;
+            let compat_settings = open_compat_settings(&dirs.root).await;
+            let dep = Uuid::from_u128(0x83d98f4ceb2f4df8a92f97a687e481c4);
+            let ch_id = Uuid::from_u128(0x33c1848b7641404fa448405695207ad4);
+            let provider = "compat.channel.loopback".to_string();
+            assert_eq!(
+                compat_settings
+                    .save_channel(
+                        dep,
+                        Save {
+                            id: ch_id,
+                            expected_revision: 0,
+                            installation_id: InstanceId(vec![dep]),
+                            provider_package: provider.clone(),
+                            channel_kind: "compat_loopback".into(),
+                            enabled: true,
+                            config: json!({"mode": "compat"}),
+                            credential: CredentialAction::Replace,
+                            reset_generation: false,
+                            reset_pairings: false,
+                        },
+                        Some("compat-vault-secret".into()),
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 1, generation: 1 }
+            );
+            assert_eq!(
+                compat_settings
+                    .pair_channel(
+                        dep,
+                        Pair {
+                            id: ch_id,
+                            expected_revision: 1,
+                            conversation_id: "compat-conv".into(),
+                            sender_id: "compat-sender".into(),
+                            decision: PairingDecision::Approved,
+                            proactive_enabled: Some(true),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 2, generation: 1 }
+            );
+            let seq = match compat_settings
+                .channel_admit(
+                    dep,
+                    provider.clone(),
+                    ch_id,
+                    1,
+                    Incoming {
+                        conversation_id: "compat-conv".into(),
+                        sender_id: "compat-sender".into(),
+                        external_message_id: "compat-msg-1".into(),
+                        text: "hello".into(),
+                    attachments: Vec::new(),
+                        reply_target: json!({"chat": "compat-conv"}),
+                    },
+                )
+                .await
+                .unwrap()
+            {
+                Admission::Accepted { sequence, feedback_stage: FeedbackStage::Accepted } => sequence,
+                other => panic!("expected accepted admission, got {other:?}"),
+            };
+            assert!(
+                compat_settings
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into(), Vec::new())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                compat_settings
+                    .channel_inbox_advance(dep, ch_id, 1, seq, 1, Some(InboxFinalStatus::Completed))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                compat_settings
+                    .bump_channel_generation(dep, BumpGeneration { id: ch_id, expected_revision: 2 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 3, generation: 2 }
+            );
+            assert_eq!(
+                compat_settings.channel_credential_read(dep, provider.clone(), ch_id, 1).await.unwrap(),
+                CredentialReadResult::StaleGeneration
+            );
+            let outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, feedback } => {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(feedback.len(), 1);
+                    assert_eq!(feedback[0].stage, FeedbackStage::Completed);
+                    items[0].id
+                }
+                other => panic!("expected outbox item after generation bump, got {other:?}"),
+            };
+            assert_eq!(
+                compat_settings
+                    .channel_feedback_ack(dep, provider.clone(), ch_id, 2, seq)
+                    .await
+                    .unwrap(),
+                FenceResult::Applied
+            );
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider.clone(),
+                        ch_id,
+                        2,
+                        outbox_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        Some(json!({"chat": "compat-conv", "token": "compat-rot-2"}))
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            assert_eq!(
+                compat_settings
+                    .channel_proactive_anchor(dep, ch_id, 2, "compat-bot-1".into(), 1)
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        2,
+                        "proactive compat".into(),
+                     Vec::new(),)
+                    .await
+                    .unwrap()
+            );
+            let proactive_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0].inbox_sequence, None);
+                    assert_eq!(items[0].text, "proactive compat");
+                    assert_eq!(
+                        items[0].reply_target,
+                        json!({"chat": "compat-conv", "token": "compat-rot-2"})
+                    );
+                    items[0].id
+                }
+                other => panic!("expected proactive outbox item after upgrade, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider.clone(),
+                        ch_id,
+                        2,
+                        proactive_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            let maka_config::channel_media::StageOutboundMedia::Staged(staged_media) =
+                compat_settings
+                    .channel_media_stage_outbound(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat.png".into(),
+                        "image/png".into(),
+                        b"compat-png".to_vec(),
+                    )
+                    .await
+                    .unwrap()
+            else {
+                panic!("outbound media should stage after v13 upgrade");
+            };
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        3,
+                        String::new(),
+                        vec![staged_media.clone()],
+                    )
+                    .await
+                    .unwrap()
+            );
+            let media_outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].text.is_empty());
+                    assert_eq!(items[0].attachments, vec![staged_media.clone()]);
+                    items[0].id
+                }
+                other => panic!("expected attachment-only proactive item, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        media_outbox_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            assert_eq!(
+                compat_settings
+                    .remove_channel(dep, Remove { id: ch_id, expected_revision: 3 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 4, generation: 3 }
+            );
+            compat_settings.close().await.unwrap();
+        }
         for (db, prev_versions) in &manifest.migrations {
             let now_versions = upgraded_migrations
                 .get(db)
@@ -1650,11 +5909,157 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "database {db} lost previously applied migrations: before={prev_versions:?}, after={now_versions:?}"
             );
         }
+
+        // Verify post-upgrade v99 content_packs_gc behavior end-to-end on the upgraded Root:
+        // packed reads, orphan non-app pack GC, active pack preservation, and app-owned pack protection.
+        {
+            let db_path = dirs.root.join("runtime-rust.sqlite");
+            let pre_existing_packed_shas: Vec<String> = {
+                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                conn.prepare(
+                    "SELECT content_sha256 FROM contents WHERE encoding = 4 ORDER BY id ASC LIMIT 32",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+            };
+
+            let run_compact = || async {
+                let store = maka_transport::open_store(
+                    open_compat_root_owner(&dirs.root).await,
+                    &maka_product_native::root_migrations(),
+                )
+                .await
+                .unwrap();
+                store.compact_storage().await.unwrap();
+                store.close().await.unwrap();
+            };
+
+            // Seed >= 16 rows / >= 16 KiB first so compact_storage crosses pack thresholds,
+            // advances the cursor, and safely absorbs any pre-existing small unpacked rows into active_pack_id.
+            let active_batch: Vec<(i64, String, Vec<u8>)> = {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let shared_blob: String = (0..24usize)
+                    .map(|chunk| {
+                        hex::encode(Sha256::digest(format!(
+                            "upgrade-compat-active-pack-chunk-{chunk}"
+                        )))
+                    })
+                    .collect();
+                let mut rows = Vec::new();
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in 0..16usize {
+                    let body = format!(
+                        r#"{{"compat":"v99","batch":"active","seq":{i},"pad":"{shared_blob}"}}"#
+                    )
+                    .into_bytes();
+                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                    let cid = maka_event_log::content::put(&tx, &sha, &body).unwrap();
+                    rows.push((cid, sha, body));
+                }
+                tx.commit().unwrap();
+                rows
+            };
+
+            run_compact().await;
+
+            let (active_pack_id, orphan_pack_id, app_pack_id): (i64, i64, i64) = {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let active_id: Option<i64> = conn
+                    .query_row(
+                        "SELECT pack_id FROM contents WHERE id = ?1",
+                        [active_batch[0].0],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let active_id = active_id.expect("active compat batch must be packed into content_packs");
+                let tx = conn.unchecked_transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+                     SELECT logical_bytes, payload, 0 FROM content_packs WHERE id = ?1",
+                    [active_id],
+                )
+                .unwrap();
+                let orphan_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+                     SELECT logical_bytes, payload, 1 FROM content_packs WHERE id = ?1",
+                    [active_id],
+                )
+                .unwrap();
+                let app_id = tx.last_insert_rowid();
+                tx.commit().unwrap();
+                (active_id, orphan_id, app_id)
+            };
+
+            run_compact().await;
+
+            let conn =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            maka_event_log::content::register_sql_functions(&conn).unwrap();
+            let pack_exists = |id: i64| -> bool {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM content_packs WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert!(
+                !pack_exists(orphan_pack_id),
+                "compact_storage must reclaim unreferenced non-app pack {orphan_pack_id}"
+            );
+            assert!(
+                pack_exists(active_pack_id),
+                "compact_storage must preserve active referenced pack {active_pack_id}"
+            );
+            assert!(
+                pack_exists(app_pack_id),
+                "compact_storage must preserve owned_by_apps = 1 pack {app_pack_id}"
+            );
+            for (_, sha, expected) in &active_batch {
+                let actual = maka_event_log::content::read(&conn, sha)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("packed content {sha} missing after compact_storage"));
+                assert_eq!(
+                    &actual, expected,
+                    "packed content {sha} bytes diverged after compact_storage"
+                );
+            }
+            for sha in &pre_existing_packed_shas {
+                let actual = maka_event_log::content::read(&conn, sha)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("pre-existing packed content {sha} missing after compact_storage")
+                    });
+                let expected_hex = sha.strip_prefix("sha256:").unwrap_or(sha);
+                assert_eq!(
+                    hex::encode(Sha256::digest(&actual)),
+                    expected_hex,
+                    "pre-existing packed content {sha} failed independent SHA-256 verification"
+                );
+            }
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+        }
     })
     .catch_unwind()
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+        remove_fixture_control(&work_tmp.path().join("opened-upgraded-checkpoint")).await;
+    }
 
     match outcome {
         Ok(()) => {
@@ -1666,13 +6071,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             std::panic::resume_unwind(panic);
         }
     }
+
+    verify_bot_inline_choices_after_upgrade(bin, &dirs, &manifest.connection_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_compat_capsule_roundtrip() {
     let bin = maka_binary();
     if let Some(out_dir) = std::env::var_os(PRODUCE_ENV) {
-        let manifest = produce_capsule(&bin, Path::new(&out_dir)).await;
+        let manifest = produce_capsule(&bin, Path::new(&out_dir), false).await;
         eprintln!(
             "Produced compat capsule ({}, {} DB ledger(s)) at {}",
             manifest.maka_version,
@@ -1693,6 +6100,351 @@ async fn upgrade_compat_capsule_roundtrip() {
 
     // Default self-check mode: produce a capsule and verify upgrading a copy of it.
     let capsule_tmp = tempfile::tempdir().unwrap();
-    let _manifest = produce_capsule(&bin, capsule_tmp.path()).await;
+    let _manifest = produce_capsule(&bin, capsule_tmp.path(), true).await;
     verify_capsule(&bin, capsule_tmp.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_capsule_roundtrip() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let dirs = EnvDirs::in_base(&base);
+    dirs.prepare();
+    let bin = maka_binary();
+    let capsule = activation_compat::produce(&bin, &base, &dirs).await;
+    activation_compat::verify(&bin, &base, &dirs, &capsule).await;
+}
+
+async fn start_bot_choices_compat_mock() -> MockAiServer {
+    let turn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let n = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let latest = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == maka_mock_ai::NormalizedRole::User)
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            let has_tool_result = request
+                .messages
+                .last()
+                .is_some_and(|m| m.role == maka_mock_ai::NormalizedRole::Tool);
+            if has_tool_result {
+                return TurnPlan::new()
+                    .push_tool_call(format!("compat-sleep-{n}"), "sleep", json!({}))
+                    .with_usage(Usage::new(16, 8))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if latest.contains("[Decision D") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        format!("compat-ack-{n}"),
+                        "SendUser",
+                        json!({
+                            "messageId": format!("compat-choice-ack-{n}"),
+                            "messages": [{ "text": format!("ack: {latest}") }]
+                        }),
+                    )
+                    .with_usage(Usage::new(24, 12))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if latest.contains("compat choice card") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        format!("compat-choice-{n}"),
+                        "SendUser",
+                        json!({
+                            "messageId": format!("compat-choice-card-{n}"),
+                            "messages": [{
+                                "text": "Upgrade compatibility decision ready.",
+                                "choices": {
+                                    "id": "compat_deploy",
+                                    "prompt": "Promote upgraded build?",
+                                    "mode": "single",
+                                    "allowOther": true,
+                                    "options": [
+                                        { "id": "staging", "label": "Staging first" },
+                                        { "id": "prod", "label": "Production" }
+                                    ]
+                                }
+                            }]
+                        }),
+                    )
+                    .with_usage(Usage::new(24, 12))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::text("ok")
+                .with_usage(Usage::new(12, 6))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .expect("start bot choices compat mock server")
+}
+
+async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, connection_id: &str) {
+    let server = start_bot_choices_compat_mock().await;
+    let mock_url = server.base_url();
+
+    // 1. Cold-start upgraded Host from the verified capsule root, send an inline choice card,
+    //    and settle it atomically via `agent.respondBotChoice`.
+    let mut host1 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
+        .unwrap_or_else(|e| panic!("spawn upgraded Host {}: {e}", bin.display()));
+    let settled_state = AssertUnwindSafe(async {
+        let (client, _) = host1.ready().await.expect("Host 1 ready");
+
+        let detail = call(
+            &client,
+            "settings",
+            "connection",
+            json!({ "connectionId": connection_id }),
+            Attachments::new(),
+        )
+        .await;
+        let updated = call(
+            &client,
+            "settings",
+            "update",
+            json!({
+                "expected": {
+                    "connectionId": detail["target"]["connectionId"],
+                    "revision": detail["target"]["revision"]
+                },
+                "changes": {
+                    "configuration": { "baseUrl": mock_url },
+                    "modelOverrides": {
+                        "gpt-4.1": {
+                            "contextWindow": 128000,
+                            "codeMode": false,
+                            "apiProtocol": "openai-chat-completions"
+                        }
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(updated["kind"], "committed", "{updated}");
+
+        let prefs = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        let mem_off = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {
+                    "kind": "memory",
+                    "value": { "enabled": false, "agentReadEnabled": false }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(mem_off["revision"].is_u64(), "{mem_off}");
+
+        let opened = call(&client, "agent", "openBot", json!({}), Attachments::new()).await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        let bot_session = opened["sessionId"]
+            .as_str()
+            .expect("bot sessionId")
+            .to_owned();
+
+        // Reading pre-existing outbox after upgrade must succeed cleanly.
+        let initial_outbox = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 100 }),
+            Attachments::new(),
+        )
+        .await;
+        let before_through = initial_outbox["through"].as_u64().expect("through");
+
+        let sent = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": bot_session,
+                "message": "compat choice card",
+                "backend": {
+                    "kind": "model",
+                    "connectionId": connection_id,
+                    "modelId": "gpt-4.1",
+                    "thinkingLevel": null
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        let sent_msg_id = sent["messageId"].as_str().expect("send messageId");
+        wait_run_completed(&client, &bot_session, sent_msg_id).await;
+
+        let after_card = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": before_through, "limit": 20 }),
+            Attachments::new(),
+        )
+        .await;
+        let card_msg = after_card["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["choices"]["id"] == "compat_deploy")
+            .unwrap_or_else(|| panic!("choice card missing in outbox: {after_card}"));
+        let card_seq = card_msg["sequence"].as_u64().expect("card sequence");
+
+        let responded = call(
+            &client,
+            "agent",
+            "respondBotChoice",
+            json!({
+                "sessionId": bot_session,
+                "sequence": card_seq,
+                "choiceId": "compat_deploy",
+                "selectedOptionIds": ["staging"],
+                "note": "verify after restart"
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(responded["kind"], "resolved", "{responded}");
+        let resolution = responded["resolution"].clone();
+        assert_eq!(resolution["selectedOptionIds"], json!(["staging"]));
+        assert_eq!(resolution["selectedLabels"], json!(["Staging first"]));
+        assert_eq!(resolution["note"], "verify after restart");
+        assert!(resolution["messageId"].as_str().is_some(), "{responded}");
+        let res_rev = responded["choiceResolutionRevision"]
+            .as_u64()
+            .expect("choiceResolutionRevision");
+        assert!(res_rev >= 1);
+
+        wait_run_completed(
+            &client,
+            &bot_session,
+            responded["messageId"].as_str().expect("decision messageId"),
+        )
+        .await;
+
+        (bot_session, card_seq, resolution, res_rev)
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup1 = host1.cleanup().await;
+    if cleanup1.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
+    let (bot_session, card_seq, expected_resolution, expected_rev) = match settled_state {
+        Ok(state) => {
+            cleanup1.expect("Host 1 cleanup");
+            state
+        }
+        Err(panic) => {
+            let _ = server.shutdown_taking_panics().await;
+            std::panic::resume_unwind(panic);
+        }
+    };
+
+    // 2. Cold-restart Host on the same upgraded state root: verify durable recovery of
+    //    choices + resolution + ring buffer and idempotent replay rejection.
+    let mut host2 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
+        .unwrap_or_else(|e| panic!("spawn restarted Host {}: {e}", bin.display()));
+    let restart_outcome = AssertUnwindSafe(async {
+        let (client, _) = host2.ready().await.expect("Host 2 ready");
+
+        let recovered = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 100 }),
+            Attachments::new(),
+        )
+        .await;
+        let recovered_card = recovered["messages"]
+            .as_array()
+            .expect("recovered messages")
+            .iter()
+            .find(|m| m["sequence"].as_u64() == Some(card_seq))
+            .unwrap_or_else(|| panic!("card seq {card_seq} missing after restart: {recovered}"));
+        assert_eq!(recovered_card["choices"]["id"], "compat_deploy");
+        assert_eq!(recovered_card["choices"]["resolution"], expected_resolution);
+        assert_eq!(recovered["choiceResolution"]["revision"], expected_rev);
+        assert_eq!(recovered["choiceResolution"]["sequence"], card_seq);
+        let ring = recovered["choiceResolutions"]
+            .as_array()
+            .expect("recovered choiceResolutions");
+        assert!(
+            ring.iter()
+                .any(|entry| entry["revision"] == expected_rev && entry["sequence"] == card_seq),
+            "ring buffer must survive restart: {recovered}"
+        );
+        let through_before_replay = recovered["through"].as_u64().expect("through");
+
+        // Replaying respondBotChoice after restart must return already_resolved idempotently
+        // without dispatching a duplicate message.
+        let replay = call(
+            &client,
+            "agent",
+            "respondBotChoice",
+            json!({
+                "sessionId": bot_session,
+                "sequence": card_seq,
+                "choiceId": "compat_deploy",
+                "selectedOptionIds": ["prod"]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(replay["kind"], "already_resolved", "{replay}");
+        assert_eq!(replay["resolution"], expected_resolution);
+        assert_eq!(replay["choiceResolutionRevision"], expected_rev);
+
+        let after_replay = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 0 }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            after_replay["through"].as_u64().expect("through"),
+            through_before_replay,
+            "idempotent replay must not produce new Bot outbox entries"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup2 = host2.cleanup().await;
+    if cleanup2.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
+    match restart_outcome {
+        Ok(()) => {
+            server.shutdown().await;
+            cleanup2.expect("Host 2 cleanup");
+        }
+        Err(panic) => {
+            let _ = server.shutdown_taking_panics().await;
+            std::panic::resume_unwind(panic);
+        }
+    }
 }

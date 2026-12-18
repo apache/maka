@@ -143,6 +143,51 @@ fn app_shortcuts_win_over_the_terminal_scheme() {
     draw_until(&mut view, &mut terminal, &rx, "shortcuts 1 focus 1");
 }
 
+/// What a press listener hears: the raw payload, and the typed event.
+#[component]
+fn PressPayloads() -> impl IntoElement {
+    let raw = signal(String::from("-"));
+    let typed = signal(String::from("-"));
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(16.0))
+                .on(EventKind::Press, move |p: &EventPayload| {
+                    raw.set(match p {
+                        EventPayload::None => "none".into(),
+                        EventPayload::Press(e) => format!("press{}", e.clicks),
+                        _ => "other".into(),
+                    });
+                })
+                .on_press(move |e: &PressEvent| typed.set(format!("clicks{}", e.clicks)))
+                .child(text("button")),
+        )
+        .child(text(move || {
+            format!("raw {} typed {}", raw.get(), typed.get())
+        }))
+}
+
+#[test]
+fn return_and_space_press_with_no_pointer_payload_as_on_every_backend() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(App::Rust(Root::new::<PressPayloads>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "raw - typed -");
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    // A keyboard activation has no pointer to report: the raw payload is
+    // `None`, as the desktops and the headless driver dispatch it, and a
+    // typed listener gets `PressEvent::default()` (no clicks).
+    for name in ["Enter", " "] {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        assert_eq!(view.handle(key(name, Default::default())), Handled::Yes);
+        draw_until(&mut view, &mut terminal, &rx, "raw none typed clicks0");
+    }
+}
+
 #[component]
 fn FocusedControlShortcuts() -> impl IntoElement {
     let shortcuts = signal(0);
@@ -746,13 +791,13 @@ fn only_the_newest_modal_supplies_focus_candidates() {
 
 #[cfg(feature = "js")]
 #[test]
-fn enter_reports_a_press_at_the_focused_views_middle() {
+fn enter_presses_with_no_pointer_position_as_on_other_backends() {
     let code = nsh_bundler::compile_module("App.tsx", r#"
         import { mount, signal, View, Text } from "nsh";
         const result = signal("waiting");
         mount(() => <View style={{ flex: 1 }}>
             <View style={{ position: "absolute", left: 16, top: 16, width: 80, height: 32 }}
-                onPress={(e) => result.set(`${e.position.x},${e.position.y} at ${e.pagePosition.x},${e.pagePosition.y}`)}>
+                onPress={(e) => result.set(`${e.position.x},${e.position.y} at ${e.pagePosition.x},${e.pagePosition.y} clicks ${e.clickCount}`)}>
                 <Text>button</Text>
             </View>
             <Text style={{ position: "absolute", top: 80 }}>{result()}</Text>
@@ -764,8 +809,9 @@ fn enter_reports_a_press_at_the_focused_views_middle() {
     draw_until(&mut view, &mut terminal, &rx, "waiting");
     view.handle(ctrl("n"));
     assert_eq!(view.handle(key("Enter", Default::default())), Handled::Yes);
-    // A box with content is one row: its middle is half a row down.
-    draw_until(&mut view, &mut terminal, &rx, "40,8 at 56,24");
+    // No pointer: the event every backend gives a keyboard activation,
+    // no position and no clicks (the DOM's `detail` of 0).
+    draw_until(&mut view, &mut terminal, &rx, "0,0 at 0,0 clicks 0");
 }
 
 #[component]
@@ -1213,8 +1259,14 @@ fn right_and_return_open_a_submenu_at_its_first_item_and_left_and_escape_leave_i
 fn DocumentLinks() -> impl IntoElement {
     let pressed = signal(Vec::<String>::new());
     let after = signal(false);
+    // The status lines come first: a focused link's destination
+    // shows below it and covers what follows.
     view()
         .flex_1()
+        .child(text(move || {
+            format!("Pressed: {}", pressed.get().join(" "))
+        }))
+        .child(text(move || format!("After focused: {}", after.get())))
         .child(
             nsh_base::text_view()
                 .markdown("Read [the guide](https://example.com/guide) or [the notes](#notes).")
@@ -1229,10 +1281,6 @@ fn DocumentLinks() -> impl IntoElement {
                 .on_focus(move || after.set(true))
                 .child(text("After")),
         )
-        .child(text(move || {
-            format!("Pressed: {}", pressed.get().join(" "))
-        }))
-        .child(text(move || format!("After focused: {}", after.get())))
 }
 
 #[test]
@@ -2012,4 +2060,65 @@ fn a_menu_of_items_keeps_its_padding_inside_its_line() {
     assert!(x >= 2, "{line}");
     assert_eq!(buffer[(x - 1, y)].symbol(), " ", "{line}");
     assert_eq!(buffer[(x - 2, y)].symbol(), "│", "{line}");
+}
+
+/// An app's own `Ctrl+h` binding takes the key over the diagnostics prefix
+/// (#4602); without one, `Ctrl+h e` still opens the panel.
+#[cfg(feature = "dev")]
+#[test]
+fn an_app_binding_of_ctrl_h_wins_over_the_diagnostics_prefix() {
+    let path = std::env::temp_dir().join(format!("nsh-keyboard-ctrl-h-{}.log", std::process::id()));
+    std::fs::write(&path, "Log00\n").unwrap();
+    let app = |bind: bool| {
+        let binding = if bind {
+            r#"keymap.bind("ctrl+h", () => last.set("ctrl+h"));"#
+        } else {
+            ""
+        };
+        nsh_platform_tui::Bundle::source(
+            nsh_bundler::compile_module(
+                "App.tsx",
+                &format!(
+                    r#"
+                import {{ keymap, mount, signal, Text }} from "nsh";
+                const last = signal("none");
+                {binding}
+                keymap.bind("ctrl+l", () => last.set("ctrl+l"));
+                mount(() => <Text>Last key: {{last()}}</Text>);
+            "#
+                ),
+                &[],
+            )
+            .unwrap(),
+        )
+    };
+    let (mut view, rx) = surface();
+    view.set_dev_log_path(path.clone());
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(app(true)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Last key: none");
+    view.handle(ctrl("l"));
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+l");
+    assert_eq!(view.handle(ctrl("h")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+h");
+    // The next key is no diagnostics command: `e` opens no panel.
+    view.handle(key("e", Default::default()));
+    view.handle(ctrl("l"));
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+l");
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    let screen = format!("{:?}", terminal.backend().buffer());
+    assert!(!screen.contains("Logs and errors"), "{screen}");
+
+    // An app that leaves Ctrl+h free keeps the diagnostics prefix.
+    let (mut view, rx) = surface();
+    view.set_dev_log_path(path.clone());
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(app(false)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Last key: none");
+    view.handle(ctrl("h"));
+    view.handle(key("e", Default::default()));
+    draw_until(&mut view, &mut terminal, &rx, "Logs and errors");
+    let _ = std::fs::remove_file(&path);
 }

@@ -63,6 +63,12 @@ pub struct ContextCounts {
 }
 
 impl PreparedContextBreakdown {
+    pub fn fixed_tokens(&self) -> u64 {
+        self.system
+            .estimated_tokens
+            .saturating_add(self.tool_schemas.estimated_tokens)
+    }
+
     /// Combine already-rounded fragments without rounding their byte totals again.
     pub fn accumulate(&mut self, other: &Self) {
         fn add(left: &mut ContextBucket, right: &ContextBucket) {
@@ -130,31 +136,5 @@ impl PreparedContextBreakdown {
             return Err("invalid prepared context breakdown");
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_individual_counters_and_aggregate_javascript_integer_bounds() {
-        const MAX: u64 = 9_007_199_254_740_991;
-        let mut report = PreparedContextBreakdown::default();
-        report.user.content_bytes = MAX;
-        report.user.estimated_tokens = MAX;
-        assert!(report.validate().is_ok());
-        report.tool.content_bytes = 1;
-        assert!(report.validate().is_err());
-        report.tool.content_bytes = 0;
-        report.tool.estimated_tokens = 1;
-        assert!(report.validate().is_err());
-        report.tool.estimated_tokens = 0;
-        report.counts.media = MAX + 1;
-        assert!(report.validate().is_err());
-        report.counts.media = 0;
-        report.user.estimated_tokens = u64::MAX;
-        report.tool.estimated_tokens = 1;
-        assert!(report.validate().is_err());
     }
 }

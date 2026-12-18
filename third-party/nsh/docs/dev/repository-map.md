@@ -62,14 +62,18 @@ crates/
                        (`declarations.rs`, from the declaration next to each export and spec)
   nsh-engine/          Engine thread: drives nsh-js + nsh-core and hands one MountBatch per frame to the platform;
                        feature `shader`: the native backends' shader renderer (`shader.rs`: shader views' WGSL rendered with
-                       wgpu offscreen, read back asynchronously, never blocking the main thread; docs/dev/shaders.md)
+                       wgpu offscreen, read back asynchronously, never blocking the main thread; docs/dev/shaders.md), and
+                       GPU views' runtime (`gpu.rs`: apps' renderers on a render thread per surface; docs/dev/gpu-views.md)
+  nsh-gpu/             GPU views' app API: the `GpuRenderer` trait apps write with wgpu (re-exported), `GpuFrame`, registration
+                       by name on a UI set's `Registry` (docs/dev/gpu-views.md); the runtime is nsh-engine's `gpu.rs`
   nsh-package/         Signed packages (`.nshpkg`): Ed25519 keys, release-key certificates, revocation lists, the trust store
   nsh-updater/          App self-update: manifests and their signatures, verified downloads, replacing the installed app on the desktop (docs/dev/updater.md); `nsh-core`'s `runtime/updater.rs` is its JS face, `nsh/updater`
   nsh-extra/           NSH's official modules, an nshm apps install with `nsh add nsh-extra --features <name>`: one Cargo feature
                        per module (`camera`: `Camera`, photos from the system's camera on iOS and Android; `location`: `Location`, the
                        device's position on macOS, iOS and the web; `photos`:
                        `Photos`, the recent photos of the user's library on iOS; `push`: `Push`,
-                       remote notifications on iOS and, through a push service's binding, Android; `speech`:
+                       remote notifications on iOS and, through a push service's binding, Android; `share`: `Share`,
+                       the system's share sheet on iOS, Android, macOS and the web; `speech`:
                        `Speech`, speech recognized as the user talks on macOS, iOS, Android, Windows and the web), its code in
                        `src/<name>/` on the platform crates' extension points, what the packaged app needs under
                        `[package.metadata.nsh.features.<name>]` (merged into packages by `nsh-cli`'s `module_meta.rs`)
@@ -111,7 +115,8 @@ crates/
   nsh-linux-host/      Development host on Linux (`nsh run --target linux`): connects to a dev server or runs a bundle
   nsh-linux-app/       Release runner on Linux: the executable of apps built by `nsh package --target linux`
   nsh-platform-apple/  Shared by the macOS and iOS backends: the notification center, how
-                       drawn text splits into screen reader elements around its links and inline views, and
+                       drawn text splits into screen reader elements around its links and inline views, whether a
+                       view shows through the ancestors that clip it (`sight`), and
                        `unified_log`, the logger of the release runners and the iOS SDK (the unified log; stderr too
                        wherever it goes but /dev/null)
   nsh-platform-macos/  AppKit backend (macOS): one flipped, layer-backed `NSView` per node decorated by Core Animation, CoreText text
@@ -204,6 +209,7 @@ are never linked into the CLI: it reads their UI sets as data (`nsh_core::elemen
 | scroll views, zooming, `List` | `docs/dev/scrolling-and-lists.md` |
 | animation, canvas, images | `docs/dev/animation.md`, `canvas.md`, `images.md` |
 | shaders: WGSL views, the renderer | `docs/dev/shaders.md` |
+| GPU views: app renderers on wgpu, their render thread | `docs/dev/gpu-views.md` |
 | VM limits, capabilities, signed packages | `docs/dev/sandbox.md`, `signed-packages.md` |
 | packaging, the iOS / Android SDKs, native components | `docs/dev/embedding.md` |
 | `.nsh/types`, the dev server, hot reload | `docs/dev/tooling.md` |
@@ -230,17 +236,22 @@ including the user-facing pages in `website/` (English and `zh-CN`). User-facing
 positive terms: what a platform or feature is and does, never what it is not or lacks, and name the product Native
 Shell in formal places and NSH elsewhere (`nsh` only in code) ("Writing documentation" in `website/README.md`).
 
-Two homes for documentation. This repository's documentation (`docs/dev/`, `website/`, module docs, pull request
+### Two homes for documentation
+
+This repository's documentation (`docs/dev/`, `website/`, module docs, pull request
 text) describes NSH at the level every contributor needs: the direction, concepts, which component does what,
 rules, code locations, commands and verification. The core design record lives in the private repository
-[`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs), checked out beside this one at `../nsh-docs`
-(`gh repo clone longbridge/nsh-docs ../nsh-docs`): the design thinking behind NSH's architecture and the details of
-its core mechanisms — key algorithms, inner data structures and protocols, formats and ABIs, tuning and
-thresholds, and the reasoning and alternatives behind them.
+[`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs) (`gh repo clone longbridge/nsh-docs`, beside
+this checkout or in your scratch space): the design thinking behind NSH's architecture and the details of
+its core mechanisms — key algorithms, inner data structures and protocols, formats and ABIs, tuning,
+thresholds and performance analyses, and the reasoning and alternatives behind them.
 
-When the core developers (`huacnlee`, `sunli829`, `madcodelife`) design or change something at that level with
-you, write the details to nsh-docs (its `dev/<page>.md`, the full version of `docs/dev/<page>.md`, or a design
-note such as `web/runtime-split.md`; follow that repository's contribution workflow), and give this repository only the summary a
-contributor needs: what the part does and where its code is. If you are unsure which side something belongs
-to, put the details in nsh-docs and the summary here. Before changing an area, read its nsh-docs page as well as
-`docs/dev/` when you have access; without it, `docs/dev/` and the code's module docs are enough to work from.
+Whoever designs, changes or measures something at that level — the core developers (`huacnlee`, `sunli829`,
+`madcodelife`) and the agents working for them, whether asked to or not — writes the details to nsh-docs in the
+same piece of work (its `dev/<page>.md`, the full version of `docs/dev/<page>.md`, or a design note such as
+`web/runtime-split.md`; follow that repository's contribution workflow), and gives this repository only the
+summary a contributor needs: what the part does and where its code is. If you are unsure which side something
+belongs to, put the details in nsh-docs and the summary here. The pull request's `## Design record` section links
+the nsh-docs change, says `None` with the reason, or says `Maintainers` when the author has no access; a reviewer
+with access does not approve a core change whose record is missing. Before changing an area, read its nsh-docs
+page as well as `docs/dev/`; contributors without access work from `docs/dev/` and the code's module docs.

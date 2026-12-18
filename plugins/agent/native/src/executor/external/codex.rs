@@ -460,6 +460,16 @@ impl Turn {
             return Ok(None);
         }
         match method {
+            "turn/plan/updated" => {
+                if let Some(steps) = p["plan"].as_array() {
+                    output.current_plan_item(
+                        steps
+                            .iter()
+                            .find(|s| s["status"] == "inProgress")
+                            .and_then(|s| s["step"].as_str()),
+                    );
+                }
+            }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
@@ -620,6 +630,12 @@ impl Turn {
                                 message_id: id.clone(),
                             })
                             .await?;
+                        if kind == "agentMessage"
+                            && item["phase"] == "commentary"
+                            && let Some(text) = item["text"].as_str()
+                        {
+                            output.commentary(text);
+                        }
                         let message = self.messages.get_mut(&id).expect("started native message");
                         *message = Message {
                             ended: true,

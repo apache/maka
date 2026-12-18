@@ -18,7 +18,12 @@
  */
 
 /** What the Bot sent with `SendUser`, and what is known about each Turn's replies. */
-import type { ServiceMethods, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  ServiceMethods,
+  QuoteRef,
+  AgentWorkerProgress,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
   endpoint: 'agent',
@@ -31,6 +36,8 @@ type Query = (
   isBot: boolean;
   through: number;
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
+  choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
+  choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
   nextAfter?: number | null;
   messages: BotTranscriptMessage[];
 }>;
@@ -40,15 +47,43 @@ type Subscribe = (
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
 export type BotHost = { query: Query; subscribe: Subscribe };
+export type BotTranscriptChoiceResolution = NonNullable<
+  NonNullable<
+    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
+  >['resolution']
+>;
 export type BotTranscriptMessage = {
   discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
   messageId: string;
   index: number;
   text: string;
+  attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
+  choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
 };
+
+export const botPartPrefix = (sequence: number) => `${sequence}:`;
+
+export function botOutlineSources(messages: readonly BotTranscriptMessage[]) {
+  return messages.map(({ sequence, text }) => ({
+    keyPrefix: botPartPrefix(sequence),
+    text,
+    streaming: false,
+  }));
+}
+
+/** The latest SendUser in transcript order supplies this turn's preview. */
+export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
+  const latest = messages.at(-1);
+  if (!latest) return undefined;
+  if (latest.text.trim()) return latest.text;
+  if (latest.choices?.prompt?.trim()) return latest.choices.prompt;
+  const atts = latest.attachments;
+  if (!atts || atts.length === 0) return latest.text;
+  return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
+}
 
 export function quoteBotMessage(
   message: BotTranscriptMessage,
@@ -94,7 +129,62 @@ export function createBotTranscriptCore(
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let linkRevision = 0;
+  let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+  // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
+  // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
+  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
+  const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
+
+  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
+    if (!message.choices) return message;
+    const key = resolutionKey(message.sequence, message.choices.id);
+    if (message.choices.resolution) {
+      knownResolutions.set(key, message.choices.resolution);
+      return message;
+    }
+    const known = knownResolutions.get(key);
+    return known ? { ...message, choices: { ...message.choices, resolution: known } } : message;
+  };
+
+  const patchChoiceResolution = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotTranscriptChoiceResolution,
+    turnId?: string | null,
+  ): boolean => {
+    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
+    const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
+      if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
+      return { ...m, choices: { ...m.choices, resolution } };
+    };
+    let updated = false;
+    const targetTurnIds = turnId && byTurn.has(turnId) ? [turnId] : [...byTurn.keys()];
+    for (const id of targetTurnIds) {
+      const list = byTurn.get(id);
+      if (!list) continue;
+      let turnChanged = false;
+      const mapped = list.map((m) => {
+        const next = updateMessage(m);
+        if (next !== m) turnChanged = true;
+        return next;
+      });
+      if (turnChanged) {
+        byTurn = new Map(byTurn).set(id, mapped);
+        updated = true;
+        break;
+      }
+    }
+    if (latest) {
+      const nextLatest = updateMessage(latest);
+      if (nextLatest !== latest) {
+        latest = nextLatest;
+        updated = true;
+      }
+    }
+    if (updated) changed();
+    return updated;
+  };
 
   const catchUp = async (through: number, rebuild = false) => {
     let after = rebuild ? 0 : cursor;
@@ -103,18 +193,41 @@ export function createBotTranscriptCore(
     while (alive && after < through) {
       const page = await host.query('agent', 'botOutbox', { after, sessionId });
       if (!alive || !page.isBot || page.messages.length === 0) return false;
-      const next = new Map(turns);
-      for (const message of page.messages) {
+      // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
+      // the page fetch are never overwritten by a stale local `turns` reference, without
+      // rebuilding untouched historical turn arrays on every page.
+      const next = new Map<string, BotTranscriptMessage[]>(rebuild ? turns : byTurn);
+      for (const rawMessage of page.messages) {
+        const message = preserveKnownResolution(rawMessage);
         after = message.sequence;
         if (!message.turnId) continue;
         last = message;
-        next.set(message.turnId, [...(next.get(message.turnId) ?? []), message]);
+        const existing = next.get(message.turnId) ?? [];
+        const existingIndex = existing.findIndex((item) => item.sequence === message.sequence);
+        if (existingIndex >= 0) {
+          const replaced = [...existing];
+          replaced[existingIndex] = message;
+          next.set(message.turnId, replaced);
+        } else {
+          next.set(message.turnId, [...existing, message]);
+        }
+      }
+      if (rebuild && (after >= through || page.nextAfter == null) && knownResolutions.size > 0) {
+        for (const [turnId, list] of next) {
+          let patched = false;
+          const updated = list.map((item) => {
+            const preserved = preserveKnownResolution(item);
+            if (preserved !== item) patched = true;
+            return preserved;
+          });
+          if (patched) next.set(turnId, updated);
+        }
       }
       turns = next;
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        latest = last;
+        latest = last ? preserveKnownResolution(last) : null;
         changed();
       }
       if (page.nextAfter == null) break;
@@ -126,12 +239,53 @@ export function createBotTranscriptCore(
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
     const link = head.discoveryLink;
-    if (link && link.revision !== linkRevision) {
-      if (cursor && link.revision !== linkRevision + 1) {
-        // After missed link edits, keep the old transcript visible until all replacement pages arrive.
-        if (await catchUp(head.through, true)) linkRevision = link.revision;
-        return;
+    const ring =
+      head.choiceResolutions && head.choiceResolutions.length > 0
+        ? head.choiceResolutions
+        : head.choiceResolution
+          ? [head.choiceResolution]
+          : [];
+    const latestChoice = ring.at(-1) ?? head.choiceResolution ?? null;
+    const latestChoiceRev = latestChoice?.revision ?? 0;
+
+    const missedLink = Boolean(
+      link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
+    );
+
+    let pendingChoices: typeof ring = [];
+    let missedChoice = false;
+    if (latestChoice && latestChoiceRev > choiceResolutionRevision && cursor) {
+      pendingChoices = ring
+        .filter((entry) => entry.revision > choiceResolutionRevision)
+        .sort((a, b) => a.revision - b.revision);
+      let contiguous =
+        pendingChoices.length > 0 && pendingChoices[0]!.revision === choiceResolutionRevision + 1;
+      if (contiguous) {
+        for (let i = 1; i < pendingChoices.length; i += 1) {
+          if (pendingChoices[i]!.revision !== pendingChoices[i - 1]!.revision + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (pendingChoices.at(-1)!.revision !== latestChoiceRev) {
+          contiguous = false;
+        }
       }
+      if (!contiguous) {
+        missedChoice = true;
+      }
+    }
+
+    if (missedLink || missedChoice) {
+      // After missed edits beyond the head ring buffer, keep the old transcript visible until
+      // all replacement pages arrive.
+      if (await catchUp(head.through, true)) {
+        if (link) linkRevision = link.revision;
+        if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+      }
+      return;
+    }
+    if (link && link.revision !== linkRevision) {
       const turn = link.turnId && byTurn.get(link.turnId);
       if (link.turnId && turn) {
         const update = (m: BotTranscriptMessage) =>
@@ -142,45 +296,57 @@ export function createBotTranscriptCore(
       }
       linkRevision = link.revision;
     }
-    await catchUp(head.through);
+    if (pendingChoices.length > 0) {
+      for (const entry of pendingChoices) {
+        patchChoiceResolution(entry.sequence, entry.choiceId, entry.resolution, entry.turnId);
+      }
+      choiceResolutionRevision = latestChoiceRev;
+    }
+    if (await catchUp(head.through)) {
+      if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+    }
   };
 
   let ready: () => void = () => {};
   const started = new Promise<void>((resolve) => {
     ready = resolve;
   });
+  let resolveIdentified: () => void = () => {};
+  const whenIdentified = new Promise<void>((resolve) => {
+    resolveIdentified = resolve;
+  });
   /** Ask who the Bot is, retrying a failed lookup; a failure never decides "ordinary". */
   const identify = async (): Promise<boolean> => {
-    for (let attempt = 0; alive; attempt++) {
-      const prior = fromKnown();
-      if (prior !== 'unknown') {
-        identity = prior;
-        current = true;
-        changed();
-        return identity === 'bot';
+    try {
+      for (let attempt = 0; alive; attempt++) {
+        const prior = fromKnown();
+        if (prior !== 'unknown') {
+          identity = prior;
+          current = true;
+          changed();
+          return identity === 'bot';
+        }
+        try {
+          const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
+          if (!alive) return false;
+          // A replaced Bot still reads as a Bot, so its replies stay what the user saw.
+          identity = head.isBot ? 'bot' : 'ordinary';
+          current = head.sessionId === sessionId;
+          changed();
+          return identity === 'bot';
+        } catch {
+          const delay = IDENTITY_RETRY_MS[attempt];
+          if (delay === undefined) return false;
+          await wait(delay);
+        }
       }
-      try {
-        const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
-        if (!alive) return false;
-        // A replaced Bot still reads as a Bot, so its replies stay what the user saw.
-        identity = head.isBot ? 'bot' : 'ordinary';
-        current = head.sessionId === sessionId;
-        changed();
-        return identity === 'bot';
-      } catch {
-        const delay = IDENTITY_RETRY_MS[attempt];
-        if (delay === undefined) return false;
-        await wait(delay);
-      }
+      return false;
+    } finally {
+      resolveIdentified();
     }
-    return false;
   };
   // The watch starts once the Session is known to be the Bot. If every lookup failed
   // it ends unstarted, and a later answer from the application starts it (`resume`).
-  const isObservationCancelled = (reason: unknown): boolean => {
-    const detail = reason instanceof Error ? reason.message : String(reason);
-    return detail === 'client subscription cancelled' || detail.endsWith('_observation_cancelled');
-  };
   let running = false;
   let identified = false;
   const run = async () => {
@@ -206,14 +372,22 @@ export function createBotTranscriptCore(
           await sync().catch(() => {});
           for (;;) {
             const latest = await opened.next();
-            if (!alive || latest === null) return;
+            if (!alive) return;
+            if (latest === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1) await wait(250 * reconnects);
+                break;
+              }
+              return;
+            }
             reconnects = 0;
             if (latest.sessionId === sessionId) await sync().catch(() => {});
             changed();
           }
         } catch (reason) {
           if (!alive) return;
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
             if (reconnects > 1) await wait(250 * reconnects);
             continue;
@@ -240,6 +414,7 @@ export function createBotTranscriptCore(
 
   return {
     started,
+    whenIdentified,
     identity: (): BotIdentity => {
       if (identity !== 'unknown') return identity;
       resume();
@@ -252,9 +427,19 @@ export function createBotTranscriptCore(
       return fromKnown() === 'bot';
     },
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
+    turns: () => byTurn,
     latest: () => latest,
+    // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
+    // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
+    applyChoiceResolution: (
+      sequence: number,
+      choiceId: string,
+      resolution: BotTranscriptChoiceResolution,
+      turnId?: string | null,
+    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
       alive = false;
+      resolveIdentified();
       const previous = stream;
       stream = null;
       if (previous) void previous.close().catch(() => {});
@@ -268,6 +453,18 @@ export function createBotTranscriptCore(
  * `unanswered` is a Turn that ended with neither a `SendUser` message nor a `sleep`,
  * so the user cannot tell it from a deliberate silence unless Chat says so.
  */
+/**
+ * Bot Chat shows only what the user said and what the Bot published via `SendUser`.
+ * Model replies and host-authored user turns (worker completions, scheduled runs) stay
+ * in Trajectory.
+ */
+export function botChatHidesRow(row: { role: string; origin?: { kind: string } | null }): boolean {
+  return (
+    row.role === 'assistant' ||
+    (row.role === 'user' && row.origin != null && row.origin.kind !== 'session')
+  );
+}
+
 export type BotTurnEnding = 'running' | 'replied' | 'quiet' | 'unanswered' | 'other';
 export function botTurnEnding(turn: {
   /** The Turn has finished and is not the one running now. */
@@ -289,7 +486,7 @@ export function botTurnEnding(turn: {
  * finished a run: the Host marks the Turn's opening message with the worker as its origin.
  */
 export function reportedWorker(
-  rows: Iterable<{ turnId?: string; origin?: { kind: string; sessionId?: string } }>,
+  rows: Iterable<{ turnId?: string; origin?: { kind: string; sessionId?: string | null } }>,
   turnId: string,
 ): string | undefined {
   for (const row of rows)
@@ -299,8 +496,41 @@ export function reportedWorker(
         row.origin?.kind === 'discovery_report' ||
         row.origin?.kind === 'session_completion')
     )
-      return row.origin.sessionId;
+      return row.origin.sessionId ?? undefined;
   return undefined;
+}
+
+/** Source attribution comes from the delivered report in the same turn. */
+export function reportedImageSession(
+  rows: Iterable<Pick<import('./history.ts').Row, 'role' | 'field' | 'text' | 'origin'>>,
+  target: string,
+): string | undefined {
+  const address = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(target);
+  if (!address) return undefined;
+  let source: string | undefined;
+  for (const row of rows) {
+    const origin = row.origin;
+    if (row.role !== 'user' || row.field !== 'body' || !origin) continue;
+    const sender =
+      origin.kind === 'session'
+        ? origin.execution.sessionId
+        : origin.kind === 'session_completion' ||
+            origin.kind === 'discovery_report' ||
+            origin.kind === 'bot_worker'
+          ? origin.sessionId
+          : undefined;
+    if (!sender) continue;
+    const references = row.text.matchAll(
+      /(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)/g,
+    );
+    for (const match of references) {
+      if (match[1] !== address[1]) continue;
+      if (source !== undefined && source !== sender) return undefined;
+      source = sender;
+      break;
+    }
+  }
+  return source;
 }
 
 type Session = { id: string };
@@ -322,15 +552,26 @@ export async function assembleChildren<S extends Session, P extends Page<S>>(
   while (tail.after && !seen.has(tail.after)) {
     seen.add(tail.after);
     const page = await next(tail);
-    if (page.revision !== first.revision) throw new Error('agent_catalog_changed');
-    if (page.after === tail.after) break;
-    for (const session of page.sessions) rows.set(session.id, session);
+    if (page.sessions.length === 0 || page.after === tail.after) break;
+    let added = 0;
+    for (const session of page.sessions) {
+      if (!rows.has(session.id)) added += 1;
+      rows.set(session.id, session);
+    }
+    if (added === 0) break;
     tail = page;
   }
   return [...rows.values()];
 }
 
-export type ActiveWorker = { id: string; title: string; activity: 'working' | 'waiting' };
+export type WorkerEnding = 'completed' | 'cancelled' | 'failed';
+export type ObservedState = WorkerEnding | 'blocked' | 'retrying' | 'awaitingAccess';
+export type ActiveWorker = {
+  id: string;
+  title: string;
+  activity: 'working' | 'waiting' | ObservedState;
+  progress?: AgentWorkerProgress;
+};
 /**
  * The conversations the Bot created that are running, or waiting for the user, now. Such a
  * conversation has not ended its run, so the Bot is not woken and says nothing about it.
@@ -343,14 +584,42 @@ export function activeWorkers<
     activity: string;
     archived: boolean;
   },
->(sessions: readonly T[], bot: string | null | undefined): ActiveWorker[] {
+>(
+  sessions: readonly T[],
+  bot: string | null | undefined,
+  progress?: ReadonlyMap<string, AgentWorkerProgress>,
+  receipts?: ReadonlyMap<string, ObservedState>,
+): ActiveWorker[] {
   if (!bot) return [];
   const found: ActiveWorker[] = [];
   for (const session of sessions) {
     if (session.parentSessionId !== bot || session.archived) continue;
-    if (session.activity === 'working' || session.activity === 'waiting')
-      found.push({ id: session.id, title: session.title, activity: session.activity });
+    const live = progress?.get(session.id);
+    const receipt = receipts?.get(session.id);
+    if (receipt && !live) {
+      const suspended =
+        receipt === 'blocked' || receipt === 'retrying' || receipt === 'awaitingAccess';
+      if (suspended ? session.activity === 'working' : session.activity === 'idle') {
+        found.push({ id: session.id, title: session.title, activity: receipt });
+        continue;
+      }
+    }
+    if (session.activity === 'working' || session.activity === 'waiting') {
+      const waiting = live && ['approval', 'question', 'permission', 'form'].includes(live.kind);
+      found.push({
+        id: session.id,
+        title: session.title,
+        activity: live ? (waiting ? 'waiting' : 'working') : session.activity,
+        ...(live ? { progress: live } : {}),
+      });
+    }
   }
   // What waits for the user comes first.
-  return found.sort((a, b) => Number(b.activity === 'waiting') - Number(a.activity === 'waiting'));
+  const rank = (row: ActiveWorker) =>
+    row.activity === 'working'
+      ? 1
+      : ['completed', 'cancelled', 'failed'].includes(row.activity)
+        ? 2
+        : 0;
+  return found.sort((a, b) => rank(a) - rank(b));
 }

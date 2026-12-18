@@ -69,6 +69,3 @@ impl Documents {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

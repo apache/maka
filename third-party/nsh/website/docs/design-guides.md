@@ -105,6 +105,45 @@ layer when it is created, and builds every feature from it.
 - **Show it.** Keep a page (a debug screen or the app's own gallery) that shows every `ui` component in every
   variant, size and state, in light and dark; review new components there before features use them.
 
+### Build each `ui` control on its `nsh/base` counterpart
+
+A `ui` component is a styled wrapper around the `nsh/base` element that owns the behavior. It adds the look, never
+re-implements the behavior: popup placement and width, focus, keyboard, typeahead, dismissal, cascading and
+accessibility come from the element. A control rebuilt from `View` and a pressable is missing those details even when a
+screenshot looks right.
+
+| `ui` component | Wraps | Not |
+|---|---|---|
+| `Button`, `IconButton` | `Button` | a pressable `View` with a `Text` |
+| `Select` | `Select` (popup as wide as the trigger on desktop, sheet on phones) | a `Popover` with a list, a `Menu` of values |
+| `Combobox` | `Combobox` | an `Input` plus a hand-placed list |
+| `Menu`, context menus | `Menu` with `Submenu` for nested items | rows that expand nested items in place, `MenuButton` as an anchored drop-down |
+| `Tabs`, segmented control | `Tabs` / `Tab`, `ToggleGroup` | a row of pressables with a selected flag |
+| `Checkbox`, `Switch`, `Radio`, `Slider` | the element of the same name | a drawn box or track with an `onPress` |
+| `Dialog`, `AlertDialog`, `Sheet`, `Popover`, `Tooltip`, `HoverCard` | the element of the same name | an absolutely positioned `View` |
+| `Toast` | `Toast` | a timed overlay `View` |
+| `Input`, `Textarea`, `NumberInput`, `DatePicker` | the element of the same name | a `Text` that edits itself |
+
+When no element fits, look again in the element index (nsh.dev/elements) before building one; a new control is still
+built in `ui`, from the closest element, and keeps its keyboard and accessibility behavior.
+
+**Icons are drawn, never typed.** The `ui` layer has one `Icon` component over one SVG icon family (Lucide unless the
+app's design system names another), imported as `.svg` assets or `data:` URIs and colored from tokens. Chevrons,
+checks, close, menu, arrows and disclosure triangles are icons. Never use text characters (`▾ ▼ › ✕ ☰ ✓ …`) or emoji
+as icons in GUI targets: they change with the font, misalign with the text baseline and ignore the icon size scale.
+TUI targets, which draw cells, are the exception.
+
+**Common mistakes** (each seen in generated apps):
+- A select built from `Popover`, whose list is narrower or wider than the field. Wrap `Select`; its popup already
+  matches the trigger width.
+- A `▾` character as the drop-down indicator. Use the `ui` `Icon` chevron in the trigger.
+- A text (I-beam) cursor over a button, tab or menu item, usually from a selectable region or `cursor` set around it.
+  Leave `cursor` unset on controls; keep text selection off containers of controls.
+- Hand-made tabs with their own selected state. Wrap `Tabs` (or `ToggleGroup` for a segmented control).
+- Nested menu items listed inline inside the parent menu. Use `Submenu`, which cascades beside its row.
+- `MenuButton` used as an anchored drop-down: on desktop it opens the system menu at the pointer. Use `Menu` for a
+  drop-down attached to a trigger.
+
 ### Design for the platforms the app targets
 
 Choose the supported targets before defining component variants. NSH apps run in three families of interfaces; share
@@ -801,7 +840,8 @@ tuning:
 - **One popup surface.** Popover, menu, select, combobox and date picker share one style: the popover background, a
   ring-and-shadow edge, the theme radius. A new anchored surface reuses it.
 - **Focus ring outside the border.** The ring is drawn outside the control (its radius the control's plus the ring
-  width), so translucent backgrounds stay intact; leave it room where an ancestor clips.
+  width), so translucent backgrounds stay intact; leave it room where an ancestor clips (NSH draws a ring that
+  would be cut inside the control, a fallback that reads weaker).
 - **Inputs and lists share padding.** Text inputs, selects and the lists they open use the same horizontal padding
   per size, so text in a field and in its dropdown starts on one line.
 
@@ -1009,6 +1049,32 @@ Do not put every action into a menu to make a screen look minimal. Discovery and
 visible, dangerous items remain clearly labeled and separated, and a menu item should use the same verb, icon,
 shortcut, enabled state, and result everywhere it appears.
 
+### Give desktop apps a complete application menu
+
+On macOS the menu bar is where people look for an app's commands, read its shortcuts, and search with Help. An app
+that ships only the default menu (About, Hide, Quit, Edit, Minimize, Zoom, Close) leaves its own commands
+undiscoverable. A desktop app must set its own menu with `Menu.setApplicationMenu`
+([`nsh/desktop`](../modules/nsh-desktop.md)) and lay it out as a native app does:
+
+- **The app menu**: About, Settings… (Cmd+,) when the app has settings, Check for Updates… when it updates itself,
+  then Hide, Hide Others, Show All and Quit (the `about`, `hide`, `hideOthers`, `showAll` and `quit` roles).
+- **File** when the app creates, opens or saves things; **Edit** with Undo, Redo, Cut, Copy, Paste and Select All
+  (the edit roles act on the focused field, so text fields work without code of the app's own).
+- **View** for what changes how the window looks: sidebars and panels, appearance, zoom, Enter Full Screen.
+- The app's own menus for its navigation and commands (Go, a document's or a conversation's menu), named for what
+  people do, not for the app's internals.
+- **Window** with Minimize, Zoom and Close; **Help** with keyboard shortcuts, the website and a way to report an issue.
+
+Every command bound with `keymap` appears in a menu item with the same shortcut, label and enabled state, and both
+call one function: the menu is how people find a shortcut. Items that cannot act are disabled, not hidden; toggles
+show a check or switch their label (Hide Sidebar / Show Sidebar). Build the menu from the app's state in an `effect`
+so labels, checks and enabled states follow the language, appearance and selection. When the app picks its own
+language rather than `nsh/i18n`, give role items explicit labels in that language.
+
+Windows shows the same menu as each window's menu bar while its title bar is visible, so the same definition serves
+both. Where no menu bar is shown (a hidden title bar, Linux), the commands stay reachable through the app's own
+controls and their `keymap` shortcuts.
+
 ### Button means application action; Link means external resource
 
 Use a `Button` when activation changes application state, confirms a decision, opens a tool, submits data, or runs a
@@ -1061,6 +1127,7 @@ Each takes the form its device expects, from one structure the app styles (`popu
 | `ContextMenu` | the secondary button, at the pointer | a held finger opens the sheet |
 | `Sheet` | an edge panel over a backdrop | the same |
 | `AlertDialog` | an alert in the platform's dialog style | the system's alert or action sheet |
+| `Toast` | a card in a bottom corner, swiped sideways | a capsule across the width above the bottom toolbar, rising in, the next peeking behind, swiped down |
 
 A tooltip supplies missing meaning; it does not restate an obvious action. Reserve it for an unfamiliar symbol,
 ambiguous scope, or a useful shortcut that is otherwise hidden. Repeated, recognizable commands such as Copy and
@@ -1629,6 +1696,11 @@ report each group as passed or as what was fixed. A group not checked is not pas
 - [ ] Feature code uses only `ui` components and layout primitives: no controls imported from `nsh/base`, no colors,
   radii, paddings or font sizes, no controls hand-built from pressable views.
 - [ ] Every new look or behavior a feature needed was added to `ui` as a variant, size or component.
+- [ ] Every `ui` control wraps its `nsh/base` counterpart ("Build each `ui` control on its `nsh/base` counterpart");
+  none is rebuilt from a view and a pressable.
+- [ ] Select and combobox popups are as wide as their trigger on desktop and web.
+- [ ] Every icon comes from the `ui` `Icon` component; no text characters or emoji used as icons in GUI targets.
+- [ ] Buttons, tabs, menu items and rows show the default cursor, never the text cursor.
 
 **Component standards**
 - [ ] Each styled control takes one `size` that sets its height, padding, text, icon and radius together; heights
@@ -1660,6 +1732,8 @@ report each group as passed or as what was fixed. A group not checked is not pas
   sheets, back); TUI works by keyboard on whole cells in 16 colors.
 - [ ] Desktop windows draw their own title bar in the app's theme (hidden system bar, controls' room from
   `titleBar()`, drag region kept); no OS-colored strip above the app.
+- [ ] On macOS the app sets its own application menu: app menu with Settings… and Quit, Edit, View, the app's own
+  menus, Window and Help; every `keymap` command appears there with its shortcut and enabled state.
 
 **Platforms and states of content**
 - [ ] Empty, loading, error and long-content states designed, not left blank.

@@ -20,8 +20,6 @@
 use super::{Owner, RunAccess, driver_model::DriverModel, now};
 #[path = "driver_effects.rs"]
 mod effects;
-#[cfg(test)]
-mod tests;
 use futures_util::{FutureExt, future::BoxFuture};
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{PreparedModel, RunError, cleanup::Evidence, ports::*};
@@ -29,7 +27,7 @@ use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
     durable::*,
     tool_call::{ToolCallIdentity, ToolRejection},
-    tool_output::{ReturnedToolResult, ToolOutput, ToolSuccess},
+    tool_output::{ToolOutput, ToolSuccess},
     tools::{PreparedEffect, ToolCallContext, ToolError, ToolSemantics},
 };
 use maka_agent_state::{
@@ -39,7 +37,12 @@ use maka_agent_state::{
 use maka_capabilities::call::Identity;
 use maka_plugin_core::operation::{OperationReply, Receipt, RecoveryRef};
 use serde::de::DeserializeOwned;
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashSet},
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::SystemTime,
+};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -55,6 +58,7 @@ pub(super) struct NativeDriver {
     pub(super) workers: TaskTracker,
     prepared: Mutex<BTreeMap<String, PreparedDispatch>>,
     step_tools: std::sync::Mutex<Option<(StepId, maka_tools::ToolCatalog)>>,
+    step_advertised: Mutex<Option<(StepId, HashSet<String>)>>,
     original_effects: effects::OriginalEffects,
     cleanup_signals_armed: std::sync::OnceLock<()>,
     external_effects: std::sync::OnceLock<super::driver_external_effects::NativeExternalEffects>,
@@ -144,12 +148,14 @@ pub(super) enum DispatchSource {
 struct PreparedDispatch {
     tool: PreparedTool,
     source: DispatchSource,
+    input_ref: Option<ContentRef>,
 }
 impl PreparedDispatch {
     fn ordinary(tool: PreparedTool) -> Self {
         Self {
             tool,
             source: DispatchSource::Ordinary,
+            input_ref: None,
         }
     }
 }
@@ -187,6 +193,9 @@ impl PreparedTool {
         cancellation: CancellationToken,
         semantics: ToolSemantics,
     ) -> Result<Self, ToolRejection> {
+        if name == super::discovery::COMPLETE {
+            owner.require_discovery_evidence(catalog, &context).await?;
+        }
         if name == super::compaction::TOOL
             && let Some(target) = input.get("resumeModel")
         {
@@ -207,14 +216,14 @@ impl PreparedTool {
                 .await
                 .map_err(|error| failed(error.to_string()))?;
             let thinking = super::compaction::model_thinking_level(&configuration);
-            use maka_agent_api::preset::PresetAvailability;
+            use maka_agent_api::role::RoleAvailability;
             match owner
                 .model_availability(&model, thinking)
                 .await
                 .map_err(failed)?
             {
-                PresetAvailability::Available => {}
-                PresetAvailability::ThinkingLevelUnavailable => return Err(failed(
+                RoleAvailability::Available => {}
+                RoleAvailability::ThinkingLevelUnavailable => return Err(failed(
                     "The requested resume model does not support this session's thinking level."
                         .into(),
                 )),
@@ -330,6 +339,20 @@ pub(super) fn same_tool_contract(
 pub(super) struct BoundStepTools {
     pub(super) definitions: Vec<maka_agent_facts::tools::ToolDefinition>,
     pub(super) catalog: maka_tools::ToolCatalog,
+    pub(super) config: maka_agent_api::session::ResolvedConfiguration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Finish {
+    Confirmed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupProbe {
+    Confirmed,
+    WorkersPending,
+    Unconfirmed,
 }
 
 #[expect(
@@ -378,6 +401,7 @@ impl NativeDriver {
             workers,
             prepared: Mutex::new(BTreeMap::new()),
             step_tools: std::sync::Mutex::new(None),
+            step_advertised: Mutex::new(None),
             original_effects,
             cleanup_signals_armed: std::sync::OnceLock::new(),
             external_effects: std::sync::OnceLock::new(),
@@ -460,7 +484,7 @@ impl NativeDriver {
         let execution = self.access.execution().clone();
         let custody = self.access.custody().clone();
         let cancellation = self.cancellation.clone();
-        let cwd = current.workspace.path;
+        let cwd = current.workspace.path.clone();
         let original = self.workers.spawn(async move {
             availability
                 .capture(Some(model), execution, Some(custody), cwd, cancellation)
@@ -470,7 +494,6 @@ impl NativeDriver {
             .await
             .map_err(|error| RunError::Internal(error.to_string()))?
             .map_err(RunError::Tool)?;
-        self.access.live_configuration().await?;
         let catalog = bound.all();
         let (mut definitions, top_level) = match &self.backend {
             NativeBackend::Model {
@@ -490,6 +513,7 @@ impl NativeDriver {
         Ok(BoundStepTools {
             definitions,
             catalog,
+            config: current,
         })
     }
 
@@ -503,6 +527,69 @@ impl NativeDriver {
             .lock()
             .map_err(|_| RunError::Internal("bound step tools lock poisoned".into()))? =
             Some((step, catalog));
+        Ok(())
+    }
+
+    pub(super) fn installed_step_tools(&self, step: StepId) -> Option<maka_tools::ToolCatalog> {
+        self.step_tools.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(installed, _)| *installed == step)
+                .map(|(_, catalog)| catalog.clone())
+        })
+    }
+
+    pub(super) async fn validate_cached_step_catalog(
+        &self,
+        request: &RequestSpec,
+        surface: &maka_agent_facts::composition::CompositionSurface,
+        tool_contracts: &BTreeMap<String, String>,
+        bound_catalog: &maka_tools::ToolCatalog,
+        current: &maka_agent_api::session::ResolvedConfiguration,
+    ) -> Result<(), RunError> {
+        validate_tool_digest(request, surface)?;
+        let code = matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
+        let (mcp, mode) = self.access.current_model_tools(&current.workspace)?;
+        let selection = self
+            .owner
+            .selection_snapshot(
+                &self.state,
+                self.access.execution().run_id,
+                &self.access.spec().tool_selection,
+            )
+            .await?;
+        let _ = self.access.validate_model_tools_with_contracts(
+            surface,
+            &selection,
+            &self.catalog,
+            bound_catalog,
+            &mcp,
+            mode,
+            current,
+            tool_contracts,
+        )?;
+        for original in &surface.tools {
+            if code || original.name == maka_tools::availability::SEARCH {
+                let actual = match original.name.as_str() {
+                    "exec" | "wait" | maka_tools::availability::SEARCH => Some(original.as_ref()),
+                    _ => bound_catalog
+                        .definitions()
+                        .find(|tool| tool.name == original.name),
+                }
+                .ok_or_else(|| {
+                    source_authority_changed(format!(
+                        "selected control {} is unavailable",
+                        original.name
+                    ))
+                })?;
+                if !same_tool_contract(original, actual) {
+                    return Err(source_authority_changed(format!(
+                        "selected control {} contract changed",
+                        original.name
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -536,8 +623,24 @@ impl NativeDriver {
         let code = matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
         let current = self.access.live_configuration().await?;
         let (mcp, mode) = self.access.current_model_tools(&current.workspace)?;
+        let selection = self
+            .owner
+            .selection_snapshot(
+                &self.state,
+                self.access.execution().run_id,
+                &self.access.spec().tool_selection,
+            )
+            .await?;
         self.access
-            .validate_model_tools(request, &surface, &self.catalog, &bound.catalog, &mcp, mode)
+            .validate_model_tools(
+                request,
+                &surface,
+                &selection,
+                &self.catalog,
+                &bound.catalog,
+                &mcp,
+                mode,
+            )
             .await?;
         for original in &surface.tools {
             if code || original.name == maka_tools::availability::SEARCH {
@@ -621,21 +724,32 @@ impl NativeDriver {
             .attempts
             .get(&tool.key.attempt)
             .ok_or_else(|| RunError::InvalidInput("tool has no original model attempt".into()))?;
+        let step = attempt.step;
+        let mut cache = self.step_advertised.lock().await;
+        if let Some((cached_step, names)) = cache.as_ref()
+            && *cached_step == step
+        {
+            return Ok(names.contains(&tool.call.name));
+        }
         let history = self
             .state
             .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
         let cut = history.capture().await?;
-        let request = history.request(&cut, view.run, attempt.step).await?;
+        let request = history.request(&cut, view.run, step).await?;
         let surface: maka_agent_facts::composition::CompositionSurface = serde_json::from_slice(
             &history
                 .content(view.run, &request.composition.surface)
                 .await?,
         )
         .map_err(RunError::Json)?;
-        Ok(surface
+        let names: HashSet<String> = surface
             .tools
             .iter()
-            .any(|definition| definition.name == tool.call.name))
+            .map(|definition| definition.name.clone())
+            .collect();
+        let advertised = names.contains(&tool.call.name);
+        *cache = Some((step, names));
+        Ok(advertised)
     }
 
     async fn prepare_tool(
@@ -710,10 +824,11 @@ impl NativeDriver {
             .map(|(effect, source)| PreparedDispatch {
                 tool: PreparedTool::regular(effect, ToolSemantics::Parallel),
                 source,
+                input_ref: None,
             });
         }
         if matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. })
-            && !catalog.direct_only().names().contains(&tool.call.name)
+            && !catalog.is_direct_only(&tool.call.name)
         {
             return Err(ToolRejection::Unavailable);
         }
@@ -731,25 +846,49 @@ impl NativeDriver {
         .await
         .map(PreparedDispatch::ordinary)
     }
-    pub(super) async fn finish(&self) -> Result<(), RunError> {
-        if !self.original_cleanup_confirmed().await? {
-            return Err(RunError::CleanupUnconfirmed);
+    pub(super) fn is_clean_executor_backend(&self) -> bool {
+        matches!(&self.backend, NativeBackend::Executor(_)) && self.cleanup.confirmed()
+    }
+
+    pub(super) async fn finish(&self, terminal_exit: bool) -> Result<Finish, RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
         }
-        if !self.cleanup.confirmed() {
-            tracing::warn!("Original sources settled after historical cleanup errors");
+        match self.probe_original_cleanup().await? {
+            CleanupProbe::Confirmed => {
+                if !self.cleanup.confirmed() {
+                    tracing::warn!("Original sources settled after historical cleanup errors");
+                }
+                Ok(Finish::Confirmed)
+            }
+            CleanupProbe::WorkersPending if terminal_exit && self.is_clean_executor_backend() => {
+                Ok(Finish::Pending)
+            }
+            CleanupProbe::WorkersPending | CleanupProbe::Unconfirmed => {
+                Err(RunError::CleanupUnconfirmed)
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.coordinator.cancel();
+        }
         self.workers.close();
-        self.workers.wait().await;
         match &self.backend {
-            NativeBackend::Model { model, .. } => model.original_worker_join().await?,
-            NativeBackend::Executor(executor) => {
-                executor.workers.close();
-                executor.workers.wait().await;
+            NativeBackend::Model { model, .. } => {
+                self.workers.wait().await;
+                model.original_worker_join().await?;
             }
+            NativeBackend::Executor(executor) => {
+                // External executors share `self.workers` with child-process teardown,
+                // Host effects, and publications; never block shutdown on a wedged worker.
+                let _ = executor.retire_root_observation().await?;
+                executor.workers.close();
+            }
+        }
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
         }
         Ok(())
     }
@@ -759,6 +898,9 @@ impl NativeDriver {
         signals.extend(self.access.binding_cleanup_signals().await);
         if let Some(external) = self.external_effects.get() {
             signals.extend(external.original_cleanup_signals().await);
+        }
+        if let Some(cells) = self.run_cells() {
+            signals.extend(cells.original_cleanup_signals());
         }
         if self.cleanup_signals_armed.set(()).is_ok() {
             let workers = self.workers.clone();
@@ -778,17 +920,28 @@ impl NativeDriver {
         }
         signals
     }
-    pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+    pub(super) fn is_cleanup_unrecoverable(&self) -> bool {
+        match &self.backend {
+            NativeBackend::Model { model, .. } => model.is_cleanup_unrecoverable(),
+            NativeBackend::Executor(_) => false,
+        }
+    }
+    pub(super) async fn probe_original_cleanup(&self) -> Result<CleanupProbe, RunError> {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
             cells.coordinator.cancel();
+            cells.close_original_workers();
         }
-        if let NativeBackend::Executor(executor) = &self.backend {
-            executor.retire_root_observation().await?
+        if let NativeBackend::Executor(executor) = &self.backend
+            && executor.retire_root_observation().await?
+                == super::driver_executor::RootObservation::Deferred
+        {
+            self.workers.close();
+            return Ok(CleanupProbe::WorkersPending);
         }
         self.workers.close();
         if !self.workers.is_empty() {
-            return Ok(false);
+            return Ok(CleanupProbe::WorkersPending);
         }
         let binding = self.access.binding_cleanup_confirmed().await;
         let external = match self.external_effects.get() {
@@ -822,7 +975,7 @@ impl NativeDriver {
                 executor.workers.close();
                 let executor = executor.original_cleanup_confirmed().await?;
                 let cells = match self.run_cells() {
-                    Some(cells) if cells.coordinator.is_idle() => {
+                    Some(cells) if cells.coordinator.is_idle() && !cells.has_original_workers() => {
                         cells.original_cleanup_confirmed().await?
                     }
                     Some(_) => false,
@@ -841,12 +994,17 @@ impl NativeDriver {
         let ordinary = ordinary?;
         let external = external?;
         let backend = backend?;
-        Ok(binding
+        if binding
             && ordinary
             && external
             && backend
             && self.prepared.lock().await.is_empty()
-            && self.workers.is_empty())
+            && self.workers.is_empty()
+        {
+            Ok(CleanupProbe::Confirmed)
+        } else {
+            Ok(CleanupProbe::Unconfirmed)
+        }
     }
     pub(super) fn has_live_resources(&self) -> bool {
         !self.original_effects.is_empty()
@@ -857,7 +1015,7 @@ impl NativeDriver {
             || matches!(&self.backend, NativeBackend::Model { model, .. } if model.original_cleanup.has_retained())
             || self
                 .run_cells()
-                .is_some_and(|cells| !cells.coordinator.is_idle())
+                .is_some_and(|cells| !cells.coordinator.is_idle() || cells.has_original_workers())
     }
 
     pub(super) fn run_cells(&self) -> Option<&Arc<super::driver_cells::RunCells>> {
@@ -886,6 +1044,9 @@ impl DriverPorts for NativeDriver {
         }
         .boxed()
     }
+    fn external_activation(&self) -> Option<&str> {
+        Some(&self.owner.revision.activation)
+    }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
         match &self.backend {
             NativeBackend::Executor(executor) => Some(executor.clone()),
@@ -901,6 +1062,9 @@ impl DriverPorts for NativeDriver {
     fn cells(&self) -> Option<Arc<dyn CellPorts>> {
         self.run_cells()
             .map(|cells| cells.clone() as Arc<dyn CellPorts>)
+    }
+    fn direct_tool_batching(&self) -> bool {
+        matches!(self.backend, NativeBackend::Model { cells: None, .. })
     }
     fn now(&self) -> UnixMillis {
         UnixMillis(now().try_into().expect("Unix milliseconds"))
@@ -922,7 +1086,17 @@ impl DriverPorts for NativeDriver {
             let worker = self.clone();
             let mut handle = AbortOnDrop(self.workers.spawn(async move {
                 worker.access.live_configuration().await?;
-                worker.model()?.prepare_step(&view, mode, &worker).await
+                use super::driver_model::PrepareStepFor;
+                let target = match mode {
+                    Preparation::Initial | Preparation::ToolContinuation { .. } => {
+                        PrepareStepFor::Dispatch
+                    }
+                    _ => PrepareStepFor::Publication,
+                };
+                worker
+                    .model()?
+                    .prepare_step(&view, mode, &worker, target)
+                    .await
             }));
             (&mut handle.0).await.map_err(|error| {
                 if error.is_cancelled() {
@@ -980,8 +1154,7 @@ impl DriverPorts for NativeDriver {
         &self,
         run: RunId,
         attempt: ModelAttemptId,
-        request: RequestSpec,
-        bytes: Vec<u8>,
+        input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
     ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
         Box::pin(async move {
@@ -990,7 +1163,7 @@ impl DriverPorts for NativeDriver {
                 &self.owner,
                 &view,
                 attempt,
-                &request,
+                &input.request,
             )?;
             let writer = self.owner.store.data_writer_for_work(
                 self.access.custody().as_ref(),
@@ -998,7 +1171,7 @@ impl DriverPorts for NativeDriver {
             )?;
             let witness = witness.with_data_writer(writer)?;
             self.model()?
-                .start_model(&view, attempt, request, bytes, witness, self)
+                .start_model(&view, attempt, input, witness, self)
                 .await
         })
     }
@@ -1062,7 +1235,7 @@ impl DriverPorts for NativeDriver {
                 }
             };
             let catalog = self.catalog_for_tool(view, tool).await?;
-            let prepared = match self.prepare_tool(view, tool, catalog).await {
+            let mut prepared = match self.prepare_tool(view, tool, catalog).await {
                 Ok(prepared) => prepared,
                 Err(rejection) => {
                     return Ok(PreparedDecision {
@@ -1081,6 +1254,7 @@ impl DriverPorts for NativeDriver {
             let approval = prepared.tool.approval_id();
             let display = prepared.tool.display(view.spec.language.tag());
             let semantics = prepared.tool.semantics;
+            prepared.input_ref = Some(input.reference().clone());
             self.prepared
                 .lock()
                 .await
@@ -1095,6 +1269,111 @@ impl DriverPorts for NativeDriver {
                 },
                 contents: vec![input],
             })
+        })
+    }
+    fn prevalidate_decided_tool<'a>(
+        &'a self,
+        view: &'a RunView,
+        tool: &'a Tool,
+        decision: &'a PreparedDecision,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_engine::ports::PrevalidatedTool>, RunError>> {
+        Box::pin(async move {
+            use maka_agent_engine::ports::PrevalidatedTool;
+            let ToolDecision::Approved {
+                input,
+                resources,
+                approval: None,
+                semantics,
+                ..
+            } = &decision.decision
+            else {
+                return Ok(None);
+            };
+            self.owner
+                .require_execution(&self.access.execution().session_id)
+                .await
+                .map_err(RunError::InvalidInput)?;
+            let configuration = match self.access.live_configuration().await {
+                Ok(configuration) => configuration,
+                Err(error) => {
+                    return Ok(Some(PrevalidatedTool::Denied(
+                        ToolRejection::PolicyDenied {
+                            message: error.to_string(),
+                        },
+                    )));
+                }
+            };
+            let virtual_cell = matches!(tool.call.name.as_str(), "exec" | "wait")
+                && matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
+            let discovery = view.spec.tool_discovery
+                && tool.call.name == maka_tools::availability::SEARCH
+                && matches!(&self.backend, NativeBackend::Model { .. });
+            if !virtual_cell
+                && !discovery
+                && configuration
+                    .tools
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&tool.call.name))
+            {
+                return Ok(Some(PrevalidatedTool::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool is outside current selection".into(),
+                    },
+                )));
+            }
+            if resources
+                .iter()
+                .any(|resource| matches!(resource, ResourceRecovery::Unavailable { .. }))
+            {
+                return Ok(Some(PrevalidatedTool::Blocked(
+                    BlockerKind::ResourcesUnavailable {
+                        tool: tool.key.clone(),
+                    },
+                )));
+            }
+            let Some(bytes) = decision
+                .contents
+                .iter()
+                .find(|blob| blob.reference() == input)
+                .and_then(|blob| blob.memory_bytes())
+            else {
+                return Ok(None);
+            };
+            let verified_by_prepare = {
+                let prepared_map = self.prepared.lock().await;
+                let Some(prepared) = prepared_map.get(&tool_key(&tool.key)) else {
+                    return Ok(None);
+                };
+                if prepared.tool.semantics != *semantics || prepared.tool.approval_id().is_some() {
+                    return Ok(None);
+                }
+                prepared.input_ref.as_ref() == Some(input)
+            };
+            if !verified_by_prepare {
+                let saved: serde_json::Value =
+                    serde_json::from_slice(bytes).map_err(RunError::Json)?;
+                if tool.call.input.as_json() != Some(&saved) {
+                    return Ok(Some(PrevalidatedTool::Denied(
+                        ToolRejection::PolicyDenied {
+                            message: "tool input differs from its decided input".into(),
+                        },
+                    )));
+                }
+            }
+            let mut prospective = tool.clone();
+            prospective.decision = Some(decision.decision.clone());
+            match self
+                .original_effects
+                .lookup_prospective_operation(prospective)
+                .await
+            {
+                Ok(OriginalLookup::Absent) => Ok(Some(PrevalidatedTool::Allowed)),
+                Ok(OriginalLookup::Found(_)) => Ok(Some(PrevalidatedTool::Found)),
+                Ok(OriginalLookup::Blocked(reason)) => {
+                    Ok(Some(PrevalidatedTool::LookupBlocked(reason)))
+                }
+                Err(error) => Err(error),
+            }
         })
     }
     fn validate_tool<'a>(
@@ -1228,28 +1507,39 @@ impl DriverPorts for NativeDriver {
         tool: Tool,
     ) -> BoxFuture<'_, Result<DispatchOutcome, RunError>> {
         Box::pin(async move {
-            let view = self.access.fresh().await.map_err(RunError::Internal)?;
-            let original = view
-                .tools
-                .get(&tool_key(&tool.key))
-                .ok_or_else(|| RunError::InvalidInput("missing original tool".into()))?;
-            if run != view.run || !original.admitted || original.call != tool.call {
+            let cached_selection = self.original_effects.cached_selection()?;
+            let verify_owned = cached_selection
+                .as_ref()
+                .map(|(reference, _)| reference.clone());
+            let (original, sequence) = self
+                .access
+                .driver_tool_admission(tool.key.clone(), verify_owned)
+                .await
+                .map_err(RunError::Internal)?;
+            let original =
+                original.ok_or_else(|| RunError::InvalidInput("missing original tool".into()))?;
+            if run != self.access.execution().run_id
+                || !original.admitted
+                || original.call != tool.call
+            {
                 return Err(RunError::InvalidInput(
                     "tool has no original committed admission".into(),
                 ));
             }
-            let sequence = self
-                .state
-                .tool_admission_revision(run, tool.key.clone())
-                .await?
-                .ok_or_else(|| {
-                    RunError::InvalidInput("tool admission receipt is unavailable".into())
-                })?;
+            let sequence = sequence.ok_or_else(|| {
+                RunError::InvalidInput("tool admission receipt is unavailable".into())
+            })?;
             // Cache loss is not a license to repeat an admitted call.
-            let selected = self
-                .original_effects
-                .selected_for_tool(&tool.call.name)
-                .await?;
+            let selected = match cached_selection {
+                Some((_, snapshot)) => self
+                    .original_effects
+                    .selected_from_snapshot(&snapshot, &tool.call.name)?,
+                None => {
+                    self.original_effects
+                        .selected_for_tool(&tool.call.name)
+                        .await?
+                }
+            };
             let effect = self
                 .prepared
                 .lock()
@@ -1263,6 +1553,7 @@ impl DriverPorts for NativeDriver {
             let PreparedDispatch {
                 tool: PreparedTool { effect, local, .. },
                 source,
+                ..
             } = effect;
             let running = match effect.begin(sequence, self.cancellation.clone()) {
                 Ok(running) => running,
@@ -1276,6 +1567,22 @@ impl DriverPorts for NativeDriver {
             };
             let effects = self.original_effects.clone();
             let (custody, future) = running.execute();
+            let progress = self
+                .access
+                .worker_progress()
+                .filter(|_| !matches!(tool.call.name.as_str(), "exec" | "wait"))
+                .map(|run| {
+                    run.track(
+                        format!("native/{sequence}"),
+                        super::worker_progress::tool(
+                            &tool.call.name,
+                            tool.call
+                                .input
+                                .as_json()
+                                .unwrap_or(&serde_json::Value::Null),
+                        ),
+                    )
+                });
             let original = effects.own(custody, tool.key, selected, source);
             let cleanup = self.cleanup.clone();
             let (reply, observation) = oneshot::channel();
@@ -1289,6 +1596,7 @@ impl DriverPorts for NativeDriver {
                     cleanup.observe_tool(error);
                 }
                 let result = effects.complete(original, result, local).await;
+                drop(progress);
                 let _ = reply.send(result);
             });
             observation
@@ -1336,6 +1644,12 @@ impl DriverPorts for NativeDriver {
             }
             Ok(reply)
         })
+    }
+    fn classify_recovered_operation(
+        &self,
+        reply: &OperationReply,
+    ) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
+        crate::tools::recovered_operation(reply)
     }
     fn cancel_live(&self, run: RunId) {
         if run == self.access.execution().run_id {

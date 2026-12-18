@@ -20,13 +20,13 @@
 import { platform, signal, Storage } from 'nsh';
 
 export type SidebarFeature = 'bot' | 'automations' | 'rooms';
-export type SidebarSortMode = 'project' | 'time';
+export type SidebarSortMode = 'project' | 'group' | 'time';
 
 export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations', 'rooms'];
 export const DEFAULT_PINNED_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations'];
 
 const VALID_FEATURES = new Set<string>(ALL_SIDEBAR_FEATURES);
-const VALID_SORT_MODES = new Set<string>(['project', 'time']);
+const VALID_SORT_MODES = new Set<string>(['project', 'group', 'time']);
 
 export function normalizePinnedSidebarFeatures(raw: unknown): SidebarFeature[] {
   if (!Array.isArray(raw)) return [...DEFAULT_PINNED_SIDEBAR_FEATURES];
@@ -101,14 +101,16 @@ function createSidebarPreferencesOwner() {
       pinnedFeatures.set(toggleSidebarFeature(pinnedFeatures(), feature));
       persist();
     },
-    toggleSortMode() {
+    setSortMode(mode: SidebarSortMode) {
+      if (mode === sortMode()) return;
       dirty.add('sortMode');
-      sortMode.set(sortMode() === 'project' ? 'time' : 'project');
+      sortMode.set(mode);
       persist();
     },
     whenIdle: () => saving ?? Promise.resolve(),
-    initialize() {
-      if (initialized || !supported) return;
+    initialize(): Promise<void> {
+      if (!supported) return Promise.resolve();
+      if (initialized) return loading ?? Promise.resolve();
       initialized = true;
       loading = Storage.getItem(STORAGE_KEY)
         .then((raw) => {
@@ -126,12 +128,15 @@ function createSidebarPreferencesOwner() {
         .finally(() => {
           loading = null;
         });
+      return loading;
     },
   };
 }
 
 // Independent UI bundles share the window owner, including its in-flight reads and writes.
 const OWNER = Symbol.for('maka.sidebarPreferences');
-const shared = globalThis as { [OWNER]?: ReturnType<typeof createSidebarPreferencesOwner> };
+const shared = globalThis as {
+  [OWNER]?: ReturnType<typeof createSidebarPreferencesOwner>;
+};
 export const sidebarPreferences = (shared[OWNER] ??= createSidebarPreferencesOwner());
 export const initializeSidebarPreferences = sidebarPreferences.initialize;

@@ -61,7 +61,8 @@ pub(crate) struct Editing<'a> {
     pub(crate) options: &'a EditOptions,
     /// The layout before the command (vertical moves, rows).
     pub(crate) layout: &'a dyn RowLayout,
-    /// Rows a page moves.
+    /// How tall a page is, in rows of a line's height (the layout moves
+    /// by that height).
     pub(crate) page_rows: usize,
 }
 
@@ -84,9 +85,9 @@ pub(crate) enum Command {
     LineStart { select: bool },
     /// End: the row's end, then the line's.
     LineEnd { select: bool },
-    /// A page of rows up.
+    /// A page up: the viewport's height less a line, blocks counted.
     PageUp { select: bool },
-    /// A page of rows down.
+    /// A page down: the viewport's height less a line, blocks counted.
     PageDown { select: bool },
     /// To the start of the text.
     DocumentStart { select: bool },
@@ -320,8 +321,8 @@ impl Editing<'_> {
             }),
             Up { select } => self.vertical(select, -1),
             Down { select } => self.vertical(select, 1),
-            PageUp { select } => self.vertical(select, -(self.page_rows.max(1) as isize)),
-            PageDown { select } => self.vertical(select, self.page_rows.max(1) as isize),
+            PageUp { select } => self.page(select, -(self.page_rows.max(1) as isize)),
+            PageDown { select } => self.page(select, self.page_rows.max(1) as isize),
             WordLeft { select } => self.move_each(select, |cx, s| {
                 movement::prev_word_start(cx.buffer, s.head, cx.language.word_chars)
             }),
@@ -339,8 +340,18 @@ impl Editing<'_> {
             MatchingBracket => self.move_each(false, |cx, s| {
                 match movement::matching_bracket(cx.buffer, s.head, cx.language.brackets) {
                     // Near the opening bracket: to the closing one, and back.
-                    Some((open, close)) if s.head <= open + 1 => close,
-                    Some((open, _)) => open,
+                    // `s.head < close` ensures an empty pair (`()`) at `close` jumps back to `open`.
+                    Some((open, close)) => {
+                        let open_end = cx
+                            .buffer
+                            .char_at(open)
+                            .map_or(open, |c| open + c.len_utf8());
+                        if s.head < close && s.head <= open_end {
+                            close
+                        } else {
+                            open
+                        }
+                    }
                     None => s.head,
                 }
             }),
@@ -612,24 +623,23 @@ impl Editing<'_> {
                     starts[m] + before + rel
                 }
                 Place::Old(offset, bias) => {
-                    let mut shift = 0isize;
-                    for (k, (range, text)) in merged.iter().enumerate() {
-                        let before = range.end < offset
-                            || (range.end == offset
-                                && (range.start < offset || bias == Bias::Right));
-                        if before {
-                            shift = (starts[k] + text.len()) as isize - range.end as isize;
-                            continue;
+                    // Merged edits are disjoint and in order. Only the last
+                    // edit starting before this endpoint can still cover it.
+                    // At the endpoint itself only a right-biased insertion counts.
+                    let past = merged.partition_point(|(range, _)| {
+                        range.start < offset
+                            || (range.start == offset && range.is_empty() && bias == Bias::Right)
+                    });
+                    if let Some(i) = past.checked_sub(1) {
+                        let (range, text) = &merged[i];
+                        if offset < range.end && bias == Bias::Left {
+                            starts[i]
+                        } else {
+                            starts[i] + text.len() + offset.saturating_sub(range.end)
                         }
-                        if range.start < offset {
-                            return match bias {
-                                Bias::Left => starts[k],
-                                Bias::Right => starts[k] + text.len(),
-                            };
-                        }
-                        break;
+                    } else {
+                        offset
                     }
-                    offset.wrapping_add_signed(shift)
                 }
             };
             offset.min(new_len)
@@ -704,6 +714,28 @@ impl Editing<'_> {
             .map(|&s| {
                 let (head, goal) =
                     movement::vertical(self.buffer, self.layout, s.head, s.goal, rows);
+                let anchor = if select { s.anchor } else { head };
+                Selection {
+                    anchor,
+                    head,
+                    goal: Some(goal),
+                }
+            })
+            .collect();
+        self.set_selections(all, selections.primary_index())
+    }
+
+    /// A page of `rows` rows up (negative) or down, as tall as that many
+    /// rows of a line's height: the layout counts taller rows and blocks.
+    fn page(&mut self, select: bool, rows: isize) -> Outcome {
+        let selections = self.selections.clone();
+        let all = selections
+            .all()
+            .iter()
+            .map(|&s| {
+                let (row, _) = self.layout.locate(self.buffer.clip(s.head));
+                let by = self.layout.paged(row, rows) - row as isize;
+                let (head, goal) = movement::vertical(self.buffer, self.layout, s.head, s.goal, by);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -2056,6 +2088,174 @@ mod tests {
         t.assert("(aˇ)");
         t.run(Command::MatchingBracket);
         t.assert("ˇ(a)");
+    }
+
+    #[test]
+    fn matching_bracket_toggles_on_empty_pairs() {
+        static WIDE_BRACKETS: LanguageConfig = LanguageConfig {
+            name: "Wide",
+            syntax_hint: "",
+            aliases: &[],
+            extensions: &[],
+            file_names: &[],
+            line_comment: None,
+            block_comment: None,
+            brackets: &[('（', '）')],
+            auto_close: &[],
+            word_chars: "",
+            hard_tabs: false,
+            tab_size: 4,
+            string_quotes: "",
+            indent_rule: None,
+            outdent_rule: None,
+        };
+
+        for (at_open, at_close, after_close) in [
+            ("ˇ()", "(ˇ)", "()ˇ"),
+            ("ˇ{}", "{ˇ}", "{}ˇ"),
+            ("ˇ[]", "[ˇ]", "[]ˇ"),
+        ] {
+            let mut t = Test::rust(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+
+            let mut t = Test::rust(after_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+        }
+
+        // Adjacent empty pairs: between them prefers the second opening bracket.
+        let mut t = Test::rust("ˇ()()");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ)()");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ()()");
+
+        let mut t = Test::rust("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+
+        let mut t = Test::rust("()()ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+
+        // Nested empty pairs: outer and inner pairs toggle independently.
+        let mut t = Test::rust("ˇ(())");
+        t.run(Command::MatchingBracket);
+        t.assert("(()ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        let mut t = Test::rust("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+
+        let mut t = Test::rust("(())ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        // Non-empty pair regression checks across all cursor positions.
+        let mut t = Test::rust("ˇ(foo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(ˇfoo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(foo)ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fˇoo)");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Nothing);
+        t.assert("(fˇoo)");
+
+        // Multi-byte bracket pairs: both empty and non-empty jump cleanly.
+        let mut t = Test::with(&WIDE_BRACKETS, "ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（ˇ中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（中）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
+    }
+
+    #[test]
+    fn selections_follow_adjacent_edits_and_insertions_at_their_edges() {
+        let mut t = Test::plain("a«bc»dˇef«gh»i");
+        t.edit(|cx| {
+            cx.replace(vec![
+                (0..1, "α".into()),
+                (1..1, "(".into()),
+                (3..3, ")".into()),
+                (4..4, "!".into()),
+                (5..7, "x".into()),
+                (7..8, "yz".into()),
+            ])
+        });
+        t.assert("α«(bc)»d!ˇe«xyz»i");
+        t.run(Command::Undo);
+        t.assert("a«bc»dˇef«gh»i");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_replace_at_many_selections() {
+        let count = 10_000;
+        let mut t = Test::plain(&"«a» ".repeat(count));
+        let edits = (0..count)
+            .map(|i| (2 * i..2 * i + 1, "abc".to_owned()))
+            .collect();
+        let start = std::time::Instant::now();
+        t.edit(|cx| cx.replace(edits));
+        eprintln!("replace {count}: {:?}", start.elapsed());
+        assert_eq!(t.selections.len(), count);
+        assert_eq!(t.selections.primary().range(), 4 * count - 4..4 * count - 1);
     }
 
     #[test]

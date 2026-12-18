@@ -28,6 +28,7 @@ import type { Control } from '../../../../plugins/agent/conversations/ui/Convers
 import type { Subscription } from './history';
 import type { Host } from './host';
 import type { SessionPermissions } from './sessionPermissions';
+import { appUpdater } from './appUpdater';
 import { createText, errorText, isObservationCancelled, UiError } from './text';
 import type { MessageKey } from './locale';
 
@@ -83,7 +84,10 @@ export function createSessionGoal(
         while (alive) {
           const next: AgentGoalView | null = await opened.next();
           if (!alive) return;
-          if (next === null) throw new UiError('Goal updates disconnected. Reconnecting…');
+          if (next === null)
+            throw immediateRetry
+              ? new Error('client subscription cancelled')
+              : new UiError('Goal updates disconnected. Reconnecting…');
           immediateRetry = true;
           batch(() => {
             show(next);
@@ -157,7 +161,7 @@ export function createSessionGoal(
   return {
     view,
     pending,
-    error: () => error() || connectionError(),
+    error: () => error() || (appUpdater.isInstalling() ? '' : connectionError()),
     create: (objective, tokenBudget) =>
       change(async () => {
         const granted = await approval();

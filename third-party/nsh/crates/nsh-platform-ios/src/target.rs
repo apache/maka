@@ -2,7 +2,7 @@
 //! gesture actions, pull-to-refresh, scroll view and text input delegate
 //! calls and display link ticks. Views are identified by their `tag` (the node id).
 
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     EventKind, EventMask, EventPayload, KeyboardTaps, NodeId, SubmitBehavior,
     geometry::{point, px},
@@ -57,7 +57,7 @@ pub(crate) struct TargetIvars {
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
     /// The file drop listeners a drag of files is over (entered, not yet
     /// left or dropped on): each hears `onFileDragLeave` once.
-    file_drags: std::cell::RefCell<Vec<NodeId>>,
+    file_drags: std::cell::RefCell<Vec<(NodeId, Weak<AnyObject>, usize)>>,
 }
 
 define_class!(
@@ -82,6 +82,16 @@ define_class!(
             if recognizer.release() {
                 match link {
                     Some(link) => self.link_event(&link, EventKind::Press, id, at),
+                    // An input's field takes the focus as UIKit hands it the
+                    // touch, after the recognizers acted: its press comes
+                    // after that focus, as on the other platforms.
+                    None if recognizer.on_editor() => {
+                        let target = MainThreadBound::new(self.retain(), self.mtm());
+                        DispatchQueue::main().exec_async(move || {
+                            let mtm = MainThreadMarker::new().expect("main queue");
+                            target.get(mtm).with_mounter(move |m| m.pressed(id, at));
+                        });
+                    }
                     None => self.with_mounter(move |m| m.pressed(id, at)),
                 }
             }
@@ -116,21 +126,19 @@ define_class!(
 
         #[unsafe(method(dropInteraction:canHandleSession:))]
         fn drop_can_handle(&self, interaction: &AnyObject, session: &AnyObject) -> bool {
+            // Declining here would let an ancestor accept the same files
+            // without this view's limits. Refuse them in the proposal instead.
             drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some())
+                .is_some_and(|view| crate::file_drop::offer(session, view.events(), None).is_some())
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            if crate::file_drop::offer(session, events) != Some(crate::file_drop::Offer::Files) {
-                return;
-            }
-            let mut drags = self.ivars().file_drags.borrow_mut();
-            if !drags.contains(&id) {
-                drags.push(id);
-                drop(drags);
-                self.with_mounter(move |m| m.file_drag(id, true));
+            let Some(view) = drop_listener(interaction) else { return };
+            match view.drop_offer(session) {
+                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), session, 0),
+                Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), session, count),
+                _ => {}
             }
         }
 
@@ -141,37 +149,52 @@ define_class!(
             session: &AnyObject,
         ) -> Option<Retained<AnyObject>> {
             let offered = drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some());
+                .is_some_and(|view| match view.drop_offer(session) {
+                    Some(crate::file_drop::Offer::Contents { count, allowed }) => {
+                        self.file_drag_entered(view.id(), session, count);
+                        allowed
+                    }
+                    Some(_) => true,
+                    None => {
+                        self.file_drag_left(view.id(), session);
+                        false
+                    }
+                });
             crate::file_drop::proposal(offered)
         }
 
         #[unsafe(method(dropInteraction:sessionDidExit:))]
-        fn drop_exited(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+        fn drop_exited(&self, interaction: &AnyObject, session: &AnyObject) {
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(view.id(), session);
             }
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnd:))]
-        fn drop_ended(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+        fn drop_ended(&self, interaction: &AnyObject, session: &AnyObject) {
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(view.id(), session);
             }
         }
 
         #[unsafe(method(dropInteraction:performDrop:))]
         fn drop_performed(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            let offer = crate::file_drop::offer(session, events);
-            let Some(in_window) = crate::file_drop::location(interaction, session) else {
-                // The view is gone: no drop, but a drag that entered it left.
-                self.file_drag_left(id);
+            let Some(view) = drop_listener(interaction) else { return };
+            let id = view.id();
+            let Some(offer) = view.drop_offer(session) else {
+                self.file_drag_left(id, session);
                 return;
             };
-            // A file drop's leave follows the drop, once its files are read.
-            self.ivars().file_drags.borrow_mut().retain(|&d| d != id);
+            let Some(in_window) = crate::file_drop::location(interaction, session) else {
+                // The view is gone: no drop, but a drag that entered it left.
+                self.file_drag_left(id, session);
+                return;
+            };
+            // Hover belongs to the session, not the asynchronous file read.
+            self.file_drag_left(id, session);
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
+                let shared = shared.clone();
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("main queue");
                     if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
@@ -180,17 +203,44 @@ define_class!(
                 });
             };
             match offer {
-                Some(crate::file_drop::Offer::Files) => {
-                    crate::file_drop::read(session, move |uris| {
-                        on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
+                crate::file_drop::Offer::Contents { count, allowed } => {
+                    if !allowed { return; }
+                    let (request, token) = view.begin_drop(count);
+                    let timeout = token.clone();
+                    let surface = std::sync::Arc::downgrade(&self.ivars().mounter);
+                    let when = DispatchTime::NOW.time(60_000_000_000);
+                    if let Err(error) = DispatchQueue::main().after(when, move || {
+                        let Some(shared) = surface.upgrade() else { return };
+                        let mtm = MainThreadMarker::new().expect("main queue");
+                        if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                            m.contents_dropped(id, in_window, timeout, Vec::new());
+                        }
+                    }) {
+                        log::warn!("cannot schedule file drop deadline: {error:?}");
+                        self.with_mounter(move |m| m.contents_dropped(id, in_window, token, Vec::new()));
+                        return;
+                    }
+                    crate::file_drop::read_contents(session, count, request, token, move |token, files| {
+                        on_main(Box::new(move |m| m.contents_dropped(id, in_window, token, files)));
                     });
                 }
-                Some(crate::file_drop::Offer::Text) => {
+                crate::file_drop::Offer::Files => {
+                    let token = view.begin_url_drop();
+                    let origin = MainThreadBound::new(Weak::from_retained(&view), self.mtm());
+                    crate::file_drop::read(session, move |uris| {
+                        on_main(Box::new(move |m| {
+                            let mtm = MainThreadMarker::new().expect("main queue");
+                            if let Some(view) = origin.into_inner(mtm).load() {
+                                m.files_dropped(id, &view, &token, in_window, uris);
+                            }
+                        }));
+                    });
+                }
+                crate::file_drop::Offer::Text => {
                     crate::file_drop::read_text(session, move |text, html| {
                         on_main(Box::new(move |m| m.text_dropped(id, in_window, text, html)));
                     });
                 }
-                None => {}
             }
         }
 
@@ -273,6 +323,11 @@ define_class!(
             self.with_mounter(|m| m.shader_frame());
         }
 
+        #[unsafe(method(gpuFrame:))]
+        fn gpu_frame(&self, _link: &CADisplayLink) {
+            self.with_mounter(|m| m.gpu_frame());
+        }
+
         #[unsafe(method(textColorFrame:))]
         fn text_color_frame(&self, _link: &CADisplayLink) {
             self.with_mounter(|m| m.text_color_frame());
@@ -344,7 +399,7 @@ define_class!(
             let current = field.text().unwrap_or_default();
             let fits = input::fits(&current, range, replacement, input::max_length(field));
             if fits && let Some(key) = input::key_of(range, replacement) {
-                self.key_press(field.tag() as NodeId, key);
+                self.key_press_in(field.tag() as NodeId, key, range);
             }
             fits
         }
@@ -368,14 +423,12 @@ define_class!(
         #[unsafe(method(textViewDidBeginEditing:))]
         fn text_view_did_begin(&self, view: &UITextView) {
             input::began_editing(view);
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, true));
+            input::text_view_focused(self, view, true);
         }
 
         #[unsafe(method(textViewDidEndEditing:))]
         fn text_view_did_end(&self, view: &UITextView) {
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, false));
+            input::text_view_focused(self, view, false);
         }
 
         #[unsafe(method(textView:shouldChangeTextInRange:replacementText:))]
@@ -390,7 +443,7 @@ define_class!(
             } else {
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
                 if fits && let Some(key) = input::key_of(range, replacement) {
-                    self.key_press(view.tag() as NodeId, key);
+                    self.key_press_in(view.tag() as NodeId, key, range);
                 }
                 fits
             }
@@ -549,13 +602,12 @@ define_class!(
         #[unsafe(method(scrollViewDidEndZooming:withView:atScale:))]
         fn scroll_view_did_end_zooming(
             &self,
-            _scroll: &UIScrollView,
-            view: Option<&UIView>,
+            scroll: &UIScrollView,
+            _view: Option<&UIView>,
             scale: objc2_core_foundation::CGFloat,
         ) {
-            if let Some(view) = view {
-                crate::zoom::sharpen(view, scale);
-            }
+            let id = scroll.tag() as NodeId;
+            self.with_mounter(move |m| m.zoom_ended(id, scale));
         }
 
         #[unsafe(method(scrollViewDidEndDecelerating:))]
@@ -713,6 +765,13 @@ impl EventTarget {
             .borrow_mut()
             .entry(id)
             .or_default() += 1;
+    }
+
+    /// Reports that input `view` took or lost the focus without the
+    /// delegate's editing callbacks (a read-only text area, `Area`).
+    pub(crate) fn input_focus_changed(&self, view: &UIView, focused: bool) {
+        let id = view.tag() as NodeId;
+        self.with_mounter(move |m| m.input_focused(id, focused));
     }
 
     /// Reports how far text area `view` scrolled, if a bar of the app's
@@ -957,6 +1016,26 @@ impl EventTarget {
         });
     }
 
+    /// [`Self::key_press`] for an edit UIKit is about to make: with `start`
+    /// and `end`, the range of the input's text it replaces (UTF-16), so a
+    /// reader of the text after it need not guess where the edit was (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    fn key_press_in(&self, id: NodeId, key: String, range: NSRange) {
+        let start = range.location as f64;
+        let end = (range.location + range.length) as f64;
+        self.with_mounter(move |m| {
+            m.input_event(
+                id,
+                EventKind::KeyPress,
+                EventPayload::Map(vec![
+                    ("key", nsh_core::PayloadValue::Str(key)),
+                    ("start", nsh_core::PayloadValue::Number(start)),
+                    ("end", nsh_core::PayloadValue::Number(end)),
+                ]),
+            )
+        });
+    }
+
     /// `onSelectionChange` of the input `view` belongs to.
     fn selection_changed(&self, view: &UIView) {
         let id = view.tag() as NodeId;
@@ -974,6 +1053,19 @@ impl EventTarget {
             )
         });
         self.caret_moved(view);
+    }
+
+    /// `onFloatingCursor` of input `id`: the keyboard's trackpad's `phase`,
+    /// and where it points in the input (`at`; none at the end).
+    pub(crate) fn floating_cursor(&self, id: NodeId, phase: &'static str, at: Option<CGPoint>) {
+        let mut fields = vec![("phase", nsh_core::PayloadValue::Str(phase.to_owned()))];
+        if let Some(at) = at {
+            let position = point(px(at.x as f32), px(at.y as f32));
+            fields.push(("position", nsh_core::PayloadValue::Point(position)));
+        }
+        self.with_mounter(move |m| {
+            m.input_event(id, EventKind::FloatingCursor, EventPayload::Map(fields))
+        });
     }
 
     /// `onPaste` of input `id`: what the user pasted.
@@ -1085,13 +1177,36 @@ impl EventTarget {
         );
     }
 
-    /// A drag of files left listener `id`, if it was over it.
-    fn file_drag_left(&self, id: NodeId) {
+    // UIKit can add files to an existing drag without another entry.
+    fn file_drag_entered(&self, id: NodeId, session: &AnyObject, count: usize) {
         let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some(at) = drags.iter().position(|&d| d == id) {
+        if let Some((_, previous_session, previous_count)) =
+            drags.iter_mut().find(|(d, _, _)| *d == id)
+        {
+            if previous_session
+                .load()
+                .is_some_and(|s| std::ptr::eq(&*s, session))
+                && *previous_count == count
+            {
+                return;
+            }
+            *previous_session = Weak::from(session);
+            *previous_count = count;
+        } else {
+            drags.push((id, Weak::from(session), count));
+        }
+        drop(drags);
+        self.with_mounter(move |m| m.file_drag(id, Some(count)));
+    }
+
+    fn file_drag_left(&self, id: NodeId, session: &AnyObject) {
+        let mut drags = self.ivars().file_drags.borrow_mut();
+        if let Some(at) = drags.iter().position(|(d, current, _)| {
+            *d == id && current.load().is_some_and(|s| std::ptr::eq(&*s, session))
+        }) {
             drags.remove(at);
             drop(drags);
-            self.with_mounter(move |m| m.file_drag(id, false));
+            self.with_mounter(move |m| m.file_drag(id, None));
         }
     }
 
@@ -1122,12 +1237,8 @@ impl EventTarget {
     }
 }
 
-/// The drop listener whose view has `interaction` (its tag is the node's
-/// id), with the events it listens to.
-fn drop_listener(interaction: &AnyObject) -> Option<(NodeId, nsh_core::EventMask)> {
+fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view::NshView>> {
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
-    let view = view?;
-    let events = view.downcast_ref::<crate::native_view::NshView>()?.events();
-    Some((view.tag() as NodeId, events))
+    view?.downcast().ok()
 }

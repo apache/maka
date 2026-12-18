@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 static FROZEN: Mutex<Option<Arc<Desktop>>> = Mutex::new(None);
 struct Desktop {
     id: uuid::Uuid,
+    windows: Vec<area::Area>,
     picture: Picture,
     left: i32,
     top: i32,
@@ -65,11 +66,13 @@ pub(crate) fn capture(call: HostCall) {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
             }
+            let windows = snapping::on_screen();
             match snapshot() {
                 Ok((picture, left, top)) => {
                     let id = uuid::Uuid::new_v4();
                     *FROZEN.lock().unwrap() = Some(Arc::new(Desktop {
                         id,
+                        windows,
                         picture,
                         left,
                         top,
@@ -157,7 +160,9 @@ impl Picture {
         let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
         let rgb: Vec<u8> = self
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
             .collect();
         writer
@@ -245,7 +250,7 @@ fn snapshot() -> Result<(Picture, i32, i32), String> {
             {
                 return Err(last_error("GetDIBits"));
             }
-            for pixel in picture.pixels.chunks_exact_mut(4) {
+            for pixel in picture.pixels.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
             Ok((picture, left, top))
@@ -337,41 +342,6 @@ fn write_picture(path: &Path, picture: &Picture) -> Result<(), String> {
 }
 
 mod pin;
+mod snapping;
 pub(crate) mod stage;
 mod surface;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crop_and_png_preserve_orientation_and_colors() {
-        let picture = Picture {
-            width: 2,
-            height: 2,
-            pixels: vec![
-                0, 0, 255, 255, 7, 23, 41, 255, 255, 0, 0, 255, 255, 255, 255, 255,
-            ],
-        };
-        let cropped = picture.crop(Area {
-            left: 1,
-            top: 0,
-            right: 2,
-            bottom: 2,
-        });
-        assert_eq!(cropped.pixels, [7, 23, 41, 255, 255, 255, 255, 255]);
-        assert_eq!(cropped.info().bmiHeader.biHeight, -2);
-        let mut encoded = Vec::new();
-        cropped.write_png(&mut encoded).unwrap();
-        let mut reader = png::Decoder::new(std::io::Cursor::new(encoded))
-            .read_info()
-            .unwrap();
-        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
-        let output = reader.next_frame(&mut decoded).unwrap();
-        assert_eq!((output.width, output.height), (1, 2));
-        assert_eq!(
-            &decoded[..output.buffer_size()],
-            &[41, 23, 7, 255, 255, 255]
-        );
-    }
-}

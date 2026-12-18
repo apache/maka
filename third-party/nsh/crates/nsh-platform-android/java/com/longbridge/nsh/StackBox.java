@@ -41,6 +41,8 @@ final class StackBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
@@ -82,26 +84,14 @@ final class StackBox extends FrameLayout implements Node {
         return id;
     }
 
-    int depth() {
-        return shown.size();
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
     }
 
-    /**
-     * The screen a pop reveals stays drawn, at alpha 0, while it is
-     * invisible under the top one. HWUI drops the display list of a
-     * RenderNode that is no longer drawn, and recording a whole page again
-     * takes the first frame of the pop tens of milliseconds. Alpha 0 draws
-     * nothing; `INVISIBLE` keeps the screen out of touches, accessibility
-     * and focus.
-     */
-    @Override
-    protected void dispatchDraw(Canvas canvas) {
-        super.dispatchDraw(canvas);
-        if (shown.size() < 2 || !canvas.isHardwareAccelerated()) return;
-        ScreenBox below = shown.get(shown.size() - 2);
-        if (below.getVisibility() == INVISIBLE && below.getAlpha() == 0 && below.getParent() == this) {
-            drawChild(canvas, below, getDrawingTime());
-        }
+    int depth() {
+        return shown.size();
     }
 
     ScreenBox top() {
@@ -135,6 +125,12 @@ final class StackBox extends FrameLayout implements Node {
         boolean pushing = !shown.isEmpty() && desired.size() >= shown.size() && !shown.contains(newTop);
         List<ScreenBox> leaving = new ArrayList<>(shown);
         leaving.removeAll(desired);
+        // A pop slides the old top off over the screen it reveals (as the
+        // back button's `pop` does), so it stays drawn above it until
+        // `settle` removes it (#5298). Only the old top: another leaving
+        // screen still showing from a slide this change cuts short stays
+        // under the revealed one.
+        if (!pushing && oldTop != null && leaving.contains(oldTop)) oldTop.bringToFront();
         shown.clear();
         shown.addAll(desired);
         if (transition != null) transition.cancel();
@@ -143,27 +139,32 @@ final class StackBox extends FrameLayout implements Node {
             syncBottomBar(false);
             return;
         }
-        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving)) {
+        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
+                false)) {
             syncBottomBar(true);
             return;
         }
         int animation = pushing ? newTop.animation : oldTop.animation;
         if (animation == 2) {
             settle(leaving);
+            tellAtOnce(pushing ? newTop : oldTop, !pushing);
             syncBottomBar(false);
             return;
         }
-        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving);
+        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving, false);
         syncBottomBar(true);
     }
 
     /**
      * `upper` comes over `lower` (`push`) or goes from it through its
      * `transitionShader`, once the screens are laid out; false where none
-     * runs (no shader, before Android 10, less motion).
+     * runs (no shader, before Android 10, less motion). `started`: the page
+     * already heard its transition start (a back gesture told it).
      */
-    private boolean shaderAnimate(ScreenBox lower, ScreenBox upper, boolean push, List<ScreenBox> leaving) {
+    private boolean shaderAnimate(ScreenBox lower, ScreenBox upper, boolean push,
+                                  List<ScreenBox> leaving, boolean started) {
         if (!NavTransition.wanted(mounter, upper.id)) return false;
+        if (!started) tell(upper, Native.TRANSITION_START, !push);
         // What showed stays until the shader's first frame covers it.
         lower.setVisibility(push ? VISIBLE : INVISIBLE);
         upper.setVisibility(push ? INVISIBLE : VISIBLE);
@@ -171,6 +172,8 @@ final class StackBox extends FrameLayout implements Node {
             s.setTranslationX(0);
             s.setAlpha(1);
         }
+        // The shader draws its own motion: no scrim or edge shadow from a back gesture's preview.
+        depthCue(null, 0);
         View[] both = {lower, upper}, one = {lower};
         navLeaving = leaving;
         navPending = new android.view.ViewTreeObserver.OnPreDrawListener() {
@@ -188,6 +191,7 @@ final class StackBox extends FrameLayout implements Node {
                         }, () -> {
                             navTransition = null;
                             settle(leaving);
+                            tell(upper, Native.TRANSITION_END, !push);
                         }, () -> {
                             navTransition = null;
                             ownMotion(lower, upper, push, leaving);
@@ -206,8 +210,24 @@ final class StackBox extends FrameLayout implements Node {
 
     /** `upper` comes over `lower` (`push`) or goes from it with its own animation. */
     private void ownMotion(ScreenBox lower, ScreenBox upper, boolean push, List<ScreenBox> leaving) {
-        if (upper.animation == 2) settle(leaving);
-        else animate(lower, upper, push, upper.animation == 1, 0, leaving);
+        if (upper.animation == 2) {
+            settle(leaving);
+            tell(upper, Native.TRANSITION_END, !push);
+        } else {
+            animate(lower, upper, push, upper.animation == 1, 0, leaving, true);
+        }
+    }
+
+    /** Tells `page` its transition started, ended or was cancelled
+     * (`kind`), when it listens; `closing`: it goes rather than comes. */
+    private void tell(ScreenBox page, int kind, boolean closing) {
+        if (mounter.wants(page.id, kind)) mounter.event(page.id, kind, null, closing ? 1 : 0, 0, 0);
+    }
+
+    /** A page that came or went at once: its transition starts and ends together. */
+    private void tellAtOnce(ScreenBox page, boolean closing) {
+        tell(page, Native.TRANSITION_START, closing);
+        tell(page, Native.TRANSITION_END, closing);
     }
 
     /**
@@ -228,10 +248,7 @@ final class StackBox extends FrameLayout implements Node {
         if (t != null) t.finish();
     }
 
-    /**
-     * Only the top screen is visible; removed screens leave. The screens
-     * below are at alpha 0 for {@link #dispatchDraw}.
-     */
+    /** Only the top screen is visible; covered screens are `GONE` and removed screens leave. */
     private void settle(List<ScreenBox> leaving) {
         for (ScreenBox s : leaving) {
             s.setLayerType(LAYER_TYPE_NONE, null);
@@ -241,20 +258,48 @@ final class StackBox extends FrameLayout implements Node {
             ScreenBox s = shown.get(i);
             boolean top = i == shown.size() - 1;
             s.setTranslationX(0);
-            s.setAlpha(top ? 1 : 0);
+            s.setAlpha(1);
             s.setLayerType(LAYER_TYPE_NONE, null);
-            s.setVisibility(top ? VISIBLE : INVISIBLE);
+            s.setVisibility(top ? VISIBLE : GONE);
         }
+        depthCue(null, 0);
         transition = null;
         mounter.updateBack();
     }
 
     /**
+     * Gives a sliding screen its layer ({@link #animate}), except a screen
+     * showing a web view: the GL renderer draws a WebView in a layer through
+     * an offscreen surface sized to its clip, and redraws the layer only
+     * where it changed. When that part misses the web view (a counter
+     * ticking above it while it loads), its clip is empty, the surface
+     * cannot be made and the RenderThread crashes. Such a screen slides
+     * without a layer; {@link WebBox} drops it for a web view added while
+     * the screen slides.
+     */
+    static void slideLayer(View screen) {
+        screen.setLayerType(showsWebView(screen) ? LAYER_TYPE_NONE : LAYER_TYPE_HARDWARE, null);
+    }
+
+    /** Whether `view` is a web view or has one below it. */
+    static boolean showsWebView(View view) {
+        if (view instanceof WebBox) return true;
+        if (!(view instanceof ViewGroup)) return false;
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            if (showsWebView(group.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
+    /**
      * Moves `upper` over `lower` (push) or away from it (pop), from
-     * `progress` (0..1 of the way to the popped state).
+     * `progress` (0..1 of the way to the popped state). `started`: the page
+     * already heard its transition start.
      */
     private void animate(ScreenBox lower, ScreenBox upper, boolean push, boolean fade, float progress,
-                         List<ScreenBox> leaving) {
+                         List<ScreenBox> leaving, boolean started) {
+        if (!started) tell(upper, Native.TRANSITION_START, !push);
         float w = getWidth();
         lower.setVisibility(VISIBLE);
         upper.setVisibility(VISIBLE);
@@ -263,8 +308,8 @@ final class StackBox extends FrameLayout implements Node {
         // Each screen is drawn into a layer once, then the slide only moves
         // the layers: drawing both pages every frame (their paths, shadows
         // and text) takes the RenderThread longer than a frame.
-        lower.setLayerType(LAYER_TYPE_HARDWARE, null);
-        upper.setLayerType(LAYER_TYPE_HARDWARE, null);
+        slideLayer(lower);
+        slideLayer(upper);
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(push ? 1 : progress, push ? 0 : 1);
         a.setDuration(push ? 300 : Math.round(300 * (1 - progress)));
         a.setInterpolator(new DecelerateInterpolator(1.5f));
@@ -280,6 +325,8 @@ final class StackBox extends FrameLayout implements Node {
             @Override
             public void onAnimationEnd(Animator animation) {
                 if (!cancelled) settle(leaving);
+                // Ended, or cut short by the next change: its motion is over.
+                tell(upper, Native.TRANSITION_END, !push);
             }
         });
         place(lower, upper, push ? 1 : progress, w, fade);
@@ -293,15 +340,86 @@ final class StackBox extends FrameLayout implements Node {
      * part of their position, so a fractional offset each frame blurs every
      * shadow the screens draw again, frame after frame.
      */
-    private static void place(View lower, View upper, float t, float w, boolean fade) {
+    private void place(View lower, View upper, float t, float w, boolean fade) {
         if (fade) {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
             upper.setAlpha(1 - t);
+            depthCue(null, 0);
         } else {
             upper.setTranslationX(Math.round(t * w));
             lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
+            depthCue(upper, t);
         }
+    }
+
+    // --- Depth ----------------------------------------------------------------
+
+    /** The darkest the scrim over the page below a sliding page gets (`t` 0). */
+    static final float SCRIM_ALPHA = 0.12f;
+    /** The edge shadow's darkest alpha, right at the sliding page's leading edge. */
+    static final float EDGE_SHADOW_ALPHA = 0.2f;
+    /** How far the edge shadow reaches over the page below, in dp. */
+    static final float EDGE_SHADOW_DP = 12;
+
+    /** The page sliding over the one below (null: none), and how far it is off (`t` as in {@link #place}). */
+    private View depthUpper;
+    private float depthT;
+    private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
+    private final android.graphics.Paint edgePaint = new android.graphics.Paint();
+    private float edgeShadowWidth = -1;
+    /** The display density the edge shadow's gradient was built for. */
+    private float edgeShadowDensity;
+
+    /**
+     * Marks where a sliding page ends, as the platform's own page motion
+     * does: the page below dims under a scrim and the sliding page casts a
+     * shadow along its leading edge, both fading as it goes. Without them two
+     * pages of one background read as a single surface cut in half (#5980).
+     * The stack draws them between the two pages ({@link #drawChild}), so the
+     * pages keep their layers and only the stack redraws each frame.
+     */
+    private void depthCue(View upper, float t) {
+        if (depthUpper == upper && depthT == t) return;
+        depthUpper = upper;
+        depthT = t;
+        invalidate();
+    }
+
+    /** The scrim and edge shadow's strength now (0: none), for tests. */
+    float depthAmount() {
+        return depthUpper == null ? 0 : 1 - Math.max(0, Math.min(1, depthT));
+    }
+
+    @Override
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        if (child == depthUpper && child.getVisibility() == VISIBLE) drawDepth(canvas, child);
+        return super.drawChild(canvas, child, drawingTime);
+    }
+
+    private void drawDepth(Canvas canvas, View upper) {
+        float amount = depthAmount();
+        float edge = upper.getLeft() + upper.getTranslationX();
+        if (amount <= 0 || edge <= 0) return;
+        float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
+        scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * SCRIM_ALPHA * amount), 0, 0, 0));
+        canvas.drawRect(0, top, edge, bottom, scrimPaint);
+        float density = getResources().getDisplayMetrics().density;
+        if (edgeShadowWidth < 0 || density != edgeShadowDensity) {
+            edgeShadowDensity = density;
+            edgeShadowWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, EDGE_SHADOW_DP,
+                    getResources().getDisplayMetrics());
+            int dark = android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA), 0, 0, 0);
+            // Eases off rather than fading linearly, like a soft shadow's falloff.
+            edgePaint.setShader(new android.graphics.LinearGradient(-edgeShadowWidth, 0, 0, 0,
+                    new int[] {0, android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA * 0.3f), 0, 0, 0), dark},
+                    new float[] {0, 0.6f, 1}, android.graphics.Shader.TileMode.CLAMP));
+        }
+        edgePaint.setAlpha(Math.round(255 * amount));
+        int saved = canvas.save();
+        canvas.translate(edge, 0);
+        canvas.drawRect(-Math.min(edgeShadowWidth, edge), top, 0, bottom, edgePaint);
+        canvas.restoreToCount(saved);
     }
 
     /** Whether any shown screen in this stack hides the bottom tab bar. */
@@ -403,9 +521,10 @@ final class StackBox extends FrameLayout implements Node {
         lower.setVisibility(VISIBLE);
         lower.setAlpha(1);
         // As in `animate`: the screens follow the finger as layers.
-        lower.setLayerType(LAYER_TYPE_HARDWARE, null);
-        top().setLayerType(LAYER_TYPE_HARDWARE, null);
+        slideLayer(lower);
+        slideLayer(top());
         place(lower, top(), 0, getWidth(), false);
+        tell(top(), Native.TRANSITION_START, true);
     }
 
     /** Predictive back: the finger moved (`progress` 0..1). */
@@ -432,6 +551,7 @@ final class StackBox extends FrameLayout implements Node {
             }
         });
         a.start();
+        tell(upper, Native.GESTURE_CANCEL, true);
     }
 
     /** The back button (or a completed back gesture): pops the top screen. */
@@ -442,19 +562,22 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox upper = top();
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
-        float progress = backProgress >= 0 ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
+        boolean gesture = backProgress >= 0;
+        float progress = gesture ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
         backProgress = -1;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
-        if (progress == 0 && shaderAnimate(lower, upper, false, leaving)) {
+        if (progress == 0 && shaderAnimate(lower, upper, false, leaving, gesture)) {
             syncBottomBar(true);
         } else if (upper.animation == 2) {
             settle(leaving);
+            if (gesture) tell(upper, Native.TRANSITION_END, true);
+            else tellAtOnce(upper, true);
             syncBottomBar(false);
         } else {
-            animate(lower, upper, false, upper.animation == 1, progress, leaving);
+            animate(lower, upper, false, upper.animation == 1, progress, leaving, gesture);
             syncBottomBar(true);
         }
         mounter.event(upper.id, Native.DISMISS);
@@ -501,7 +624,12 @@ final class StackBox extends FrameLayout implements Node {
         private int barTop;
         /** The header's colors as configured (0: the theme's), kept for an appearance change. */
         private int tint, background, titleColor;
-        private boolean transparent;
+        private boolean transparent, backgroundOnScroll, scrolled;
+        /** The toolbar's current drawn background color and running cross-fade animator, if any. */
+        private int toolbarColor;
+        private android.animation.ValueAnimator toolbarColorAnim;
+        /** The scroll view followed when {@code transparent && backgroundOnScroll}. */
+        private ScrollBox followedScroll;
 
         ScreenBox(Context context, Mounter mounter, int id) {
             super(context);
@@ -572,31 +700,157 @@ final class StackBox extends FrameLayout implements Node {
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
             restyle();
+            if (transparent && backgroundOnScroll) followContentScroll();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            detachScroll();
+            super.onDetachedFromWindow();
         }
 
         /**
-         * The theme's colors in the appearance shown: the app's own
-         * (`setColorScheme`) in the system's default theme of that
-         * appearance, as `SystemUi`'s dialogs take, else the activity's theme.
+         * The theme's colors in the appearance shown: the system's default theme
+         * for that appearance (as {@code SystemUi}'s dialogs take), or the host
+         * activity's theme when embedded in a host whose theme already matches.
          */
         private Context themed() {
-            if (mounter.appearance == 0) return getContext();
-            return new android.view.ContextThemeWrapper(getContext(), mounter.night()
-                    ? android.R.style.Theme_DeviceDefault
-                    : android.R.style.Theme_DeviceDefault_Light);
+            boolean night = mounter.night();
+            int hostBackground = mounter.appearance == 0 && !mounter.ownsSystemBars
+                    ? themeColor(getContext(), android.R.attr.colorBackground, 0xffffffff)
+                    : 0;
+            int overlay = ScreenTheme.overlay(mounter.appearance, mounter.ownsSystemBars, night, hostBackground);
+            return overlay == 0 ? getContext() : new android.view.ContextThemeWrapper(getContext(), overlay);
+        }
+
+        /** The toolbar's opaque background color: what the page set, else the theme's. */
+        private int opaqueToolbarColor(Context theme) {
+            return background != 0 ? background : themeColor(theme, android.R.attr.colorBackground, mounter.night() ? 0xff121212 : 0xffffffff);
         }
 
         /** Colors the screen and its header: what the page set, else the theme's. */
         private void colors() {
             Context theme = themed();
-            setBackgroundColor(themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
-            int primary = themeColor(theme, android.R.attr.textColorPrimary, 0xff1f2328);
+            boolean night = mounter.night();
+            int themeBg = themeColor(theme, android.R.attr.colorBackground, night ? 0xff121212 : 0xffffffff);
+            setBackgroundColor(themeBg);
+            int primary = themeColor(theme, android.R.attr.textColorPrimary, night ? 0xffffffff : 0xff1f2328);
             toolbar.setTitleTextColor(titleColor != 0 ? titleColor : primary);
             leadTitle.setTextColor(titleColor != 0 ? titleColor : primary);
             centerTitle.setTextColor(titleColor != 0 ? titleColor : primary);
-            if (transparent) toolbar.setBackgroundColor(0);
-            else toolbar.setBackgroundColor(background != 0 ? background : themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
+            int opaque = background != 0 ? background : themeBg;
+            applyToolbarColor(HeaderScroll.toolbarBackground(transparent, backgroundOnScroll, scrolled, opaque), false);
             arrow.setColor(tint != 0 ? tint : primary);
+        }
+
+        /** Updates the toolbar background, optionally cross-fading on scroll. */
+        private void applyToolbarColor(int target, boolean animated) {
+            if (toolbarColorAnim != null) {
+                toolbarColorAnim.cancel();
+                toolbarColorAnim = null;
+            }
+            if (!animated || toolbarColor == target) {
+                toolbarColor = target;
+                toolbar.setBackgroundColor(target);
+                return;
+            }
+            // Cross-fade with matching RGB when going to/from transparent (0)
+            // so the color never flashes through black mid-fade.
+            int from = toolbarColor == 0 ? (target & 0x00ffffff) : toolbarColor;
+            int to = target == 0 ? (toolbarColor & 0x00ffffff) : target;
+            android.animation.ValueAnimator a = android.animation.ValueAnimator.ofArgb(from, to);
+            a.setDuration(150);
+            a.addUpdateListener(anim -> {
+                toolbarColor = (int) anim.getAnimatedValue();
+                toolbar.setBackgroundColor(toolbarColor);
+            });
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (toolbarColorAnim == a) {
+                        toolbarColorAnim = null;
+                        toolbarColor = target;
+                        toolbar.setBackgroundColor(target);
+                    }
+                }
+            });
+            toolbarColorAnim = a;
+            a.start();
+        }
+
+        /** Updates whether content has scrolled under the transparent header. */
+        private void setScrolled(boolean nowScrolled, boolean animated) {
+            if (scrolled == nowScrolled) return;
+            scrolled = nowScrolled;
+            if (!transparent || !backgroundOnScroll) return;
+            int target = HeaderScroll.toolbarBackground(true, true, scrolled, opaqueToolbarColor(themed()));
+            applyToolbarColor(target, animated);
+        }
+
+        /** Detaches from any followed scroll view and cancels a running fade. */
+        void detachScroll() {
+            if (toolbarColorAnim != null) {
+                toolbarColorAnim.cancel();
+                toolbarColorAnim = null;
+            }
+            if (followedScroll != null) {
+                followedScroll.headerScrollListener = null;
+                followedScroll = null;
+            }
+        }
+
+        /**
+         * With {@code headerTransparent && headerBackgroundOnScroll}, watches
+         * the largest visible vertical {@link ScrollBox} starting at the top of
+         * {@link #root}, outside nested scroll views and stacks.
+         */
+        void followContentScroll() {
+            ScrollBox found = transparent && backgroundOnScroll ? scrollUnderHeader(root, mounter.density) : null;
+            if (found != followedScroll) {
+                if (followedScroll != null) followedScroll.headerScrollListener = null;
+                followedScroll = found;
+                if (followedScroll != null) {
+                    followedScroll.headerScrollListener = y -> setScrolled(HeaderScroll.isScrolled(y), true);
+                }
+            }
+            boolean nowScrolled = followedScroll != null && HeaderScroll.isScrolled(followedScroll.hostScrollY());
+            setScrolled(nowScrolled, false);
+        }
+
+        /** Finds the largest visible vertical {@link ScrollBox} starting at the top of {@code root}. */
+        private static ScrollBox scrollUnderHeader(ViewGroup root, float density) {
+            int rootW = root.getWidth(), rootH = root.getHeight();
+            if (rootW <= 0 || rootH <= 0) return null;
+            ScrollBox best = null;
+            float bestArea = 0;
+            java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
+            queue.add(root);
+            while (!queue.isEmpty()) {
+                ViewGroup parent = queue.poll();
+                for (int i = 0; i < parent.getChildCount(); i++) {
+                    View child = parent.getChildAt(i);
+                    if (child.getVisibility() != VISIBLE || child.getAlpha() <= 0f) continue;
+                    if (child instanceof StackBox) continue;
+                    if (child instanceof ScrollBox) {
+                        ScrollBox scroll = (ScrollBox) child;
+                        if (scroll.horizontal) continue;
+                        float left = 0, top = 0;
+                        for (View v = scroll; v != null && v != root; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+                            left += v.getLeft();
+                            top += v.getTop();
+                        }
+                        float area = HeaderScroll.visibleAreaAtTop(
+                                left, top, scroll.getWidth(), scroll.getHeight(), rootW, rootH, density);
+                        if (area > bestArea) {
+                            bestArea = area;
+                            best = scroll;
+                        }
+                    } else if (child instanceof ViewGroup) {
+                        queue.add((ViewGroup) child);
+                    }
+                }
+            }
+            return best;
         }
 
         /** The app's appearance changed (`setColorScheme`): the theme's colors follow it. */
@@ -626,6 +880,7 @@ final class StackBox extends FrameLayout implements Node {
             Box.Frame f = Box.frame(root);
             root.layout(f.left, f.top, f.right, f.bottom);
             toolbar.layout(0, 0, r - l, toolbar.getMeasuredHeight());
+            if (transparent && backgroundOnScroll) followContentScroll();
         }
 
         /**
@@ -643,10 +898,10 @@ final class StackBox extends FrameLayout implements Node {
         }
 
         /** Applies `encode.rs` `screen_config`. */
-        void configure(Mounter m, String title, boolean shown, boolean transparent, int tint, int background,
-                       int titleColor, boolean backVisible, boolean gesture, boolean preventBack, int animation,
-                       int left, int right, int titleView, float headerHeight, boolean centered,
-                       boolean hidesBottomBar, boolean canGoBack, String backTitle) {
+        void configure(Mounter m, String title, boolean shown, boolean transparent, boolean backgroundOnScroll,
+                       int tint, int background, int titleColor, boolean backVisible, boolean gesture,
+                       boolean preventBack, int animation, int left, int right, int titleView, float headerHeight,
+                       boolean centered, boolean hidesBottomBar, boolean canGoBack, String backTitle) {
             this.animation = animation;
             this.hidesBottomBar = hidesBottomBar;
             this.gestureEnabled = gesture;
@@ -668,7 +923,13 @@ final class StackBox extends FrameLayout implements Node {
             this.background = background;
             this.titleColor = titleColor;
             this.transparent = transparent;
+            this.backgroundOnScroll = backgroundOnScroll;
+            if (!transparent || !backgroundOnScroll) {
+                detachScroll();
+                scrolled = false;
+            }
             colors();
+            if (transparent && backgroundOnScroll) followContentScroll();
             boolean up = backVisible && canGoBack;
             toolbar.setNavigationIcon(up ? arrow : null);
             toolbar.setNavigationContentDescription(up ? upDescription(backTitle) : null);

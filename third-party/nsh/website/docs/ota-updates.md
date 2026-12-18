@@ -84,6 +84,54 @@ roots let you rotate one. `publicKey` makes the app refuse a manifest that `keys
 packages with are fixed when it is built. Only app builds made with this configuration take OTA updates: ship one
 before the first OTA release.
 
+### A feed chosen at run time
+
+Some apps ship one build for several servers, and the user picks the server when they sign in. The app only learns
+the feed's URL then. To let both the app and OTA checks choose a manifest, use
+[the shared runtime source](./app-updates.md#a-feed-chosen-at-run-time).
+To enable this for OTA alone, set `"source": "runtime"` under `packages`.
+
+```json
+{
+  "updater": {
+    "publicKey": "<contents of keys/update.pub>",
+    "packages": {
+      "roots": ["<contents of keys/root.pub>"],
+      "source": "runtime"
+    }
+  }
+}
+```
+
+Then pass the manifest's URL at each check:
+
+```tsx
+import { checkForPackage, downloadPackage } from "nsh/updater";
+
+const url = new URL("/updates/latest.json", serverOrigin).href;
+if (await checkForPackage({ url })) {
+  await downloadPackage(); // the package this check found
+}
+```
+
+The URL is the only thing the code chooses. The keys still come from the app: `publicKey` is required, the manifest
+must be signed with it, and the package must be signed by a key one of the roots certifies. A wrong or hostile server
+can only offer packages that fail these checks. `"github"` and `"url"` become optional. Without them,
+`checkForPackage()` needs `url`, and `checkForUpdate()` rejects: there is no source for a new app.
+
+Feeds must be HTTPS. For a server on a private network without TLS, add `"allowHttp": true` next to `"source"`.
+Plain HTTP keeps the signature checks, but anyone on the network can see the update traffic, and can block it. NSH
+limits what else they can do:
+
+- The manifest's signature, its notes and the package must come from the feed's own origin (scheme, host and port).
+  The built-in transport follows redirects to the same origin, HTTPS, or loopback HTTP for local testing.
+- A package whose build is not newer than the code the app runs is never offered, and the app refuses builds older
+  than one it already accepted ([Rollback protection](#rollback-protection)). Replaying an old, validly signed
+  manifest offers nothing.
+- A feed URL with a user name or password is refused. NSH adds no credentials to update requests.
+
+`allowHttp` applies only to runtime feeds. `"url"`, `"github"` and `"channels"` stay HTTPS.
+
 ### CI secrets
 
 Store the release key, its certificate and the update key as secrets of the repository that publishes the releases:
@@ -109,7 +157,8 @@ version and build.
 ```sh
 mkdir -p dist
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.notes-13.nshpkg
-nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist
+nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/v1.2.1"
 ```
 
 `nsh publish` builds the app in release mode and signs it, taking the id, `version` and `build` from `nsh.json`
@@ -125,7 +174,7 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
   "package": {
     "version": "1.2.1",
     "build": 13,
-    "url": "com.example.notes-13.nshpkg",
+    "url": "https://github.com/<owner>/<repo>/releases/download/v1.2.1/com.example.notes-13.nshpkg",
     "sha256": "9f2c…",
     "size": 48213,
     "minRuntime": "0.4.0"
@@ -133,7 +182,8 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
 }
 ```
 
-The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. A release with only a
+The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. On GitHub, use the
+release's own `releases/download/<tag>` so publishing a newer release cannot move it. A release with only a
 package passes no archives and no `--link`, so `checkForUpdate` finds no new app in it. A release can also carry both:
 `nsh update-manifest *.tar.gz *.zip --package … --link ios=…` ([App Updates](./app-updates.md#publish-a-release)).
 
@@ -162,16 +212,13 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write # create the release
-    env:
-      # The nsh the apps in the field were built with, such as v0.5.0 (a repository variable); empty: the latest.
-      NSH_VERSION: ${{ vars.NSH_VERSION }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # The nsh the apps in the field were built with, such as v0.5.0 (a repository variable); empty: the latest.
+          version: ${{ vars.NSH_VERSION }}
 
       - name: Write the keys
         env:
@@ -189,7 +236,8 @@ jobs:
           mkdir -p dist
           PACKAGE="dist/$(jq -r .id nsh.json)-$(jq -r .build nsh.json).nshpkg"
           nsh publish --key "$RUNNER_TEMP/keys/release.secret" --cert "$RUNNER_TEMP/keys/release.cert" -o "$PACKAGE"
-          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist
+          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
 
       - name: Create the release

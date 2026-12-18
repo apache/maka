@@ -29,13 +29,7 @@ use maka_plugin_core::{
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
@@ -48,12 +42,14 @@ pub struct UiScope {
 }
 pub(super) struct Services {
     owner: Arc<Owner>,
+    pub(super) permission_scope: Uuid,
+    pub(super) microphone: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     instance: InstanceId,
     definition_basis: String,
     imports: JsonValue,
     routes: BTreeMap<String, Selection>,
     binding: Mutex<Option<Binding>>,
-    closed: AtomicBool,
+    pub(super) closed: tokio_util::sync::CancellationToken,
     cleanup: OnceCell<Result<(), String>>,
 }
 struct Selection {
@@ -85,6 +81,14 @@ impl UiScope {
         if metadata.definition_basis != definition_basis {
             return Err("UI service scope belongs to a retired binding generation".into());
         }
+        if let Some(desktop) = owner.desktop_owner.as_ref() {
+            let authorized = desktop
+                .upgrade()
+                .is_some_and(|desktop| desktop.plugins.authorizes_remote_ui(&metadata.package));
+            if !authorized {
+                return Err("UI plugin is no longer enabled on this computer".into());
+            }
+        }
         let mut routes = BTreeMap::new();
         let mut imports = BTreeMap::new();
         for (name, count) in &metadata.imports {
@@ -105,13 +109,15 @@ impl UiScope {
         Ok(Self {
             initial_session,
             services: Arc::new(Services {
+                permission_scope: Uuid::new_v4(),
+                microphone: Default::default(),
                 owner,
                 instance,
                 definition_basis,
                 imports: serde_json::to_value(imports).map_err(|error| error.to_string())?,
                 routes,
                 binding: Mutex::new(None),
-                closed: AtomicBool::new(false),
+                closed: Default::default(),
                 cleanup: OnceCell::new(),
             }),
         })
@@ -120,11 +126,39 @@ impl UiScope {
 
 impl Services {
     pub(super) fn asset_uri(&self, uri: &str) -> Result<String, String> {
-        super::assets::scoped_uri(&self.instance, &self.definition_basis, uri)
+        super::assets::scoped_uri(
+            &self.owner.client().source().state_domain,
+            &self.instance,
+            &self.definition_basis,
+            uri,
+        )
+    }
+
+    pub(super) fn require_settings_page(&self) -> Result<(), String> {
+        let (_, instance) = self.current_source()?;
+        if instance.package.id != "maka.agent.settings" {
+            return Err("System permission actions require the Settings page".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn guide_scope(
+        self: &Arc<Self>,
+    ) -> Result<Arc<dyn Fn() -> bool + Send + Sync>, String> {
+        let (source, instance) = self.current_source()?;
+        let basis = instance.binding_basis.clone();
+        let weak = Arc::downgrade(self);
+        Ok(Arc::new(move || {
+            weak.upgrade().is_some_and(|services| {
+                services.current_source().is_ok_and(|(current, metadata)| {
+                    current == source && metadata.binding_basis == basis
+                })
+            })
+        }))
     }
 
     fn ensure_open(&self) -> Result<(), String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return Err("UI service scope is closed".into());
         }
         Ok(())
@@ -164,7 +198,7 @@ impl Services {
             }
             let captured = self
                 .owner
-                .client
+                .client()
                 .bind_ui(source.clone(), self.instance.clone())
                 .await;
             match (captured, self.current_source()) {
@@ -268,7 +302,10 @@ impl Services {
     }
 
     pub(super) async fn close(&self) -> Result<(), String> {
-        self.closed.store(true, Ordering::Release);
+        self.closed.cancel();
+        if let Some(guide) = self.owner.guide.lock().unwrap().as_ref() {
+            guide.close_if_invalid();
+        }
         self.cleanup
             .get_or_init(|| async {
                 let client = self
@@ -290,7 +327,7 @@ impl Services {
 
 impl Drop for UiScope {
     fn drop(&mut self) {
-        self.services.closed.store(true, Ordering::Release);
+        self.services.closed.cancel();
         let services = self.services.clone();
         let _ = self
             .services
@@ -430,7 +467,11 @@ impl UiScope {
         drop(this);
         execute(services.owner.clone(), async move {
             services.ensure_open()?;
-            let operations = services.owner.client.pending_ui(&services.instance).await?;
+            let operations = services
+                .owner
+                .client()
+                .pending_ui(&services.instance)
+                .await?;
             serde_json::to_value(operations).map_err(|error| error.to_string())
         })
         .await
@@ -444,10 +485,10 @@ impl UiScope {
             services.ensure_open()?;
             services
                 .owner
-                .client
+                .client()
                 .operation_for_ui(&services.instance, id)
                 .await?;
-            let reply = services.owner.client.recover(id).await?;
+            let reply = services.owner.client().recover(id).await?;
             serde_json::to_value(reply).map_err(|error| error.to_string())
         })
         .await
@@ -461,10 +502,10 @@ impl UiScope {
             services.ensure_open()?;
             services
                 .owner
-                .client
+                .client()
                 .operation_for_ui(&services.instance, id)
                 .await?;
-            let operation = services.owner.client.abandon_unprepared(id).await?;
+            let operation = services.owner.client().abandon_unprepared(id).await?;
             serde_json::to_value(operation).map_err(|error| error.to_string())
         })
         .await

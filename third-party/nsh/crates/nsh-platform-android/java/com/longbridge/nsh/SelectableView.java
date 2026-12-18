@@ -35,7 +35,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native void nativeDestroy(long handle);
 
-    private static native boolean nativeSetTexts(long handle, SelectableView area, String[] contents, int[] keys, boolean[] continues, float[] frames);
+    private static native boolean nativeSetTexts(long handle, SelectableView area, String[] contents, int[] keys, boolean[] continues, float[] frames, String[] chromes, float[] chromeFrames);
 
     private static native boolean nativeGesture(long handle, SelectableView area, float[] frames, int kind, float x, float y);
 
@@ -44,6 +44,8 @@ final class SelectableView implements SelectionHandle.Owner {
     private static native int[] nativeBounds(long handle);
 
     private static native String nativeText(long handle, SelectableView area);
+
+    private static native int[] nativeEnds(long handle, SelectableView area);
 
     private static native int[] nativeReadingOrder(int count, float[] runs);
 
@@ -56,6 +58,10 @@ final class SelectableView implements SelectionHandle.Owner {
     private final int id;
     /** The selected text last reported to the area's {@code onSelectionChange}. */
     private String reported = "";
+    /** Its ends (anchor node, offset, focus node, offset; empty for none). */
+    private int[] reportedEnds = new int[0];
+    /** Whether the last report was emitted during an active selection drag. */
+    private boolean reportedDragging;
     /** The area's view is gone: clearing reports nothing. */
     private boolean removed;
     /** The native model while there is a selection, else 0. */
@@ -95,6 +101,10 @@ final class SelectableView implements SelectionHandle.Owner {
     private float downX, downY;
     /** The long press selected: the rest of the gesture extends the selection. */
     private boolean extending;
+    private boolean handleDragging() {
+        return (startHandle != null && startHandle.dragging())
+                || (endHandle != null && endHandle.dragging());
+    }
     private boolean recollectPosted;
     private android.view.ViewTreeObserver observer;
     private final int[] at = new int[2], at2 = new int[2];
@@ -133,11 +143,32 @@ final class SelectableView implements SelectionHandle.Owner {
         clear();
     }
 
-    /** Reports {@code text}, the selected text, to {@code onSelectionChange} when it changed and JS listens. */
-    private void report(String text) {
-        if (text.equals(reported) || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
+    /**
+     * Reports {@code text}, the selected text, and {@code ends}, its anchor's and focus's text nodes and offsets
+     * ({@code nativeEnds}, which the core places in list items), to {@code onSelectionChange} when they changed
+     * and JS listens.
+     */
+    private void reportCurrent() {
+        if (handle == 0 || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
+        String text = empty() ? "" : nativeText(handle, this);
+        int[] ends = empty() ? null : nativeEnds(handle, this);
+        report(text != null ? text : "", ends != null ? ends : new int[0]);
+    }
+
+    private void report(String text, int[] ends) {
+        boolean dragging = !text.isEmpty() && (extending || handleDragging());
+        if ((text.equals(reported) && java.util.Arrays.equals(ends, reportedEnds) && dragging == reportedDragging)
+                || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
         reported = text;
-        mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"text"}, new Object[] {text});
+        reportedEnds = ends;
+        reportedDragging = dragging;
+        if (ends.length < 4) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"text", "dragging"}, new Object[] {text, dragging});
+            return;
+        }
+        mounter.eventMap(id, Native.SELECTION_CHANGE,
+                new String[] {"text", "dragging", "anchorNode", "anchorNodeOffset", "focusNode", "focusNodeOffset"},
+                new Object[] {text, dragging, ends[0], ends[1], ends[2], ends[3]});
     }
 
     /** Whether the long press selected and the gesture goes on (presses are cancelled). */
@@ -175,6 +206,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 dismissMagnifier();
                 if (extending) {
                     extending = false;
+                    reportCurrent();
                     showToolbar();
                 }
                 break;
@@ -188,17 +220,29 @@ final class SelectableView implements SelectionHandle.Owner {
     private void selectWordAtDown() {
         if (!view.isAttachedToWindow() || !begin()) return;
         float[] p = toArea(downX, downY);
+        extending = true;
         gesture(SELECT_WORD, p[0], p[1]);
         if (empty()) {
             clear();
             return;
         }
+        reportCurrent();
         if (touched != null) {
             touched.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
             // Scroll views around keep out of the rest of the gesture.
             if (touched.getParent() != null) touched.getParent().requestDisallowInterceptTouchEvent(true);
         }
-        extending = true;
+    }
+
+    /** {@code ref.selectAll()}: selects every text, with the handles and the toolbar. */
+    void selectAll() {
+        if (!view.isAttachedToWindow() || (handle == 0 && !begin())) return;
+        gesture(SELECT_ALL, 0, 0);
+        if (empty()) {
+            clear();
+            return;
+        }
+        showToolbar();
     }
 
     /** Starts a selection: the texts, the model, this surface's only selection. */
@@ -206,7 +250,7 @@ final class SelectableView implements SelectionHandle.Owner {
         collect();
         if (texts.isEmpty()) return false;
         if (handle == 0) handle = nativeCreate();
-        nativeSetTexts(handle, this, contents(), keys(), continues(), frames());
+        nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
         if (mounter.selectedText != null) mounter.selectedText.clearSelection();
         if (mounter.selectedArea != null && mounter.selectedArea != this) mounter.selectedArea.clear();
         mounter.selectedArea = this;
@@ -239,13 +283,18 @@ final class SelectableView implements SelectionHandle.Owner {
             mounter.selectedArea = null;
             mounter.updateBack();
         }
-        Native.keepRendered(mounter.handle(), new int[0]);
+        if (mounter.handle() != 0) Native.keepRendered(mounter.handle(), new int[0]);
         android.view.ActionMode m = mode;
         mode = null;
         if (m != null) m.finish();
         nativeDestroy(h);
-        if (removed) reported = "";
-        else report("");
+        if (removed) {
+            reported = "";
+            reportedEnds = new int[0];
+            reportedDragging = false;
+        } else {
+            report("", new int[0]);
+        }
     }
 
     /** Whether the screen point is on one of the handles (a touch there keeps the selection). */
@@ -281,7 +330,7 @@ final class SelectableView implements SelectionHandle.Owner {
             clear();
             return;
         }
-        nativeSetTexts(handle, this, contents(), keys(), continues(), frames());
+        nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
         update();
         if (empty() && !extending) clear();
     }
@@ -296,19 +345,41 @@ final class SelectableView implements SelectionHandle.Owner {
      */
     private void collect() {
         texts.clear();
+        chromes.clear();
+        chrome = null;
         runsLength = 0;
         collect(view);
         if (texts.size() < 2) return;
         int[] order = nativeReadingOrder(texts.size(), java.util.Arrays.copyOf(runs, runsLength));
         if (order == null || order.length != texts.size()) return;
         java.util.ArrayList<TextBox> listed = new java.util.ArrayList<>(texts);
-        for (int i = 0; i < order.length; i++) texts.set(i, listed.get(order[i]));
+        java.util.ArrayList<TextBox> listedChromes = new java.util.ArrayList<>(chromes);
+        for (int i = 0; i < order.length; i++) {
+            texts.set(i, listed.get(order[i]));
+            chromes.set(i, listedChromes.get(order[i]));
+        }
     }
+
+    /**
+     * For each text, the text left out ({@code selectable={false}}) listed last before it, or null: maybe its
+     * list marker, which a copy puts before it ({@code selection::marker_of} decides).
+     */
+    private final java.util.ArrayList<TextBox> chromes = new java.util.ArrayList<>();
+    /** The text left out listed last while collecting. */
+    private TextBox chrome;
 
     private void collect(View v) {
         if (v instanceof TextBox) {
             TextBox t = (TextBox) v;
-            if (!t.excluded && t.layout() != null) texts.add(t);
+            if (t.layout() != null) {
+                if (t.excluded) {
+                    chrome = t;
+                } else {
+                    texts.add(t);
+                    chromes.add(chrome);
+                    chrome = null;
+                }
+            }
         }
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
@@ -378,6 +449,33 @@ final class SelectableView implements SelectionHandle.Owner {
         return out;
     }
 
+    /** The text of each text's {@link #chromes} entry, or null. */
+    private String[] chromeTexts() {
+        String[] out = new String[chromes.size()];
+        for (int i = 0; i < out.length; i++) {
+            TextBox c = chromes.get(i);
+            if (c != null && c.layout() != null) out[i] = c.layout().getText().toString();
+        }
+        return out;
+    }
+
+    /** The content boxes of {@link #chromes} in the area (dp: x, y, width, height each; zeros for none). */
+    private float[] chromeFrames() {
+        float[] out = new float[chromes.size() * 4];
+        float d = mounter.density;
+        view.getLocationOnScreen(at);
+        for (int i = 0; i < chromes.size(); i++) {
+            TextBox c = chromes.get(i);
+            if (c == null) continue;
+            c.getLocationOnScreen(at2);
+            out[i * 4] = (at2[0] - at[0] + c.contentX()) / d;
+            out[i * 4 + 1] = (at2[1] - at[1] + c.contentY()) / d;
+            out[i * 4 + 2] = c.contentWidth() / d;
+            out[i * 4 + 3] = c.contentHeight() / d;
+        }
+        return out;
+    }
+
     /** A screen point in the area (dp). */
     private float[] toArea(float rawX, float rawY) {
         view.getLocationOnScreen(at);
@@ -440,11 +538,8 @@ final class SelectableView implements SelectionHandle.Owner {
         if (handle == 0) return;
         // Scrolled away, the ends' rows must not be recycled.
         int[] kept = nativeKept(handle);
-        if (kept != null) Native.keepRendered(mounter.handle(), kept);
-        if (mounter.wants(id, Native.SELECTION_CHANGE)) {
-            String text = empty() ? "" : nativeText(handle, this);
-            report(text != null ? text : "");
-        }
+        if (kept != null && mounter.handle() != 0) Native.keepRendered(mounter.handle(), kept);
+        reportCurrent();
         int[] ranges = nativeRanges(handle, this);
         java.util.ArrayList<TextBox> now = new java.util.ArrayList<>();
         if (ranges != null) {
@@ -468,10 +563,14 @@ final class SelectableView implements SelectionHandle.Owner {
     private void placeHandles() {
         if (handle == 0 || !view.isAttachedToWindow()) return;
         int[] b = bounds();
+        boolean ended = false;
         if (b == null || !view.isShown() || b[0] >= texts.size() || b[2] >= texts.size()) {
             if (startHandle != null) {
-                startHandle.dismiss();
-                endHandle.dismiss();
+                ended = startHandle.dismiss() | endHandle.dismiss();
+            }
+            if (ended) {
+                dismissMagnifier();
+                reportCurrent();
             }
             return;
         }
@@ -489,18 +588,18 @@ final class SelectableView implements SelectionHandle.Owner {
         }
         // While a dragged handle has passed the other, each marks the other end.
         SelectionHandle forStart = swapped ? endHandle : startHandle, forEnd = swapped ? startHandle : endHandle;
-        Layout layout = start.layout();
+        Layout layout = start.geometry();
         if (layout == null || !start.isShown()) {
-            forStart.dismiss();
+            ended |= forStart.dismiss();
         } else {
             int offset = Math.min(b[1], layout.getText().length());
             start.getLocationInWindow(at);
             forStart.place(at[0] + start.contentX() + layout.getPrimaryHorizontal(offset),
                     at[1] + start.contentY() + layout.getLineBottom(layout.getLineForOffset(offset)));
         }
-        layout = end.layout();
+        layout = end.geometry();
         if (layout == null || !end.isShown()) {
-            forEnd.dismiss();
+            ended |= forEnd.dismiss();
         } else {
             int offset = Math.min(b[3], layout.getText().length());
             int line = layout.getLineForOffset(offset);
@@ -515,10 +614,15 @@ final class SelectableView implements SelectionHandle.Owner {
             end.getLocationInWindow(at);
             forEnd.place(at[0] + end.contentX() + x, at[1] + end.contentY() + layout.getLineBottom(line));
         }
+        if (ended && !handleDragging()) {
+            dismissMagnifier();
+            reportCurrent();
+        }
     }
 
     @Override
     public void handleDown() {
+        reportCurrent();
         if (mode != null) mode.hide(android.view.ViewConfiguration.getDefaultActionModeHideDuration());
     }
 
@@ -593,13 +697,17 @@ final class SelectableView implements SelectionHandle.Owner {
 
     @Override
     public void handleUp() {
+        if (handleDragging()) return;
         dismissMagnifier();
         if (swapped) {
             swapped = false;
             placeHandles();
         }
         if (empty()) clear();
-        else showToolbar();
+        else {
+            reportCurrent();
+            showToolbar();
+        }
     }
 
     private boolean selectsAll(int[] b) {
@@ -740,7 +848,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     for (int i = 0; ranges != null && i + 2 < ranges.length; i += 3) {
                         if (ranges[i] < 0 || ranges[i] >= texts.size()) continue;
                         TextBox t = texts.get(ranges[i]);
-                        Layout layout = t.layout();
+                        Layout layout = t.geometry();
                         if (layout == null || !t.isShown()) continue;
                         int length = layout.getText().length();
                         layout.getSelectionPath(Math.min(ranges[i + 1], length), Math.min(ranges[i + 2], length), path);

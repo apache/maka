@@ -23,9 +23,12 @@ mod references;
 mod selections;
 mod sources;
 pub use references::{
-    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteRef,
-    SessionQuoteSource, SessionReference, SessionReferenceKind, extract_session_references,
-    render_directory_references, render_quotes, render_session_references,
+    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, NoteReference,
+    QuoteNote, QuoteRef, RecommendedSkill, RecommendedTool, SessionQuoteSource, SessionReference,
+    SessionReferenceKind, StageContextRef, TurnRecommendations, extract_note_references,
+    extract_room_session_references, extract_session_references, render_directory_references,
+    render_note_references, render_quotes, render_session_references, render_stage_context,
+    render_turn_recommendations,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{
@@ -35,6 +38,7 @@ pub use sources::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum RunInput {
     HistorySource {
         source: crate::durable::ContentRef,
@@ -112,6 +116,10 @@ pub struct MessageInput {
     pub directory_references: Option<Vec<DirectoryReference>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_references: Option<Vec<InlineReference>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_context: Option<StageContextRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_recommendations: Option<TurnRecommendations>,
 }
 
 impl MessageInput {
@@ -145,6 +153,7 @@ impl MessageInput {
                     .chain(quote.source_message_id.as_deref())
                     .chain(quote.label.as_deref())
                     .chain(quote.source_turn_id.as_deref())
+                    .chain(quote.note.as_ref().map(QuoteNote::as_str))
                     .chain(quote.source.iter().flat_map(|source| {
                         [source.session_id.as_str(), source.session_name.as_str()]
                     }))
@@ -162,6 +171,11 @@ impl MessageInput {
                     .flat_map(|reference| [reference.value.as_str(), reference.label.as_str()]),
             )
             .fold(0usize, |bytes, text| bytes.saturating_add(text.len()));
+        let bytes = bytes.saturating_add(
+            self.turn_recommendations
+                .as_ref()
+                .map_or(0, TurnRecommendations::text_bytes),
+        );
         self.attachments
             .iter()
             .flatten()
@@ -206,6 +220,8 @@ impl From<String> for MessageInput {
             quotes: None,
             directory_references: None,
             inline_references: None,
+            stage_context: None,
+            turn_recommendations: None,
         }
     }
 }

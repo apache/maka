@@ -175,6 +175,21 @@ fn window_bar() -> impl IntoElement {
 
 ## 文件和文件夹
 
+用 `nsh_core::data_dir()` 查找存放 SQLite 数据库等持久文件的目录，用 `nsh_core::cache_dir()` 查找
+存放可重新生成文件的目录。Rust 组件和 `#[native_module]` 中的同步、异步函数都可以调用这两个函数。
+
+两个路径都属于当前加载的 NSH 应用。数据目录与 `process.dataDir` 以及组件中调用的
+`nsh_core::prelude::data_dir()` 一致。缓存目录是所配置的缓存根目录下该应用的子目录。
+Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
+
+在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
+写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
 每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
 （`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
@@ -214,37 +229,13 @@ fn open_notes() {
 
 ## 在网页上登录
 
-`open_auth_session` 打开服务方的登录页（OAuth 授权地址），结果是登录页跳回的回调地址：iOS 用
-`ASWebAuthenticationSession` 弹层显示（`.ephemeral(true)` 不与用户的 Safari 共用数据），Android 用 Custom Tab，
-macOS、Windows 和 Linux 后端用系统浏览器。iOS 以外，回调以应用声明的 scheme（`nsh.json` 的 `schemes`）的链接回到应用，
-由会话收下，`next_url_scheme_open` 收不到它。结果是 `Completed(url)` 或 `Cancelled`（用户关掉了页面，或没登录就回到应用）；
-回调回不到应用时立即以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 失败：scheme 不是应用声明的会话如此；网页、GPUI
-和终端后端收不到应用 scheme 的链接，那里的每个会话都如此。登录页的地址同 `open_url` 一样要 `openUrl` 能力。
+登录会话（打开 OAuth 2 授权页、再跳回应用）已从 NSH core 移到 [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) 这个 nshm。Rust 和 TSX 都能用：iOS 用 `ASWebAuthenticationSession`，Android 用 Custom Tab，桌面端用系统浏览器。
 
-登录页还开着、应用已从别处得知用户登录了（在不会跳回的页面上批准了设备码）时，`close_auth_session()` 关掉它：会话以
-`Cancelled` 结束，iOS 和 Android 收起页面、回到应用；桌面浏览器里的页面不动。没有会话在等时什么也不做。
-
-```rust
-use nsh_core::{
-    auth_session::{AuthSessionOutcome, AuthSessionRequest},
-    prelude::*,
-};
-
-fn sign_in(authorize_url: String) {
-    let session = open_auth_session(AuthSessionRequest::new(authorize_url, "myapp"));
-    spawn(async move {
-        match session.await {
-            Ok(AuthSessionOutcome::Completed(callback)) => log::info!("signed in: {callback}"),
-            Ok(_) => {} // 取消了。
-            Err(error) => log::warn!("no sign-in page: {error}"),
-        }
-    });
-}
+```sh
+nsh add github:native-shell/nsh-oauth2
 ```
 
-测试里 `Headless::on_auth_session` 让平台有应用内会话、每个会话按给定的结果结束，`keep_auth_sessions_open` 则让
-每个会话一直开着、直到应用关掉它（`screen().auth_session_showing()`）；都不设时登录页记在 `opened_urls()` 里，用
-`open_with_url` 送回调（以网页身份运行的测试除外：会话立即失败）。
+core 已删除 `nsh_core::element::open_auth_session` 和 `close_auth_session`。请改用 `nsh_oauth2::open_auth_session` 和 `nsh_oauth2::close_auth_session`，请求、结果和错误类型与原来一致。
 
 ## 用 TSX 扩展 Rust 应用
 
@@ -372,7 +363,7 @@ TypeScript 只显示文档注释中第一个标题之前的部分。写给 Rust 
 /// 接收 `cx` 让它成为一个 op，与 TS 在它之前做的 UI 改动按顺序执行。
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```
@@ -390,7 +381,10 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 （`Callback<A, R>`：Rust 在调用中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`）。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
-或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。事件处理函数
+或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
+用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
+（`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。高频数值流（音频电平、Shader uniform、平滑进度）可以通过 `AnimatedRef`（接收 TSX 传入的 `AnimatedValue`，在 `cx` 或 `async` 任务中直接调用 `.set(v)` / `.stop()` 驱动核心动画图）或从带 `cx` / `async` 的函数返回 Rust `AnimatedValue`，完全绕过 JS 轮次。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的
@@ -398,13 +392,21 @@ Rust 值：对象被回收时释放，或调用 `ledger.dispose()`（也可以 `
 Rust 的修改会重新构建并重启应用。CLI 根据 crate 的描述知道它导出了什么，自己打包和编译 TSX；开发宿主和 `nsh test` 的
 无界面运行器则与你的 crate 和 QuickJS 一起构建。
 
-仓库中的 `examples/rust-exports` 是导出的参考示例：一个小型 TSX 应用，它的 crate 导出一个组件（必填、有默认值和可选的
-props，一个事件，子元素）、一个模块（每种函数各一个）和一个类（构造函数、方法、getter 和 setter、静态成员、`async` 成员、以另一个实例为参数、
+仓库中的 `examples/rust-exports` 是导出的参考示例：一个小型 TSX 应用，它的 crate 导出组件（必填、有默认值和可选的
+props，一个事件，以及节点或字符串形式的 children）、一个模块（每种函数各一个）和一个类（构造函数、方法、getter 和 setter、静态成员、`async` 成员、以另一个实例为参数、
 Rust 用 `post` 调用的回调、`dispose()` 和 `using`），每个都有简短的文档注释；它的测试（Rust 的，以及 TypeScript 的 `App.test.tsx`）在应用中逐一点按，并检查每个导出显示的内容。
 
 仓库中的 `examples/gallery-rs` 是一个完整的 Rust 应用：每个 demo 都是 Rust，`nsh run examples/gallery-rs --target web`
 （或 `ios`、`android` 等）运行它的根组件，`nsh test examples/gallery-rs` 以无界面方式运行它的测试，`cargo run -p gallery-native`
 在桌面后端上启动它。
+
+### 读取字符串 children
+
+在 Rust 组件的 `#[derive(Props)]` 结构体中声明 `pub children: Prop<SharedString>`，就能接收 JSX 标签之间的字符串。
+生成的 TypeScript props 包含 `children: string`。例如，`<TextChild>**bold**</TextChild>` 和
+`<TextChild>{source()}</TextChild>` 都会把字符串传给 Rust，Markdown 的星号等字符会保留。若 `source` 是信号，
+在响应式绑定或计算中调用 `props.children.get()` 就能跟踪更新。要把调用方传入的 JSX 节点放进组件的视图，使用
+`Prop<Children>` 插槽。
 
 ### 渲染函数与应用的类
 
@@ -576,7 +578,7 @@ fn the_module_formats_money() {
 - 你的主题叠加在默认主题之上，只需列出要修改的部分。`light` 设置而 `dark` 省略的值在两种外观中都使用。
 - 值按 CSS 的写法书写。颜色可以是任意 CSS 颜色（`#7c3aed`、`rgb(…)`、`hsl(…)`、`oklch(…)`、`white`）、
   `color-mix(in oklab, var(--primary) 80%, white)`，或同一外观的另一个令牌 `var(--primary)`（可带后备值：`var(--brand, #7c3aed)`）。
-  长度使用 `rem`（16 点）或 `px`（点）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
+  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `theme().color("up")`，
   在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`（[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card": "14px"`
   是 `theme().number("radius-card")` 和 `rounded-(--radius-card)`。
@@ -625,6 +627,38 @@ import { Store } from "app/storage";       // native/storage：#[native_module("
 crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名称；重复时 `nsh` 会报告共用它的两个路径。Rust 应用的
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
+
+## 只链接应用导入的组件
+
+在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：
+`#[native_module]` 函数中通过注册表自身方法（`register`、`module`、`setup` 等）注册的语句，会让其中每个组件拥有独立的代码。
+
+```rust
+#[native_module("acme/ui")]
+fn native(registry: &mut Registry) {
+    registry.tokens_from(read_tokens); // 只要应用导入 `acme/ui` 就保留
+    registry.register::<Button>(); // 应用导入 `Button` 时保留
+    registry
+        .register::<DatePicker>() // 每个组件各自独立
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // 只要应用导入 `acme/ui` 就保留
+}
+```
+
+函数的其余部分（token、setup、文件、模块以及其他代码）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
+（在循环、辅助函数、代码块里或 `cfg` 下）也同样保留，所以 Rust 代码按名字创建（`ComponentElement::by_name`）而应用从不导入的组件，
+可以放进一个代码块里注册。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。
+Rust 应用的根组件（`"root"`）在 Web 上也按同样的部分注册集合：只按名字创建（`ComponentElement::by_name`）的组件在第一次创建时才下载，
+其余部分在 `nsh.wasm` 里（[Rust 应用](./web.md#rust-应用)）。原生运行器链接整个集合。
+
+拆分会在构建应用的机器上经过检查：`nsh` 描述应用时会用两种方式生成集合，一次按函数原样执行，一次由拆出的各部分组成，
+两者注册的内容（组件、模块、文件、setup、fake、tokens 或渲染器）只要有不同，整个集合就一起链接。原生运行器、测试和 `registry()` 都按原样执行函数。在 Web 运行时中，函数的其余部分先于单独语句注册的组件执行，
+所以注册过程中读取集合的代码（例如接收注册表的辅助函数）看到的集合里还没有这些组件；只有 Web 目标才编译的代码（在 `cfg` 下行为不同的辅助函数）
+不在检查范围内。
+
+如果函数会提前返回、声明了 `use` 以外的条目（类型、常量）、定义了宏、重新绑定了参数、在注册组件之前用单独的语句调用了宏（带 crate 名调用的 `log` 或标准库的宏除外，例如 `log::info!`），
+或者在 `cfg` 下的代码里用到了注册表（注册表自身方法组成的语句除外），它不会被拆分，应用链接整个集合。应用只导入这类集合的部分组件时，`nsh package --target web` 会指出是哪个集合、
+每次导入都会保留它的多少个组件，集合来自应用改不了的库时也会说明。
 
 ## 在 Web 上使用浏览器 API
 

@@ -18,15 +18,21 @@
  */
 
 import { inputAction, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   CodeLanguage,
   ThinkingLevel,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { modelLimitFields, thinkingLevels, type ModelSettingsOwner } from './settings';
+import {
+  isShorthandTokenInput,
+  parseModelLimitStates,
+  suggestedCompactionThreshold,
+  type ModelLimitKey,
+} from './modelLimitInput';
 import { CatalogModelAssociation } from './CatalogModelAssociation';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { tr } from './locale';
+import { effortLabel } from './modelSelection';
 import { renderText } from './text';
 import {
   SettingsBody,
@@ -39,11 +45,13 @@ import {
   settingsInset,
 } from './SettingsPage';
 import {
+  Button,
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
+  quietFocusStyle,
+  radius,
+  stateLayer,
 } from './ui';
 
 const tools = [
@@ -63,9 +71,48 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
   const supported = () => model().thinkingLevels ?? model().effective?.thinkingLevels ?? [];
   /** The value used when this model sets none; unknown until its ID resolves. */
   const inherited = (value: string | number | boolean | null | undefined, empty?: string) => {
-    if (!model().id.trim() || owner.modelLoading() || !model().defaults) return undefined;
+    if (!model().id.trim() || !model().defaults) return undefined;
     if (value == null) return empty ?? tr('Provider controlled');
     return typeof value === 'boolean' ? tr(value ? 'Enabled' : 'Disabled') : String(value);
+  };
+  const limitStates = () => parseModelLimitStates(model().limits);
+  const limitNote = (key: ModelLimitKey) => {
+    const raw = model().limits[key];
+    const state = limitStates()[key];
+    return state.kind === 'valid' && isShorthandTokenInput(raw)
+      ? tr('{count} tokens', { count: state.value })
+      : undefined;
+  };
+  const limitPlaceholder = (key: ModelLimitKey) => {
+    const value = model().id.trim() ? model().defaults?.[key] : undefined;
+    if (value != null) return String(value);
+    if (key === 'compactionThreshold') return tr('No automatic threshold');
+    if (key === 'maxOutputTokens') return '8192 / 8K';
+    return '128000 / 128K / 1M';
+  };
+  const suggestedCompaction = () => {
+    const current = model();
+    if (current.limits.compactionThreshold.trim() !== '') return null;
+    const problems = owner.modelProblems();
+    if (problems.contextWindow || problems.inputLimit) return null;
+    const suggested = suggestedCompactionThreshold(limitStates(), current.defaults);
+    if (suggested === null || suggested === current.defaults?.compactionThreshold) return null;
+    return suggested;
+  };
+  const compactionAction = () => {
+    const suggested = suggestedCompaction();
+    if (suggested === null) return undefined;
+    return {
+      label: tr('Use 90% ({count})', { count: suggested }),
+      accessibilityLabel: tr('Use 90% compaction threshold ({count} tokens)', {
+        count: suggested,
+      }),
+      disabled: disabled(),
+      onPress: () =>
+        owner.changeModel({
+          limits: { ...model().limits, compactionThreshold: String(suggested) },
+        }),
+    };
   };
   const fallback = (title: 'Provider default' | 'Model default', value: string | undefined) =>
     value === undefined
@@ -95,11 +142,17 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
       <SettingsSection>
         <SettingsInput
           label={tr('Model ID')}
+          description={
+            model().originalId === null
+              ? tr('Enter the exact model ID accepted by the provider.')
+              : undefined
+          }
           autoFocus={model().originalId === null}
           value={model().id}
           readonly={model().originalId !== null}
           disabled={disabled()}
           change={(id) => owner.changeModel({ id })}
+          error={owner.modelProblems().id ? renderText(owner.modelProblems().id!) : undefined}
         />
         <SettingsInput
           label={tr('Model display name')}
@@ -131,19 +184,18 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
               label={tr(field().label)}
               description={hint(field())}
               value={model().limits[field().key]}
-              placeholder={inherited(
-                model().defaults?.[field().key],
-                field().key === 'compactionThreshold' ? tr('No automatic threshold') : undefined,
-              )}
+              placeholder={limitPlaceholder(field().key)}
               disabled={disabled()}
               change={(value) =>
                 owner.changeModel({ limits: { ...model().limits, [field().key]: value } })
               }
               error={
-                owner.modelProblem()?.field === field().label
-                  ? renderText(owner.modelProblem()!.text)
+                owner.modelProblems()[field().key]
+                  ? renderText(owner.modelProblems()[field().key]!)
                   : undefined
               }
+              note={limitNote(field().key)}
+              action={field().key === 'compactionThreshold' ? compactionAction() : undefined}
             />
           )}
         </Each>
@@ -158,10 +210,14 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
               value: '',
               title: fallback(
                 'Provider default',
-                inherited(model().defaults?.defaultThinkingLevel),
+                inherited(
+                  model().defaults?.defaultThinkingLevel
+                    ? effortLabel(model().defaults!.defaultThinkingLevel!)
+                    : null,
+                ),
               ),
             },
-            ...supported().map((level) => ({ value: level, title: level })),
+            ...supported().map((level) => ({ value: level, title: effortLabel(level) })),
           ]}
           change={(value) =>
             owner.defaultThinking({
@@ -172,7 +228,9 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
         />
         <SettingsSwitch
           label={tr('Use provider reasoning efforts')}
-          description={inherited(model().defaults?.thinkingLevels.join(', ') || tr('None'))}
+          description={inherited(
+            model().defaults?.thinkingLevels.map(effortLabel).join(', ') || tr('None'),
+          )}
           checked={model().thinkingLevels === null}
           disabled={disabled()}
           onPress={() =>
@@ -196,7 +254,7 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                 <Button
                   disabled={disabled()}
                   selected={supported().includes(level())}
-                  accessibilityLabel={tr('Support effort {level}', { level: level() })}
+                  accessibilityLabel={tr('Support effort {level}', { level: effortLabel(level()) })}
                   onPress={inputAction(owner.toggleThinking, {
                     ...owner.modelAction(),
                     level: level(),
@@ -207,11 +265,11 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                     gap: 6,
                     minHeight: platform.idiom === 'terminal' ? 16 : 28,
                     paddingHorizontal: platform.idiom === 'terminal' ? 0 : 8,
-                    borderRadius: 8,
+                    borderRadius: radius(8),
                   }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
-                  activeStyle={{ backgroundColor: C.line }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                  focusStyle={quietFocusStyle()}
+                  activeStyle={{ backgroundColor: stateLayer('press') }}
                   disabledStyle={controlDisabledStyle}
                 >
                   <ChoiceIndicator
@@ -225,7 +283,7 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                       color: C.text,
                     }}
                   >
-                    {level()}
+                    {effortLabel(level())}
                   </Text>
                 </Button>
               )}

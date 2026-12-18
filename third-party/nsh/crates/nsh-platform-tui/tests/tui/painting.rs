@@ -711,7 +711,7 @@ fn CrowdedIcons() -> impl IntoElement {
 }
 
 #[test]
-fn an_icon_button_short_of_room_cuts_its_label_with_an_ellipsis() {
+fn an_icon_button_short_of_room_keeps_its_first_word() {
     let (mut view, rx) = surface();
     let mut terminal = Terminal::new(TestBackend::new(16, 3)).unwrap();
     view.load(App::Rust(Root::new::<CrowdedIcons>(|| ())))
@@ -720,14 +720,163 @@ fn an_icon_button_short_of_room_cuts_its_label_with_an_ellipsis() {
     let buffer = terminal.backend().buffer();
     let first = row(buffer, 0, 0..16);
     assert!(first.starts_with("Title"), "{first:?}");
+    // Three columns hold `Add` of `Add item` whole: a word, not `Ad…`.
+    assert!(first.starts_with("TitleAdd "), "{first:?}");
+}
+
+#[component]
+fn ToolbarIcons() -> impl IntoElement {
+    let icon = |label: &'static str| {
+        view().label(label).on_press(|_: &()| {}).child(
+            canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                .w(px(16.0))
+                .h(px(16.0)),
+        )
+    };
+    view()
+        .flex_1()
+        .child(
+            view()
+                .flex_row()
+                .gap(px(8.0))
+                .child(icon("Edit folder"))
+                .child(icon("Scan folder"))
+                .child(icon("Parent folder")),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn icon_buttons_short_of_room_keep_their_first_words() {
+    for (cols, words) in [
+        (30, ["Edit", "Scan", "Parent"]),
+        (18, ["Edit", "Scan", "Parent"]),
+    ] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(cols, 3)).unwrap();
+        view.load(App::Rust(Root::new::<ToolbarIcons>(|| ())))
+            .unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "ready");
+        let first = row(terminal.backend().buffer(), 0, 0..cols);
+        for word in words {
+            assert!(
+                first
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == word),
+                "{cols} columns: {word} whole in {first:?}"
+            );
+        }
+    }
+}
+
+#[component]
+fn WideIcons() -> impl IntoElement {
+    let icon = |label: &'static str| {
+        view().label(label).w(px(16.0)).on_press(|_: &()| {}).child(
+            canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                .w(px(16.0))
+                .h(px(16.0)),
+        )
+    };
+    view()
+        .flex_1()
+        .child(
+            view()
+                .flex_row()
+                .gap(px(16.0))
+                .child(icon("菜单"))
+                .child(icon("设置")),
+        )
+        .child(
+            view()
+                .w(px(80.0))
+                .flex_row()
+                .child(text("标题"))
+                .child(icon("打开最近的会话")),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn an_icon_button_lays_out_its_wide_label_whole_or_cuts_it_with_an_ellipsis() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+    view.load(App::Rust(Root::new::<WideIcons>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    // A wide glyph's trailing cell reads back as a space, so compare without them.
+    let first = row(buffer, 0, 0..20).replace(' ', "");
+    assert!(first.starts_with("菜单"), "{first:?}");
+    assert!(first.contains("设置"), "{first:?}");
+    let second = row(buffer, 1, 0..20).replace(' ', "");
+    assert!(second.starts_with("标题"), "{second:?}");
     assert!(
-        first.contains('…'),
-        "a cut label ends in an ellipsis: {first:?}"
+        second.contains('…'),
+        "a cut wide label keeps its ellipsis: {second:?}"
     );
-    assert!(
-        !first[..first.find('…').unwrap()].ends_with(' '),
-        "{first:?}"
-    );
+}
+
+/// Cards whose whole face is one press target: a labelled control pinned
+/// over the card (every inset 0) holding an empty view, and one holding
+/// nothing, under an icon button beside a title.
+#[component]
+fn CoveredCards() -> impl IntoElement {
+    let card = |title: &'static str, holds: bool| {
+        let cover = view()
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .label("Ask about the weather this week")
+            .on_press(|_: &()| {});
+        view()
+            .p(px(12.0))
+            .border_1()
+            .child(text("Prompt"))
+            .child(text(title))
+            .child(if holds { cover.child(view()) } else { cover })
+    };
+    view()
+        .flex_1()
+        .child(card("Weather", true))
+        .child(card("Travel", false))
+        .child(
+            view().flex_row().child(text("Title")).child(
+                view()
+                    .label("More")
+                    .w(px(16.0))
+                    .on_press(|_: &()| {})
+                    .child(
+                        canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                            .w(px(16.0))
+                            .h(px(16.0)),
+                    ),
+            ),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn a_press_target_over_a_card_does_not_draw_its_label_over_the_cards_text() {
+    // Only a control the layout laid out as its label (an icon button,
+    // its icon left out) draws it: the empty press targets got no row of
+    // their label, so their label would cover the card's own text.
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+    view.load(App::Rust(Root::new::<CoveredCards>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    let screen = (0..16)
+        .map(|y| row(buffer, y, 0..40))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!screen.contains("Ask about"), "{screen}");
+    for title in ["Prompt", "Weather", "Travel"] {
+        assert!(screen.contains(title), "{title}: {screen}");
+    }
+    assert!(screen.contains("TitleMore"), "{screen}");
 }
 
 #[component]
@@ -944,6 +1093,63 @@ fn a_padded_popup_triggers_arrow_stands_in_its_middle() {
         first.chars().nth(arrow + 1) == Some(' '),
         "and after it: {first:?}"
     );
+}
+
+/// A menu's trigger of icons only (a row of logos) beside an add button,
+/// a gap apart, in a row `width` wide.
+fn icon_menu_trigger(width: f32) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
+            view()
+                .w(px(width))
+                .flex_row()
+                .gap(px(4.0))
+                .child(text("+"))
+                .child(
+                    view()
+                        .label("Plugins")
+                        .px(px(8.0))
+                        .accessibility_state(AccessibilityState {
+                            expanded: Some(false),
+                            has_popup: true,
+                            ..AccessibilityState::default()
+                        })
+                        .on_press(|_: &()| {})
+                        .child(
+                            canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                                .w(px(16.0))
+                                .h(px(16.0)),
+                        ),
+                ),
+        )
+        .child(text("ready"))
+}
+
+#[component]
+fn WideIconMenuTrigger() -> impl IntoElement {
+    icon_menu_trigger(320.0)
+}
+
+#[component]
+fn NarrowIconMenuTrigger() -> impl IntoElement {
+    icon_menu_trigger(64.0)
+}
+
+#[test]
+fn an_icon_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+    for (app, expected) in [
+        (Root::new::<WideIconMenuTrigger>(|| ()), "Plugins ▾"),
+        // Short of room, its name is cut before the arrow.
+        (Root::new::<NarrowIconMenuTrigger>(|| ()), "… ▾"),
+    ] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
+        view.load(App::Rust(app)).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "ready");
+        let first = row(terminal.backend().buffer(), 0, 0..40);
+        assert!(first.contains(expected), "{expected}: {first:?}");
+    }
 }
 
 /// Rows parted by a line on their top, filled under the pointer (a

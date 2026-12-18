@@ -34,6 +34,7 @@ futures-util.workspace = true
 jsonschema.workspace = true
 maka-plugin-core.workspace = true
 maka-event-log.workspace = true
+maka-remote-pairing.workspace = true
 maka-config.workspace = true
 maka-fs-tools.workspace = true
 maka-process.workspace = true
@@ -47,15 +48,16 @@ schemars.workspace = true
 sha2.workspace = true
 base64 = "0.23.1"
 getrandom = "0.4.3"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 http-body-util = "0.1.5"
 tokio-tungstenite.workspace = true
 thiserror.workspace = true
 time = { version = "0.3.55", features = ["formatting", "macros"] }
 tokio = { workspace = true, features = ["net", "process"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
 uuid.workspace = true
+yamux = "0.14.1"
 libc.workspace = true
 tempfile.workspace = true
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
@@ -69,7 +71,7 @@ tempfile.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Security"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [[test]]
 name = "integration"

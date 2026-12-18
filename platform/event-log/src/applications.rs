@@ -19,6 +19,11 @@
 
 //! Atomic durable application sources; no legacy composition translation.
 mod changes;
+pub(crate) mod migrate_v65;
+pub(crate) mod migrate_v79;
+pub(crate) mod migrate_v81;
+pub(crate) mod migrate_v82;
+pub(crate) mod migrate_v85;
 mod source;
 pub use source::SourceSnapshot;
 pub mod intents;
@@ -191,6 +196,12 @@ pub fn prepare_applications(
         })
         .collect()
 }
+
+pub(crate) enum SourceCommit {
+    InitializeLaunch(serde_json::Value),
+    AtRevision(u64),
+}
+
 impl EventLog {
     fn application_domain(&self) -> Result<String, StoreError> {
         self.root_owner
@@ -225,7 +236,25 @@ impl EventLog {
         expected_revision: u64,
         prepared: PreparedApplication,
     ) -> Result<LoadedDeployment, StoreError> {
+        self.commit_source(
+            deployment,
+            SourceCommit::AtRevision(expected_revision),
+            prepared,
+        )
+        .await
+    }
+
+    pub(crate) async fn commit_source(
+        &self,
+        deployment: Uuid,
+        commit: SourceCommit,
+        prepared: PreparedApplication,
+    ) -> Result<LoadedDeployment, StoreError> {
         let domain = self.application_domain()?;
+        let (expected_revision, configuration) = match commit {
+            SourceCommit::InitializeLaunch(value) => (0, Some(serde_json::to_string(&value)?)),
+            SourceCommit::AtRevision(revision) => (revision, None),
+        };
         if deployment.is_nil() || expected_revision >= 9_007_199_254_740_991 {
             return Err(invalid("invalid deployment or exhausted revision"));
         }
@@ -252,10 +281,12 @@ impl EventLog {
             tx.execute("INSERT INTO application_deployments VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", params![&id, revision as i64])?;
             for package in &bytes {
                 let reference = package.application_ref();
-                // Existing immutable content must match as well; never repair corruption by an overwrite.
                 let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM application_packages WHERE id = ? AND revision = ?)", params![&reference.id, &reference.revision], |row| row.get(0))?;
                 if exists {
-                    if read_package(&tx, &reference)?.files() != package.files() {
+                    // Matching paths and bytes already passed Package validation. Diagnose only differences.
+                    let stored = read_package_files(&tx, &reference)?;
+                    if &stored != package.files() {
+                        build_checked_package(stored, &reference)?;
                         return Err(StoreError::EventConflict);
                     }
                 } else {
@@ -268,7 +299,11 @@ impl EventLog {
                 }
                 tx.execute("INSERT INTO application_source_packages VALUES (?, ?, ?, ?)", params![&id, revision as i64, &reference.id, &reference.revision])?;
             }
+            if let Some(configuration) = configuration {
+                tx.execute("INSERT INTO application_launch (singleton,deployment,configuration,pending) VALUES (1,?,?,NULL)", params![&id, configuration])?;
+            }
             tx.commit().map_err(StoreError::CommitUnknown)?;
+            commits.topic(crate::CommitTopic::Deployments);
             commits.metadata();
             let reference = DeploymentRef { state_domain: domain, deployment, revision };
             let snapshot = SourceSnapshot::new(owner, reference.clone(), &plan);
@@ -518,22 +553,24 @@ impl EventLog {
             return Ok(None);
         };
         tokio::task::spawn_blocking(move || {
-            let mut packages = Vec::with_capacity(raw_packages.len());
-            for (reference, files) in raw_packages {
-                packages.push(build_checked_package(files, &reference)?);
-            }
-            let plan = validate(
-                &metadata.source.input,
-                &metadata.source.remote_exports,
-                &packages,
-            )?;
-            let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
-            Ok(Some(LoadedDeployment {
-                snapshot,
-                source: metadata.source,
-                packages,
-                plan,
-            }))
+            maka_plugin_core::with_validation_cache(|| {
+                let mut packages = Vec::with_capacity(raw_packages.len());
+                for (reference, files) in raw_packages {
+                    packages.push(build_checked_package(files, &reference)?);
+                }
+                let plan = validate(
+                    &metadata.source.input,
+                    &metadata.source.remote_exports,
+                    &packages,
+                )?;
+                let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
+                Ok(Some(LoadedDeployment {
+                    snapshot,
+                    source: metadata.source,
+                    packages,
+                    plan,
+                }))
+            })
         })
         .await
         .map_err(|error| {
@@ -613,11 +650,16 @@ fn read_package_files(
     connection: &Connection,
     reference: &PackageRef,
 ) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
-    let mut statement = connection.prepare_cached(
+    let sql = if crate::content::has_encoding_column(connection)? {
+        "SELECT path, CASE WHEN typeof(c.payload) = 'blob' THEN maka_content_bytes(c.payload, c.encoding) END AS payload
+        FROM application_package_files f JOIN contents c ON c.id=f.content_id
+        WHERE f.id = ? AND f.revision = ? ORDER BY f.path"
+    } else {
         "SELECT path, CASE WHEN typeof(c.payload) = 'blob' THEN c.payload END AS payload
         FROM application_package_files f JOIN contents c ON c.id=f.content_id
-        WHERE f.id = ? AND f.revision = ? ORDER BY f.path",
-    )?;
+        WHERE f.id = ? AND f.revision = ? ORDER BY f.path"
+    };
+    let mut statement = connection.prepare_cached(sql)?;
     let rows = statement.query_map(params![&reference.id, &reference.revision], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
     })?;
@@ -645,10 +687,76 @@ fn build_checked_package(
     Ok(package)
 }
 
-fn read_package(connection: &Connection, reference: &PackageRef) -> Result<Package, StoreError> {
-    let files = read_package_files(connection, reference)?;
-    build_checked_package(files, reference)
-}
+#[tokio::test]
+async fn replacing_source_rejects_corrupt_package_without_advancing_head() {
+    use crate::root::{ROOT_DATABASE, RootNamespaces, RootOwner};
+    use serde_json::json;
 
-#[cfg(test)]
-mod release_tests;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let owner = RootOwner::create(
+        &root,
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )
+    .unwrap();
+    let log = EventLog::open_owned(
+        &root.join(ROOT_DATABASE),
+        Some(owner.into()),
+        crate::OpenPurpose::Execution,
+        crate::ROOT_MIGRATIONS,
+    )
+    .await
+    .unwrap();
+    let manifest = json!({
+        "schemaVersion": 1,
+        "id": "test.base",
+        "displayName": "Base",
+        "application": {"composition": {"parameters": {}, "imports": {}, "exports": {}, "children": {}}}
+    });
+    let package = Package::new(BTreeMap::from([
+        (
+            maka_packages::MANIFEST_FILE.into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        ("a.txt".into(), b"one".to_vec()),
+        ("b.txt".into(), b"two".to_vec()),
+    ]))
+    .unwrap();
+    let input: Input = serde_json::from_value(json!({
+        "base": {"package": package.application_ref()},
+        "instances": {}
+    }))
+    .unwrap();
+    let deployment = Uuid::new_v4();
+    let commit = |revision| {
+        log.commit_application(
+            deployment,
+            revision,
+            input.clone(),
+            vec![],
+            vec![package.clone()],
+        )
+    };
+    let head = commit(0).await.unwrap();
+    log.connection
+        .run(|db| {
+            db.execute(
+                "UPDATE application_package_files SET content_id =
+                     (SELECT content_id FROM application_package_files WHERE path = 'b.txt')
+                 WHERE path = 'a.txt'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        commit(head.revision).await,
+        Err(StoreError::InvalidTransition(reason)) if reason == "application package digest mismatch"
+    ));
+    assert_eq!(log.application_head(deployment).await.unwrap(), Some(head));
+    log.close().await.unwrap();
+}

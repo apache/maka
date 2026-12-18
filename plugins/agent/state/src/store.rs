@@ -20,7 +20,7 @@
 use crate::{fold::RunView, sql};
 use maka_agent_facts::durable::*;
 use maka_event_log::{
-    StoreError,
+    CommitTopic, StoreError,
     connection::Query,
     root_store::DataWriter,
     writeback::{Notification, Prepared, Statement},
@@ -28,7 +28,7 @@ use maka_event_log::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::RwLock;
@@ -88,13 +88,16 @@ pub(crate) mod fallback;
 mod local;
 pub use local::LocalResult;
 mod metadata;
+pub(crate) use metadata::latest_message_backend;
 pub use metadata::{NotificationAttention, NotificationState};
 mod publication;
 pub(crate) mod quiescence;
 mod removal;
 pub use content::{ContentBlob, ImmutableContentBody};
 pub use publication::PublicationRead;
-pub use quiescence::{SessionObligation, SessionQuiescence, SessionQuiescenceGuard};
+pub use quiescence::{
+    SessionObligation, SessionQuiescence, SessionQuiescenceGuard, unarchived_descendants_in_tx,
+};
 
 /// A trusted native domain's read-only check on the original Root transaction.
 /// It must not start effects, re-enter the writer, or reconstruct authority from data.
@@ -113,6 +116,7 @@ pub struct Admission {
     pub(crate) contents: Vec<ContentBlob>,
     pub(crate) queue: Option<crate::queue::Consume>,
     pub(crate) guard: Option<Arc<dyn AdmissionGuard>>,
+    pub(crate) goal_completion_owner: Option<String>,
 }
 impl Admission {
     pub fn new(spec: RunSpec, at: UnixMillis, contents: Vec<ContentBlob>) -> Self {
@@ -132,6 +136,7 @@ impl Admission {
             contents,
             queue: None,
             guard: None,
+            goal_completion_owner: None,
         }
     }
     /// Inert post-admission projection, not a receipt or a reservation. Only expose
@@ -157,6 +162,10 @@ impl Admission {
     }
     pub fn with_queue(mut self, consume: crate::queue::Consume) -> Self {
         self.queue = Some(consume);
+        self
+    }
+    pub fn with_goal_completion_owner(mut self, owner: String) -> Self {
+        self.goal_completion_owner = Some(owner);
         self
     }
     pub fn run(&self) -> RunId {
@@ -262,6 +271,7 @@ pub struct DriverDomain {
 }
 struct Domain {
     data: DataWriter,
+    host_start: tokio::sync::OnceCell<u64>,
     /// Maps each RunId with live tickets to its per-Run driver slot.
     /// Held only for map lookup/insert/remove; never held across SQL or I/O.
     slots: Mutex<HashMap<RunId, Weak<RunSlot>>>,
@@ -279,9 +289,17 @@ impl Domain {
             run,
             domain: self.clone(),
             current: RwLock::new(Weak::new()),
+            revision_hints: Mutex::new(RevisionHints::default()),
         });
         slots.insert(run, Arc::downgrade(&slot));
         Ok(slot)
+    }
+
+    fn live_slot(&self, run: RunId) -> Option<Arc<RunSlot>> {
+        self.slots
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(&run).and_then(Weak::upgrade))
     }
 
     async fn current_ticket(&self, run: RunId) -> Result<Option<Arc<Ticket>>, StoreError> {
@@ -298,6 +316,53 @@ impl Domain {
         Ok(slot.current.read().await.upgrade())
     }
 }
+#[derive(Default)]
+struct RevisionHints {
+    committed: u64,
+    reserved: u64,
+    in_flight: usize,
+}
+
+impl RevisionHints {
+    fn reserve(&mut self, change_count: usize) -> Option<u64> {
+        if change_count == 0 || self.committed == 0 {
+            return None;
+        }
+        let base = self.reserved.max(self.committed);
+        self.reserved = base.saturating_add(change_count as u64);
+        self.in_flight += 1;
+        Some(base)
+    }
+
+    fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0 {
+            self.reserved = self.committed;
+        }
+    }
+
+    fn record_committed(&mut self, revision: u64) {
+        self.committed = self.committed.max(revision);
+        if self.in_flight == 0 {
+            self.reserved = self.committed;
+        } else {
+            self.reserved = self.reserved.max(self.committed);
+        }
+    }
+}
+
+struct HintReservation {
+    slot: Arc<RunSlot>,
+}
+
+impl Drop for HintReservation {
+    fn drop(&mut self) {
+        if let Ok(mut hints) = self.slot.revision_hints.lock() {
+            hints.release();
+        }
+    }
+}
+
 struct RunSlot {
     run: RunId,
     domain: Arc<Domain>,
@@ -306,6 +371,10 @@ struct RunSlot {
     /// acquiring the lock leaves the prior driver intact and acquiring the lock
     /// swaps and retires the prior driver within the same poll.
     current: RwLock<Weak<Ticket>>,
+    /// Best-effort committed and speculatively reserved revision cursor used only
+    /// to pre-encode unpinned facts off the writer thread; sql::append verifies
+    /// exact revision match and falls back on any mismatch.
+    revision_hints: Mutex<RevisionHints>,
 }
 impl Drop for RunSlot {
     fn drop(&mut self) {
@@ -319,6 +388,31 @@ impl Drop for RunSlot {
     }
 }
 impl RunSlot {
+    fn reserve_hint(
+        slot: &Arc<Self>,
+        change_count: usize,
+    ) -> (Option<u64>, Option<HintReservation>) {
+        let Ok(mut hints) = slot.revision_hints.lock() else {
+            return (None, None);
+        };
+        let Some(base) = hints.reserve(change_count) else {
+            return (None, None);
+        };
+        drop(hints);
+        (
+            Some(base),
+            Some(HintReservation {
+                slot: Arc::clone(slot),
+            }),
+        )
+    }
+
+    fn record_committed(&self, revision: u64) {
+        if let Ok(mut hints) = self.revision_hints.lock() {
+            hints.record_committed(revision);
+        }
+    }
+
     async fn install(
         &self,
         ticket: &Arc<Ticket>,
@@ -345,6 +439,7 @@ impl RunSlot {
 }
 struct Ticket {
     run: RunId,
+    session: String,
     slot: Arc<RunSlot>,
     purpose: DriverPurpose,
     retirement: tokio_util::sync::CancellationToken,
@@ -407,6 +502,7 @@ impl DriverDomain {
         Ok(Self {
             inner: Arc::new(Domain {
                 data,
+                host_start: Default::default(),
                 slots: Mutex::new(HashMap::new()),
             }),
         })
@@ -416,8 +512,74 @@ impl DriverDomain {
 pub struct Store {
     data: DataWriter,
     domain: DriverDomain,
+    checkpoint_policy: Option<Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>>,
 }
+pub struct ProviderToolLookup {
+    pub attempt: ModelAttemptId,
+    pub call_id: String,
+}
+
+pub struct LiveAuthority<T> {
+    pub verified_spec: Option<(RunSpec, ContentRef)>,
+    pub session: Option<maka_event_log::sessions::SessionRecord<T>>,
+    pub provider_tool: Option<(Option<crate::fold::Attempt>, Option<crate::fold::Tool>)>,
+}
+
+pub struct DriverToolAdmission {
+    pub verified_spec: Option<(RunSpec, ContentRef)>,
+    pub tool: Option<crate::fold::Tool>,
+    pub admission_revision: Option<u64>,
+}
+
+struct LastFactSequence;
+impl Query for LastFactSequence {
+    type Output = u64;
+
+    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
+        Ok(c.query_row(
+            "SELECT coalesce(max(sequence),0) FROM agent_facts",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+struct PriorCellStart(RunId, FactId, u64);
+impl Query for PriorCellStart {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_facts WHERE id=? AND run=? AND sequence<=?)",
+            rusqlite::params![self.1.to_string(), self.0.to_string(), self.2],
+            |row| row.get(0),
+        )?)
+    }
+}
+
 impl Store {
+    pub async fn capture_host_start(&self) -> Result<(), StoreError> {
+        self.domain
+            .inner
+            .host_start
+            .get_or_try_init(|| self.data.query(LastFactSequence))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cell_started_before_host(
+        &self,
+        run: RunId,
+        cell: maka_agent_facts::cells::CellId,
+    ) -> Result<bool, StoreError> {
+        let Some(&through) = self.domain.inner.host_start.get() else {
+            return Ok(false);
+        };
+        self.data
+            .query(PriorCellStart(run, cell.started_fact_id(), through))
+            .await
+    }
+
     pub fn prepare_admission(
         &self,
         admission: Admission,
@@ -429,6 +591,7 @@ impl Store {
         Ok(Self {
             data,
             domain: self.domain.clone(),
+            checkpoint_policy: self.checkpoint_policy.clone(),
         })
     }
     pub async fn imported_sessions(
@@ -449,18 +612,26 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_publication::ExternalPublicationKey,
     ) -> Result<Option<crate::external_publication::PublicationItem>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadItem(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadItem(run, key),
+        )
+        .await
     }
     pub async fn publication_for_task(
         &self,
         run: RunId,
         task: ExternalTaskId,
     ) -> Result<Option<crate::external_publication::ExternalPublication>, StoreError> {
-        self.data
-            .query(crate::external_publication::ReadPublication(run, task))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_publication::ReadPublication(run, task),
+        )
+        .await
     }
     pub async fn compaction_fallback(
         &self,
@@ -505,6 +676,22 @@ impl Store {
             None => Ok(Default::default()),
         }
     }
+    pub async fn count_matching_failed_proactive_summaries(
+        &self,
+        run: RunId,
+        main_step: StepId,
+        options: maka_agent_facts::context::CompactionOptions,
+        stop_after: u64,
+    ) -> Result<u64, StoreError> {
+        self.data
+            .query(sql::compaction::CountMatchingFailedProactiveSummaries {
+                run,
+                main_step,
+                options,
+                stop_after,
+            })
+            .await
+    }
     pub async fn previous_proactive_summary(
         &self,
         view: &RunView,
@@ -542,9 +729,6 @@ impl Store {
     pub fn cells(&self) -> crate::cells::CellsStore {
         crate::cells::CellsStore::new(self.data.clone())
     }
-    pub fn computer(&self) -> crate::computer::ComputerStore {
-        crate::computer::ComputerStore::new(self.data.clone())
-    }
     pub fn usage(&self) -> crate::usage::UsageStore {
         crate::usage::UsageStore::new(self.data.clone())
     }
@@ -574,9 +758,13 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<Option<crate::external_effects::ExternalEffect>, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadEffect(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadEffect(run, key),
+        )
+        .await
     }
     pub async fn observe_artifacts(
         &self,
@@ -585,12 +773,20 @@ impl Store {
         contents: Vec<ContentBlob>,
         writes: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
     ) -> Result<Commit, StoreError> {
+        let slot = self.domain.inner.live_slot(run);
+        let (hint_revision, _hint_guard) = slot
+            .as_ref()
+            .map(|s| RunSlot::reserve_hint(s, changes.len()))
+            .unwrap_or((None, None));
         self.data
             .write(ObserveArtifacts(Append {
                 run,
                 expected: None,
+                hint_revision,
+                slot,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 mode: Mode::Late,
                 artifacts: crate::artifacts::ArtifactBatch::new(writes),
@@ -607,8 +803,11 @@ impl Store {
         self.data.prepare(Append {
             run,
             expected: Some(head),
+            hint_revision: None,
+            slot: self.domain.inner.live_slot(run),
             changes,
             contents,
+            precomputed_facts: Vec::new(),
             steering: None,
             mode: Mode::Control,
             artifacts: Default::default(),
@@ -659,15 +858,67 @@ impl Store {
         run: RunId,
         key: maka_agent_facts::external_effects::ExternalEffectKey,
     ) -> Result<maka_agent_facts::external_effects::ExternalEffectDescriptor, StoreError> {
-        self.data
-            .query(crate::external_effects::ReadDescriptor(run, key))
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadDescriptor(run, key),
+        )
+        .await
+    }
+
+    pub async fn read_external_return(
+        &self,
+        run: RunId,
+        reference: ContentRef,
+    ) -> Result<maka_agent_facts::external_effects::ExternalReturn, StoreError> {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            crate::external_effects::ReadReturn(run, reference),
+        )
+        .await
     }
     pub fn new(data: DataWriter, domain: DriverDomain) -> Result<Self, StoreError> {
         if !data.same_root(&domain.inner.data) {
             return Err(invalid("driver domain belongs to another Root owner"));
         }
-        Ok(Self { data, domain })
+        Ok(Self {
+            data,
+            domain,
+            checkpoint_policy: None,
+        })
+    }
+    pub fn with_checkpoint_memory_policy(
+        mut self,
+        policy: Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>,
+    ) -> Self {
+        self.checkpoint_policy = Some(policy);
+        self
+    }
+    async fn checkpoint_memory(
+        &self,
+    ) -> Result<Option<crate::memory::automatic::CheckpointMemoryAuthority>, StoreError> {
+        match &self.checkpoint_policy {
+            Some(policy) => policy.acquire().await.map(Some),
+            None => Ok(None),
+        }
+    }
+    async fn driver_mode(
+        &self,
+        claim: &DriverClaim,
+        changes: &[Change],
+    ) -> Result<Mode, StoreError> {
+        let authority = if changes
+            .iter()
+            .any(|change| matches!(change.fact, Fact::ContextCompacted { .. }))
+        {
+            self.checkpoint_memory().await?
+        } else {
+            None
+        };
+        Ok(Mode::Driver(claim.clone(), authority))
     }
     pub fn validate_root(&self, data: &DataWriter) -> Result<(), StoreError> {
         if self.data.same_root(data) {
@@ -685,8 +936,67 @@ impl Store {
     pub fn subscribe(&self) -> Result<tokio::sync::watch::Receiver<()>, StoreError> {
         self.data.subscribe_changes()
     }
+    pub fn subscribe_driver(
+        &self,
+        claim: &DriverClaim,
+    ) -> Result<maka_event_log::SessionSubscription, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data.subscribe_session(&claim.ticket.session)
+    }
     pub async fn driver_frontier(&self, claim: &DriverClaim) -> Result<RunView, StoreError> {
         self.read_driver(claim, DriverRead::Execute).await
+    }
+    /// Validate live business driver authority, Run spec identity, one admitted
+    /// tool record, its canonical ToolAdmitted revision, and optional Run-owned
+    /// content reference in a single shared-Root SQLite read snapshot.
+    pub async fn driver_tool_admission(
+        &self,
+        claim: &DriverClaim,
+        expected_spec: Option<ContentRef>,
+        tool: ToolKey,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<DriverToolAdmission, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data
+            .query(ReadDriverToolAdmission {
+                claim: claim.clone(),
+                expected_spec,
+                tool,
+                verify_owned,
+            })
+            .await
+    }
+    /// Validate live business driver authority, Run spec identity, visible Session
+    /// record, optional Provider tool obligation, optional memory reads, and optional
+    /// Run-owned content reference in a single shared-Root SQLite read snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_live_authority<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        claim: &DriverClaim,
+        allow_stopped: bool,
+        expected_spec: Option<ContentRef>,
+        session_id: String,
+        provider_tool: Option<ProviderToolLookup>,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<LiveAuthority<T>, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data
+            .query(CheckLiveAuthority::<T> {
+                claim: claim.clone(),
+                allow_stopped,
+                expected_spec,
+                session_id,
+                provider_tool,
+                verify_owned,
+                _session: std::marker::PhantomData,
+            })
+            .await
     }
     /// Read original obligations after Stop through the same current physical claim.
     /// This does not authorize new admission or dispatch.
@@ -712,17 +1022,76 @@ impl Store {
             .await
     }
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
-        self.data.query(FindRun(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, FindRun(run)).await
+    }
+    /// Load a run only if it belongs to `(owner, session)`; checks scope inside the same
+    /// snapshot before thawing so mismatched lookups never thaw another session's cold archive.
+    pub async fn find_run_in_session(
+        &self,
+        owner: &RunOwner,
+        session: &str,
+        run: RunId,
+    ) -> Result<Option<RunView>, StoreError> {
+        let owner_json = serde_json::to_string(owner)?;
+        for _ in 0..4 {
+            match self
+                .data
+                .query(FindRunInSession {
+                    owner_json: owner_json.clone(),
+                    session: session.to_owned(),
+                    run,
+                })
+                .await?
+            {
+                ScopedRunRead::Hot(view) => return Ok(view.map(|view| *view)),
+                ScopedRunRead::Cold => {
+                    let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
+                }
+            }
+        }
+        Err(invalid(
+            "cold session archive refroze concurrently while reading scoped run",
+        ))
+    }
+    /// Read all recorded step request refs and external steering descriptor refs for a Run
+    /// in chronological order, including completed historical steps omitted by sparse frontiers.
+    pub async fn run_steering_refs(
+        &self,
+        run: RunId,
+    ) -> Result<crate::sql::RunSteeringRefs, StoreError> {
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRunSteeringRefs(run))
+            .await
+    }
+    /// Whether a tool outside `except` returned a result or an error in this Run,
+    /// either as a direct call or inside a code cell. Calls made in the
+    /// `current` model attempt do not count: that model has not seen their results.
+    pub async fn run_tool_returned(
+        &self,
+        run: RunId,
+        current: Option<ModelAttemptId>,
+        except: &[&str],
+    ) -> Result<bool, StoreError> {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            RunToolReturned {
+                run,
+                current: current.map(|attempt| attempt.to_string()),
+                except: except.iter().map(|name| name.to_string()).collect(),
+            },
+        )
+        .await
     }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
-        self.data.query(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFact { run, id }).await
     }
     pub async fn fact_barrier(
         &self,
         run: RunId,
         id: FactId,
     ) -> Result<Option<RecordedFact>, StoreError> {
-        self.data.query_barrier(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, true, ReadFact { run, id }).await
     }
     pub async fn ready_runs(
         &self,
@@ -776,29 +1145,31 @@ impl Store {
     pub async fn latest_run(&self, session: String) -> Result<Option<RunId>, StoreError> {
         self.data.query(ReadLatest(session)).await
     }
+    pub async fn latest_runs(
+        &self,
+        sessions: Vec<String>,
+    ) -> Result<BTreeMap<String, LatestRun>, StoreError> {
+        if sessions.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.data.query(ReadLatestRuns(sessions)).await
+    }
+    pub async fn latest_run_is_active(&self, session: String) -> Result<bool, StoreError> {
+        self.data.query(ReadLatestIsActive(session)).await
+    }
     pub async fn work(
         &self,
         run: RunId,
         offset: u64,
         limit: u32,
     ) -> Result<Option<RunObservation>, StoreError> {
-        self.work_for_reader(run, offset, limit, false).await
-    }
-    pub async fn work_for_reader(
-        &self,
-        run: RunId,
-        offset: u64,
-        limit: u32,
-        model_read: bool,
-    ) -> Result<Option<RunObservation>, StoreError> {
-        self.data
-            .query(ReadWork {
-                run,
-                offset,
-                limit,
-                model_read,
-            })
-            .await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadWork { run, offset, limit },
+        )
+        .await
     }
     pub async fn admit(&self, admission: Admission) -> Result<Commit, StoreError> {
         self.data.write(Admit(admission)).await
@@ -813,6 +1184,7 @@ impl Store {
         let slot = self.domain.inner.slot(run)?;
         let ticket = Arc::new(Ticket {
             run,
+            session: view.spec.session_id,
             slot: slot.clone(),
             purpose: DriverPurpose::Business,
             retirement: tokio_util::sync::CancellationToken::new(),
@@ -838,12 +1210,13 @@ impl Store {
         {
             return Ok(None);
         }
-        match purpose {
+        let session = match purpose {
             DriverPurpose::Business => {
                 let view = self.frontier(run).await?;
                 if !matches!(view.spec.origin, RunOrigin::Local) || view.terminal.is_some() {
                     return Ok(None);
                 }
+                view.spec.session_id
             }
             DriverPurpose::LateExternalCleanup { task } => {
                 let view = self.data.query(ReadCleanup(run)).await?;
@@ -852,6 +1225,7 @@ impl Store {
                 {
                     return Ok(None);
                 }
+                view.session_id
             }
             DriverPurpose::LateModelCleanup => {
                 let view = self.frontier(run).await?;
@@ -860,11 +1234,13 @@ impl Store {
                 {
                     return Ok(None);
                 }
+                view.spec.session_id
             }
-        }
+        };
         let slot = self.domain.inner.slot(run)?;
         let ticket = Arc::new(Ticket {
             run,
+            session,
             slot: slot.clone(),
             purpose,
             retirement: retirement.child_token(),
@@ -881,6 +1257,38 @@ impl Store {
         }
         self.data.query(ReadClaimedCleanup(claim.clone())).await
     }
+    /// Narrow Cell child admission command: validates driver claim, Cell owner,
+    /// operation/input identity, Stop, quarantine, finish, and approval validity
+    /// atomically against the writer's current frontier without conflicting on
+    /// unrelated sibling revision advances.
+    pub async fn append_cell_child_admission(
+        &self,
+        claim: &DriverClaim,
+        admission: CellChildAdmission,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<CellChildAdmissionOutcome, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        if claim.purpose() != DriverPurpose::Business {
+            return Err(invalid(
+                "Cell child admission requires a business driver claim",
+            ));
+        }
+        let (hint_revision, _hint_guard) = RunSlot::reserve_hint(&claim.ticket.slot, changes.len());
+        self.data
+            .write(AppendCellChildAdmission {
+                run: claim.run(),
+                claim: claim.clone(),
+                admission,
+                hint_revision,
+                changes,
+                contents,
+                precomputed_facts: Vec::new(),
+            })
+            .await
+    }
     pub async fn append(
         &self,
         claim: &DriverClaim,
@@ -895,11 +1303,42 @@ impl Store {
             .write(Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
-                mode: Mode::Driver(claim.clone()),
+            })
+            .await
+    }
+    /// Atomically commit a completed tool's original return/observation together
+    /// with its canonical ToolResultAccepted under a live driver claim.
+    /// Rejects cleanly if Stop, steering, risk cancellation, finish, or blockers raced.
+    pub async fn append_driver_result(
+        &self,
+        claim: &DriverClaim,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<Commit, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        let (hint_revision, _hint_guard) = RunSlot::reserve_hint(&claim.ticket.slot, changes.len());
+        self.data
+            .write(Append {
+                run: claim.run(),
+                expected: None,
+                hint_revision,
+                slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
+                changes,
+                contents,
+                precomputed_facts: Vec::new(),
+                steering: None,
+                artifacts: Default::default(),
             })
             .await
     }
@@ -918,11 +1357,14 @@ impl Store {
             .write(Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: Some(consume),
                 artifacts: Default::default(),
-                mode: Mode::Driver(claim.clone()),
             })
             .await
     }
@@ -939,8 +1381,11 @@ impl Store {
             .write(Append {
                 run,
                 expected: Some(head),
+                hint_revision: None,
+                slot: self.domain.inner.live_slot(run),
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
                 mode: Mode::Control,
@@ -955,12 +1400,43 @@ impl Store {
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
     ) -> Result<Commit, StoreError> {
+        self.observe_with_head(run, None, changes, contents).await
+    }
+    /// Publish late facts derived from the given Run head, without a driver claim.
+    pub async fn observe_at_head(
+        &self,
+        run: RunId,
+        head: Head,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<Commit, StoreError> {
+        self.observe_with_head(run, Some(head), changes, contents)
+            .await
+    }
+    async fn observe_with_head(
+        &self,
+        run: RunId,
+        expected: Option<Head>,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<Commit, StoreError> {
+        let slot = self.domain.inner.live_slot(run);
+        let (hint_revision, _hint_guard) = if expected.is_none() {
+            slot.as_ref()
+                .map(|s| RunSlot::reserve_hint(s, changes.len()))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         self.data
             .write(Append {
                 run,
-                expected: None,
+                expected,
+                hint_revision,
+                slot,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
                 mode: Mode::Late,
@@ -968,7 +1444,7 @@ impl Store {
             .await
     }
     pub async fn frontier(&self, run: RunId) -> Result<RunView, StoreError> {
-        self.data.query(ReadFrontier(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFrontier(run)).await
     }
     pub async fn model_items(
         &self,
@@ -977,14 +1453,18 @@ impl Store {
         after_index: Option<u64>,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadModelItems {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelItems {
                 run,
                 attempt,
                 after_index,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn model_reconciliation_runs(
         &self,
@@ -1017,40 +1497,84 @@ impl Store {
         after_revision: u64,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadHistory {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadHistory {
                 run,
                 after_revision,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn tool_admission_revision(
         &self,
         run: RunId,
         tool: ToolKey,
     ) -> Result<Option<u64>, StoreError> {
-        self.data.query(ReadToolAdmissionRevision(run, tool)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadToolAdmissionRevision(run, tool),
+        )
+        .await
     }
     pub async fn model_attempt(
         &self,
         run: RunId,
         attempt: ModelAttemptId,
     ) -> Result<crate::fold::Attempt, StoreError> {
-        self.data.query(ReadModelAttempt(run, attempt)).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelAttempt(run, attempt),
+        )
+        .await
+    }
+    pub async fn step_requests(&self, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadStepRequests(run)).await
+    }
+    pub async fn external_steering_descriptors(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<ContentRef>, StoreError> {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadExternalSteeringDescriptors(run),
+        )
+        .await
     }
     pub async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
-        self.data.query(ReadRequest { run, step }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRequest { run, step })
+            .await
     }
     pub async fn content(&self, run: RunId, reference: ContentRef) -> Result<Vec<u8>, StoreError> {
-        self.data.query(ReadContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadContent { run, reference },
+        )
+        .await
     }
     pub async fn verify_owned_content(
         &self,
         run: RunId,
         reference: ContentRef,
     ) -> Result<(), StoreError> {
-        self.data.query(VerifyOwnedContent { run, reference }).await
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            VerifyOwnedContent { run, reference },
+        )
+        .await
     }
     pub async fn due_waits(
         &self,
@@ -1086,29 +1610,34 @@ struct Handoff {
     next: Admit,
 }
 impl Statement for Handoff {
-    type Value = ();
+    type Value = <Append as Statement>::Value;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut held = self.close.retain();
         held.extend(self.next.retain());
         held
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.close.allows_optimistic_batch() && self.next.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let closed = self.close.execute(c)?;
         let admitted = self.next.execute(c)?;
         Ok(Prepared {
-            value: (),
+            value: closed.value,
             changed: true,
             notification: closed.notification.combine(admitted.notification),
         })
     }
-    fn committed(_: ()) {}
+    fn committed(value: Self::Value) {
+        let _ = Append::committed(value);
+    }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
     }
 }
 impl Store {
-    pub fn checkpoint_handoff(
+    pub async fn checkpoint_handoff(
         &self,
         claim: &DriverClaim,
         head: Head,
@@ -1130,6 +1659,8 @@ impl Store {
             close: Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
                 changes: vec![
                     Change::new(
                         Fact::ContextCompacted {
@@ -1146,8 +1677,9 @@ impl Store {
                     ),
                 ],
                 contents: vec![baseline],
+                precomputed_facts: Vec::new(),
                 steering: None,
-                mode: Mode::Driver(claim.clone()),
+                mode: Mode::Driver(claim.clone(), self.checkpoint_memory().await?),
                 artifacts: Default::default(),
             },
             next: Admit(next),
@@ -1157,14 +1689,27 @@ impl Store {
 
 struct Admit(Admission);
 impl Statement for Admit {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        self.0.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.0.contents {
+            blob.prepare_encoded()?;
+        }
+        Ok(self)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new((self.0.contents.clone(), self.0.guard.clone()))]
     }
     type Value = Commit;
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
-        let (value, changed) = sql::admit(connection, self.0)?;
-        let notification = sql::notification(connection, value.facts[0].run, changed)?;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
+        let (value, changed) = sql::admit(connection, self.0.clone())?;
+        let mut notification = sql::notification(connection, value.facts[0].run, changed)?;
+        if changed {
+            notification = notification.with_topic(CommitTopic::Queue);
+        }
         Ok(Prepared {
             value,
             changed,
@@ -1179,35 +1724,189 @@ impl Statement for Admit {
             error,
             StoreError::InvalidTransition(_)
                 | StoreError::EventConflict
+                | StoreError::SessionBusy
                 | StoreError::RevisionConflict { .. }
         )
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellChildAdmission {
+    pub cell: maka_agent_facts::cells::CellId,
+    pub owner: maka_agent_facts::cells::CellOwner,
+    pub operation: uuid::Uuid,
+    pub input: ContentRef,
+}
+
+#[derive(Clone, Debug)]
+pub enum CellChildAdmissionOutcome {
+    Committed(Commit),
+    Rejected(String),
+}
+
+struct AppendCellChildAdmission {
+    run: RunId,
+    claim: DriverClaim,
+    admission: CellChildAdmission,
+    hint_revision: Option<u64>,
+    changes: Vec<Change>,
+    contents: Vec<ContentBlob>,
+    precomputed_facts: Vec<(u64, ContentBlob)>,
+}
+
+impl Statement for AppendCellChildAdmission {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        (self.hint_revision.is_some() && !self.changes.is_empty())
+            || self.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.contents {
+            blob.prepare_encoded()?;
+        }
+        if let Some(mut next_rev) = self.hint_revision
+            && !self.changes.is_empty()
+        {
+            let mut prepared = Vec::with_capacity(self.changes.len());
+            for change in &self.changes {
+                let Some(rev) = next_rev.checked_add(1) else {
+                    break;
+                };
+                next_rev = rev;
+                let recorded = RecordedFact {
+                    schema_version: SCHEMA_VERSION,
+                    id: change.id,
+                    run: self.run,
+                    revision: rev,
+                    at: change.at,
+                    fact: change.fact.clone(),
+                };
+                let mut blob = ContentBlob::json(&recorded)?;
+                blob.prepare_encoded()?;
+                prepared.push((rev, blob));
+            }
+            self.precomputed_facts = prepared;
+        }
+        Ok(self)
+    }
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        vec![Arc::new(self.contents.clone())]
+    }
+    type Value = (Arc<RunSlot>, CellChildAdmissionOutcome);
+    type Output = CellChildAdmissionOutcome;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let _current_guard = {
+            let current = self.claim.ticket.slot.current.blocking_read();
+            if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+                return Err(invalid("superseded driver claim"));
+            }
+            current
+        };
+        let empty_artifacts = crate::artifacts::ArtifactBatch::default();
+        let (value, changed) = sql::append_cell_child_admission(
+            connection,
+            self.run,
+            &self.admission,
+            &self.changes,
+            sql::AppendMaterial {
+                contents: &self.contents,
+                precomputed_facts: &self.precomputed_facts,
+                artifacts: &empty_artifacts,
+            },
+        )?;
+        let mut notification = sql::notification(connection, self.run, changed)?;
+        if changed {
+            notification = notification.with_topic(CommitTopic::RunScheduling);
+        }
+        Ok(Prepared {
+            value: (self.claim.ticket.slot.clone(), value),
+            changed,
+            notification,
+        })
+    }
+    fn committed((slot, value): Self::Value) -> Self::Output {
+        if let CellChildAdmissionOutcome::Committed(commit) = &value {
+            slot.record_committed(commit.head.revision);
+        }
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_)
+                | StoreError::EventConflict
+                | StoreError::RevisionConflict { .. }
+        )
+    }
+}
+
 pub(crate) enum Mode {
     Historical,
-    Driver(DriverClaim),
+    Driver(
+        DriverClaim,
+        Option<crate::memory::automatic::CheckpointMemoryAuthority>,
+    ),
     Control,
     Late,
 }
 struct Append {
     run: RunId,
     expected: Option<Head>,
+    hint_revision: Option<u64>,
+    slot: Option<Arc<RunSlot>>,
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
+    precomputed_facts: Vec<(u64, ContentBlob)>,
     steering: Option<crate::queue::Consume>,
     mode: Mode,
     artifacts: crate::artifacts::ArtifactBatch,
 }
 impl Statement for Append {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        ((self.expected.is_some() || self.hint_revision.is_some()) && !self.changes.is_empty())
+            || self.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.contents {
+            blob.prepare_encoded()?;
+        }
+        if let Some(mut next_rev) = self
+            .expected
+            .map(|head| head.revision)
+            .or(self.hint_revision)
+            && !self.changes.is_empty()
+        {
+            let mut prepared = Vec::with_capacity(self.changes.len());
+            for change in &self.changes {
+                let Some(rev) = next_rev.checked_add(1) else {
+                    break;
+                };
+                next_rev = rev;
+                let recorded = RecordedFact {
+                    schema_version: SCHEMA_VERSION,
+                    id: change.id,
+                    run: self.run,
+                    revision: rev,
+                    at: change.at,
+                    fact: change.fact.clone(),
+                };
+                let mut blob = ContentBlob::json(&recorded)?;
+                blob.prepare_encoded()?;
+                prepared.push((rev, blob));
+            }
+            self.precomputed_facts = prepared;
+        }
+        Ok(self)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
-    type Value = Commit;
+    type Value = (Option<Arc<RunSlot>>, Commit);
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
-            Mode::Driver(claim) => {
+            Mode::Driver(claim, _) => {
                 let current = claim.ticket.slot.current.blocking_read();
                 if !Weak::ptr_eq(&current, &Arc::downgrade(&claim.ticket)) {
                     return Err(invalid("superseded driver claim"));
@@ -1216,26 +1915,66 @@ impl Statement for Append {
             }
             _ => None,
         };
-        let (value, changed) = sql::append(
+        let steering = self.steering.is_some();
+        let Prepared {
+            value,
+            changed,
+            mut notification,
+        } = sql::append(
             connection,
             self.run,
             self.expected,
             &self.changes,
             sql::AppendMaterial {
-                contents: self.contents,
+                contents: &self.contents,
+                precomputed_facts: &self.precomputed_facts,
                 artifacts: &self.artifacts,
             },
             &self.mode,
             self.steering.as_ref(),
         )?;
-        let notification = sql::notification(connection, self.run, changed)?;
+        if changed {
+            let finished = value.facts.iter().any(|fact| {
+                matches!(
+                    fact.fact,
+                    Fact::StopRequested { .. } | Fact::RunTerminated { .. }
+                )
+            });
+            if finished {
+                notification = notification.with_topic(CommitTopic::RunFinished);
+            }
+            if finished
+                || steering
+                || value
+                    .facts
+                    .iter()
+                    .any(|fact| matches!(fact.fact, Fact::ExternalSteering { .. }))
+            {
+                notification = notification.with_topic(CommitTopic::Queue);
+            }
+            // Streaming evidence cannot make a parked Run runnable or move a
+            // deadline. Publish other Run transitions for the recovery scheduler.
+            if value.facts.iter().any(|fact| {
+                !matches!(
+                    fact.fact,
+                    Fact::ModelObserved { .. }
+                        | Fact::ModelFirstTokenObserved { .. }
+                        | Fact::ExternalTaskObserved { .. }
+                )
+            }) {
+                notification = notification.with_topic(CommitTopic::RunScheduling);
+            }
+        }
         Ok(Prepared {
-            value,
+            value: (self.slot.clone(), value),
             changed,
             notification,
         })
     }
-    fn committed(value: Commit) -> Commit {
+    fn committed((slot, value): Self::Value) -> Commit {
+        if let Some(slot) = slot {
+            slot.record_committed(value.head.revision);
+        }
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1261,6 +2000,7 @@ impl Query for ReadModelCleanups {
         })
     }
 }
+#[derive(Clone)]
 struct ReadFrontier(RunId);
 struct ReadCleanup(RunId);
 impl Query for ReadCleanup {
@@ -1369,11 +2109,14 @@ struct Rebuild(RunId);
 impl Statement for Rebuild {
     type Value = Head;
     type Output = Head;
-    fn execute(self, c: &Connection) -> Result<Prepared<Head>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Head>, StoreError> {
         Ok(Prepared {
             value: sql::rebuild(c, self.0)?,
             changed: true,
-            notification: sql::notification(c, self.0, true)?,
+            notification: sql::notification(c, self.0, true)?
+                .with_topic(CommitTopic::RunFinished)
+                .with_topic(CommitTopic::RunScheduling)
+                .with_topic(CommitTopic::Queue),
         })
     }
     fn committed(value: Head) -> Head {
@@ -1384,6 +2127,60 @@ impl Statement for Rebuild {
     }
 }
 
+#[derive(Clone)]
+struct RunToolReturned {
+    run: RunId,
+    current: Option<String>,
+    except: Vec<String>,
+}
+impl Query for RunToolReturned {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let run = self.run.to_string();
+        let direct: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM (SELECT jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=0) WHERE json_extract(doc,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(doc,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(doc,'$.key.attempt')<>?3))",
+            )?
+            .query_row(
+                rusqlite::params![run, serde_json::to_string(&self.except)?, self.current],
+                |row| row.get(0),
+            )?;
+        if direct {
+            return Ok(true);
+        }
+        let mut cells = c.prepare_cached(
+            "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND (?2 IS NULL OR owner_attempt IS NOT ?2)",
+        )?;
+        let mut rows = cells.query(rusqlite::params![run, self.current])?;
+        while let Some(row) = rows.next()? {
+            let body = maka_event_log::content::decode_inline_text(row.get_ref(0)?, row.get(1)?)?;
+            let cell: maka_agent_facts::cells::CellView = serde_json::from_str(&body)?;
+            if cell
+                .children
+                .values()
+                .any(|child| child.returned() && !self.except.contains(&child.name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+struct ReadStepRequests(RunId);
+impl Query for ReadStepRequests {
+    type Output = Vec<ContentRef>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::step_requests(c, self.0)
+    }
+}
+struct ReadExternalSteeringDescriptors(RunId);
+impl Query for ReadExternalSteeringDescriptors {
+    type Output = Vec<ContentRef>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::external_steering_descriptors(c, self.0)
+    }
+}
+#[derive(Clone)]
 struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;
@@ -1395,6 +2192,47 @@ impl Query for FindRun {
         }
     }
 }
+enum ScopedRunRead {
+    Hot(Option<Box<RunView>>),
+    Cold,
+}
+struct FindRunInSession {
+    owner_json: String,
+    session: String,
+    run: RunId,
+}
+impl Query for FindRunInSession {
+    type Output = ScopedRunRead;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let belongs: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_run_specs WHERE run=?1 AND owner=?2 AND session=?3)",
+        )?.query_row(
+            rusqlite::params![self.run.to_string(), &self.owner_json, &self.session],
+            |row| row.get(0),
+        )?;
+        if !belongs {
+            return Ok(ScopedRunRead::Hot(None));
+        }
+        if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
+            return Ok(ScopedRunRead::Cold);
+        }
+        Ok(ScopedRunRead::Hot(Some(Box::new(sql::load(
+            c,
+            self.run,
+            &[],
+            false,
+        )?))))
+    }
+}
+#[derive(Clone)]
+struct ReadRunSteeringRefs(RunId);
+impl Query for ReadRunSteeringRefs {
+    type Output = crate::sql::RunSteeringRefs;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_steering_refs(c, self.0)
+    }
+}
+#[derive(Clone)]
 struct ReadFact {
     run: RunId,
     id: FactId,
@@ -1431,6 +2269,18 @@ impl Query for ReadNextDue {
         sql::next_due(c, self.0, self.1, self.2)
     }
 }
+struct ReadLatestIsActive(String);
+impl Query for ReadLatestIsActive {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_is_active(c, self.0)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestRun {
+    pub run: RunId,
+    pub terminal: Option<Terminal>,
+}
 struct ReadLatest(String);
 impl Query for ReadLatest {
     type Output = Option<RunId>;
@@ -1438,8 +2288,14 @@ impl Query for ReadLatest {
         sql::latest(c, self.0)
     }
 }
+struct ReadLatestRuns(Vec<String>);
+impl Query for ReadLatestRuns {
+    type Output = BTreeMap<String, LatestRun>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_runs(c, self.0)
+    }
+}
 struct ReadWork {
-    model_read: bool,
     run: RunId,
     offset: u64,
     limit: u32,
@@ -1447,7 +2303,7 @@ struct ReadWork {
 impl Query for ReadWork {
     type Output = Option<RunObservation>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::work(c, self.run, self.offset, self.limit, self.model_read)
+        sql::work(c, self.run, self.offset, self.limit)
     }
 }
 
@@ -1478,6 +2334,85 @@ impl Query for ReadDriver {
     }
 }
 
+struct ReadDriverToolAdmission {
+    claim: DriverClaim,
+    expected_spec: Option<ContentRef>,
+    tool: ToolKey,
+    verify_owned: Option<ContentRef>,
+}
+impl Query for ReadDriverToolAdmission {
+    type Output = DriverToolAdmission;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let current = self.claim.ticket.slot.current.blocking_read();
+        if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+            return Err(invalid("superseded driver claim"));
+        }
+        if self.claim.purpose() != DriverPurpose::Business {
+            return Err(invalid("Run is no longer executable"));
+        }
+        let run = self.claim.run();
+        let verified_spec = sql::check_live_header(c, run, false, self.expected_spec.as_ref())?;
+        let tool = sql::read_tool_state(c, run, &self.tool)?;
+        let admission_revision = if tool.as_ref().is_some_and(|t| t.admitted) {
+            sql::tool_admission_revision(c, run, self.tool)?
+        } else {
+            None
+        };
+        if let Some(owned) = &self.verify_owned {
+            sql::verify_owned_content(c, run, owned)?;
+        }
+        Ok(DriverToolAdmission {
+            verified_spec,
+            tool,
+            admission_revision,
+        })
+    }
+}
+
+struct CheckLiveAuthority<T> {
+    claim: DriverClaim,
+    allow_stopped: bool,
+    expected_spec: Option<ContentRef>,
+    session_id: String,
+    provider_tool: Option<ProviderToolLookup>,
+    verify_owned: Option<ContentRef>,
+    _session: std::marker::PhantomData<fn() -> T>,
+}
+impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthority<T> {
+    type Output = LiveAuthority<T>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let current = self.claim.ticket.slot.current.blocking_read();
+        if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+            return Err(invalid("superseded driver claim"));
+        }
+        if self.claim.purpose() != DriverPurpose::Business {
+            return Err(invalid("Run is no longer executable"));
+        }
+        let run = self.claim.run();
+        let verified_spec =
+            sql::check_live_header(c, run, self.allow_stopped, self.expected_spec.as_ref())?;
+        let session = maka_event_log::sessions::read_visible_session::<T>(c, &self.session_id)?;
+        let provider_tool = match self.provider_tool {
+            Some(lookup) => Some(sql::read_provider_tool_state(
+                c,
+                run,
+                lookup.attempt,
+                &lookup.call_id,
+            )?),
+            None => None,
+        };
+        if let Some(owned) = &self.verify_owned {
+            sql::verify_owned_content(c, run, owned)?;
+        }
+        Ok(LiveAuthority {
+            verified_spec,
+            session,
+            provider_tool,
+        })
+    }
+}
+
+#[derive(Clone)]
 struct ReadModelItems {
     run: RunId,
     attempt: ModelAttemptId,
@@ -1493,7 +2428,7 @@ impl Query for ReadModelItems {
 
 struct ObserveArtifacts(Append);
 impl Statement for ObserveArtifacts {
-    type Value = Commit;
+    type Value = <Append as Statement>::Value;
     type Output = Commit;
     const PREPARE_OFF_THREAD: bool = true;
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
@@ -1501,13 +2436,17 @@ impl Statement for ObserveArtifacts {
     }
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.0.artifacts = self.0.artifacts.prepare()?;
+        self.0 = self.0.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.0.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.0.execute(c)
     }
-    fn committed(value: Commit) -> Commit {
-        value
+    fn committed(value: Self::Value) -> Commit {
+        Append::committed(value)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
@@ -1528,7 +2467,7 @@ pub struct StopRun {
 impl Statement for StopRun {
     type Value = StopOutcome;
     type Output = StopOutcome;
-    fn execute(self, c: &Connection) -> Result<Prepared<StopOutcome>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<StopOutcome>, StoreError> {
         if !matches!(self.change.fact, Fact::StopRequested { .. }) {
             return Err(invalid("latest-head control accepts StopRequested only"));
         }
@@ -1550,15 +2489,16 @@ impl Statement for StopRun {
             && let Fact::StopRequested { requester, .. } = &self.change.fact
             && !matches!(requester, StopRequester::Internal)
         {
-            crate::queue::stop_queue(c, &view.spec.session_id, self.run, &self.change, requester)?;
+            crate::queue::stop_queue(c, &view.spec.session_id, &self.change, requester)?;
         }
-        let (_, changed) = sql::append(
+        let result = sql::append(
             c,
             self.run,
             Some(Head::from(&view)),
-            &[self.change],
+            std::slice::from_ref(&self.change),
             sql::AppendMaterial {
-                contents: Vec::new(),
+                contents: &[],
+                precomputed_facts: &[],
                 artifacts: &Default::default(),
             },
             &Mode::Control,
@@ -1566,8 +2506,11 @@ impl Statement for StopRun {
         )?;
         Ok(Prepared {
             value: StopOutcome::Requested { latest },
-            changed,
-            notification: sql::notification(c, self.run, changed)?,
+            changed: result.changed,
+            notification: result
+                .notification
+                .with_topic(CommitTopic::RunFinished)
+                .with_topic(CommitTopic::Queue),
         })
     }
     fn committed(value: StopOutcome) -> StopOutcome {
@@ -1577,6 +2520,3 @@ impl Statement for StopRun {
         Admit::isolated_rejection(error)
     }
 }
-
-#[cfg(test)]
-pub(crate) mod stop_tests;

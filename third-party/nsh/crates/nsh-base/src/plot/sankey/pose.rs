@@ -9,7 +9,7 @@ use std::sync::Arc as Shared;
 use nsh_core::prelude::*;
 
 use super::{
-    LinkKey, find,
+    LinkKey,
     layout::{Graph, Ribbon},
     link_keys, node_rect,
 };
@@ -51,6 +51,10 @@ pub(super) struct NodePose {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Pose {
     nodes: Shared<[NodePose]>,
+    /// Sorted by key: each ribbon's canvas looks its own up on each
+    /// drawing, and each move looks every ribbon up in the pose before, so
+    /// a scan per lookup would be quadratic in the links. The order the
+    /// ribbons draw in is the links' (`link_keys`), not this one.
     ribbons: Shared<[(LinkKey, Ribbon)]>,
     min: f32,
 }
@@ -67,13 +71,15 @@ impl Pose {
                 _ => Side::Above,
             },
         });
-        let ribbons = link_keys(graph).into_iter().filter_map(|key| {
-            let link = find(graph, key)?;
-            Some((key, Ribbon::of(graph, link, min)))
-        });
+        let mut ribbons: Vec<(LinkKey, Ribbon)> = link_keys(graph)
+            .into_iter()
+            .map(|(key, i)| (key, Ribbon::of(graph, &graph.links[i], min)))
+            .collect();
+        // The keys are distinct.
+        ribbons.sort_unstable_by_key(|(key, _)| *key);
         Pose {
             nodes: nodes.collect(),
-            ribbons: ribbons.collect(),
+            ribbons: ribbons.into(),
             min,
         }
     }
@@ -85,10 +91,8 @@ impl Pose {
 
     /// Link `key`'s ribbon.
     pub(super) fn ribbon(&self, key: LinkKey) -> Option<Ribbon> {
-        self.ribbons
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, r)| *r)
+        let at = self.ribbons.binary_search_by_key(&key, |(k, _)| *k).ok()?;
+        Some(self.ribbons[at].1)
     }
 
     /// Where node `i` moves from when this pose moves to one where it is
@@ -131,6 +135,7 @@ impl Pose {
                 side: n.side,
             }
         });
+        // In `to`'s order, so sorted by key as well.
         let ribbons = to.ribbons.iter().map(|(key, b)| {
             let a = self.ribbon_from(*key, b, to.min);
             let r = Ribbon {

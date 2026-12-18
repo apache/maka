@@ -28,6 +28,7 @@
 //! | `location` | [`location`] | `Location` | The device's position, read once or watched, once the user allows it (macOS, iOS, the web) |
 //! | `photos` | [`photos`] | `Photos`, `PhotosPicker` | The user's recent photos, read once the user allows it, and the system's photo picker embedded in the layout (iOS) |
 //! | `push` | [`push`] | `Push` | Remote notifications with any push service (iOS; Android through the service's binding) |
+//! | `share` | [`share`] | `Share` | The system's share sheet: text, a link or local files the user sends to another app (iOS, Android, macOS, the web) |
 //! | `speech` | [`speech`] | `Speech` | Speech recognized as the user talks, with interim transcripts (macOS, iOS, Android, Windows, the web) |
 //!
 //! A module is one feature, named as its Rust module (`camera`, `push`);
@@ -47,6 +48,8 @@ pub mod location;
 pub mod photos;
 #[cfg(feature = "push")]
 pub mod push;
+#[cfg(feature = "share")]
+pub mod share;
 #[cfg(feature = "speech")]
 pub mod speech;
 
@@ -71,12 +74,68 @@ fn native(registry: &mut Registry) {
         push::install(registry);
         registry.module::<push::Push>();
     }
+    #[cfg(feature = "share")]
+    registry.module::<share::Share>().fake(
+        share::fake::NAME,
+        std::sync::Arc::new(share::FakeShare::default()),
+    );
     #[cfg(feature = "speech")]
     registry.module::<speech::Speech>().fake(
         speech::fake::NAME,
         std::sync::Arc::new(speech::FakeSpeech::default()),
     );
     let _ = registry;
+}
+
+/// Each module of the features on, registering what [`native`] registers
+/// for it: the prebuilt release runner reaches each through a gate of its
+/// own (`nsh_part_extra_<module>`, `crates/nsh-macos-app/src/main.rs`), so
+/// `nsh package` links only the modules an app turns on. Keep in step with
+/// [`native`].
+#[doc(hidden)]
+pub mod parts {
+    #[allow(unused_imports)]
+    use nsh_core::element::Registry;
+
+    #[cfg(feature = "camera")]
+    pub fn camera(registry: &mut Registry) {
+        registry.module::<super::camera::Camera>();
+    }
+
+    #[cfg(feature = "location")]
+    pub fn location(registry: &mut Registry) {
+        registry.module::<super::location::Location>();
+    }
+
+    #[cfg(feature = "photos")]
+    pub fn photos(registry: &mut Registry) {
+        registry.module::<super::photos::Photos>();
+        registry.register::<super::photos::PhotosPicker>();
+    }
+
+    #[cfg(feature = "push")]
+    pub fn push(registry: &mut Registry) {
+        super::push::install(registry);
+        registry.module::<super::push::Push>();
+    }
+
+    #[cfg(feature = "share")]
+    pub fn share(registry: &mut Registry) {
+        use super::share;
+        registry.module::<share::Share>().fake(
+            share::fake::NAME,
+            std::sync::Arc::new(share::FakeShare::default()),
+        );
+    }
+
+    #[cfg(feature = "speech")]
+    pub fn speech(registry: &mut Registry) {
+        use super::speech;
+        registry.module::<speech::Speech>().fake(
+            speech::fake::NAME,
+            std::sync::Arc::new(speech::FakeSpeech::default()),
+        );
+    }
 }
 
 /// The native components of the features on, registered for each view the

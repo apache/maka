@@ -27,12 +27,73 @@ use crate::{
     store::{Admission, Change, Commit, ContentBlob, Head, Mode, invalid},
 };
 use maka_agent_facts::{durable::*, model::ModelPart};
-use maka_event_log::{StoreError, content};
+use maka_event_log::{
+    CommitTopic, StoreError, content,
+    writeback::{Notification, Prepared},
+};
 pub(crate) use model_evidence::validate_envelope as validate_private_partial_envelope;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    hash::Hash,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+// Process-wide shared bounded caches across writer + SQLite reader threads so
+// identical immutable RunSpec / CompositionSurface blobs are deserialized once
+// and total cross-thread memory stays strictly bounded.
+const SPEC_CACHE_CAPACITY: usize = 512;
+const SURFACE_CACHE_CAPACITY: usize = 128;
+
+struct BoundedCache<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+type SharedBlobCache<V> = Mutex<BoundedCache<(String, u64), Arc<V>>>;
+
+fn spec_cache() -> &'static SharedBlobCache<RunSpec> {
+    static CACHE: OnceLock<SharedBlobCache<RunSpec>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(SPEC_CACHE_CAPACITY)))
+}
+
+fn surface_cache() -> &'static SharedBlobCache<maka_agent_facts::composition::CompositionSurface> {
+    static CACHE: OnceLock<SharedBlobCache<maka_agent_facts::composition::CompositionSurface>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(SURFACE_CACHE_CAPACITY)))
+}
 
 pub(crate) const HEADER_SCHEMA_VERSION: u32 = 2;
 
@@ -44,32 +105,41 @@ const AUTHORITY_BLOCKED: &str = "EXISTS(SELECT 1 FROM agent_blockers authority W
 const RECONCILABLE_WAIT: &str = "
     (json_extract(w.body,'$.reason.kind') IS 'approval' AND (
         EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.approval'))
-        OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=w.run AND t.pending=1 AND json_extract(t.body,'$.approvalRefusal.approval')=json_extract(w.body,'$.reason.approval'))))
+        OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=w.run AND t.pending=1 AND json_extract(maka_content_text(t.body,t.body_encoding),'$.approvalRefusal.approval')=json_extract(w.body,'$.reason.approval'))))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'model' AND EXISTS(
-        SELECT 1 FROM agent_attempts a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.attempt')
-        AND json_extract(a.body,'$.admission') IS NOT NULL
-        AND json_extract(a.body,'$.cleanup.kind') IS 'confirmed'))
+        SELECT 1 FROM (
+            SELECT jsonb(maka_content_text(a.body,a.body_encoding)) AS doc
+            FROM agent_attempts a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.attempt')
+        ) a
+        WHERE json_extract(a.doc,'$.admission') IS NOT NULL
+        AND json_extract(a.doc,'$.cleanup.kind') IS 'confirmed'))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'cell' AND EXISTS(
-        SELECT 1 FROM agent_cells c WHERE c.cell=json_extract(w.body,'$.reason.cell') AND c.run=w.run
-        AND json_extract(c.body,'$.status.kind') IN ('completed','interrupted')
-        AND json_extract(c.body,'$.vmUncertainty') IS NULL
-        AND NOT EXISTS(SELECT 1 FROM json_each(c.body,'$.children') child WHERE NOT (
+        SELECT 1 FROM (
+            SELECT c.cell, c.run, jsonb(maka_content_text(c.body,c.body_encoding)) AS doc
+            FROM agent_cells c WHERE c.cell=json_extract(w.body,'$.reason.cell') AND c.run=w.run
+        ) c
+        WHERE json_extract(c.doc,'$.status.kind') IN ('completed','interrupted')
+        AND json_extract(c.doc,'$.vmUncertainty') IS NULL
+        AND NOT EXISTS(SELECT 1 FROM json_each(c.doc,'$.children') child WHERE NOT (
             json_extract(child.value,'$.rejected') IS NOT NULL
             OR (json_extract(child.value,'$.localResult') IS NOT NULL AND json_extract(child.value,'$.localResult.settlement') IS NOT 'unknown')
             OR (json_extract(child.value,'$.reply.receipt.kind') IS 'recorded' AND json_extract(child.value,'$.reply.receipt.cleanup.kind') IS 'confirmed')))))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'operation' AND EXISTS(
-        SELECT 1 FROM agent_tools t WHERE t.run=w.run
-        AND t.key=json_extract(w.body,'$.reason.tool.attempt')||':'||json_extract(w.body,'$.reason.tool.call')
-        AND json_extract(t.body,'$.original') IS NOT NULL
-        AND json_extract(t.body,'$.receipt.kind') IS 'recorded'
-        AND (json_extract(t.body,'$.receipt.outcome.kind') IN ('returned','not_executed')
-            OR (json_extract(t.body,'$.receipt.outcome.kind') IS 'unknown'
-                AND json_extract(t.body,'$.accepted.outcome.kind') IS 'risk_adjudicated'
+        SELECT 1 FROM (
+            SELECT t.run, jsonb(maka_content_text(t.body,t.body_encoding)) AS doc
+            FROM agent_tools t WHERE t.run=w.run
+            AND t.key=json_extract(w.body,'$.reason.tool.attempt')||':'||json_extract(w.body,'$.reason.tool.call')
+        ) t
+        WHERE json_extract(t.doc,'$.original') IS NOT NULL
+        AND json_extract(t.doc,'$.receipt.kind') IS 'recorded'
+        AND (json_extract(t.doc,'$.receipt.outcome.kind') IN ('returned','not_executed')
+            OR (json_extract(t.doc,'$.receipt.outcome.kind') IS 'unknown'
+                AND json_extract(t.doc,'$.accepted.outcome.kind') IS 'risk_adjudicated'
                 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=t.run
-                    AND b.key=json_extract(t.body,'$.accepted.outcome.blocker')
+                    AND b.key=json_extract(t.doc,'$.accepted.outcome.blocker')
                     AND json_extract(b.body,'$.decision') IS NOT NULL
                     AND json_extract(b.body,'$.decision.scope.kind') IN ('tool','model_replan'))))
-        AND json_extract(t.body,'$.receipt.cleanup.kind') IS 'confirmed'))";
+        AND json_extract(t.doc,'$.receipt.cleanup.kind') IS 'confirmed'))";
 
 fn signed(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("Agent integer exceeds SQLite range"))
@@ -78,7 +148,7 @@ fn column_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn now() -> Result<UnixMillis, StoreError> {
+pub(crate) fn now() -> Result<UnixMillis, StoreError> {
     let value = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid("clock precedes epoch"))?
@@ -105,30 +175,62 @@ fn limit(limit: u32) -> Result<u32, StoreError> {
     }
     Ok(limit)
 }
+type BatchBlobs = HashMap<String, (i64, u64, Option<Arc<[u8]>>)>;
+
 fn put(c: &Connection, blob: &ContentBlob) -> Result<i64, StoreError> {
     blob.store(c)
 }
 fn content_id(c: &Connection, reference: &ContentRef) -> Result<i64, StoreError> {
     reference.validate().map_err(invalid)?;
-    c.prepare_cached("SELECT id FROM contents WHERE content_sha256=? AND length(payload)=?")?
+    c.prepare_cached("SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?")?
         .query_row(params![reference.digest, signed(reference.bytes)?], |row| {
             row.get(0)
         })
         .optional()?
         .ok_or_else(|| invalid("missing canonical content"))
 }
-fn pin(c: &Connection, run: RunId, reference: &ContentRef) -> Result<(), StoreError> {
+fn content_id_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<i64, StoreError> {
+    reference.validate().map_err(invalid)?;
+    if let Some(&(id, bytes, _)) = batch.get(&reference.digest)
+        && bytes == reference.bytes
+    {
+        return Ok(id);
+    }
+    content_id(c, reference)
+}
+fn pin_id(c: &Connection, run: RunId, id: i64) -> Result<(), StoreError> {
     c.prepare_cached(
         "INSERT INTO agent_content_pins(run,content_id) VALUES(?,?) ON CONFLICT DO NOTHING",
     )?
-    .execute(params![run.to_string(), content_id(c, reference)?])?;
+    .execute(params![run.to_string(), id])?;
     Ok(())
 }
-fn insert_blobs(c: &Connection, blobs: Vec<ContentBlob>) -> Result<(), StoreError> {
+pub(crate) fn pin(c: &Connection, run: RunId, reference: &ContentRef) -> Result<(), StoreError> {
+    pin_id(c, run, content_id(c, reference)?)
+}
+fn pin_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    run: RunId,
+    reference: &ContentRef,
+) -> Result<(), StoreError> {
+    pin_id(c, run, content_id_cached(c, batch, reference)?)
+}
+fn insert_blobs(c: &Connection, blobs: &[ContentBlob]) -> Result<BatchBlobs, StoreError> {
+    let mut inserted = HashMap::with_capacity(blobs.len());
     for blob in blobs {
-        put(c, &blob)?;
+        let id = put(c, blob)?;
+        let raw = blob.memory_arc();
+        inserted.insert(
+            blob.reference.digest.clone(),
+            (id, blob.reference.bytes, raw),
+        );
     }
-    Ok(())
+    Ok(inserted)
 }
 pub(super) fn decode<T: DeserializeOwned>(
     c: &Connection,
@@ -139,6 +241,65 @@ pub(super) fn decode<T: DeserializeOwned>(
         content::read(c, &reference.digest)?.ok_or_else(|| invalid("missing canonical bytes"))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
+fn decode_cached<T: DeserializeOwned>(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<T, StoreError> {
+    reference.validate().map_err(invalid)?;
+    if let Some((_, bytes, Some(raw))) = batch.get(&reference.digest)
+        && *bytes == reference.bytes
+    {
+        return Ok(serde_json::from_slice(raw)?);
+    }
+    decode(c, reference)
+}
+fn decode_surface_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<Arc<maka_agent_facts::composition::CompositionSurface>, StoreError> {
+    content_id_cached(c, batch, reference)?;
+    let key = (reference.digest.clone(), reference.bytes);
+    if let Some(cached) = surface_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    let value: maka_agent_facts::composition::CompositionSurface =
+        decode_cached(c, batch, reference)?;
+    let value = Arc::new(value);
+    surface_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, Arc::clone(&value));
+    Ok(value)
+}
+/// Fail-closed extraction of `payload.instructionsRef` from an owned external task descriptor.
+/// Absent or `null` `payload` / `instructionsRef` returns `Ok(None)`; malformed JSON or a
+/// malformed `instructionsRef` returns an error instead of silently dropping pinning/custody.
+pub(crate) fn external_task_instructions_ref(
+    c: &Connection,
+    run: RunId,
+    descriptor: &ContentRef,
+) -> Result<Option<ContentRef>, StoreError> {
+    let raw = owned_content(c, run, descriptor)?;
+    let val: serde_json::Value = serde_json::from_slice(&raw)?;
+    let Some(instr) = val.pointer("/payload/instructionsRef") else {
+        return Ok(None);
+    };
+    if instr.is_null() {
+        return Ok(None);
+    }
+    let instr_ref: ContentRef = serde_json::from_value(instr.clone())
+        .map_err(|e| invalid(format!("invalid external task instructionsRef: {e}")))?;
+    instr_ref.validate().map_err(invalid)?;
+    Ok(Some(instr_ref))
+}
+
 pub(crate) fn owned_content(
     c: &Connection,
     run: RunId,
@@ -153,13 +314,11 @@ pub(crate) fn verify_owned_content(
 ) -> Result<(), StoreError> {
     reference.validate().map_err(invalid)?;
     let owns: bool = c
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_run_content p JOIN contents c ON c.id=p.content_id WHERE p.run=? AND c.content_sha256=? AND length(c.payload)=?)")?
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_run_content p JOIN contents c ON c.id=p.content_id WHERE p.run=? AND c.content_sha256=? AND COALESCE(c.logical_bytes,length(c.payload))=?)",
+        )?
         .query_row(
-            params![
-                run.to_string(),
-                reference.digest,
-                signed(reference.bytes)?
-            ],
+            params![run.to_string(), reference.digest, signed(reference.bytes)?],
             |r| r.get(0),
         )?;
     if !owns {
@@ -173,8 +332,37 @@ pub(crate) fn with_owned_content<T>(
     reference: &ContentRef,
     consume: impl FnOnce(&[u8]) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
+    with_owned_content_sql(
+        c,
+        run,
+        reference,
+        "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_content p JOIN contents c ON c.id=p.content_id WHERE p.run=? AND c.content_sha256=? AND COALESCE(c.logical_bytes,length(c.payload))=?",
+        consume,
+    )
+}
+pub(crate) fn with_owned_content_legacy<T>(
+    c: &Connection,
+    run: RunId,
+    reference: &ContentRef,
+    consume: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    with_owned_content_sql(
+        c,
+        run,
+        reference,
+        "SELECT c.payload FROM agent_run_content p JOIN contents c ON c.id=p.content_id WHERE p.run=? AND c.content_sha256=? AND length(c.payload)=?",
+        consume,
+    )
+}
+fn with_owned_content_sql<T>(
+    c: &Connection,
+    run: RunId,
+    reference: &ContentRef,
+    sql: &str,
+    consume: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     reference.validate().map_err(invalid)?;
-    let mut statement = c.prepare_cached("SELECT c.payload FROM agent_run_content p JOIN contents c ON c.id=p.content_id WHERE p.run=? AND c.content_sha256=? AND length(c.payload)=?")?;
+    let mut statement = c.prepare_cached(sql)?;
     let mut rows = statement.query(params![
         run.to_string(),
         reference.digest,
@@ -190,19 +378,154 @@ pub(crate) fn with_owned_content<T>(
     consume(bytes)
 }
 
-fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), StoreError> {
-    let (v,digest,bytes):(u32,String,Vec<u8>)=c.prepare_cached("SELECT r.schema_version,c.content_sha256,c.payload FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?")?.query_row([run.to_string()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(||invalid("Run not found"))?;
+pub(crate) fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), StoreError> {
+    let run_str = run.to_string();
+    let (v, digest, logical_bytes): (u32, String, i64) = c
+        .prepare_cached(
+            "SELECT r.schema_version,c.content_sha256,COALESCE(c.logical_bytes,length(c.payload))
+             FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+        )?
+        .query_row([&run_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?
+        .ok_or_else(|| invalid("Run not found"))?;
     version(v)?;
+    let bytes_len = u64::try_from(logical_bytes)
+        .map_err(|_| invalid("canonical content length exceeds u64"))?;
+    let key = (digest.clone(), bytes_len);
+    if let Some(cached) = spec_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok((
+            (*cached).clone(),
+            ContentRef {
+                digest,
+                bytes: bytes_len,
+            },
+        ));
+    }
+    let bytes: Vec<u8> = c
+        .prepare_cached(
+            "SELECT maka_content_bytes(c.payload,c.encoding)
+             FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+        )?
+        .query_row([&run_str], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| invalid("Run not found"))?;
+    let actual_len =
+        u64::try_from(bytes.len()).map_err(|_| invalid("canonical content length exceeds u64"))?;
+    if actual_len != bytes_len {
+        return Err(invalid("canonical spec byte length mismatch"));
+    }
     let value: RunSpec = serde_json::from_slice(&bytes)?;
     version(value.schema_version)?;
+    spec_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, Arc::new(value.clone()));
     Ok((
         value,
         ContentRef {
             digest,
-            bytes: u64::try_from(bytes.len())
-                .map_err(|_| invalid("canonical content length exceeds u64"))?,
+            bytes: actual_len,
         },
     ))
+}
+
+pub(crate) fn check_live_header(
+    c: &Connection,
+    run: RunId,
+    allow_stopped: bool,
+    expected_spec: Option<&ContentRef>,
+) -> Result<Option<(RunSpec, ContentRef)>, StoreError> {
+    let run_str = run.to_string();
+    let header: Option<(u32, bool, bool, Option<String>)> = c
+        .prepare_cached(
+            "SELECT schema_version, local, stopped, terminal FROM agent_runs WHERE run=?",
+        )?
+        .query_row([&run_str], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let (schema_version, local, stopped, terminal) =
+        header.ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
+    if schema_version != HEADER_SCHEMA_VERSION {
+        return Err(invalid(
+            "Run indexes have an old projection schema; rebuild required",
+        ));
+    }
+    if !local || (!allow_stopped && stopped) || terminal.is_some() {
+        return Err(invalid("Run is no longer executable"));
+    }
+    if let Some(expected) = expected_spec {
+        let meta: Option<(u32, String, u64)> = c
+            .prepare_cached(
+                "SELECT r.schema_version, c.content_sha256, COALESCE(c.logical_bytes, length(c.payload))
+                 FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+            )?
+            .query_row([&run_str], |r| Ok((r.get(0)?, r.get(1)?, column_u64(r, 2)?)))
+            .optional()?;
+        let (v, digest, bytes) = meta.ok_or_else(|| invalid("Run not found"))?;
+        version(v)?;
+        if digest == expected.digest && bytes == expected.bytes {
+            return Ok(None);
+        }
+    }
+    let (loaded_spec, spec_ref) = spec(c, run)?;
+    if !matches!(loaded_spec.origin, RunOrigin::Local) {
+        return Err(invalid("Run is no longer executable"));
+    }
+    Ok(Some((loaded_spec, spec_ref)))
+}
+
+pub(crate) fn read_provider_tool_state(
+    c: &Connection,
+    run: RunId,
+    attempt: ModelAttemptId,
+    call_id: &str,
+) -> Result<(Option<Attempt>, Option<Tool>), StoreError> {
+    let run_str = run.to_string();
+    let attempt_body: Option<String> = c
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND key=?",
+        )?
+        .query_row(params![&run_str, attempt.to_string()], |row| row.get(0))
+        .optional()?;
+    let loaded_attempt = attempt_body
+        .map(|body| serde_json::from_str::<Attempt>(&body))
+        .transpose()?;
+    let tool_key = format!("{attempt}:{call_id}");
+    let tool_body: Option<String> = c
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
+        )?
+        .query_row(params![&run_str, tool_key], |row| row.get(0))
+        .optional()?;
+    let loaded_tool = tool_body
+        .map(|body| serde_json::from_str::<Tool>(&body))
+        .transpose()?;
+    Ok((loaded_attempt, loaded_tool))
+}
+
+pub(crate) fn read_tool_state(
+    c: &Connection,
+    run: RunId,
+    key: &ToolKey,
+) -> Result<Option<Tool>, StoreError> {
+    let tool_body: Option<String> = c
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
+        )?
+        .query_row(params![run.to_string(), fold::tool_key(key)], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    tool_body
+        .map(|body| serde_json::from_str::<Tool>(&body))
+        .transpose()
+        .map_err(Into::into)
 }
 pub(crate) fn exists(c: &Connection, run: RunId) -> Result<bool, StoreError> {
     Ok(
@@ -219,7 +542,9 @@ pub(crate) fn model_attempt(
     attempt: ModelAttemptId,
 ) -> Result<Attempt, StoreError> {
     let body: String = c
-        .prepare_cached("SELECT body FROM agent_attempts WHERE run=? AND key=?")?
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND key=?",
+        )?
         .query_row(params![run.to_string(), attempt.to_string()], |row| {
             row.get(0)
         })?;
@@ -233,26 +558,54 @@ fn projection_rows<T: DeserializeOwned>(
     keys: &BTreeSet<String>,
     all: bool,
 ) -> Result<Vec<(String, T)>, StoreError> {
-    let query = if all {
-        format!("SELECT key,body FROM {table} WHERE run=?1")
-    } else {
-        format!(
-            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
-        )
-    };
-    let mut statement = c.prepare_cached(&query)?;
-    let keys = serde_json::to_string(keys)?;
-    let mut rows = if all {
-        statement.query(params![run.to_string()])?
-    } else {
-        statement.query(params![run.to_string(), keys])?
-    };
+    let run_str = run.to_string();
     let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        result.push((
-            row.get(0)?,
-            serde_json::from_str(&row.get::<_, String>(1)?)?,
-        ));
+    if all {
+        let query = format!("SELECT key,body FROM {table} WHERE run=?1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else if keys.is_empty() {
+        let query = format!("SELECT key,body FROM {table} WHERE run=?1 AND pending=1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else if keys.len() == 1 {
+        let only = keys.iter().next().expect("single key");
+        let query = format!(
+            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key=?2 AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str, only])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else {
+        let query = format!(
+            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let keys = serde_json::to_string(keys)?;
+        let mut rows = statement.query(params![run_str, keys])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
     }
     Ok(result)
 }
@@ -411,47 +764,108 @@ pub(crate) fn load(
     facts: &[&Fact],
     all: bool,
 ) -> Result<RunView, StoreError> {
+    load_with_admission(c, run, facts, all).map(|(view, _)| view)
+}
+
+fn load_with_admission(
+    c: &Connection,
+    run: RunId,
+    facts: &[&Fact],
+    all: bool,
+) -> Result<(RunView, u64), StoreError> {
     let (spec, spec_ref) = spec(c, run)?;
     let mut view = RunView::admitted(run, spec)?;
     view.spec_ref = Some(spec_ref);
-    let raw=c.prepare_cached("SELECT schema_version,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed FROM agent_runs WHERE run=?")?.query_row([run.to_string()],|r| Ok((r.get::<_,u32>(0)?,column_u64(r,1)?,column_u64(r,2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,column_u64(r,5)?,r.get::<_,u32>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,bool>(11)?,r.get::<_,String>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,Option<String>>(14)?,r.get::<_,Option<String>>(15)?,r.get::<_,Option<String>>(16)?))).optional()?.ok_or_else(||invalid("Run indexes are absent; explicit rebuild required"))?;
-    if raw.0 != HEADER_SCHEMA_VERSION {
+    struct HeaderRow {
+        schema_version: u32,
+        admission_sequence: u64,
+        revision: u64,
+        control_version: u64,
+        stopped: bool,
+        terminal: Option<String>,
+        tokens: u64,
+        retries: u32,
+        retry_due_at: Option<i64>,
+        retry_pending: Option<String>,
+        current_step: Option<String>,
+        current_attempt: Option<String>,
+        cancelled_by_risk: bool,
+        replans: String,
+        baseline: Option<String>,
+        external: Option<String>,
+        stop_request: Option<String>,
+        stop_assessed: Option<String>,
+        retry_phase: String,
+        finish_requested: bool,
+        proactive_summary: Option<String>,
+        output_limit_continuations: u32,
+        retry_streak: String,
+    }
+    let raw = c
+        .prepare_cached(
+            "SELECT schema_version,admission_sequence,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak FROM agent_runs WHERE run=?",
+        )?
+        .query_row([run.to_string()], |r| {
+            Ok(HeaderRow {
+                schema_version: r.get(0)?,
+                admission_sequence: column_u64(r, 1)?,
+                revision: column_u64(r, 2)?,
+                control_version: column_u64(r, 3)?,
+                stopped: r.get(4)?,
+                terminal: r.get(5)?,
+                tokens: column_u64(r, 6)?,
+                retries: r.get(7)?,
+                retry_due_at: r.get(8)?,
+                retry_pending: r.get(9)?,
+                current_step: r.get(10)?,
+                current_attempt: r.get(11)?,
+                cancelled_by_risk: r.get(12)?,
+                replans: r.get(13)?,
+                baseline: r.get(14)?,
+                external: r.get(15)?,
+                stop_request: r.get(16)?,
+                stop_assessed: r.get(17)?,
+                retry_phase: r.get(18)?,
+                finish_requested: r.get(19)?,
+                proactive_summary: r.get(20)?,
+                output_limit_continuations: r.get(21)?,
+                retry_streak: r.get(22)?,
+            })
+        })
+        .optional()?
+        .ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
+    if raw.schema_version != HEADER_SCHEMA_VERSION {
         return Err(invalid(
             "Run indexes have an old projection schema; rebuild required",
         ));
     }
-    let (phase, finish, proactive_summary, output_limit_continuations, retry_streak): (
-        String,
-        bool,
-        Option<String>,
-        u32,
-        String,
-    ) = c.query_row(
-        "SELECT retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak FROM agent_runs WHERE run=?",
-        [run.to_string()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    view.retry_phase = identity(phase)?;
-    view.finish_requested = finish;
-    view.proactive_summary = proactive_summary.map(identity).transpose()?;
-    view.output_limit_continuations = output_limit_continuations;
-    view.retry_streak = serde_json::from_str(&retry_streak)?;
-    view.revision = raw.1;
-    view.control_version = raw.2;
-    view.stopped = raw.3;
-    view.terminal = raw.4.map(|v| serde_json::from_str(&v)).transpose()?;
-    view.tokens = raw.5;
-    view.retries = raw.6;
-    view.retry_due_at = raw.7.map(UnixMillis);
-    view.retry_pending = raw.8.map(identity).transpose()?;
-    view.current_step = raw.9.map(identity).transpose()?;
-    view.current_attempt = raw.10.map(identity).transpose()?;
-    view.cancelled_by_risk = raw.11;
-    view.replans = serde_json::from_str(&raw.12)?;
-    view.baseline = raw.13.map(|body| serde_json::from_str(&body)).transpose()?;
-    view.external = raw.14.map(|body| serde_json::from_str(&body)).transpose()?;
-    view.stop_request = raw.15.map(identity).transpose()?;
-    view.stop_assessed = raw.16.map(identity).transpose()?;
+    view.retry_phase = identity(raw.retry_phase)?;
+    view.finish_requested = raw.finish_requested;
+    view.proactive_summary = raw.proactive_summary.map(identity).transpose()?;
+    view.output_limit_continuations = raw.output_limit_continuations;
+    view.retry_streak = serde_json::from_str(&raw.retry_streak)?;
+    view.revision = raw.revision;
+    view.control_version = raw.control_version;
+    view.stopped = raw.stopped;
+    view.terminal = raw.terminal.map(|v| serde_json::from_str(&v)).transpose()?;
+    view.tokens = raw.tokens;
+    view.retries = raw.retries;
+    view.retry_due_at = raw.retry_due_at.map(UnixMillis);
+    view.retry_pending = raw.retry_pending.map(identity).transpose()?;
+    view.current_step = raw.current_step.map(identity).transpose()?;
+    view.current_attempt = raw.current_attempt.map(identity).transpose()?;
+    view.cancelled_by_risk = raw.cancelled_by_risk;
+    view.replans = serde_json::from_str(&raw.replans)?;
+    view.baseline = raw
+        .baseline
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
+    view.external = raw
+        .external
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
+    view.stop_request = raw.stop_request.map(identity).transpose()?;
+    view.stop_assessed = raw.stop_assessed.map(identity).transpose()?;
     if !all
         && !facts.is_empty()
         && facts.iter().all(|fact| {
@@ -466,7 +880,7 @@ pub(crate) fn load(
         {
             view.blockers.insert(identity(key)?, value);
         }
-        return Ok(view);
+        return Ok((view, raw.admission_sequence));
     }
     if let Some(task) = &mut view.external {
         task.effects = crate::external_effects::load_run(c, run, facts, all)?;
@@ -506,7 +920,26 @@ pub(crate) fn load(
     {
         targets.attempts.insert(attempt.to_string());
     }
-    let charged: Vec<String> = c.prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE owner=? AND session=? AND kind='retry_charged' AND run=? AND sequence>=(SELECT sequence FROM agent_facts WHERE run=? AND revision=1) AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?.query_map(params![serde_json::to_string(&view.spec.owner)?,view.spec.session_id,run.to_string(),run.to_string(),run.to_string(),signed(view.revision)?],|r|r.get(0))?.collect::<Result<_,_>>()?;
+    let charged: Vec<String> = if view.retries == 0 {
+        Vec::new()
+    } else {
+        match crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)? {
+            Some(namespace_id) => c
+                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND kind NOT IN ('cell','external_task_observed','external_effect') AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
+                .query_map(
+                    params![
+                        namespace_id,
+                        run.to_string(),
+                        signed(raw.admission_sequence)?,
+                        run.to_string(),
+                        signed(view.revision)?
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        }
+    };
     targets.attempts.extend(charged);
     for (id, replan) in &view.replans {
         targets.blockers.insert(id.to_string());
@@ -521,7 +954,9 @@ pub(crate) fn load(
     for (key, value) in projection_rows::<Wait>(c, "agent_waits", run, &targets.waits, all)? {
         view.waits.insert(identity(key)?, value);
     }
-    for (key, value) in projection_rows::<Tool>(c, "agent_tools", run, &targets.tools, all)? {
+    for (key, value) in
+        compressed_projection_rows::<Tool>(c, "agent_tools", run, &targets.tools, all)?
+    {
         targets.attempts.insert(value.key.attempt.to_string());
         if let Some(ToolDecision::Approved {
             approval: Some(approval),
@@ -533,7 +968,7 @@ pub(crate) fn load(
         view.tools.insert(key, value);
     }
     for (key, value) in
-        projection_rows::<Attempt>(c, "agent_attempts", run, &targets.attempts, all)?
+        compressed_projection_rows::<Attempt>(c, "agent_attempts", run, &targets.attempts, all)?
     {
         targets.steps.insert(value.step.to_string());
         view.attempts.insert(identity(key)?, value);
@@ -571,8 +1006,62 @@ pub(crate) fn load(
     {
         view.approvals.insert(identity(key)?, value);
     }
-    Ok(view)
+    Ok((view, raw.admission_sequence))
 }
+fn compressed_projection_rows<T: DeserializeOwned>(
+    c: &Connection,
+    table: &str,
+    run: RunId,
+    keys: &BTreeSet<String>,
+    all: bool,
+) -> Result<Vec<(String, T)>, StoreError> {
+    let run_str = run.to_string();
+    let mut result = Vec::new();
+    let decode = |row: &rusqlite::Row<'_>| -> Result<(String, T), StoreError> {
+        let key: String = row.get(0)?;
+        let enc: i64 = row.get(2)?;
+        let body = maka_event_log::content::decode_inline_text(row.get_ref(1)?, enc)?;
+        Ok((key, serde_json::from_str(&body)?))
+    };
+    if all {
+        let query = format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else if keys.is_empty() {
+        let query =
+            format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else if keys.len() == 1 {
+        let only = keys.iter().next().expect("single key");
+        let query = format!(
+            "SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND key=?2 AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str, only])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else {
+        let query = format!(
+            "SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let keys = serde_json::to_string(keys)?;
+        let mut rows = statement.query(params![run_str, keys])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    }
+    Ok(result)
+}
+
 fn upsert<T: Serialize>(
     c: &Connection,
     table: &str,
@@ -582,6 +1071,57 @@ fn upsert<T: Serialize>(
     value: &T,
 ) -> Result<(), StoreError> {
     c.prepare_cached(&format!("INSERT INTO {table}(run,key,pending,body) VALUES(?,?,?,?) ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,body=excluded.body WHERE body<>excluded.body OR pending<>excluded.pending"))?.execute(params![run.to_string(),key.to_string(),pending,serde_json::to_string(value)?])?;
+    Ok(())
+}
+
+fn upsert_tool(
+    c: &Connection,
+    run: RunId,
+    key: impl ToString,
+    pending: bool,
+    value: &Tool,
+) -> Result<(), StoreError> {
+    let raw = serde_json::to_string(value)?;
+    let encoded = maka_event_log::content::encode(raw.as_bytes())?;
+    c.prepare_cached(
+        "INSERT INTO agent_tools(run,key,pending,body,body_encoding) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,body=excluded.body,body_encoding=excluded.body_encoding
+         WHERE body<>excluded.body OR body_encoding<>excluded.body_encoding OR pending<>excluded.pending",
+    )?
+    .execute(params![
+        run.to_string(),
+        key.to_string(),
+        pending,
+        encoded.payload.as_ref(),
+        encoded.encoding,
+    ])?;
+    Ok(())
+}
+
+fn upsert_attempt(
+    c: &Connection,
+    run: RunId,
+    key: impl ToString,
+    pending: bool,
+    value: &Attempt,
+) -> Result<(), StoreError> {
+    let cleanup_pending = value.admission.is_some()
+        && value.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed;
+    let raw = serde_json::to_string(value)?;
+    let encoded = maka_event_log::content::encode(raw.as_bytes())?;
+    c.prepare_cached(
+        "INSERT INTO agent_attempts(run,key,pending,cleanup_pending,body,body_encoding) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,cleanup_pending=excluded.cleanup_pending,body=excluded.body,body_encoding=excluded.body_encoding
+         WHERE body<>excluded.body OR body_encoding<>excluded.body_encoding OR pending<>excluded.pending OR cleanup_pending<>excluded.cleanup_pending",
+    )?
+    .execute(params![
+        run.to_string(),
+        key.to_string(),
+        pending,
+        cleanup_pending,
+        encoded.payload.as_ref(),
+        encoded.encoding,
+    ])?;
     Ok(())
 }
 #[derive(Serialize)]
@@ -594,6 +1134,8 @@ struct ExternalHeader<'a> {
     admitted: bool,
     binding: &'a Option<ContentRef>,
     observed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_title: &'a Option<String>,
     closed: &'a Option<fold::ExternalClosure>,
     cleanup: &'a maka_plugin_core::operation::OperationCleanup,
     cleanup_not_before: Option<UnixMillis>,
@@ -607,6 +1149,7 @@ fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Erro
         admitted: task.admitted,
         binding: &task.binding,
         observed: task.observed,
+        session_title: &task.session_title,
         closed: &task.closed,
         cleanup: &task.cleanup,
         cleanup_not_before: task.cleanup_not_before,
@@ -617,30 +1160,84 @@ fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
     let admission_sequence: u64 = c
         .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
         .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
-    c.prepare_cached("INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run) DO UPDATE SET schema_version=excluded.schema_version,revision=excluded.revision,control_version=excluded.control_version,stopped=excluded.stopped,terminal=excluded.terminal,tokens=excluded.tokens,retries=excluded.retries,retry_due_at=excluded.retry_due_at,retry_pending=excluded.retry_pending,current_step=excluded.current_step,current_attempt=excluded.current_attempt,cancelled_by_risk=excluded.cancelled_by_risk,replans=excluded.replans,baseline=excluded.baseline,external=excluded.external,stop_request=excluded.stop_request,stop_assessed=excluded.stop_assessed")?.execute(params![view.run.to_string(),HEADER_SCHEMA_VERSION,serde_json::to_string(&view.spec.owner)?,view.spec.session_id,signed(admission_sequence)?,matches!(view.spec.origin,RunOrigin::Local),signed(view.revision)?,signed(view.control_version)?,view.stopped,view.terminal.as_ref().map(serde_json::to_string).transpose()?,signed(view.tokens)?,view.retries,view.retry_due_at.map(|t|t.0),view.retry_pending.map(|v|v.to_string()),view.current_step.map(|v|v.to_string()),view.current_attempt.map(|v|v.to_string()),view.cancelled_by_risk,serde_json::to_string(&view.replans)?,view.baseline.as_ref().map(serde_json::to_string).transpose()?,view.external.as_ref().map(external_header).transpose()?,view.stop_request.map(|id|id.to_string()),view.stop_assessed.map(|id|id.to_string())])?;
-    c.execute(
-        "UPDATE agent_runs SET retry_phase=?,finish_requested=?,proactive_summary=?,output_limit_continuations=?,retry_streak=? WHERE run=?",
-        params![
-            match view.retry_phase {
-                maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary => "primary",
-                maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback =>
-                    "fallback",
-            },
-            view.finish_requested(),
-            view.proactive_summary.map(|attempt| attempt.to_string()),
-            view.output_limit_continuations,
-            serde_json::to_string(&view.retry_streak)?,
-            view.run.to_string()
-        ],
-    )?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    persist_known(c, view, admission_sequence, &owner_json)
+}
+
+fn persist_known(
+    c: &Connection,
+    view: &RunView,
+    admission_sequence: u64,
+    owner_json: &str,
+) -> Result<(), StoreError> {
+    let run_str = view.run.to_string();
+    let retry_phase = match view.retry_phase {
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary => "primary",
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback => "fallback",
+    };
+    c.prepare_cached(
+        "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(run) DO UPDATE SET
+           schema_version=excluded.schema_version,
+           revision=excluded.revision,
+           control_version=excluded.control_version,
+           stopped=excluded.stopped,
+           terminal=excluded.terminal,
+           tokens=excluded.tokens,
+           retries=excluded.retries,
+           retry_due_at=excluded.retry_due_at,
+           retry_pending=excluded.retry_pending,
+           current_step=excluded.current_step,
+           current_attempt=excluded.current_attempt,
+           cancelled_by_risk=excluded.cancelled_by_risk,
+           replans=excluded.replans,
+           baseline=excluded.baseline,
+           external=excluded.external,
+           stop_request=excluded.stop_request,
+           stop_assessed=excluded.stop_assessed,
+           retry_phase=excluded.retry_phase,
+           finish_requested=excluded.finish_requested,
+           proactive_summary=excluded.proactive_summary,
+           output_limit_continuations=excluded.output_limit_continuations,
+           retry_streak=excluded.retry_streak",
+    )?
+    .execute(params![
+        run_str,
+        HEADER_SCHEMA_VERSION,
+        owner_json,
+        view.spec.session_id,
+        signed(admission_sequence)?,
+        matches!(view.spec.origin, RunOrigin::Local),
+        signed(view.revision)?,
+        signed(view.control_version)?,
+        view.stopped,
+        view.terminal.as_ref().map(serde_json::to_string).transpose()?,
+        signed(view.tokens)?,
+        view.retries,
+        view.retry_due_at.map(|t| t.0),
+        view.retry_pending.map(|v| v.to_string()),
+        view.current_step.map(|v| v.to_string()),
+        view.current_attempt.map(|v| v.to_string()),
+        view.cancelled_by_risk,
+        serde_json::to_string(&view.replans)?,
+        view.baseline.as_ref().map(serde_json::to_string).transpose()?,
+        view.external.as_ref().map(external_header).transpose()?,
+        view.stop_request.map(|id| id.to_string()),
+        view.stop_assessed.map(|id| id.to_string()),
+        retry_phase,
+        view.finish_requested(),
+        view.proactive_summary.map(|attempt| attempt.to_string()),
+        view.output_limit_continuations,
+        serde_json::to_string(&view.retry_streak)?,
+    ])?;
     for (key, value) in &view.steps {
         upsert(c, "agent_steps", view.run, key, false, value)?;
     }
     let failed = view.terminal == Some(Terminal::Failed);
     for (key, value) in &view.attempts {
-        upsert(
+        upsert_attempt(
             c,
-            "agent_attempts",
             view.run,
             key,
             fold::attempt_unsettled(value)
@@ -649,9 +1246,8 @@ fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
         )?;
     }
     for (key, value) in &view.tools {
-        upsert(
+        upsert_tool(
             c,
-            "agent_tools",
             view.run,
             key,
             if failed {
@@ -689,6 +1285,7 @@ fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
 }
 fn validate_request(
     c: &Connection,
+    batch: &BatchBlobs,
     view: &RunView,
     step: StepId,
     reference: &ContentRef,
@@ -699,18 +1296,17 @@ fn validate_request(
         .prepare_cached("SELECT run,content_id FROM agent_request_specs WHERE step=?")?
         .query_row([step.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let id = content_id(c, reference)?;
+    let id = content_id_cached(c, batch, reference)?;
     if existing
         .as_ref()
         .is_some_and(|(run, content)| *run != view.run.to_string() || *content != id)
     {
         return Err(StoreError::EventConflict);
     }
-    let request: RequestSpec = decode(c, reference)?;
+    let request: RequestSpec = decode_cached(c, batch, reference)?;
     version(request.schema_version)?;
     request.accounting.validate().map_err(invalid)?;
-    let surface: maka_agent_facts::composition::CompositionSurface =
-        decode(c, &request.composition.surface)?;
+    let surface = decode_surface_cached(c, batch, &request.composition.surface)?;
     request.composition.validate(&surface).map_err(invalid)?;
     let fallback = if proactive {
         compaction::validate_proactive_request(c, view, &request, &surface)?;
@@ -772,7 +1368,7 @@ fn validate_request(
         }
     }
     for reference in request.content_refs() {
-        pin(c, view.run, reference)?;
+        pin_cached(c, batch, view.run, reference)?;
     }
     if !proactive
         && adjudications.is_empty()
@@ -862,7 +1458,7 @@ fn validate_private_provider_effect(
         .get(attempt)
         .ok_or_else(|| invalid("private provider effect has no original model attempt"))?;
     let (schema,step,purpose): (u32,String,String) = c.query_row(
-        "SELECT json_extract(CAST(b.payload AS TEXT),'$.schemaVersion'),json_extract(CAST(b.payload AS TEXT),'$.step'),json_extract(CAST(b.payload AS TEXT),'$.accounting.purpose') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
+        "SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.schemaVersion'),json_extract(maka_content_text(b.payload,b.encoding),'$.step'),json_extract(maka_content_text(b.payload,b.encoding),'$.accounting.purpose') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
         params![view.run.to_string(),original.step.to_string()],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     )?;
     version(schema)?;
@@ -885,10 +1481,13 @@ fn validate_request_lineage(
     use maka_agent_facts::context::ModelPurpose;
     crate::store::fallback::validate_codex_fallback(c, view, incoming)?;
     let previous = view.current_step.map(|step| {
-        let (schema, original, purpose, recovery): (u32, String, String, Option<String>) = c.query_row(
-            "SELECT json_extract(CAST(b.payload AS TEXT),'$.schemaVersion'),json_extract(CAST(b.payload AS TEXT),'$.step'),json_extract(CAST(b.payload AS TEXT),'$.accounting.purpose'),json_extract(CAST(b.payload AS TEXT),'$.compactionRecovery') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
-            params![view.run.to_string(), step.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        )?;
+        let (schema, original, purpose, recovery): (u32, String, String, Option<String>) = c
+            .prepare_cached(
+                "SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.schemaVersion'),json_extract(maka_content_text(b.payload,b.encoding),'$.step'),json_extract(maka_content_text(b.payload,b.encoding),'$.accounting.purpose'),json_extract(maka_content_text(b.payload,b.encoding),'$.compactionRecovery') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
+            )?
+            .query_row(params![view.run.to_string(), step.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
         version(schema)?;
         if identity::<StepId>(original)? != step { return Err(invalid("current request belongs to another Step")); }
         let purpose: ModelPurpose = identity(purpose)?;
@@ -990,6 +1589,7 @@ fn validate_request_lineage(
             || incoming.effective_source_digest != frozen.effective_source_digest
             || incoming.composition != frozen.composition
             || incoming.provenance != frozen.provenance
+            || incoming.tool_contracts != frozen.tool_contracts
             || incoming.projection != frozen.projection
             || incoming.adjudications != frozen.adjudications
             || incoming.steering != frozen.steering
@@ -1049,18 +1649,50 @@ fn validate_cell_recovery(
     }
     Ok(())
 }
-fn record(c: &Connection, fact: &RecordedFact) -> Result<(), StoreError> {
-    let body = ContentBlob::json(fact)?;
-    let id = put(c, &body)?;
+#[allow(clippy::too_many_arguments)]
+fn record_known(
+    c: &Connection,
+    batch: &BatchBlobs,
+    spec: &RunSpec,
+    owner_json: &str,
+    admission_sequence: Option<u64>,
+    fact: &RecordedFact,
+    precomputed: Option<&ContentBlob>,
+    attempts: Option<&std::collections::BTreeMap<ModelAttemptId, Attempt>>,
+    cells: Option<
+        &std::collections::BTreeMap<
+            maka_agent_facts::cells::CellId,
+            maka_agent_facts::cells::CellView,
+        >,
+    >,
+    history_cursor: &mut Option<crate::session_history::HistoryBatchCursor>,
+) -> Result<u64, StoreError> {
+    let owned_body;
+    let body = match precomputed {
+        Some(blob) => blob,
+        None => {
+            owned_body = ContentBlob::json(fact)?;
+            &owned_body
+        }
+    };
+    let id = put(c, body)?;
     c.prepare_cached("INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)")?.execute(params![fact.id.to_string(),fact.run.to_string(),signed(fact.revision)?,fact.schema_version,fact.at.0,id])?;
-    pin(c, fact.run, &body.reference)?;
+    let sequence = u64::try_from(c.last_insert_rowid())
+        .map_err(|_| invalid("canonical fact sequence exceeds u64"))?;
+    let admission_seq = admission_sequence.unwrap_or(sequence);
     for reference in fact.fact.content_refs() {
-        pin(c, fact.run, reference)?;
+        pin_cached(c, batch, fact.run, reference)?;
+    }
+    if let Fact::ExternalTaskPrepared { descriptor, .. }
+    | Fact::ExternalTaskBound { descriptor, .. } = &fact.fact
+        && let Some(instr_ref) = external_task_instructions_ref(c, fact.run, descriptor)?
+    {
+        pin_cached(c, batch, fact.run, &instr_ref)?;
     }
     if let Fact::StepPrepared { step, request, .. }
     | Fact::ProactiveSummaryPrepared { step, request, .. } = &fact.fact
     {
-        c.prepare_cached("INSERT INTO agent_request_specs(step,run,content_id) VALUES(?,?,?) ON CONFLICT(step) DO NOTHING")?.execute(params![step.to_string(),fact.run.to_string(),content_id(c,request)?])?;
+        c.prepare_cached("INSERT INTO agent_request_specs(step,run,content_id) VALUES(?,?,?) ON CONFLICT(step) DO NOTHING")?.execute(params![step.to_string(),fact.run.to_string(),content_id_cached(c,batch,request)?])?;
     }
     if let Fact::ModelAttemptPrepared { attempt, step }
     | Fact::ProactiveSummaryPrepared { attempt, step, .. } = &fact.fact
@@ -1092,8 +1724,19 @@ fn record(c: &Connection, fact: &RecordedFact) -> Result<(), StoreError> {
         }
         c.prepare_cached("INSERT INTO agent_operation_pins(run,tool,reference_json) VALUES(?,?,?) ON CONFLICT DO NOTHING")?.execute(params![fact.run.to_string(),key,encoded])?;
     }
-    crate::session_history::index(c, fact)?;
-    Ok(())
+    crate::session_history::index_new_fact(
+        c,
+        spec,
+        owner_json,
+        admission_seq,
+        sequence,
+        &body.reference.digest,
+        fact,
+        attempts,
+        cells,
+        history_cursor,
+    )?;
+    Ok(sequence)
 }
 fn fact_sequence(c: &Connection, fact: &RecordedFact) -> Result<u64, StoreError> {
     c.prepare_cached("SELECT sequence FROM agent_facts WHERE id=? AND run=?")?
@@ -1114,29 +1757,94 @@ fn index_non_recall(
     Ok(())
 }
 
-fn index_recall(
+fn tool_write_after_model_cleanup(
     c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-) -> Result<(), StoreError> {
-    crate::recall::index_fact(c, spec, fact, sequence)?;
-    crate::recall::index_sources(c, spec, sequence)?;
-    Ok(())
+    run: RunId,
+    expected: Head,
+    actual: Head,
+    changes: &[Change],
+) -> Result<bool, StoreError> {
+    if expected.control_version != actual.control_version
+        || actual.revision.checked_sub(1) != Some(expected.revision)
+    {
+        return Ok(false);
+    }
+    let attempt = match changes {
+        [
+            Change {
+                fact:
+                    Fact::ToolDecided {
+                        tool,
+                        decision: ToolDecision::Approved { .. },
+                    }
+                    | Fact::ToolAdmitted { tool },
+                ..
+            },
+        ] => tool.attempt,
+        [
+            Change {
+                fact: Fact::ApprovalConsumed { tool, .. },
+                ..
+            },
+            Change {
+                fact: Fact::ToolAdmitted { tool: admitted },
+                ..
+            },
+        ] if tool == admitted => tool.attempt,
+        pair_changes if !pair_changes.is_empty() && pair_changes.len().is_multiple_of(2) => {
+            let mut batch_attempt = None;
+            for pair in pair_changes.as_chunks::<2>().0 {
+                let [
+                    Change {
+                        fact:
+                            Fact::ToolDecided {
+                                tool,
+                                decision: ToolDecision::Approved { approval: None, .. },
+                            },
+                        ..
+                    },
+                    Change {
+                        fact: Fact::ToolAdmitted { tool: admitted },
+                        ..
+                    },
+                ] = pair
+                else {
+                    return Ok(false);
+                };
+                if tool != admitted {
+                    return Ok(false);
+                }
+                match batch_attempt {
+                    None => batch_attempt = Some(tool.attempt),
+                    Some(prev) if prev != tool.attempt => return Ok(false),
+                    _ => {}
+                }
+            }
+            batch_attempt.expect("non-empty paired tool admission")
+        }
+        _ => return Ok(false),
+    };
+    // Confirmed cleanup can resolve an old obligation, but cannot revoke a
+    // tool's authority. Any other intervening fact still invalidates the plan.
+    Ok(matches!(
+        history(c, run, expected.revision, 1)?.as_slice(),
+        [RecordedFact {
+            revision,
+            fact: Fact::ModelCleanupObserved {
+                attempt: cleaned,
+                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+            },
+            ..
+        }] if *revision == actual.revision && *cleaned == attempt
+    ))
 }
 
-fn index_derived(c: &Connection, spec: &RunSpec, fact: &RecordedFact) -> Result<(), StoreError> {
-    let sequence = fact_sequence(c, fact)?;
-    index_non_recall(c, spec, fact, sequence)?;
-    index_recall(c, spec, fact, sequence)?;
-    Ok(())
-}
 pub(crate) fn fact(
     c: &Connection,
     run: RunId,
     id: FactId,
 ) -> Result<Option<RecordedFact>, StoreError> {
-    let raw:Option<(u32,Vec<u8>)>=c.prepare_cached("SELECT f.schema_version,c.payload FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.id=? AND f.run=?")?.query_row(params![id.to_string(),run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let raw:Option<(u32,Vec<u8>)>=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.id=? AND f.run=?")?.query_row(params![id.to_string(),run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     raw.map(|(v, bytes)| {
         version(v)?;
         let fact: RecordedFact = serde_json::from_slice(&bytes)?;
@@ -1149,6 +1857,8 @@ pub(crate) fn fact(
     .transpose()
 }
 pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, bool), StoreError> {
+    let admit_owner = serde_json::to_string(&admission.spec.owner)?;
+    crate::cold_archive::ensure_thawed_in_tx(c, &admit_owner, &admission.spec.session_id)?;
     let blob = ContentBlob::json(&admission.spec)?;
     let expected = Fact::RunAdmitted {
         spec: blob.reference.clone(),
@@ -1193,6 +1903,21 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         ));
     }
     if matches!(view.spec.origin, RunOrigin::Local) {
+        // A descendant may start between Goal dispatch and queue consumption.
+        if matches!(view.spec.trigger, Trigger::Goal { .. }) {
+            let completion_owner = admission
+                .goal_completion_owner
+                .as_deref()
+                .ok_or_else(|| invalid("Goal admission requires its completion scope"))?;
+            if !crate::store::quiescence::descendants_idle(
+                c,
+                &view.spec.owner,
+                &view.spec.session_id,
+                completion_owner,
+            )? {
+                return Err(StoreError::SessionBusy);
+            }
+        }
         // Late receipts and a successor admission share the same Root transaction.
         let prior: Option<String> = c.prepare_cached(
             "SELECT run FROM (SELECT run,terminal,cancelled_by_risk FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1)
@@ -1207,11 +1932,12 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     if let Some(guard) = &admission.guard {
         guard.validate(c, admission.run, &view.spec)?;
     }
-    insert_blobs(c, admission.contents)?;
+    let batch_blobs = insert_blobs(c, &admission.contents)?;
     let id = put(c, &blob)?;
-    c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,serde_json::to_string(&view.spec.owner)?,view.spec.session_id,id])?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,&owner_json,view.spec.session_id,id])?;
     for reference in view.spec.content_refs() {
-        pin(c, view.run, reference)?;
+        pin_cached(c, &batch_blobs, view.run, reference)?;
     }
     let recorded = RecordedFact {
         schema_version: SCHEMA_VERSION,
@@ -1222,9 +1948,28 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         fact: expected,
     };
     view.apply(&recorded)?;
-    record(c, &recorded)?;
+    let mut history_cursor = None;
+    let sequence = record_known(
+        c,
+        &batch_blobs,
+        &view.spec,
+        &owner_json,
+        None,
+        &recorded,
+        None,
+        Some(&view.attempts),
+        Some(&view.cells),
+        &mut history_cursor,
+    )?;
     crate::artifacts::admit(c, view.run, &view.spec, recorded.id)?;
-    crate::session_history::index_retained(c, &recorded)?;
+    crate::session_history::index_retained_known(
+        c,
+        &view.spec.owner,
+        &view.spec.session_id,
+        &recorded,
+        sequence,
+        None,
+    )?;
     crate::session_history::admit_continuation(c, &view, &recorded)?;
     if let Some(consume) = &admission.queue {
         crate::queue::consume(
@@ -1236,9 +1981,23 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
             admission.at,
         )?;
     }
-    let sequence = fact_sequence(c, &recorded)?;
-    index_non_recall(c, &view.spec, &recorded, sequence)?;
-    persist(c, &view)?;
+    crate::session_catalog::index_batch(
+        c,
+        &view.spec,
+        &owner_json,
+        sequence,
+        &[(&recorded, sequence)],
+    )?;
+    persist_known(c, &view, sequence, &owner_json)?;
+    if !matches!(view.spec.backend, BackendSpec::Model { .. })
+        && crate::session_catalog::sets_message_backend(&view.spec)
+    {
+        crate::memory::automatic::revocation::implicit_backend(
+            c,
+            &owner_json,
+            &view.spec.session_id,
+        )?;
+    }
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -1253,9 +2012,6 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     {
         crate::queue::deliver_held(c, &view, admission.id, admission.at)?;
     }
-    // Keep Recall FTS5 writes last so preceding ON CONFLICT upserts do not
-    // open implicit statement savepoints that force mid-statement fts5IndexFlush.
-    index_recall(c, &view.spec, &recorded, sequence)?;
     Ok((
         Commit {
             head: Head::from(&view),
@@ -1265,7 +2021,8 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     ))
 }
 pub(crate) struct AppendMaterial<'a> {
-    pub contents: Vec<ContentBlob>,
+    pub contents: &'a [ContentBlob],
+    pub precomputed_facts: &'a [(u64, ContentBlob)],
     pub artifacts: &'a crate::artifacts::ArtifactBatch,
 }
 
@@ -1277,15 +2034,16 @@ pub(crate) fn append(
     material: AppendMaterial<'_>,
     mode: &Mode,
     steering: Option<&crate::queue::Consume>,
-) -> Result<(Commit, bool), StoreError> {
+) -> Result<Prepared<Commit>, StoreError> {
     let AppendMaterial {
         contents,
+        precomputed_facts,
         artifacts,
     } = material;
     if changes.is_empty() {
         return Err(invalid("empty canonical batch"));
     }
-    if let Mode::Driver(claim) = mode {
+    if let Mode::Driver(claim, _) = mode {
         if claim.purpose() == crate::store::DriverPurpose::LateModelCleanup {
             let empty_artifacts = match artifacts {
                 crate::artifacts::ArtifactBatch::Pending(items) => items.is_empty(),
@@ -1306,7 +2064,7 @@ pub(crate) fn append(
                         "model cleanup claim accepts only original admitted cleanup proof",
                     ));
                 };
-                let admitted = c.prepare_cached("SELECT 1 FROM agent_attempts WHERE run=? AND key=? AND json_extract(body,'$.admission') IS NOT NULL")?
+                let admitted = c.prepare_cached("SELECT 1 FROM agent_attempts WHERE run=? AND key=? AND json_extract(maka_content_text(body,body_encoding),'$.admission') IS NOT NULL")?
                     .query_row(params![run.to_string(), attempt.to_string()], |_| Ok(())).optional()?.is_some();
                 if !admitted {
                     return Err(invalid("model cleanup has no original admission"));
@@ -1381,7 +2139,7 @@ pub(crate) fn append(
             }
     }
     let targets: Vec<_> = changes.iter().map(|c| &c.fact).collect();
-    let mut view = load(c, run, &targets, false)?;
+    let (view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
     if matches!(mode, Mode::Historical)
         && (matches!(view.spec.origin, RunOrigin::Local)
             || !matches!(view.spec.backend, BackendSpec::Historical { .. }))
@@ -1415,40 +2173,332 @@ pub(crate) fn append(
                 recorded.at,
             )?;
         }
-        return Ok((
-            Commit {
+        return Ok(Prepared {
+            value: Commit {
                 head: Head::from(&view),
                 facts: originals,
             },
-            false,
-        ));
+            changed: false,
+            notification: Notification::NONE,
+        });
     }
     if !originals.is_empty() {
         return Err(StoreError::EventConflict);
     }
     if let Some(expected) = expected {
         let actual = Head::from(&view);
-        if actual != expected {
+        if actual != expected
+            && !(matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
+                && tool_write_after_model_cleanup(c, run, expected, actual, changes)?)
+        {
             return Err(StoreError::RevisionConflict {
                 expected: serde_json::to_string(&expected)?,
                 actual: serde_json::to_string(&actual)?,
             });
         }
     }
-    if matches!(mode, Mode::Driver(_)) && !matches!(view.spec.origin, RunOrigin::Local) {
+    if matches!(mode, Mode::Driver(_, _)) && !matches!(view.spec.origin, RunOrigin::Local) {
         return Err(invalid(
             "historical provenance cannot claim local execution",
         ));
     }
     if view.terminal.is_some()
-        && matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
+        && matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
     {
         return Err(invalid("terminal run has no business driver authority"));
     }
+    if expected.is_none()
+        && matches!(mode, Mode::Driver(_, _))
+        && changes
+            .iter()
+            .any(|change| matches!(change.fact, Fact::ToolResultAccepted { .. }))
+    {
+        let fenced = view.stopped
+            || view.cancelled_by_risk
+            || view.finish_requested()
+            || view.recovery_failure().is_some()
+            || !view.blockers.is_empty()
+            || changes.iter().any(|change| match &change.fact {
+                Fact::ToolResultAccepted { tool, .. } => view.model_steered(tool.attempt),
+                _ => false,
+            });
+        if fenced {
+            return Err(invalid(
+                "coalesced tool acceptance fenced by live control state",
+            ));
+        }
+    }
     crate::external_publication::validate_batch(&view, changes)?;
-    insert_blobs(c, contents)?;
-    let mut facts = Vec::new();
-    let mut steering_used = false;
+    let mut notification = Notification::METADATA.with_sessions([view.spec.session_id.clone()]);
+    let (value, topic, material_released) = commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        changes,
+        AppendMaterial {
+            contents,
+            precomputed_facts,
+            artifacts,
+        },
+        steering,
+        crate::cells::CellApprovalValidation::Check,
+        match mode {
+            Mode::Driver(_, Some(authority)) => authority.enabled_epoch,
+            _ => None,
+        },
+    )?;
+    if let Some(topic) = topic {
+        notification = notification.with_topic(topic);
+    }
+    if material_released {
+        notification = notification.combine(Notification::MATERIAL_RELEASED);
+    }
+    Ok(Prepared {
+        value,
+        changed: true,
+        notification,
+    })
+}
+
+pub(crate) fn append_cell_child_admission(
+    c: &Connection,
+    run: RunId,
+    admission: &crate::store::CellChildAdmission,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+) -> Result<(crate::store::CellChildAdmissionOutcome, bool), StoreError> {
+    use maka_agent_facts::cells::{CellEvent, CellStatus};
+
+    let is_prepare = match changes {
+        [] => return Err(invalid("empty canonical batch")),
+        [change] => match &change.fact {
+            Fact::Cell {
+                event:
+                    CellEvent::ChildPrepared {
+                        cell,
+                        operation,
+                        input,
+                        ..
+                    },
+            } if *cell == admission.cell
+                && *operation == admission.operation
+                && *input == admission.input =>
+            {
+                true
+            }
+            _ => {
+                return Err(invalid(
+                    "narrow Cell child admission accepts only matching ChildPrepared or ChildAdmitted batches",
+                ));
+            }
+        },
+        [first, middle @ .., last] => {
+            let valid_first = matches!(
+                &first.fact,
+                Fact::Cell {
+                    event: CellEvent::ChildDisplayRecorded { cell, operation, .. }
+                } if *cell == admission.cell && *operation == admission.operation
+            );
+            let valid_middle = middle.iter().all(|change| {
+                matches!(
+                    &change.fact,
+                    Fact::Cell {
+                        event: CellEvent::ChildApprovalConsumed { cell, operation, .. }
+                    } if *cell == admission.cell && *operation == admission.operation
+                )
+            });
+            let valid_last = matches!(
+                &last.fact,
+                Fact::Cell {
+                    event: CellEvent::ChildAdmitted { cell, operation }
+                } if *cell == admission.cell && *operation == admission.operation
+            );
+            if !(valid_first && valid_middle && valid_last) {
+                return Err(invalid(
+                    "narrow Cell child admission accepts only matching ChildPrepared or ChildAdmitted batches",
+                ));
+            }
+            false
+        }
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut originals = Vec::new();
+    for change in changes {
+        if !seen.insert(change.id) {
+            return Err(StoreError::EventConflict);
+        }
+        if let Some(original) = fact(c, run, change.id)? {
+            if original.fact != change.fact {
+                return Err(StoreError::EventConflict);
+            }
+            originals.push(original);
+        }
+    }
+    let targets: Vec<_> = changes.iter().map(|c| &c.fact).collect();
+    let (view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
+    if originals.len() == changes.len() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Committed(Commit {
+                head: Head::from(&view),
+                facts: originals,
+            }),
+            false,
+        ));
+    }
+    if !originals.is_empty() {
+        return Err(StoreError::EventConflict);
+    }
+    if !matches!(view.spec.origin, RunOrigin::Local) {
+        return Err(invalid(
+            "historical provenance cannot claim local execution",
+        ));
+    }
+    if view.stopped || view.terminal.is_some() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected("Cell admission is stopped".into()),
+            false,
+        ));
+    }
+    match view.check_effect_admission() {
+        Ok(()) => {}
+        Err(StoreError::InvalidTransition(reason)) => {
+            return Ok((
+                crate::store::CellChildAdmissionOutcome::Rejected(format!(
+                    "Cell admission is quarantined: {reason}"
+                )),
+                false,
+            ));
+        }
+        Err(error) => return Err(error),
+    }
+    let cell_view = view
+        .cells
+        .get(&admission.cell)
+        .ok_or_else(|| invalid("Cell has not started"))?;
+    if cell_view.owner != admission.owner {
+        return Err(invalid(
+            "Cell belongs to a different original provider call",
+        ));
+    }
+    if !matches!(cell_view.status, CellStatus::Running) {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected(
+                "Cell child admission is closed".into(),
+            ),
+            false,
+        ));
+    }
+    if cell_view.finish_requested() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected(
+                "Cell finish outcome prevents fresh child admission".into(),
+            ),
+            false,
+        ));
+    }
+    if !is_prepare {
+        let child = cell_view
+            .children
+            .get(&admission.operation)
+            .ok_or_else(|| invalid("Cell child not prepared"))?;
+        if child.input != admission.input {
+            return Err(invalid("Cell child original input changed"));
+        }
+        if child.admitted || child.rejected.is_some() {
+            return Ok((
+                crate::store::CellChildAdmissionOutcome::Rejected(
+                    "Cell child is no longer awaiting admission".into(),
+                ),
+                false,
+            ));
+        }
+        let consumed: BTreeSet<_> = changes
+            .iter()
+            .filter_map(|change| match &change.fact {
+                Fact::Cell {
+                    event: CellEvent::ChildApprovalConsumed { approval, .. },
+                } => Some(*approval),
+                _ => None,
+            })
+            .collect();
+        for approval in child.approvals.keys() {
+            if !consumed.contains(approval) {
+                return Ok((
+                    crate::store::CellChildAdmissionOutcome::Rejected(
+                        "Cell child admission requires same-batch consumption of every original approval"
+                            .into(),
+                    ),
+                    false,
+                ));
+            }
+        }
+        for approval in &consumed {
+            match crate::interactions::check_cell_approval_with_view(
+                c,
+                run,
+                &view,
+                cell_view,
+                admission.operation,
+                *approval,
+            )? {
+                crate::interactions::CellApprovalDecision::Authorized => {}
+                crate::interactions::CellApprovalDecision::Refused(reason) => {
+                    return Ok((
+                        crate::store::CellChildAdmissionOutcome::Rejected(reason),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    let (commit, _, _) = commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        changes,
+        material,
+        None,
+        crate::cells::CellApprovalValidation::AlreadyVerified,
+        None,
+    )?;
+    Ok((
+        crate::store::CellChildAdmissionOutcome::Committed(commit),
+        true,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Canonical commit helper threads precomputed batch material, optional steering consumption, and approval validation mode"
+)]
+fn commit_changes(
+    c: &Connection,
+    run: RunId,
+    mut view: RunView,
+    admission_sequence: u64,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+    steering: Option<&crate::queue::Consume>,
+    cell_approval_validation: crate::cells::CellApprovalValidation,
+    checkpoint_memory_epoch: Option<u64>,
+) -> Result<(Commit, Option<CommitTopic>, bool), StoreError> {
+    let AppendMaterial {
+        contents,
+        precomputed_facts,
+        artifacts,
+    } = material;
+    let batch_blobs = insert_blobs(c, contents)?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    let mut facts = Vec::with_capacity(changes.len());
+    let mut sequences = Vec::with_capacity(changes.len());
+    let mut persisted_external = Vec::with_capacity(changes.len());
+    let mut dirty_cells = BTreeSet::new();
+    let mut consumed_steering = None;
+    let mut history_cursor = None;
+    let mut automatic_memory_ready = false;
     for (index, change) in changes.iter().enumerate() {
         if change.fact.is_admission() {
             view.check_effect_admission()?;
@@ -1457,15 +2507,17 @@ pub(crate) fn append(
         if let Fact::BlockerResolved { blocker, .. } = &change.fact {
             view.validate_blocker_resolution(*blocker)?;
         }
-        if let Fact::ContextCompacted { baseline } = &change.fact {
+        let checkpoint_source = if let Fact::ContextCompacted { baseline } = &change.fact {
             // A deferred checkpoint can become visible to the next Run once
             // this same commit closes the current Run.
             let saving_for_next_run = matches!(
                 &changes[index + 1..],
                 [next] if next.at == change.at && compaction::ends_run(&next.fact)
             );
-            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?;
-        }
+            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?
+        } else {
+            None
+        };
         if let Fact::ApprovalRecorded {
             approval,
             tool,
@@ -1542,24 +2594,24 @@ pub(crate) fn append(
         } = &change.fact
         {
             let (prepared, fallback) =
-                validate_request(c, &view, *step, request, adjudications, false)?;
+                validate_request(c, &batch_blobs, &view, *step, request, adjudications, false)?;
             if let Some(consume) = steering {
                 if prepared.summary_repair_of.is_some() || fallback.is_some() {
                     return Err(invalid(
                         "summary repair/fallback cannot consume new steering input",
                     ));
                 }
-                if steering_used {
+                if consumed_steering.is_some() {
                     return Err(invalid("one steering consume requires one StepPrepared"));
                 }
                 crate::queue::consume_steering(
                     c, consume, run, *step, request, change.id, change.at,
                 )?;
-                steering_used = true;
+                consumed_steering = Some(change.id);
             }
         }
         if let Fact::ProactiveSummaryPrepared { step, request, .. } = &change.fact {
-            validate_request(c, &view, *step, request, &[], true)?;
+            validate_request(c, &batch_blobs, &view, *step, request, &[], true)?;
         }
         if let Fact::ToolResultAccepted {
             result,
@@ -1582,8 +2634,29 @@ pub(crate) fn append(
             at: change.at,
             fact: change.fact.clone(),
         };
+        if matches!(&recorded.fact, Fact::Cell { .. }) {
+            crate::cells::validate_event(c, &view, &recorded, changes, cell_approval_validation)?;
+        }
         view.apply(&recorded)?;
-        record(c, &recorded)?;
+        let precomputed = precomputed_facts
+            .get(index)
+            .filter(|(rev, _)| *rev == recorded.revision)
+            .map(|(_, blob)| blob);
+        let sequence = record_known(
+            c,
+            &batch_blobs,
+            &view.spec,
+            &owner_json,
+            Some(admission_sequence),
+            &recorded,
+            precomputed,
+            Some(&view.attempts),
+            Some(&view.cells),
+            &mut history_cursor,
+        )?;
+        if let (Some(source), Some(epoch)) = (checkpoint_source, checkpoint_memory_epoch) {
+            automatic_memory_ready |= source.enqueue(c, &view, recorded.id, recorded.at, epoch)?;
+        }
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
                 crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
@@ -1591,8 +2664,19 @@ pub(crate) fn append(
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }
             }
-            Fact::RunTerminated { .. } if matches!(view.spec.origin, RunOrigin::Local) => {
+            Fact::RunTerminated { terminal, .. }
+                if matches!(view.spec.origin, RunOrigin::Local) =>
+            {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
+                if view.spec.automatic_memory_epoch.is_some() {
+                    automatic_memory_ready |= crate::memory::automatic::terminate(
+                        c,
+                        run,
+                        terminal,
+                        sequence,
+                        recorded.at.0,
+                    )?;
+                }
             }
             _ => {}
         }
@@ -1604,46 +2688,119 @@ pub(crate) fn append(
         if matches!(recorded.fact, Fact::ExternalSteering { .. }) {
             crate::external_steering::persist(c, run, &recorded)?;
         }
-        if let Fact::ExternalEffect { event } = &recorded.fact {
-            crate::external_effects::persist(c, run, recorded.revision, event)?;
-        }
-        if matches!(&recorded.fact, Fact::Cell { .. })
-            || (matches!(&recorded.fact, Fact::ContextCompacted { .. })
-                && matches!(&view.spec.origin, RunOrigin::Local))
+        let external = if let Fact::ExternalEffect { event } = &recorded.fact {
+            Some(crate::external_effects::persist(
+                c,
+                run,
+                recorded.revision,
+                event,
+            )?)
+        } else {
+            None
+        };
+        if let Fact::Cell { event } = &recorded.fact {
+            crate::cells::project_side_tables(
+                c,
+                &view.spec.session_id,
+                Some(run),
+                recorded.id,
+                event,
+                Some(sequence),
+            )?;
+            dirty_cells.insert(event.cell());
+        } else if matches!(&recorded.fact, Fact::ContextCompacted { .. })
+            && matches!(&view.spec.origin, RunOrigin::Local)
         {
-            crate::cells::apply(c, &view.spec.session_id, &recorded, changes)?;
+            crate::cells::clear_session_loaded_tools(c, &view.spec.session_id)?;
         }
         if matches!(recorded.fact, Fact::ToolsLoaded { .. }) {
             crate::cells::apply_tools_loaded(c, &view.spec.session_id, &recorded, changes)?;
         }
         facts.push(recorded);
+        sequences.push(sequence);
+        persisted_external.push(external);
     }
-    if steering.is_some() && !steering_used {
+    for cell_id in dirty_cells {
+        let cell_view = view
+            .cells
+            .get(&cell_id)
+            .ok_or_else(|| invalid("dirty Cell missing from folded Run view"))?;
+        crate::cells::persist_view(c, &view.spec.session_id, Some(run), cell_view)?;
+    }
+    if steering.is_some() && consumed_steering.is_none() {
         return Err(invalid("steering consumption requires StepPrepared"));
     }
     crate::artifacts::append(c, run, &facts, artifacts)?;
-    let mut indexed = Vec::with_capacity(facts.len());
-    for fact in &facts {
-        crate::session_history::index_retained(c, fact)?;
-        let sequence = fact_sequence(c, fact)?;
-        index_non_recall(c, &view.spec, fact, sequence)?;
-        indexed.push((fact, sequence));
+    let mut catalog_items = Vec::with_capacity(facts.len());
+    for ((fact, &sequence), external) in facts
+        .iter()
+        .zip(sequences.iter())
+        .zip(persisted_external.iter())
+    {
+        crate::session_history::index_retained_known(
+            c,
+            &view.spec.owner,
+            &view.spec.session_id,
+            fact,
+            sequence,
+            external.as_ref(),
+        )?;
+        catalog_items.push((fact, sequence));
     }
-    persist(c, &view)?;
-    for &(fact, sequence) in &indexed {
-        crate::usage::index_fact(c, &view.spec, fact, sequence)?;
+    crate::session_catalog::index_batch(
+        c,
+        &view.spec,
+        &owner_json,
+        admission_sequence,
+        &catalog_items,
+    )?;
+    persist_known(c, &view, admission_sequence, &owner_json)?;
+    for ((fact, &sequence), external) in facts
+        .iter()
+        .zip(sequences.iter())
+        .zip(persisted_external.iter())
+    {
+        crate::usage::index_fact_with_external(c, &view.spec, fact, sequence, external.as_ref())?;
     }
-    // Keep Recall FTS5 writes last so preceding ON CONFLICT / INSERT OR IGNORE
-    // statements do not trigger redundant fts5SavepointMethod -> fts5IndexFlush.
-    for &(fact, sequence) in &indexed {
-        index_recall(c, &view.spec, fact, sequence)?;
-    }
+    let terminated_now = facts.iter().find_map(|f| match &f.fact {
+        Fact::RunTerminated { terminal, .. } => Some(terminal),
+        _ => None,
+    });
+    let material_released = if let Some(terminal) = terminated_now
+        && matches!(view.spec.origin, RunOrigin::Local)
+    {
+        let compacted_in_run = facts
+            .iter()
+            .any(|f| matches!(f.fact, Fact::ContextCompacted { .. }));
+        // Only completed ordinary Model runs without memory_projection can reuse the
+        // wire-prefix prediction path; skip retaining requestContents for all other runs.
+        let retain_prediction_step = matches!(terminal, Terminal::Completed)
+            && matches!(view.spec.backend, BackendSpec::Model { .. })
+            && view.spec.memory_projection.is_none()
+            && !matches!(
+                view.spec.trigger,
+                Trigger::ContextCompact | Trigger::HistorySource
+            );
+        crate::ephemeral_prompts::reclaim_on_termination(
+            c,
+            run,
+            &owner_json,
+            &view.spec.session_id,
+            terminal,
+            view.proactive_summary,
+            compacted_in_run,
+            retain_prediction_step,
+        )?
+    } else {
+        false
+    };
     Ok((
         Commit {
             head: Head::from(&view),
             facts,
         },
-        true,
+        automatic_memory_ready.then_some(CommitTopic::AutomaticMemoryReady),
+        material_released,
     ))
 }
 pub(crate) fn history(
@@ -1652,7 +2809,7 @@ pub(crate) fn history(
     after: u64,
     count: u32,
 ) -> Result<Vec<RecordedFact>, StoreError> {
-    let mut statement=c.prepare_cached("SELECT f.schema_version,c.payload FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.run=? AND f.revision>? ORDER BY f.revision LIMIT ?")?;
+    let mut statement=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.run=? AND f.revision>? ORDER BY f.revision LIMIT ?")?;
     let mut rows = statement.query(params![run.to_string(), signed(after)?, limit(count)?])?;
     let mut facts = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1675,8 +2832,9 @@ pub(crate) fn tool_admission_revision(
     let id: Option<String> = c
         .prepare_cached(
             "SELECT h.fact_id FROM agent_run_specs s
+             JOIN agent_namespaces ns ON ns.owner=s.owner AND ns.session=s.session
              CROSS JOIN agent_session_history h INDEXED BY agent_session_history_tool
-             WHERE s.run=?1 AND h.owner=s.owner AND h.session=s.session AND h.run=s.run
+             WHERE s.run=?1 AND h.namespace_id=ns.id AND h.run=s.run
                AND h.tool_use_id=?2 AND h.kind='tool_admitted'",
         )?
         .query_row(params![run.to_string(), locator], |row| row.get(0))
@@ -1689,8 +2847,48 @@ pub(crate) fn tool_admission_revision(
     }
     Ok(Some(recorded.revision))
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSteeringRefs {
+    pub steps: Vec<ContentRef>,
+    pub external_steering: Vec<ContentRef>,
+}
+/// Read all recorded step request refs and external steering descriptor refs for a Run
+/// in chronological order, without relying on sparse frontier loading.
+pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
+    Ok(RunSteeringRefs {
+        steps: step_requests(c, run)?,
+        external_steering: external_steering_descriptors(c, run)?,
+    })
+}
+pub(crate) fn step_requests(c: &Connection, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement =
+        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next()? {
+        requests.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(requests)
+}
+const EXTERNAL_STEERING_DESCRIPTORS: &str = "SELECT c.content_sha256,COALESCE(c.logical_bytes,length(c.payload)) FROM agent_external_steering e JOIN contents c ON c.id=e.descriptor_content_id JOIN agent_facts f ON f.id=e.prepared_fact WHERE e.run=?1 ORDER BY f.sequence ASC";
+pub(crate) fn external_steering_descriptors(
+    c: &Connection,
+    run: RunId,
+) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement = c.prepare_cached(EXTERNAL_STEERING_DESCRIPTORS)?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut descriptors = Vec::new();
+    while let Some(row) = rows.next()? {
+        descriptors.push(ContentRef {
+            digest: row.get(0)?,
+            bytes: u64::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| invalid("negative steering content size"))?,
+        });
+    }
+    Ok(descriptors)
+}
 pub(crate) fn request(c: &Connection, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
-    let bytes: Vec<u8> = c.prepare_cached("SELECT c.payload FROM agent_request_specs r JOIN contents c ON c.id=r.content_id WHERE r.run=? AND r.step=?")?
+    let bytes: Vec<u8> = c.prepare_cached("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_request_specs r JOIN contents c ON c.id=r.content_id WHERE r.run=? AND r.step=?")?
         .query_row(params![run.to_string(), step.to_string()], |row| row.get(0))?;
     let request: RequestSpec = serde_json::from_slice(&bytes)?;
     version(request.schema_version)?;
@@ -1748,7 +2946,7 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
     let mut changed = false;
     loop {
         let page: Vec<(String, String)> = c.prepare_cached(
-            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) ORDER BY s.session,s.run LIMIT 128"
+            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) AND NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.owner=s.owner AND a.session=s.session) ORDER BY s.session,s.run LIMIT 128"
         )?.query_map(params![owner, after.0, after.1, HEADER_SCHEMA_VERSION], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if page.is_empty() {
@@ -1764,6 +2962,8 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
 
 pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     let (spec, spec_ref) = spec(c, run)?;
+    let owner_json = serde_json::to_string(&spec.owner)?;
+    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &spec.session_id)?;
     for table in [
         "agent_diagnostics",
         "agent_diagnostic_coverage",
@@ -1806,10 +3006,12 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
                 adjudications,
             } = &recorded.fact
             {
-                validate_request(c, &view, *step, request, adjudications, false)?;
+                let empty_blobs = BatchBlobs::new();
+                validate_request(c, &empty_blobs, &view, *step, request, adjudications, false)?;
             }
             if let Fact::ProactiveSummaryPrepared { step, request, .. } = &recorded.fact {
-                validate_request(c, &view, *step, request, &[], true)?;
+                let empty_blobs = BatchBlobs::new();
+                validate_request(c, &empty_blobs, &view, *step, request, &[], true)?;
             }
             model_evidence::validate_control(c, &view, &recorded.fact)?;
             model_evidence::validate_partial(c, &view, &recorded)?;
@@ -1818,7 +3020,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
                 let saving_for_next_run = history(c, run, recorded.revision, 1)?
                     .first()
                     .is_some_and(|next| next.at == recorded.at && compaction::ends_run(&next.fact));
-                compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
+                let _ = compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
             }
             validate_external_final_message(c, &view, &recorded.fact)?;
             validate_private_provider_effect(c, &view, &recorded.fact)?;
@@ -1843,7 +3045,6 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     }
     crate::cells::rebuild_run(c, run)?;
     crate::artifacts::rebuild(c, run)?;
-    crate::computer::pin_run(c, run)?;
     // Session history has its own ordered rebuild; do not append its prefix again here.
     let mut after = 0;
     loop {
@@ -1852,7 +3053,8 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
             break;
         }
         for recorded in page {
-            index_derived(c, &view.spec, &recorded)?;
+            let sequence = fact_sequence(c, &recorded)?;
+            index_non_recall(c, &view.spec, &recorded, sequence)?;
             after = recorded.revision;
         }
     }
@@ -1906,6 +3108,37 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .optional()?;
     run.map(identity).transpose()
 }
+pub(crate) fn latest_runs(
+    c: &Connection,
+    sessions: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, crate::store::LatestRun>, StoreError> {
+    let mut query = c.prepare_cached(
+        "SELECT run, terminal FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+    )?;
+    let mut found = std::collections::BTreeMap::new();
+    for session in sessions {
+        let row: Option<(String, Option<String>)> = query
+            .query_row([&session], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run, terminal)) = row {
+            let run = identity(run)?;
+            let terminal = terminal
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            found.insert(session, crate::store::LatestRun { run, terminal });
+        }
+    }
+    Ok(found)
+}
+pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
+    let active: Option<bool> = c
+        .prepare_cached(
+            "SELECT terminal IS NULL FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?;
+    Ok(active.unwrap_or(false))
+}
 pub(crate) fn ready(
     c: &Connection,
     owner: RunOwner,
@@ -1925,13 +3158,13 @@ pub(crate) fn ready(
             OR (r.stopped=1 AND json_extract(r.external,'$.admitted')=1
                 AND json_extract(r.external,'$.closed') IS NULL
                 AND json_extract(r.external,'$.cleanup.kind') IN ('confirmed','failed'))
-            OR EXISTS (SELECT 1 FROM agent_cells cell WHERE cell.run=r.run AND cell.pending=1 AND json_extract(cell.body,'$.status.kind')='running'))
+            OR EXISTS (SELECT 1 FROM agent_cells cell WHERE cell.run=r.run AND cell.pending=1 AND json_extract(maka_content_text(cell.body,cell.body_encoding),'$.status.kind')='running'))
         AND (r.stopped=1 OR r.cancelled_by_risk=1 OR r.retry_due_at IS NULL OR r.retry_due_at<=?3)
         AND (r.stopped=1 OR r.cancelled_by_risk=1 OR (?5=1 AND {AUTHORITY_BLOCKED}) OR NOT EXISTS (SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1 AND (w.due_at IS NULL OR w.due_at>?3) AND NOT (
             {RECONCILABLE_WAIT}
             OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'cell' AND EXISTS (
                 SELECT 1 FROM agent_cells c WHERE c.run=w.run AND c.cell=json_extract(w.body,'$.reason.cell')
-                AND json_extract(c.body,'$.status.kind') IS 'running'))))))))
+                AND json_extract(maka_content_text(c.body,c.body_encoding),'$.status.kind') IS 'running'))))))))
         SELECT run,admission_sequence,session,NULL AS cleanup_task FROM business
         UNION ALL
         SELECT r.run,r.admission_sequence,r.session,json_extract(r.external,'$.task') AS cleanup_task
@@ -1966,16 +3199,19 @@ pub(crate) fn ready(
 }
 const MODEL_RECONCILIATION_RUNS_SQL: &str = "WITH candidates AS (
         SELECT a.run FROM agent_attempts a INDEXED BY agent_model_cleanup_pending
-        WHERE json_extract(a.body,'$.admission') IS NOT NULL AND json_extract(a.body,'$.cleanup.kind') IS NOT 'confirmed'
+        WHERE a.cleanup_pending=1
         AND (?4=1 OR EXISTS(SELECT 1 FROM agent_runs live WHERE live.run=a.run AND live.terminal IS NULL))
         AND (?4=1 OR NOT EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=a.run AND json_extract(b.body,'$.resolvedBy') IS NULL
             AND json_extract(b.body,'$.reason.kind')='model_cleanup_unconfirmed' AND json_extract(b.body,'$.reason.attempt')=a.key))
         UNION
         SELECT r.run FROM agent_runs r INDEXED BY agent_runs_live
-        JOIN agent_attempts a ON a.run=r.run AND a.key=r.current_attempt
+        JOIN (
+            SELECT run, key, jsonb(maka_content_text(body,body_encoding)) AS doc
+            FROM agent_attempts
+        ) a ON a.run=r.run AND a.key=r.current_attempt
         WHERE r.owner=?1 AND r.terminal IS NULL AND r.stopped=0
-            AND json_extract(a.body,'$.closed.outcome')='success' AND json_extract(a.body,'$.closed.diagnostic') IS NULL
-            AND json_extract(a.body,'$.closed.protocol.finishReason')='stop' AND json_extract(a.body,'$.hasTools')=0
+            AND json_extract(a.doc,'$.closed.outcome')='success' AND json_extract(a.doc,'$.closed.diagnostic') IS NULL
+            AND json_extract(a.doc,'$.closed.protocol.finishReason')='stop' AND json_extract(a.doc,'$.hasTools')=0
             AND (?4=1 OR EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1 AND json_extract(w.body,'$.reason.kind')='model')
                 OR (EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1
                     AND json_extract(b.body,'$.decision') IS NULL AND json_extract(b.body,'$.resolvedBy') IS NULL
@@ -1986,7 +3222,7 @@ const MODEL_RECONCILIATION_RUNS_SQL: &str = "WITH candidates AS (
                 AND json_extract(b.body,'$.decision') IS NULL AND json_extract(b.body,'$.resolvedBy') IS NULL
                 AND json_extract(b.body,'$.reason.kind') IS NOT 'current_authority_unavailable')
             AND NOT EXISTS(SELECT 1 FROM agent_attempts pending INDEXED BY agent_model_cleanup_pending WHERE pending.run=r.run
-                AND json_extract(pending.body,'$.admission') IS NOT NULL AND json_extract(pending.body,'$.cleanup.kind') IS NOT 'confirmed')
+                AND pending.cleanup_pending=1)
     ) SELECT r.run,r.admission_sequence,r.session FROM candidates p CROSS JOIN agent_runs r ON r.run=p.run
         WHERE r.owner=?1 AND r.local=1 AND r.admission_sequence>?2 ORDER BY r.admission_sequence LIMIT ?3";
 
@@ -2029,8 +3265,8 @@ pub(crate) fn model_cleanups(
     {
         return Err(invalid("foreign model cleanup source"));
     }
-    let mut statement = c.prepare_cached("SELECT key,body FROM agent_attempts INDEXED BY agent_model_cleanup_pending
-        WHERE run=? AND json_extract(body,'$.admission') IS NOT NULL AND json_extract(body,'$.cleanup.kind') IS NOT 'confirmed'
+    let mut statement = c.prepare_cached("SELECT key,body,body_encoding FROM agent_attempts INDEXED BY agent_model_cleanup_pending
+        WHERE run=? AND cleanup_pending=1
         AND (?2 IS NULL OR key>?2)
         AND (?4=1 OR NOT EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=agent_attempts.run AND json_extract(b.body,'$.resolvedBy') IS NULL
             AND json_extract(b.body,'$.reason.kind')='model_cleanup_unconfirmed' AND json_extract(b.body,'$.reason.attempt')=agent_attempts.key))
@@ -2043,7 +3279,9 @@ pub(crate) fn model_cleanups(
     ])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let attempt: Attempt = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let enc: i64 = row.get(2)?;
+        let body = maka_event_log::content::decode_inline_text(row.get_ref(1)?, enc)?;
+        let attempt: Attempt = serde_json::from_str(&body)?;
         let request = request(c, run, attempt.step)?;
         result.push(crate::store::ModelCleanupItem {
             owner: view.spec.owner.clone(),
@@ -2108,8 +3346,8 @@ pub(crate) fn cleanup_frontier(
     );
     let (owner, session, revision, control, local, external, backend_kind, backend, turn, schema, has_publication): RunHeaderRow =
         c.prepare_cached("SELECT r.owner,r.session,r.revision,r.control_version,r.local,r.external,
-            json_extract(body.payload,'$.backend.kind'),json_extract(body.payload,'$.backend.descriptor'),
-            json_extract(body.payload,'$.turnId'),r.schema_version,
+            json_extract(maka_content_text(body.payload,body.encoding),'$.backend.kind'),json_extract(maka_content_text(body.payload,body.encoding),'$.backend.descriptor'),
+            json_extract(maka_content_text(body.payload,body.encoding),'$.turnId'),r.schema_version,
             EXISTS(SELECT 1 FROM agent_external_publications publication WHERE publication.run=r.run)
             FROM agent_runs r JOIN agent_run_specs spec ON spec.run=r.run JOIN contents body ON body.id=spec.spec_content_id
             WHERE r.run=?")?.query_row([run.to_string()], |row| Ok((row.get(0)?,row.get(1)?,column_u64(row,2)?,column_u64(row,3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?)))?;
@@ -2147,25 +3385,20 @@ pub(crate) fn cleanup_frontier(
 }
 // Nonempty answer parts are contiguous. The first end at or beyond the page end
 // is the inclusive upper key on (run, end), even when a page cuts through a part.
-const ANSWER_TEXT: &str =
-    "SELECT substr(c.payload,max(?1-p.start,0)+1,min(p.end,?2)-max(p.start,?1))
-    FROM agent_answer_parts p JOIN contents c ON c.id=p.content_id
+// Raw parts (encoding = 0, the common streaming-delta case) slice directly in SQL
+// so pagination avoids per-part read_range_by_id round trips.
+const ANSWER_TEXT: &str = "SELECT p.content_id, c.encoding, max(?1-p.start,0), min(p.end,?2)-max(p.start,?1),
+       CASE WHEN c.encoding = 0 THEN substr(c.payload, max(?1-p.start,0)+1, min(p.end,?2)-max(p.start,?1)) END
+    FROM agent_answer_parts p
+    JOIN contents c ON c.id = p.content_id
     WHERE p.run=?3 AND p.end>?1
       AND p.end<=(SELECT min(end) FROM agent_answer_parts WHERE run=?3 AND end>=?2)
     ORDER BY p.end";
-const ANSWER_SPANS: &str = "SELECT p.start+s.start,p.start+s.end FROM agent_answer_parts p
-    CROSS JOIN agent_facts f ON f.run=p.run AND f.revision=p.revision
-    CROSS JOIN agent_memory_hidden_spans s
-    WHERE p.run=?1 AND p.end>?2
-      AND p.end<=(SELECT min(end) FROM agent_answer_parts WHERE run=?1 AND end>=?3)
-      AND s.namespace=?4 AND s.fact=f.id AND s.ordinal=0";
-
 pub(crate) fn work(
     c: &Connection,
     run: RunId,
     offset: u64,
     count: u32,
-    model_read: bool,
 ) -> Result<Option<crate::store::RunObservation>, StoreError> {
     if !(4..=65536).contains(&count) {
         return Err(invalid("answer page size must be in 4..=65536 bytes"));
@@ -2181,11 +3414,34 @@ pub(crate) fn work(
         return Err(invalid("answer offset is beyond the captured prefix"));
     }
     let end = offset.saturating_add(u64::from(count)).min(high_water);
-    let mut statement = c.prepare_cached(ANSWER_TEXT)?;
-    let mut rows = statement.query(params![signed(offset)?, signed(end)?, run.to_string()])?;
     let mut bytes = Vec::new();
-    while let Some(row) = rows.next()? {
-        bytes.extend(row.get::<_, Vec<u8>>(0)?);
+    {
+        let mut statement = c.prepare_cached(ANSWER_TEXT)?;
+        let mut rows = statement.query(params![signed(offset)?, signed(end)?, run.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let cid: i64 = row.get(0)?;
+            let encoding: i64 = row.get(1)?;
+            let slice_off = u64::try_from(row.get::<_, i64>(2)?)
+                .map_err(|_| invalid("negative answer slice offset"))?;
+            let slice_len = u64::try_from(row.get::<_, i64>(3)?)
+                .map_err(|_| invalid("negative answer slice length"))?;
+            if slice_len == 0 {
+                continue;
+            }
+            if encoding == maka_event_log::content::ENCODING_RAW {
+                let raw: Vec<u8> = row
+                    .get::<_, Option<Vec<u8>>>(4)?
+                    .ok_or_else(|| invalid("missing raw answer part slice"))?;
+                if raw.len() as u64 != slice_len {
+                    return Err(invalid("raw answer part slice length mismatch"));
+                }
+                bytes.extend(raw);
+            } else {
+                bytes.extend(maka_event_log::content::read_range_by_id(
+                    c, cid, slice_off, slice_len,
+                )?);
+            }
+        }
     }
     if let Err(error) = std::str::from_utf8(&bytes) {
         if error.error_len().is_some() {
@@ -2199,23 +3455,7 @@ pub(crate) fn work(
     if next == offset && offset < high_water {
         return Err(invalid("answer page made no UTF-8 progress"));
     }
-    let mut text =
-        String::from_utf8(bytes).map_err(|_| invalid("invalid canonical answer bytes"))?;
-    if model_read && !text.is_empty() {
-        let mut stmt = c.prepare_cached(ANSWER_SPANS)?;
-        let spans = stmt
-            .query_map(
-                params![
-                    run.to_string(),
-                    signed(offset)?,
-                    signed(next)?,
-                    serde_json::to_string(&view.spec.owner)?
-                ],
-                |row| Ok((column_u64(row, 0)?, column_u64(row, 1)?)),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        crate::memory::recall::mask(&mut text, offset, &spans);
-    }
+    let text = String::from_utf8(bytes).map_err(|_| invalid("invalid canonical answer bytes"))?;
     let pending_interactions =
         if !view.stopped && view.terminal.is_none() && matches!(view.spec.origin, RunOrigin::Local)
         {
@@ -2270,7 +3510,7 @@ pub(crate) fn model_items(
     after: Option<u64>,
     count: u32,
 ) -> Result<Vec<RecordedFact>, StoreError> {
-    let mut statement=c.prepare_cached("SELECT f.schema_version,c.payload FROM agent_model_items i JOIN agent_facts f ON f.id=i.fact_id JOIN contents c ON c.id=f.body_content_id WHERE i.run=? AND i.attempt=? AND i.item_index>? ORDER BY i.item_index LIMIT ?")?;
+    let mut statement=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_model_items i JOIN agent_facts f ON f.id=i.fact_id JOIN contents c ON c.id=f.body_content_id WHERE i.run=? AND i.attempt=? AND i.item_index>? ORDER BY i.item_index LIMIT ?")?;
     let mut rows = statement.query(params![
         run.to_string(),
         attempt.to_string(),
@@ -2293,87 +3533,6 @@ pub(crate) fn model_items(
     Ok(result)
 }
 
-#[cfg(test)]
-mod answer_page_tests {
-    use super::*;
-    use rusqlite::StatementStatus;
-
-    #[test]
-    fn answer_pages_visit_only_intersecting_parts() {
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        db.execute_batch(r#"
-            INSERT INTO contents VALUES(1,'spec',x'7b7d'),(2,'text',CAST('A你B' AS BLOB));
-            INSERT INTO agent_run_specs VALUES('run',1,'owner','chat',1);
-            INSERT INTO agent_memories VALUES('owner','personal','m',1,1,'user_recall','suppressed',0,0);
-            INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition)
-              VALUES('owner','personal','m',1,'sample','{}','digest','suppressed');
-            INSERT INTO agent_memory_evidence(namespace,scope,id,assertion,source,source_key)
-              VALUES('owner','personal','m',1,'{"kind":"conversation","reference":{"sessionId":"chat","sequence":2,"factId":"f2","itemIndex":0,"start":1,"end":4}}','address');
-        "#).unwrap();
-        let window = |start: i64, end: i64| {
-            let mut body = db.prepare(ANSWER_TEXT).unwrap();
-            let mut bytes = Vec::new();
-            for chunk in body
-                .query_map(params![start, end, "run"], |r| r.get::<_, Vec<u8>>(0))
-                .unwrap()
-            {
-                bytes.extend(chunk.unwrap());
-            }
-            let mut evidence = db.prepare(ANSWER_SPANS).unwrap();
-            let spans = evidence
-                .query_map(params!["run", start, end, "owner"], |r| {
-                    Ok((column_u64(r, 0)?, column_u64(r, 1)?))
-                })
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            let mut text = String::from_utf8(bytes).unwrap();
-            crate::memory::recall::mask(&mut text, start as u64, &spans);
-            (
-                text,
-                body.get_status(StatementStatus::VmStep),
-                evidence.get_status(StatementStatus::VmStep),
-            )
-        };
-        let mut costs = Vec::new();
-        let mut previous = 0;
-        for count in [16, 2048] {
-            db.execute(
-                "WITH RECURSIVE n(v) AS (VALUES(?1+1) UNION ALL SELECT v+1 FROM n WHERE v<?2)
-                        INSERT INTO agent_facts SELECT v,'f'||v,'run',v,1,0,1 FROM n",
-                params![previous, count],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO agent_answer_parts SELECT 'run',revision,5*(revision-1),5*revision,2
-                        FROM agent_facts WHERE revision>?",
-                [previous],
-            )
-            .unwrap();
-            let early = window(4, 11);
-            let late = window(5 * count - 6, 5 * count);
-            assert_eq!(early.0, "BA***BA");
-            assert_eq!(late.0, "BA你B");
-            assert_eq!(window(5, 10).0, "A***B");
-            assert_eq!(window(5 * count, 5 * count).0, "");
-            costs.push([early.1, early.2, late.1, late.2]);
-            previous = count;
-        }
-        for (small, large) in costs[0].into_iter().zip(costs[1]) {
-            assert!(
-                large <= small * 2,
-                "fixed page cost grew from {small} to {large} VM steps"
-            );
-        }
-    }
-}
-
 pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log::StoreError> {
     let runs: Vec<String> = {
         let mut statement =
@@ -2385,7 +3544,7 @@ pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log:
         return Ok(());
     }
     let mut facts = c.prepare(
-        "SELECT c.payload FROM agent_facts f          JOIN contents c ON c.id = f.body_content_id          WHERE f.run = ?          ORDER BY f.revision ASC",
+        "SELECT c.payload FROM agent_facts f JOIN contents c ON c.id = f.body_content_id WHERE f.run = ? ORDER BY f.revision ASC",
     )?;
     let mut update = c.prepare("UPDATE agent_runs SET retry_streak = ? WHERE run = ?")?;
     for run in runs {
@@ -2438,940 +3597,214 @@ pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::MODEL_RECONCILIATION_RUNS_SQL;
-    use rusqlite::{Connection, params};
+mod external_steering_index {
+    use super::*;
 
     #[test]
-    fn model_reconciliation_runs_drives_join_from_candidates_not_due_index() {
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+    fn descriptors_follow_prepared_fact_order_through_the_run_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(crate::MIGRATIONS)
             .copied()
             .collect();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        let mut stmt = db
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {MODEL_RECONCILIATION_RUNS_SQL}"
-            ))
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(params!["{}", 0i64, 64i64, false], |r| r.get(3))
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let content = |digest: &str, bytes: i64| -> i64 {
+            db.query_row(
+                "INSERT INTO contents(content_sha256,payload) VALUES(?1,zeroblob(?2)) RETURNING id",
+                params![digest, bytes],
+                |row| row.get(0),
+            )
             .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert!(
-            plan.iter().all(|step| !step.contains("agent_runs_due")),
-            "reconciliation query must not scan historical runs via agent_runs_due: {plan:?}"
-        );
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("SEARCH r USING") && step.contains("(run=?)")),
-            "outer join must probe agent_runs by run PK from candidates: {plan:?}"
-        );
-    }
-
-    #[test]
-    fn migration_53_backfills_retry_streak_matching_fact_replay() {
-        use crate::{
-            ContentBlob,
-            fold::{self, RunView},
         };
-        use maka_agent_facts::{
-            accounting::Outcome,
-            context::ModelClosureProtocol,
-            durable::{
-                AttemptRecovery, Fact, FactId, ModelAttemptId, RecordedFact, RunId, SCHEMA_VERSION,
-                StepId, UnixMillis,
-            },
-            model::{ModelFinishReason, retry_transport::RetryTransportPhase},
-        };
-        use maka_plugin_core::operation::OperationCleanup;
-
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        let through_52: Vec<_> = catalog
-            .iter()
-            .filter(|m| m.version <= 52)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &through_52).unwrap();
-
-        let seed_run = |facts: Vec<Fact>, retries: u32, retry_phase: &str| -> (RunId, RunView) {
-            let run = RunId::new();
-            let (mut spec, _) = crate::store::stop_tests::spec();
-            spec.session_id = format!("mig53-{run}");
-            spec.budget.retries = 2;
-            let spec_blob = ContentBlob::json(&spec).unwrap();
-            let spec_cid = super::put(&db, &spec_blob).unwrap();
-            let owner_json = serde_json::to_string(&spec.owner).unwrap();
+        let body = content(&"0".repeat(64), 1);
+        let (run, other) = (RunId::new(), RunId::new());
+        for (fact, owner, revision, steering, digest) in [
+            ("fact-1", run, 1, "steer-z", "b".repeat(64)),
+            ("fact-2", other, 1, "steer-o", "c".repeat(64)),
+            ("fact-3", run, 2, "steer-a", "a".repeat(64)),
+        ] {
             db.execute(
-                "INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)",
-                params![run.to_string(), SCHEMA_VERSION, owner_json, spec.session_id, spec_cid],
+                "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?1,?2,?3,1,0,?4)",
+                params![fact, owner.to_string(), revision, body],
             )
             .unwrap();
-
-            let mut view = RunView::admitted(run, spec).unwrap();
-            let all_facts = std::iter::once(Fact::RunAdmitted {
-                spec: spec_blob.reference().clone(),
-            })
-            .chain(facts);
-            let mut admission_seq = 0_i64;
-            let mut revision = 0_u64;
-            for fact in all_facts {
-                revision += 1;
-                let recorded = RecordedFact {
-                    schema_version: SCHEMA_VERSION,
-                    id: FactId::new(),
-                    run,
-                    revision,
-                    at: UnixMillis(revision as i64),
-                    fact,
-                };
-                view.apply(&recorded).unwrap();
-                let fact_blob = ContentBlob::json(&recorded).unwrap();
-                let cid = super::put(&db, &fact_blob).unwrap();
-                db.execute(
-                    "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)",
-                    params![
-                        recorded.id.to_string(),
-                        run.to_string(),
-                        revision as i64,
-                        SCHEMA_VERSION,
-                        recorded.at.0,
-                        cid
-                    ],
-                )
-                .unwrap();
-                if revision == 1 {
-                    admission_seq = db.last_insert_rowid();
-                }
-            }
+            let descriptor = content(&digest, 7);
             db.execute(
-                "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations)                  VALUES(?,?,?,?,?,?,?,?,0,NULL,0,?,NULL,NULL,NULL,NULL,0,'{}',NULL,NULL,NULL,NULL,?,0,NULL,0)",
-                params![
-                    run.to_string(),
-                    super::HEADER_SCHEMA_VERSION,
-                    owner_json,
-                    format!("mig53-{run}"),
-                    admission_seq,
-                    1_i64,
-                    revision as i64,
-                    0_i64,
-                    retries,
-                    retry_phase,
-                ],
+                "INSERT INTO agent_external_steering(run,steering,task,descriptor_content_id,prepared_fact,admitted_fact) VALUES(?1,?2,'task',?3,?4,NULL)",
+                params![owner.to_string(), steering, descriptor, fact],
             )
             .unwrap();
-            (run, view)
-        };
+        }
 
-        let req = ContentBlob::json(&serde_json::json!({}))
-            .unwrap()
-            .reference()
-            .clone();
-        let ok_protocol = serde_json::to_value(ModelClosureProtocol {
-            model_time_ms: None,
-            finish_reason: ModelFinishReason::Stop,
-            provider_options: None,
-            cache_read_reported: None,
-            response_id: None,
-            model: None,
-            timestamp: None,
-            compaction: None,
-            summary: None,
-        })
-        .unwrap();
-        let fail_facts = |step: StepId, attempt: ModelAttemptId, prepare_step: bool| {
-            let mut out = Vec::new();
-            if prepare_step {
-                out.push(Fact::StepPrepared {
-                    step,
-                    request: req.clone(),
-                    adjudications: vec![],
-                });
-            }
-            out.extend([
-                Fact::ModelAttemptPrepared { attempt, step },
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: serde_json::Value::Null,
-                },
-                Fact::ModelInterrupted {
-                    attempt,
-                    diagnostic: "timed out".into(),
-                },
-                Fact::AttemptRecoveryRecorded {
-                    attempt,
-                    recovery: AttemptRecovery::FrozenRetrySafe { not_before: None },
-                },
-                Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-            ]);
-            out
-        };
-        let succeed_facts = |step: StepId, attempt: ModelAttemptId| {
+        assert_eq!(
+            external_steering_descriptors(&db, run).unwrap(),
             vec![
-                Fact::ModelAttemptPrepared { attempt, step },
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: serde_json::Value::Null,
+                ContentRef {
+                    digest: "b".repeat(64),
+                    bytes: 7,
                 },
-                Fact::ModelClosed {
-                    attempt,
-                    outcome: Outcome::Success,
-                    diagnostic: None,
-                    usage: Default::default(),
-                    protocol: ok_protocol.clone(),
-                },
-                Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: OperationCleanup::Confirmed,
+                ContentRef {
+                    digest: "a".repeat(64),
+                    bytes: 7,
                 },
             ]
-        };
-
-        // 1) Primary mid-streak with a succeeding background proactive summary (must NOT reset).
-        let (s1, a1, bg1) = (StepId::new(), ModelAttemptId::new(), ModelAttemptId::new());
-        let mut f1 = fail_facts(s1, a1, true);
-        f1.push(Fact::RetryCharged {
-            attempt: a1,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(10),
-            diagnostic: "retry".into(),
-        });
-        f1.extend([
-            Fact::ProactiveSummaryPrepared {
-                step: StepId::new(),
-                request: req.clone(),
-                attempt: bg1,
-            },
-            Fact::ModelAttemptAdmitted {
-                attempt: bg1,
-                upstream: serde_json::Value::Null,
-            },
-            Fact::ModelClosed {
-                attempt: bg1,
-                outcome: Outcome::Success,
-                diagnostic: None,
-                usage: Default::default(),
-                protocol: ok_protocol.clone(),
-            },
-            Fact::ModelCleanupObserved {
-                attempt: bg1,
-                cleanup: OperationCleanup::Confirmed,
-            },
-        ]);
-        let (run_mid_primary, view_mid_primary) = seed_run(f1, 1, "primary");
-
-        // 2) Primary retry followed by foreground success (resets to Regular { charged: 0 }).
-        let (s2, a2, a2_ok) = (StepId::new(), ModelAttemptId::new(), ModelAttemptId::new());
-        let mut f2 = fail_facts(s2, a2, true);
-        f2.push(Fact::RetryCharged {
-            attempt: a2,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "retry".into(),
-        });
-        f2.extend(succeed_facts(s2, a2_ok));
-        let (run_reset_primary, view_reset_primary) = seed_run(f2, 1, "primary");
-
-        // 3) ModelTransportSelected(Fallback) pending its transition RetryCharged.
-        let (s3, a3_1, a3_2, a3_3) = (
-            StepId::new(),
-            ModelAttemptId::new(),
-            ModelAttemptId::new(),
-            ModelAttemptId::new(),
         );
-        let mut f3 = fail_facts(s3, a3_1, true);
-        f3.push(Fact::RetryCharged {
-            attempt: a3_1,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "r1".into(),
-        });
-        f3.extend(fail_facts(s3, a3_2, false));
-        f3.push(Fact::RetryCharged {
-            attempt: a3_2,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "r2".into(),
-        });
-        f3.extend(fail_facts(s3, a3_3, false));
-        f3.push(Fact::ModelTransportSelected {
-            attempt: a3_3,
-            phase: RetryTransportPhase::Fallback,
-        });
-        let (run_fallback_pending, view_fallback_pending) = seed_run(f3.clone(), 2, "fallback");
-
-        // 4) Fallback transition + one post-transition Fallback retry -> AfterFallbackTransition { charged: 1 }.
-        let a4_4 = ModelAttemptId::new();
-        let mut f4 = f3.clone();
-        f4.push(Fact::RetryCharged {
-            attempt: a3_3,
-            phase: RetryTransportPhase::Fallback,
-            due_at: UnixMillis(1),
-            diagnostic: "fallback-transition".into(),
-        });
-        f4.extend(fail_facts(s3, a4_4, false));
-        f4.push(Fact::RetryCharged {
-            attempt: a4_4,
-            phase: RetryTransportPhase::Fallback,
-            due_at: UnixMillis(1),
-            diagnostic: "fallback-r1".into(),
-        });
-        let (run_fallback_charged, view_fallback_charged) = seed_run(f4.clone(), 4, "fallback");
-
-        // 5) Fallback succeeded -> reset to Regular { charged: 0 }.
-        let mut f5 = f4;
-        f5.extend(succeed_facts(s3, ModelAttemptId::new()));
-        let (run_fallback_reset, view_fallback_reset) = seed_run(f5, 4, "fallback");
-
-        // Apply migration 53 (SQL + atomic data backfill).
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-
-        let expected = [
-            (
-                run_mid_primary,
-                view_mid_primary.retry_streak,
-                fold::RetryStreak::Regular { charged: 1 },
-            ),
-            (
-                run_reset_primary,
-                view_reset_primary.retry_streak,
-                fold::RetryStreak::Regular { charged: 0 },
-            ),
-            (
-                run_fallback_pending,
-                view_fallback_pending.retry_streak,
-                fold::RetryStreak::FallbackTransitionPending { attempt: a3_3 },
-            ),
-            (
-                run_fallback_charged,
-                view_fallback_charged.retry_streak,
-                fold::RetryStreak::AfterFallbackTransition { charged: 1 },
-            ),
-            (
-                run_fallback_reset,
-                view_fallback_reset.retry_streak,
-                fold::RetryStreak::Regular { charged: 0 },
-            ),
-        ];
-        for (run, folded, want) in expected {
-            assert_eq!(folded, want, "folded streak mismatch for {run}");
-            let raw: String = db
-                .query_row(
-                    "SELECT retry_streak FROM agent_runs WHERE run = ?",
-                    [run.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let migrated: fold::RetryStreak = serde_json::from_str(&raw).unwrap();
-            assert_eq!(migrated, folded, "migrated streak mismatch for {run}");
-        }
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {EXTERNAL_STEERING_DESCRIPTORS}"
+            ))
+            .unwrap()
+            .query_map(params![run.to_string()], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.starts_with("SEARCH e USING") && detail.contains("run=?")),
+            "external steering lookup must use the run index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.starts_with("SCAN f")),
+            "prepared facts must be joined by id, not scanned: {plan:?}"
+        );
     }
 
     #[test]
-    fn migration_55_indexes_ended_unknown_external_observations_and_bidirectional_redaction() {
-        use crate::{
-            ContentBlob,
-            fold::RunView,
-            memory::recall::{ArchiveRestriction, RestrictedArchives, indexed_spans},
-        };
-        use maka_agent_facts::{
-            durable::{
-                BackendSpec, BlockerId, BlockerKind, ExecutionIdentity, ExternalTaskId, Fact,
-                FactId, RecordedFact, RunId, SCHEMA_VERSION, Terminal, UnixMillis,
-            },
-            executor::Selection,
-            external_effects::{ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey},
-            memory::MemorySource,
-            tool_call::ToolOrigin,
-            tools::ToolDefinition,
-        };
-        use maka_event_log::connection::Query;
-        use maka_plugin_core::{
-            contract::Transport,
-            deployment::DeploymentRef,
-            operation::{
-                OperationCleanup, OperationOutcome, OperationReply, Receipt, RecoveryContract,
-                RecoveryProtocol, RecoveryRef,
-            },
-        };
-        use uuid::Uuid;
-
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+    fn session_history_hot_queries_use_indexes_without_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(crate::MIGRATIONS)
             .copied()
             .collect();
-        let through_54: Vec<_> = catalog
-            .iter()
-            .filter(|m| m.version <= 54)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &through_54).unwrap();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
 
-        let seed_external = |session: &str,
-                             diagnostic: &str,
-                             initial_cleanup: OperationCleanup,
-                             terminal: Terminal,
-                             terminal_diag: Option<String>,
-                             pre_v55_recall: bool| {
-            let run = RunId::new();
-            let (mut spec, _) = crate::store::stop_tests::spec();
-            let task = ExternalTaskId::new();
-            let key = ExternalEffectKey {
-                task,
-                operation: Uuid::new_v4(),
-            };
-            let task_source = maka_agent_facts::executor::Binding {
-                executor_id: "external".to_string().try_into().unwrap(),
-                package_id: "maka.agent".into(),
-                entry_id: "maka.agent".into(),
-                activation: "fixture".into(),
-            };
-            let task_blob = ContentBlob::json(&maka_agent_facts::executor::TaskDescriptor {
-                protocol: maka_agent_facts::executor::NATIVE_TASK_PROTOCOL.into(),
-                source: task_source,
-                payload: serde_json::json!({}),
-            })
-            .unwrap();
-            spec.session_id = session.to_owned();
-            spec.backend = BackendSpec::Executor {
-                selection: Selection {
-                    executor: "external".into(),
-                    settings: Default::default(),
-                },
-                descriptor: task_blob.reference().clone(),
-            };
-            let spec_blob = ContentBlob::json(&spec).unwrap();
-            let owner_json = serde_json::to_string(&spec.owner).unwrap();
-            let spec_cid = super::put(&db, &spec_blob).unwrap();
-            super::put(&db, &task_blob).unwrap();
-            db.execute(
-                "INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)",
-                params![run.to_string(), SCHEMA_VERSION, owner_json, spec.session_id, spec_cid],
-            )
-            .unwrap();
-            super::pin(&db, run, spec_blob.reference()).unwrap();
-            super::pin(&db, run, task_blob.reference()).unwrap();
-
-            let descriptor_blob = ContentBlob::json(&ExternalEffectDescriptor {
-                schema_version: SCHEMA_VERSION,
-                protocol: "fixture".into(),
-                execution: ExecutionIdentity {
-                    session_id: spec.session_id.clone(),
-                    run_id: run,
-                    turn_id: spec.turn_id.clone(),
-                },
-                key,
-                origin: ToolOrigin::External {
-                    task,
-                    operation: key.operation,
-                    package_id: "maka.agent".into(),
-                    entry_id: "maka.agent".into(),
-                    activation: "fixture".into(),
-                },
-                operation_id: format!("external:{task}:{}", key.operation),
-                name: "cua_repl".into(),
-                input: serde_json::json!({"code": "paste()"}),
-                definition: ToolDefinition {
-                    name: "cua_repl".into(),
-                    description: "cua".into(),
-                    input_schema: serde_json::json!({}),
-                    provider: None,
-                    freeform: None,
-                    output_schema: None,
-                },
-                catalog_digest: format!("sha256:{}", "1".repeat(64)),
-                resources: vec![],
-            })
-            .unwrap();
-            super::put(&db, &descriptor_blob).unwrap();
-            super::pin(&db, run, descriptor_blob.reference()).unwrap();
-
-            let digest = format!("sha256-{}", "a".repeat(64));
-            let reference = RecoveryRef {
-                source: DeploymentRef {
-                    state_domain: "b".repeat(64),
-                    deployment: spec.owner.deployment,
-                    revision: 1,
-                },
-                namespace: spec.owner.namespace.clone(),
-                export: "computer".into(),
-                method: "evaluate".into(),
-                operation: Uuid::new_v4(),
-                fingerprint: digest.clone(),
-                contract: RecoveryContract {
-                    name: "maka.workspace.Computer".into(),
-                    version: 1,
-                    transport: Transport::Remote,
-                    digest,
-                },
-                recovery: RecoveryProtocol::JournalV1,
-            };
-            let make_obs = |cleanup| Fact::ExternalEffect {
-                event: ExternalEffectEvent::Observed {
-                    key,
-                    observation: OperationReply {
-                        reference: reference.clone(),
-                        receipt: Receipt::Recorded {
-                            outcome: OperationOutcome::Unknown {
-                                diagnostic: diagnostic.into(),
-                            },
-                            cleanup,
-                        },
-                    },
-                },
-            };
-
-            let mut facts = vec![
-                Fact::RunAdmitted {
-                    spec: spec_blob.reference().clone(),
-                },
-                Fact::ExternalTaskPrepared {
-                    task,
-                    descriptor: task_blob.reference().clone(),
-                    live_workspace: true,
-                },
-                Fact::ExternalTaskAdmitted { task },
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Prepared {
-                        key,
-                        descriptor: descriptor_blob.reference().clone(),
-                    },
-                },
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Admitted {
-                        key,
-                        approval: None,
-                    },
-                },
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Bound {
-                        key,
-                        reference: reference.clone(),
-                    },
-                },
-                make_obs(initial_cleanup),
-            ];
-            if terminal == Terminal::Failed {
-                facts.push(Fact::Blocked {
-                    blocker: BlockerId::new(),
-                    reason: BlockerKind::ExternalEffectUnknown {
-                        task,
-                        operation: key.operation,
-                    },
-                });
-            } else {
-                facts.push(Fact::ExternalTaskClosed {
-                    task,
-                    outcome: Terminal::Completed,
-                    diagnostic: None,
-                    final_message: None,
-                });
-            }
-            facts.push(Fact::ExternalTaskCleanupObserved {
-                task,
-                cleanup: OperationCleanup::Confirmed,
-            });
-            facts.push(Fact::RunTerminated {
-                terminal: terminal.clone(),
-                diagnostic: terminal_diag,
-            });
-
-            let mut view = RunView::admitted(run, spec.clone()).unwrap();
-            let mut recorded_facts = Vec::new();
-            let mut revision = 0_u64;
-            for fact in facts {
-                revision += 1;
-                let recorded = RecordedFact {
-                    schema_version: SCHEMA_VERSION,
-                    id: FactId::new(),
-                    run,
-                    revision,
-                    at: UnixMillis(revision as i64),
-                    fact,
-                };
-                view.apply(&recorded).unwrap();
-                let fact_blob = ContentBlob::json(&recorded).unwrap();
-                let cid = super::put(&db, &fact_blob).unwrap();
-                db.execute(
-                    "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)",
-                    params![
-                        recorded.id.to_string(),
-                        run.to_string(),
-                        revision as i64,
-                        SCHEMA_VERSION,
-                        recorded.at.0,
-                        cid
-                    ],
-                )
-                .unwrap();
-                let seq = db.last_insert_rowid() as u64;
-                if revision == 1 {
-                    db.execute(
-                        "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations)
-                         VALUES(?,?,?,?,?,?,?,0,0,?,0,0,NULL,NULL,NULL,NULL,0,'{}',NULL,NULL,NULL,NULL,'primary',0,NULL,0)",
-                        params![
-                            run.to_string(),
-                            super::HEADER_SCHEMA_VERSION,
-                            owner_json,
-                            spec.session_id,
-                            seq as i64,
-                            1_i64,
-                            revision as i64,
-                            serde_json::to_string(&terminal).unwrap(),
-                        ],
-                    )
-                    .unwrap();
-                } else {
-                    db.execute(
-                        "UPDATE agent_runs SET revision=?, external=? WHERE run=?",
-                        params![
-                            revision as i64,
-                            view.external
-                                .as_ref()
-                                .map(|t| serde_json::to_string(t).unwrap()),
-                            run.to_string(),
-                        ],
-                    )
-                    .unwrap();
-                }
-                if let Fact::ExternalEffect { event } = &recorded.fact {
-                    crate::external_effects::replay(&db, run, revision, event).unwrap();
-                }
-                crate::session_history::index(&db, &recorded).unwrap();
-                if !pre_v55_recall
-                    || !matches!(
-                        recorded.fact,
-                        Fact::ExternalEffect {
-                            event: ExternalEffectEvent::Observed { .. }
-                        }
-                    )
-                {
-                    crate::recall::index_fact(&db, &spec, &recorded, seq).unwrap();
-                } else {
-                    let digest: String = db
-                        .query_row(
-                            "SELECT prefix_digest FROM agent_session_history WHERE sequence=?",
-                            [seq as i64],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
-                    db.execute(
-                        "INSERT INTO agent_recall_heads(owner,session,sequence,digest) VALUES(?,?,?,?)
-                         ON CONFLICT(owner,session) DO UPDATE SET sequence=excluded.sequence,digest=excluded.digest",
-                        params![owner_json, spec.session_id, seq as i64, digest],
-                    )
-                    .unwrap();
-                }
-                recorded_facts.push((seq, recorded));
-            }
-            (run, spec, key, reference, view, recorded_facts)
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(args, |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
         };
 
-        // Run A: real v54 failed external run (no ExternalTaskClosed, generic v54 RunTerminated
-        // diagnostic, Observed(Unknown, Confirmed) skipped by pre-v55 Recall while head advanced).
-        let diag_a = "paste-v54-secret-alpha";
-        let (run_a, spec_a, _key_a, _ref_a, view_a, facts_a) = seed_external(
-            "mig55-a",
-            diag_a,
-            OperationCleanup::Confirmed,
-            Terminal::Failed,
-            Some("Could not determine the outcome of an external agent operation.".into()),
-            true,
+        let assert_indexed =
+            |label: &str, sql: &str, args: &[&dyn rusqlite::ToSql], expected_substring: &str| {
+                let plan = explain(sql, args);
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|d| d.starts_with("SCAN agent_session_history")
+                            || d.starts_with("SCAN h")
+                            || d.starts_with("SCAN p")),
+                    "{label} must not full-scan agent_session_history: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|d| d.contains(expected_substring)),
+                    "{label} must match '{expected_substring}': {plan:?}"
+                );
+            };
+
+        assert_indexed(
+            "needs_catch_up_session",
+            crate::recall::index::NEEDS_CATCH_UP_LATEST_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING COVERING INDEX agent_session_history_session (namespace_id=?)",
         );
-        let obs_a_seq = facts_a[6].0;
-        let obs_a_id = facts_a[6].1.id;
-        let prep_a_id = facts_a[3].1.id;
-        let canonical_facts = || -> Vec<(String, String)> {
-            db.prepare(
-                "SELECT f.id, b.content_sha256 FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.run=? ORDER BY f.revision",
+        assert_indexed(
+            "history_head",
+            crate::session_history::HISTORY_HEAD_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_items",
+            crate::session_history::HISTORY_ITEMS_SQL,
+            params!["[1,2]", 1i64, 100i64],
+            "SEARCH h USING INTEGER PRIMARY KEY (rowid=?)",
+        );
+        assert_indexed(
+            "terminated_at",
+            crate::session_history::source_tree::TERMINATED_AT_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "final_attempt_at",
+            crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
+            params!["r1", "owner", "s1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_latest_run",
+            crate::session_history::HISTORY_LATEST_RUN_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "recall_excluded_tail",
+            crate::recall::query::RECALL_EXCLUDED_TAIL_SQL,
+            params![1i64],
+            "SEARCH h USING COVERING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_admitted_runs",
+            crate::session_history::FORK_ADMITTED_RUNS_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_run_end_drives_from_facts",
+            crate::session_history::FORK_RUN_END_SQL,
+            params!["r1", 1i64, "title_diagnostic"],
+            "SEARCH f USING COVERING INDEX agent_facts_run_sequence (run=?)",
+        );
+        assert_indexed(
+            "fork_validate_baseline",
+            crate::session_history::FORK_VALIDATE_BASELINE_SQL,
+            params![1i64, "r1"],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=?)",
+        );
+        assert_indexed(
+            "runs_replay_covered_rev",
+            crate::session_history::RUNS_REPLAY_COVERED_REV_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+
+        // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
+        // agent_session_history(run) via index rather than scanning the table.
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        let history_rootpage: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='agent_session_history'",
+                [],
+                |row| row.get(0),
             )
+            .unwrap();
+        let fk_ops: Vec<(String, i64, i64)> = db
+            .prepare("EXPLAIN DELETE FROM agent_run_specs WHERE run=?1")
             .unwrap()
-            .query_map([run_a.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(["r1"], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
             .unwrap()
             .collect::<Result<_, _>>()
-            .unwrap()
-        };
-        let pre_facts_a = canonical_facts();
-        let pre_count: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM agent_recall_messages WHERE sequence=?",
-                [obs_a_seq as i64],
-                |r| r.get(0),
-            )
             .unwrap();
-        assert_eq!(
-            pre_count, 0,
-            "v54 must omit Observed from agent_recall_messages"
-        );
-
-        // Cold upgrade v54 -> v55 without manual Recall rebuild.
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-
-        assert_eq!(
-            canonical_facts(),
-            pre_facts_a,
-            "v55 must not rewrite canonical facts"
-        );
-
-        // 1) Run A's pre-existing Observed(Confirmed) is indexed in Recall (single Field::Result),
-        // surfaces its real diagnostic, and is Quiescent despite closed == None.
-        let (body_a, fields_a): (String, String) = db
-            .query_row(
-                "SELECT body, fields_json FROM agent_recall_messages WHERE sequence=?",
-                [obs_a_seq as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            body_a,
-            maka_agent_facts::tool_output::ended_unknown_message(diag_a)
-        );
-        let spans_a: Vec<crate::recall::FieldSpan> = serde_json::from_str(&fields_a).unwrap();
-        assert_eq!(spans_a.len(), 1);
-        assert_eq!(spans_a[0].field, crate::recall::Field::Result);
-        let fts_hits: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid=(SELECT id FROM agent_recall_messages WHERE sequence=?)",
-                [obs_a_seq as i64],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            fts_hits, 1,
-            "rebuilt Recall FTS must index migrated observation for {run_a}"
-        );
-        assert!(!view_a.blocks_followup());
-        assert_eq!(
-            view_a.recovery_failure_diagnostic().as_deref(),
-            Some(diag_a)
-        );
-        assert_eq!(
-            crate::store::quiescence::observe(&db, &spec_a.owner, &spec_a.session_id).unwrap(),
-            crate::SessionQuiescence::Quiescent
-        );
-
-        let restrict_fact = |owner: &maka_agent_facts::durable::RunOwner,
-                             session: &str,
-                             fact_id: FactId,
-                             seq: u64,
-                             start: usize,
-                             end: usize,
-                             quote: &str| {
-            let owner_json = serde_json::to_string(owner).unwrap();
-            let mem_id = Uuid::new_v4().to_string();
-            let user_src = serde_json::to_string(&MemorySource::UserOperation {
-                operation_id: Uuid::new_v4(),
-                observed_at: 0,
-            })
-            .unwrap();
-            let conv_src = serde_json::json!({
-                "kind": "conversation",
-                "reference": {
-                    "sessionId": session,
-                    "sequence": seq,
-                    "factId": fact_id.to_string(),
-                    "itemIndex": 0,
-                    "start": start,
-                    "end": end,
-                    "quote": quote,
-                    "fingerprint": "fp"
-                }
-            })
-            .to_string();
-            db.execute(
-                    "INSERT INTO agent_memories VALUES(?1,'personal',?2,1,1,'user_recall','suppressed',0,0)",
-                    params![owner_json, mem_id],
-                )
-                .unwrap();
-            db.execute(
-                    "INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition)
-                     VALUES(?1,'personal',?2,1,?3,?4,'digest','suppressed')",
-                    params![owner_json, mem_id, quote, user_src],
-                )
-                .unwrap();
-            db.execute(
-                "INSERT INTO agent_memory_evidence(namespace,scope,id,assertion,source,source_key)
-                     VALUES(?1,'personal',?2,1,?3,?4)",
-                params![owner_json, mem_id, conv_src, format!("ev-{mem_id}")],
-            )
-            .unwrap();
-            mem_id
-        };
-
-        let obs_a_start = body_a.find(diag_a).unwrap();
-        let _mem_a = restrict_fact(
-            &spec_a.owner,
-            &spec_a.session_id,
-            obs_a_id,
-            obs_a_seq,
-            obs_a_start,
-            obs_a_start + diag_a.len(),
-            diag_a,
-        );
-        assert_eq!(
-            crate::session_history::recovery_diagnostic(&db, &view_a, true)
-                .unwrap()
-                .as_deref(),
-            Some("The operation outcome is unknown.")
-        );
-        assert_eq!(
-            RestrictedArchives {
-                owner: spec_a.owner.clone(),
-                facts: vec![prep_a_id],
+        let mut history_table_cursors = Vec::new();
+        for (op, p1, p2) in &fk_ops {
+            if op == "OpenRead" && *p2 == history_rootpage {
+                history_table_cursors.push(*p1);
             }
-            .execute(&db)
-            .unwrap()
-            .get(&prep_a_id),
-            Some(&ArchiveRestriction::PairedResult)
-        );
-
-        // 2) Post-v55 failed external run (no ExternalTaskClosed, v55 RunTerminated carrying
-        // unconfirmed diagnostic) before late Observed(Confirmed) arrives: quiescence reports
-        // Busy(ExternalEffect) -> Quiescent, and RunTerminated <-> Observed redaction works both ways.
-        let diag_b = "paste-v55-secret-beta";
-        let term_diag_b =
-            format!("{diag_b}. The call may still be running; its end was not confirmed.");
-        let (run_b, spec_b, key_b, ref_b, mut view_b, facts_b) = seed_external(
-            "mig55-b",
-            diag_b,
-            OperationCleanup::Unconfirmed,
-            Terminal::Failed,
-            Some(term_diag_b),
-            false,
-        );
-        let prep_b_id = facts_b[3].1.id;
-        let term_b_seq = facts_b.last().unwrap().0;
-        let term_b_id = facts_b.last().unwrap().1.id;
-        assert_eq!(
-            crate::store::quiescence::observe(&db, &spec_b.owner, &spec_b.session_id).unwrap(),
-            crate::SessionQuiescence::Busy(crate::SessionObligation::ExternalEffect)
-        );
-
-        let late_obs_rev = (facts_b.len() + 1) as u64;
-        let late_obs = RecordedFact {
-            schema_version: SCHEMA_VERSION,
-            id: FactId::new(),
-            run: run_b,
-            revision: late_obs_rev,
-            at: UnixMillis(late_obs_rev as i64),
-            fact: Fact::ExternalEffect {
-                event: ExternalEffectEvent::Observed {
-                    key: key_b,
-                    observation: OperationReply {
-                        reference: ref_b,
-                        receipt: Receipt::Recorded {
-                            outcome: OperationOutcome::Unknown {
-                                diagnostic: diag_b.into(),
-                            },
-                            cleanup: OperationCleanup::Confirmed,
-                        },
-                    },
-                },
-            },
-        };
-        view_b.apply(&late_obs).unwrap();
-        assert_eq!(
-            view_b.recovery_failure_diagnostic().as_deref(),
-            Some(diag_b)
-        );
-        let late_cid = super::put(&db, &ContentBlob::json(&late_obs).unwrap()).unwrap();
-        db.execute(
-            "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)",
-            params![late_obs.id.to_string(), run_b.to_string(), late_obs_rev as i64, SCHEMA_VERSION, late_obs.at.0, late_cid],
-        )
-        .unwrap();
-        let late_seq = db.last_insert_rowid() as u64;
-        if let Fact::ExternalEffect { event } = &late_obs.fact {
-            crate::external_effects::replay(&db, run_b, late_obs_rev, event).unwrap();
         }
-        crate::session_history::index(&db, &late_obs).unwrap();
-        crate::recall::index_fact(&db, &spec_b, &late_obs, late_seq).unwrap();
-        assert_eq!(
-            crate::store::quiescence::observe(&db, &spec_b.owner, &spec_b.session_id).unwrap(),
-            crate::SessionQuiescence::Quiescent
-        );
-
-        // Direction 1: Restrict RunTerminated -> masks late Observed(Confirmed) AND recovery_diagnostic.
-        let mem1 = restrict_fact(
-            &spec_b.owner,
-            &spec_b.session_id,
-            term_b_id,
-            term_b_seq,
-            0,
-            diag_b.len(),
-            diag_b,
-        );
+        let scans_history_table = fk_ops
+            .iter()
+            .any(|(op, p1, _)| op == "Rewind" && history_table_cursors.contains(p1));
         assert!(
-            indexed_spans(&db, &spec_b.owner, &[(0, late_obs.id, 0)], &[])
-                .unwrap()
-                .contains_key(&0),
-            "RunTerminated restriction must propagate to late Observed"
-        );
-        assert_eq!(
-            crate::session_history::recovery_diagnostic(&db, &view_b, true)
-                .unwrap()
-                .as_deref(),
-            Some("The operation outcome is unknown.")
-        );
-        assert_eq!(
-            crate::session_history::recovery_diagnostic(&db, &view_b, false)
-                .unwrap()
-                .as_deref(),
-            Some(diag_b)
-        );
-
-        // Direction 2: Restrict late Observed(Confirmed) -> masks RunTerminated, paired Prepared, and recovery_diagnostic.
-        db.execute("DELETE FROM agent_memory_evidence WHERE id=?", [&mem1])
-            .unwrap();
-        db.execute("DELETE FROM agent_memory_versions WHERE id=?", [&mem1])
-            .unwrap();
-        db.execute("DELETE FROM agent_memories WHERE id=?", [&mem1])
-            .unwrap();
-        let obs_body = maka_agent_facts::tool_output::ended_unknown_message(diag_b);
-        let obs_start = obs_body.find(diag_b).unwrap();
-        let _mem2 = restrict_fact(
-            &spec_b.owner,
-            &spec_b.session_id,
-            late_obs.id,
-            late_seq,
-            obs_start,
-            obs_start + diag_b.len(),
-            diag_b,
-        );
-        assert!(
-            indexed_spans(&db, &spec_b.owner, &[(0, term_b_id, 0)], &[])
-                .unwrap()
-                .contains_key(&0),
-            "Observed restriction must propagate to RunTerminated"
-        );
-        assert_eq!(
-            RestrictedArchives {
-                owner: spec_b.owner.clone(),
-                facts: vec![prep_b_id],
-            }
-            .execute(&db)
-            .unwrap()
-            .get(&prep_b_id),
-            Some(&ArchiveRestriction::PairedResult)
-        );
-        assert_eq!(
-            crate::session_history::recovery_diagnostic(&db, &view_b, true)
-                .unwrap()
-                .as_deref(),
-            Some("The operation outcome is unknown.")
+            !scans_history_table,
+            "DELETE FROM agent_run_specs FK check must not full-scan agent_session_history: {fk_ops:?}"
         );
     }
 }

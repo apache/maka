@@ -20,6 +20,7 @@ use super::*;
 mod address;
 mod data_source;
 pub(in crate::session_history) use data_source::CompactionDuration;
+pub(in crate::session_history) use queries::ProjectedToolAt;
 mod queries;
 use crate::store::invalid;
 use address::coordinate;
@@ -28,7 +29,10 @@ use maka_agent_facts::{
     history::{HistoryOrder, HistoryRowAddress},
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
 };
-use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
+pub(crate) use queries::TRANSCRIPT_CELL_SQL;
+#[cfg(test)]
+pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
+use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
 
@@ -111,6 +115,33 @@ impl SourceTree {
             .iter()
             .map(|segment| (segment.path.as_slice(), &segment.source))
     }
+    pub async fn has_run_tool_update(
+        &self,
+        run: RunId,
+        after: u64,
+        through: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(HistoryDataSource::Live { history, cut }) = self
+            .segments
+            .iter()
+            .find(|segment| segment.path.is_empty())
+            .map(|segment| &segment.source)
+        else {
+            return Ok(false);
+        };
+        let bound = through.min(cut.through_sequence);
+        if after >= bound {
+            return Ok(false);
+        }
+        history
+            .query_hot(HasRunToolUpdate(
+                history.namespace.clone(),
+                run,
+                after,
+                bound,
+            ))
+            .await
+    }
     pub async fn imported_tool_result(
         &self,
         address: &HistoryRowAddress,
@@ -135,13 +166,6 @@ impl SourceTree {
                 "imported tool-result source is not the actual snapshot leaf",
             ));
         };
-        if source
-            .restricted_imported_parts(*message_ordinal, *message_ordinal)
-            .await?
-            .contains(&(*message_ordinal, *part_ordinal))
-        {
-            return Err(invalid("Archived output requires a fresh authorized read"));
-        }
         super::tool_result_source::ToolResultReader::imported_result(
             source,
             *message_ordinal,
@@ -179,9 +203,14 @@ impl SourceTree {
         })
     }
     pub async fn live(history: &SessionHistory, cut: &HistoryCut) -> Result<Self, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &history.data,
+            &history.namespace.owner,
+            &history.namespace.session,
+        )
+        .await?;
         history
-            .data
-            .query(BuildTree(HistoryDataSource::Live {
+            .query_hot(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
                 cut: cut.clone(),
             }))
@@ -249,7 +278,7 @@ impl SourceTree {
     pub(in crate::session_history) async fn validate_address(
         &self,
         address: &HistoryRowAddress,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<(usize, QualifiedRow), StoreError> {
         address.validate().map_err(invalid)?;
         let (path, snapshot, coordinate) = location(address);
         let index = self.section(path, snapshot)?;
@@ -274,11 +303,15 @@ impl SourceTree {
                 "history address does not match the original source fact or part",
             ));
         }
-        Ok(index)
+        Ok((index, qualified))
     }
-    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
-        let section = &self.segments[self.validate_address(address).await?];
-        match address {
+    pub async fn item_with_order(
+        &self,
+        address: &HistoryRowAddress,
+    ) -> Result<(SourceItem, HistoryOrder), StoreError> {
+        let (index, qualified) = self.validate_address(address).await?;
+        let section = &self.segments[index];
+        let item = match address {
             HistoryRowAddress::Live { sequence, fact, .. } => {
                 let HistoryDataSource::Live { history, cut } = &section.source else {
                     return Err(invalid("history source kind mismatch"));
@@ -292,7 +325,7 @@ impl SourceTree {
                         "position metadata disagrees with the original canonical fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Snapshot { sequence, fact, .. } => {
                 let HistoryDataSource::Snapshot(source) = &section.source else {
@@ -307,7 +340,7 @@ impl SourceTree {
                         "position metadata disagrees with the original snapshot fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Imported {
                 message_ordinal,
@@ -323,13 +356,17 @@ impl SourceTree {
                         "imported position is outside its actual original message parts",
                     ));
                 }
-                Ok(SourceItem::Imported {
+                SourceItem::Imported {
                     message,
                     message_ordinal: *message_ordinal,
                     part_ordinal: *part_ordinal,
-                })
+                }
             }
-        }
+        };
+        Ok((item, qualified.order))
+    }
+    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
+        Ok(self.item_with_order(address).await?.0)
     }
     pub async fn tool_positions(
         &self,
@@ -341,9 +378,9 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (start, mut bound) = if let Some(address) = &after {
-            let (path, snapshot, position) = location(address);
-            self.validate_address(address).await?;
-            (self.section(path, snapshot)?, Some(position))
+            let (_, _, position) = location(address);
+            let (index, _) = self.validate_address(address).await?;
+            (index, Some(position))
         } else {
             (0, None)
         };
@@ -380,8 +417,7 @@ impl SourceTree {
         let rows = match &section.source {
             HistoryDataSource::Live { history, cut } => {
                 if !history
-                    .data
-                    .query(queries::EventExists(
+                    .query_hot(queries::EventExists(
                         history.namespace.clone(),
                         cut.clone(),
                         sequence,
@@ -425,6 +461,29 @@ impl SourceTree {
                     .await?
             }
         };
+        rows.first().map(|row| qualify(section, row)).transpose()
+    }
+    pub async fn position_after_event(
+        &self,
+        sequence: u64,
+        include_internal: bool,
+    ) -> Result<Option<QualifiedRow>, StoreError> {
+        let section = self
+            .segments
+            .last()
+            .filter(|section| matches!(section.source, HistoryDataSource::Live { .. }))
+            .ok_or_else(|| invalid("event range requires a live history source"))?;
+        let rows = section
+            .source
+            .positions(
+                Some((sequence + 1, 0)),
+                false,
+                include_internal,
+                section.after_admission,
+                1,
+                PositionFilter::Transcript(None),
+            )
+            .await?;
         rows.first().map(|row| qualify(section, row)).transpose()
     }
     /// Inclusive anchor; rows follow traversal direction, including DESC for a
@@ -475,10 +534,8 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (mut section, mut bound) = if let Some(address) = &anchor {
-            address.validate().map_err(invalid)?;
-            let (path, snapshot, coordinate) = location(address);
-            let index = self.section(path, snapshot)?;
-            self.validate_address(address).await?;
+            let (_, _, coordinate) = location(address);
+            let (index, _) = self.validate_address(address).await?;
             (
                 index,
                 match filter.run() {

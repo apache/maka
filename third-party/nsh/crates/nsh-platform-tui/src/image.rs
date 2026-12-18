@@ -541,6 +541,13 @@ impl ImageStore {
                 .is_some_and(|entry| entry.picture.is_some())
     }
 
+    pub(crate) fn hides(&self, id: NodeId) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.picture.is_some())
+            && !self.shows(id)
+    }
+
     pub(crate) fn finish(&mut self, buffer: &mut Buffer) {
         for (index, color) in self.kitty_placeholders.drain(..) {
             if let Some(cell) = buffer.content.get_mut(index)
@@ -574,7 +581,8 @@ impl ImageStore {
         disk: Option<DiskCache>,
     ) {
         self.asset_base = assets.as_ref().and_then(|a| a.base());
-        self.read_asset = assets.map(|a| ReadAsset::new(move |uri: &str| a.read(uri)));
+        self.read_asset = assets
+            .map(|a| Arc::new(move |uri: &str| a.read(uri)) as nsh_core::image::loader::ReadAsset);
         self.access = access;
         self.media_files = media_files;
         self.disk = disk;

@@ -54,7 +54,7 @@ impl Header {
         }) {
             length += chunk.len();
             chunks.push(Bytes::from(chunk.into_boxed_slice()));
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
         Self {
             chunks: chunks.into(),
@@ -110,7 +110,7 @@ impl Header {
                     length += stop - start;
                 }
                 offset = end;
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 if offset >= range.end {
                     break;
                 }

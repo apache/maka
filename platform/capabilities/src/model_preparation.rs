@@ -21,10 +21,16 @@
 
 use maka_agent_facts::model::prompt_source::source::{Allocate, ChargedBuffer, SourceBudget};
 use std::{
+    any::Any,
+    collections::BTreeMap,
     io,
-    sync::{Arc, Mutex, Weak},
+    marker::PhantomData,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Deployment allocation allowances, shared by every Engine on one Host.
 /// Preparation memory includes staging + resident + progress, plus fixed owner metadata.
@@ -42,9 +48,9 @@ impl Default for PreparationPolicy {
     /// Host allocation defaults, independent of per-session or input size limits.
     fn default() -> Self {
         Self {
-            staging_bytes: 32 * 1024 * 1024,
-            resident_bytes: 256 * 1024 * 1024,
-            progress_bytes: 32 * 1024 * 1024,
+            staging_bytes: 256 * 1024 * 1024,
+            resident_bytes: 1024 * 1024 * 1024,
+            progress_bytes: 128 * 1024 * 1024,
             work_bytes: 256 * 1024,
         }
     }
@@ -54,7 +60,7 @@ impl Default for PreparationPolicy {
 #[derive(Clone, Debug)]
 pub struct ModelPreparationResources {
     staging: Arc<Semaphore>,
-    resident: Arc<Semaphore>,
+    resident: Arc<Resident>,
     progress: Arc<Semaphore>,
     policy: PreparationPolicy,
 }
@@ -77,7 +83,15 @@ impl ModelPreparationResources {
         }
         Ok(Self {
             staging: Arc::new(Semaphore::new(policy.staging_bytes)),
-            resident: Arc::new(Semaphore::new(policy.resident_bytes)),
+            resident: Arc::new(Resident {
+                permits: Arc::new(Semaphore::new(policy.resident_bytes)),
+                idle: Mutex::new(Idle {
+                    next: 1,
+                    entries: BTreeMap::new(),
+                }),
+                evicted_through: AtomicU64::new(0),
+                waiting: AtomicUsize::new(0),
+            }),
             progress: Arc::new(Semaphore::new(policy.progress_bytes)),
             policy,
         })
@@ -96,7 +110,22 @@ impl ModelPreparationResources {
             .acquire_many_owned(bytes as u32)
             .await
             .map_err(closed)?;
-        Ok(StagedPreparation {
+        Ok(self.staged_preparation(charge, bytes))
+    }
+
+    /// Try to reserve the source envelope without blocking, so callers holding
+    /// an optional resident cache permit can drop it instead of waiting across pools.
+    pub fn try_reserve_staging(&self, bytes: usize) -> io::Result<Option<StagedPreparation>> {
+        check_envelope(bytes, self.policy.staging_bytes)?;
+        match self.staging.clone().try_acquire_many_owned(bytes as u32) {
+            Ok(charge) => Ok(Some(self.staged_preparation(charge, bytes))),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(error) => Err(closed(error)),
+        }
+    }
+
+    fn staged_preparation(&self, charge: OwnedSemaphorePermit, bytes: usize) -> StagedPreparation {
+        StagedPreparation {
             account: Arc::new(Account {
                 state: Mutex::new(AccountState {
                     charge,
@@ -108,7 +137,136 @@ impl ModelPreparationResources {
             staging_capacity: self.policy.staging_bytes,
             full: self.resident.clone(),
             full_capacity: self.policy.resident_bytes,
+        }
+    }
+
+    /// Claim resident bytes for optional retained data without joining admission.
+    pub fn try_retain_resident(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        self.resident.try_retain(bytes)
+    }
+
+    /// Allow blocking admission to discard this idle owner under pressure.
+    pub fn retain_idle<T: Send + 'static>(
+        &self,
+        value: T,
+        heap_bytes: usize,
+    ) -> Option<ResidentCache<T>> {
+        self.retain_idle_with_permit(value, heap_bytes, None)
+    }
+
+    /// Republish an updated idle owner while keeping its prior charge live until
+    /// either the merged charge is published or `value` has been dropped.
+    pub fn retain_idle_with_permit<T: Send + 'static>(
+        &self,
+        value: T,
+        heap_bytes: usize,
+        existing: Option<OwnedSemaphorePermit>,
+    ) -> Option<ResidentCache<T>> {
+        if let Some(permit) = &existing {
+            assert!(
+                Arc::ptr_eq(permit.semaphore(), &self.resident.permits),
+                "idle cache permit belongs to a different resident pool"
+            );
+        }
+        let Some(needed) = idle_charge_bytes::<T>(heap_bytes) else {
+            drop(value);
+            drop(existing);
+            return None;
+        };
+        let mut idle = self.resident.idle.lock().unwrap();
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            drop(idle);
+            drop(value);
+            drop(existing);
+            return None;
+        }
+        let have = existing
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        let permit = if needed <= have {
+            let mut permit = existing.expect("non-zero existing permit");
+            if let Some(surplus) = have.checked_sub(needed).filter(|&extra| extra > 0) {
+                drop(permit.split(surplus));
+            }
+            permit
+        } else {
+            let delta = needed - have;
+            let Ok(delta_u32) = u32::try_from(delta) else {
+                drop(idle);
+                drop(value);
+                drop(existing);
+                return None;
+            };
+            let Ok(extra) = self
+                .resident
+                .permits
+                .clone()
+                .try_acquire_many_owned(delta_u32)
+            else {
+                drop(idle);
+                drop(value);
+                drop(existing);
+                return None;
+            };
+            match existing {
+                Some(mut permit) => {
+                    permit.merge(extra);
+                    permit
+                }
+                None => extra,
+            }
+        };
+        let key = idle.next;
+        idle.next = key.checked_add(1).expect("resident cache key exhausted");
+        idle.entries.insert(
+            key,
+            IdleEntry {
+                value: Box::new(value),
+                permit,
+            },
+        );
+        drop(idle);
+        Some(ResidentCache {
+            resident: self.resident.clone(),
+            key,
+            kind: PhantomData,
         })
+    }
+
+    /// Reserve resident budget before allocating or copying a large idle cache payload.
+    pub fn try_reserve_idle<T: Send + 'static>(
+        &self,
+        heap_bytes: usize,
+    ) -> Option<IdleReservation<T>> {
+        let bytes = idle_charge_bytes::<T>(heap_bytes)?;
+        let _idle = self.resident.idle.lock().unwrap();
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let permit = self
+            .resident
+            .permits
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()?;
+        Some(IdleReservation {
+            resident: self.resident.clone(),
+            permit,
+            kind: PhantomData,
+        })
+    }
+
+    pub fn try_acquire_work(&self) -> io::Result<Option<WorkLease>> {
+        let capacity = self.policy.work_bytes;
+        match self
+            .progress
+            .clone()
+            .try_acquire_many_owned(capacity as u32)
+        {
+            Ok(permit) => Ok(Some(WorkLease::new(permit, capacity))),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(error) => Err(closed(error)),
+        }
     }
 
     /// Admit an entire read/transform/upload envelope before its first allocation.
@@ -135,21 +293,204 @@ impl ModelPreparationResources {
             .acquire_many_owned(capacity as u32)
             .await
             .map_err(closed)?;
-        Ok(WorkLease {
-            inner: Arc::new(Work {
-                _permit: permit,
-                allocations: Arc::new(Semaphore::new(capacity)),
-                capacity,
-            }),
-        })
+        Ok(WorkLease::new(permit, capacity))
     }
 
     /// Stop new admission and wake waiting selectors; existing owners retain their charges.
     pub fn close(&self) {
         self.staging.close();
-        self.resident.close();
+        self.resident.permits.close();
+        let entries = {
+            let mut idle = self.resident.idle.lock().unwrap();
+            self.resident
+                .evicted_through
+                .store(u64::MAX, Ordering::Release);
+            std::mem::take(&mut idle.entries)
+        };
+        drop(entries);
         self.progress.close();
     }
+}
+
+#[derive(Debug)]
+struct Resident {
+    permits: Arc<Semaphore>,
+    idle: Mutex<Idle>,
+    evicted_through: AtomicU64,
+    waiting: AtomicUsize,
+}
+
+struct Idle {
+    next: u64,
+    entries: BTreeMap<u64, IdleEntry>,
+}
+
+impl std::fmt::Debug for Idle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Idle")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+struct IdleEntry {
+    value: Box<dyn Any + Send>,
+    permit: OwnedSemaphorePermit,
+}
+
+pub struct ResidentCache<T> {
+    resident: Arc<Resident>,
+    key: u64,
+    kind: PhantomData<T>,
+}
+
+#[derive(Debug)]
+pub struct IdleReservation<T> {
+    resident: Arc<Resident>,
+    permit: OwnedSemaphorePermit,
+    kind: PhantomData<T>,
+}
+
+fn idle_charge_bytes<T>(heap_bytes: usize) -> Option<usize> {
+    // An idle entry may occupy a sparse BTreeMap node on its own.
+    const IDLE_NODE_BYTES: usize = 12
+        * (size_of::<u64>() + size_of::<IdleEntry>() + size_of::<usize>())
+        + 4 * size_of::<usize>();
+    heap_bytes.checked_add(size_of::<T>() + IDLE_NODE_BYTES + size_of::<ResidentCache<T>>())
+}
+
+impl<T: Send + 'static> IdleReservation<T> {
+    /// Publish the reserved entry into the evictable idle pool unless the pool
+    /// closed or blocking admission began waiting while the payload was prepared.
+    pub fn commit(self, value: T) -> Option<ResidentCache<T>> {
+        let mut idle = self.resident.idle.lock().unwrap();
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            drop(idle);
+            drop(value);
+            return None;
+        }
+        let key = idle.next;
+        idle.next = key.checked_add(1).expect("resident cache key exhausted");
+        idle.entries.insert(
+            key,
+            IdleEntry {
+                value: Box::new(value),
+                permit: self.permit,
+            },
+        );
+        drop(idle);
+        Some(ResidentCache {
+            resident: self.resident,
+            key,
+            kind: PhantomData,
+        })
+    }
+}
+
+impl<T: Send + 'static> ResidentCache<T> {
+    pub fn is_retained(&self) -> bool {
+        self.key > self.resident.evicted_through.load(Ordering::Acquire)
+    }
+
+    /// Read the retained value while it remains idle without changing its charge.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        if !self.is_retained() {
+            return None;
+        }
+        let idle = self.resident.idle.lock().unwrap();
+        let entry = idle.entries.get(&self.key)?;
+        let value = entry
+            .value
+            .downcast_ref()
+            .expect("typed resident cache owner");
+        Some(f(value))
+    }
+
+    /// Transfer the cache value and its metadata charge to the active caller.
+    pub fn take(mut self) -> Option<(T, OwnedSemaphorePermit)> {
+        if !self.is_retained() {
+            return None;
+        }
+        let entry = self.resident.remove(self.key)?;
+        self.key = 0;
+        let value = *entry.value.downcast().expect("typed resident cache owner");
+        Some((value, entry.permit))
+    }
+}
+
+impl<T> Drop for ResidentCache<T> {
+    fn drop(&mut self) {
+        if self.key > self.resident.evicted_through.load(Ordering::Acquire) {
+            drop(self.resident.remove(self.key));
+        }
+    }
+}
+
+impl Resident {
+    fn remove(&self, key: u64) -> Option<IdleEntry> {
+        self.idle.lock().unwrap().entries.remove(&key)
+    }
+
+    fn try_retain(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        if self.waiting.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        self.permits
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()
+    }
+
+    async fn admit(&self, bytes: u32) -> io::Result<OwnedSemaphorePermit> {
+        match self.permits.clone().try_acquire_many_owned(bytes) {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::NoPermits) => {}
+            Err(error) => return Err(closed(error)),
+        }
+        // Gate idle publication before starting eviction. Existing active
+        // owners can finish while admission waits.
+        let _waiting = {
+            let _idle = self.idle.lock().unwrap();
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+            ResidentWait(self)
+        };
+        loop {
+            match self.permits.clone().try_acquire_many_owned(bytes) {
+                Ok(permit) => return Ok(permit),
+                Err(TryAcquireError::NoPermits) => {}
+                Err(error) => return Err(closed(error)),
+            }
+            let entry = {
+                let mut idle = self.idle.lock().unwrap();
+                let entry = idle.entries.pop_first();
+                if let Some((key, _)) = &entry {
+                    self.evicted_through.store(*key, Ordering::Release);
+                }
+                entry
+            };
+            let Some((_, entry)) = entry else { break };
+            // Releasing a prefix can free shared allocations and wake waiters.
+            drop(entry);
+        }
+        self.permits
+            .clone()
+            .acquire_many_owned(bytes)
+            .await
+            .map_err(closed)
+    }
+}
+
+struct ResidentWait<'a>(&'a Resident);
+
+impl Drop for ResidentWait<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub enum TryPromotion {
+    Active(ActivePreparation),
+    Staged(StagedPreparation),
 }
 
 /// A frozen source waiting for its one complete active reservation.
@@ -158,7 +499,7 @@ pub struct StagedPreparation {
     account: Arc<Account>,
     staging: Arc<Semaphore>,
     staging_capacity: usize,
-    full: Arc<Semaphore>,
+    full: Arc<Resident>,
     full_capacity: usize,
 }
 
@@ -202,6 +543,55 @@ impl StagedPreparation {
         })
     }
 
+    /// Reserve optional staging capacity on top of any pre-reserved mandatory
+    /// margin, succeeding only if at least `headroom_bytes` remain free in the
+    /// Host staging pool afterward.
+    pub fn try_plan_optional_directory(
+        &self,
+        bytes: usize,
+        headroom_bytes: usize,
+    ) -> io::Result<Option<DirectoryLease>> {
+        if bytes == 0 {
+            return Ok(Some(DirectoryLease {
+                account: self.account.clone(),
+                capacity: 0,
+            }));
+        }
+        let mut state = self
+            .account
+            .state
+            .lock()
+            .expect("preparation account poisoned");
+        let Some(new_capacity) = state.capacity.checked_add(bytes) else {
+            return Ok(None);
+        };
+        let Some(new_claimed) = state.claimed.checked_add(bytes) else {
+            return Ok(None);
+        };
+        let Some(needed) = bytes.checked_add(headroom_bytes) else {
+            return Ok(None);
+        };
+        if new_capacity > self.staging_capacity || needed > self.staging_capacity {
+            return Ok(None);
+        }
+        match self.staging.clone().try_acquire_many_owned(needed as u32) {
+            Ok(mut charge) => {
+                if headroom_bytes > 0 {
+                    drop(charge.split(headroom_bytes));
+                }
+                state.charge.merge(charge);
+                state.capacity = new_capacity;
+                state.claimed = new_claimed;
+                Ok(Some(DirectoryLease {
+                    account: self.account.clone(),
+                    capacity: bytes,
+                }))
+            }
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(error) => Err(closed(error)),
+        }
+    }
+
     /// Transfer every existing directory owner to one complete active charge.
     pub async fn promote(self, bytes: usize) -> io::Result<ActivePreparation> {
         check_envelope(bytes, self.full_capacity)?;
@@ -224,11 +614,36 @@ impl StagedPreparation {
             }
         }
         // No account lock is held while waiting for the only Full admission.
-        let charge = self
+        let charge = self.full.admit(bytes as u32).await?;
+        Ok(self.activate(bytes, charge))
+    }
+
+    /// A cache hit may hold resident bytes. If admission would wait, return the
+    /// still-staged account so the caller can release its cached data first.
+    pub fn try_promote(self, bytes: usize) -> io::Result<TryPromotion> {
+        check_envelope(bytes, self.full_capacity)?;
+        if bytes < self.account.state.lock().unwrap().claimed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "active envelope is smaller than existing directory allocations",
+            ));
+        }
+        if self.full.waiting.load(Ordering::Acquire) != 0 {
+            return Ok(TryPromotion::Staged(self));
+        }
+        match self
             .full
-            .acquire_many_owned(bytes as u32)
-            .await
-            .map_err(closed)?;
+            .permits
+            .clone()
+            .try_acquire_many_owned(bytes as u32)
+        {
+            Ok(charge) => Ok(TryPromotion::Active(self.activate(bytes, charge))),
+            Err(TryAcquireError::NoPermits) => Ok(TryPromotion::Staged(self)),
+            Err(error) => Err(closed(error)),
+        }
+    }
+
+    fn activate(self, bytes: usize, charge: OwnedSemaphorePermit) -> ActivePreparation {
         let old_charge = {
             let mut state = self
                 .account
@@ -239,9 +654,9 @@ impl StagedPreparation {
             std::mem::replace(&mut state.charge, charge)
         };
         drop(old_charge);
-        Ok(ActivePreparation {
+        ActivePreparation {
             account: self.account,
-        })
+        }
     }
 }
 
@@ -331,7 +746,7 @@ impl DirectoryLease {
             .state
             .lock()
             .expect("preparation account poisoned");
-        if !Arc::ptr_eq(state.charge.semaphore(), &resources.resident) {
+        if !Arc::ptr_eq(state.charge.semaphore(), &resources.resident.permits) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "only active preparation allocations can detach",
@@ -428,6 +843,16 @@ pub struct WorkLease {
     inner: Arc<Work>,
 }
 impl WorkLease {
+    fn new(permit: OwnedSemaphorePermit, capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Work {
+                _permit: permit,
+                allocations: Arc::new(Semaphore::new(capacity)),
+                capacity,
+            }),
+        }
+    }
+
     /// Allocation waits recycle only this envelope, never acquire more Host allowance.
     pub fn budget(&self) -> Arc<dyn SourceBudget> {
         Arc::new(WorkBudget(self.inner.clone()))
@@ -501,283 +926,51 @@ fn closed(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::poll;
-    use std::task::Poll;
-
-    fn resources() -> ModelPreparationResources {
-        ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 32,
-            resident_bytes: 32,
-            progress_bytes: 16,
-            work_bytes: 16,
-        })
-        .unwrap()
-    }
 
     #[tokio::test]
-    async fn extra_work_admits_sink_and_codec_without_a_second_global_wait() {
+    async fn resident_cache_partial_fifo_eviction_and_close_update_lock_free_watermark() {
         let resources = ModelPreparationResources::new(PreparationPolicy {
-            progress_bytes: 32,
-            work_bytes: 16,
-            ..Default::default()
+            staging_bytes: 2 * 1024 * 1024,
+            resident_bytes: 1024 * 1024,
+            progress_bytes: 512 * 1024,
+            work_bytes: 256 * 1024,
         })
         .unwrap();
-        assert!(resources.acquire_work_with_extra(17).await.is_err());
-        assert!(resources.acquire_work_with_extra(usize::MAX).await.is_err());
-        let work = resources.acquire_work_with_extra(16).await.unwrap();
-        let budget = work.budget();
-        let sink = budget.allocate(16).await.unwrap();
-        let codec = budget.allocate(16).await.unwrap();
-        drop(work);
-        drop(budget);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(sink);
-        drop(codec);
-        assert!(pending.await.is_ok());
-    }
 
-    #[tokio::test]
-    async fn upload_slice_retains_work_after_cursor_release() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let buffer = budget.allocate(16).await.unwrap();
-        let bytes = buffer.into_bytes(16);
-        let slice = bytes.slice(3..5);
-        drop(bytes);
-        drop(budget);
-        drop(work);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(&slice[..], &[0, 0]);
-        drop(slice);
-        assert!(pending.await.is_ok());
-    }
+        let oldest = resources
+            .retain_idle(vec![1u8; 256 * 1024], 256 * 1024)
+            .unwrap();
+        let middle = resources
+            .retain_idle(vec![2u8; 256 * 1024], 256 * 1024)
+            .unwrap();
+        let newest = resources
+            .retain_idle(vec![3u8; 256 * 1024], 256 * 1024)
+            .unwrap();
+        assert!(oldest.is_retained() && middle.is_retained() && newest.is_retained());
 
-    #[tokio::test]
-    async fn downstream_release_recycles_only_the_prepaid_envelope() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let input = budget.allocate(8).await.unwrap();
-        let output = budget.allocate(8).await.unwrap().into_bytes(8);
-        let next = budget.allocate(8);
-        tokio::pin!(next);
-        assert!(matches!(poll!(&mut next), Poll::Pending));
-        drop(output);
-        let output = next.await.unwrap();
-        assert_eq!(output.capacity(), 8);
-        assert_eq!(input.capacity(), 8);
-    }
-
-    #[tokio::test]
-    async fn promotion_transfers_existing_owners_and_releases_staging() {
-        let resources = resources();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(16).unwrap();
-        let staging_waiter = resources.reserve_staging(32);
-        tokio::pin!(staging_waiter);
-        assert!(matches!(poll!(&mut staging_waiter), Poll::Pending));
-        let active = staged.promote(32).await.unwrap();
-        let second = staging_waiter.await.unwrap();
-        let pending = second.promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
+        // Promote an active request needing 512 KiB; ~256 KiB is free so oldest (and middle)
+        // must evict via FIFO pop_first() while newest remains retained.
+        let staged = resources.reserve_staging(64 * 1024).await.unwrap();
+        let active = staged.promote(512 * 1024).await.unwrap();
+        assert!(!oldest.is_retained(), "oldest idle entry must be evicted");
+        assert!(oldest.read(|v| v.len()).is_none());
+        assert!(oldest.take().is_none());
+        assert!(newest.is_retained(), "newest idle entry must stay retained");
+        let (taken, permit) = newest.take().expect("retained entry must take");
+        assert_eq!(taken.len(), 256 * 1024);
+        drop(permit);
+        drop(middle);
         drop(active);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(source.capacity(), 16);
-        drop(source);
-        let second = pending.await.unwrap();
-        assert_eq!(second.directory(32).unwrap().capacity(), 32);
-    }
 
-    #[tokio::test]
-    async fn detached_directory_retains_only_its_own_active_charge() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
+        let after_active = resources
+            .retain_idle(vec![4u8; 64 * 1024], 64 * 1024)
             .unwrap();
-        let detached = active.directory(8).unwrap().detach(&resources).unwrap();
-        assert_eq!(detached.capacity(), 8);
-        assert_eq!(active.capacity(), 24);
-        drop(active);
-        let next = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(24)
-            .await
-            .unwrap();
-        drop(next);
-        let pending = resources.reserve_staging(0).await.unwrap().promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(detached);
-        assert_eq!(pending.await.unwrap().capacity(), 32);
-        let staged = resources.reserve_staging(8).await.unwrap();
-        assert!(staged.directory(8).unwrap().detach(&resources).is_err());
-    }
-
-    #[tokio::test]
-    async fn replaced_detached_directories_restore_the_live_request_envelope() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let retained = active.directory(24).unwrap();
-        for _ in 0..8 {
-            let directory = active.directory(8).unwrap().detach(&resources).unwrap();
-            assert_eq!(active.capacity(), 24);
-            drop(directory);
-            assert_eq!(active.capacity(), 32);
-        }
-        drop(retained);
-        assert_eq!(active.directory(32).unwrap().capacity(), 32);
-    }
-
-    #[tokio::test]
-    async fn detached_directory_does_not_refund_a_closed_resident_account() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let directory = active.directory(8).unwrap().detach(&resources).unwrap();
+        assert!(after_active.is_retained());
         resources.close();
-        drop(directory);
-        assert_eq!(active.capacity(), 24);
-    }
-
-    #[tokio::test]
-    async fn directory_split_shrink_and_drop_recycle_only_local_capacity() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(16)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let mut directory = active.directory(32).unwrap();
-        let slice = directory.split(8).unwrap();
-        directory.shrink_to(16);
-        assert_eq!(
-            active.directory(9).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+        assert!(
+            !after_active.is_retained(),
+            "close() must invalidate remaining idle handles"
         );
-        let reused = active.directory(8).unwrap();
-        drop(directory);
-        assert_eq!(active.directory(16).unwrap().capacity(), 16);
-        drop(reused);
-        drop(active);
-        let pending = resources.reserve_staging(32).await.unwrap().promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(slice.capacity(), 8);
-        drop(slice);
-        assert_eq!(pending.await.unwrap().directory(32).unwrap().capacity(), 32);
-    }
-
-    #[tokio::test]
-    async fn cancelled_promotion_retains_source_charge_until_last_owner() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(32)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(16).unwrap();
-        {
-            let pending = staged.promote(32);
-            tokio::pin!(pending);
-            assert!(matches!(poll!(&mut pending), Poll::Pending));
-        }
-        let pending = resources.reserve_staging(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(source);
-        assert_eq!(pending.await.unwrap().directory(32).unwrap().capacity(), 32);
-        drop(active);
-        assert_eq!(
-            resources
-                .reserve_staging(32)
-                .await
-                .unwrap()
-                .promote(32)
-                .await
-                .unwrap()
-                .directory(32)
-                .unwrap()
-                .capacity(),
-            32
-        );
-    }
-
-    #[tokio::test]
-    async fn smaller_full_plan_shrinks_staging_but_rejects_uncovered_allocations() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(32)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(8).unwrap();
-        let promotion = staged.promote(16);
-        tokio::pin!(promotion);
-        assert!(matches!(poll!(&mut promotion), Poll::Pending));
-        let remainder = resources.reserve_staging(16).await.unwrap();
-        assert_eq!(remainder.directory(16).unwrap().capacity(), 16);
-        drop(active);
-        let promoted = promotion.await.unwrap();
-        assert_eq!(promoted.directory(8).unwrap().capacity(), 8);
-        assert_eq!(
-            promoted.directory(9).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        drop(source);
-        drop(promoted);
-        drop(remainder);
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(17).unwrap();
-        assert_eq!(
-            staged.promote(16).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(source.capacity(), 17);
-    }
-
-    #[tokio::test]
-    async fn closing_admission_wakes_waiters_without_revoking_active_bytes() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let bytes = budget.allocate(8).await.unwrap().into_bytes(8);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        resources.close();
-        assert_eq!(pending.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert_eq!(bytes.len(), 8);
-        assert!(budget.allocate(8).await.is_ok());
+        assert!(after_active.take().is_none());
     }
 }

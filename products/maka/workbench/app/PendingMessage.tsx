@@ -18,22 +18,25 @@
  */
 
 import { inputAction, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ComposerSendStatus,
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { MessageQuotes } from './MessageQuotes';
 import { Icon } from './Icon';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import {
+  Button,
   C,
-  bodyTextStyle,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  readingTextStyle,
   textTooltip,
+  radius,
+  PILL,
 } from './ui';
 
 export function PendingMessage(props: {
@@ -45,7 +48,10 @@ export function PendingMessage(props: {
 }) {
   const session = props.session;
   const canEditInComposer = () =>
-    props.message.retryable && (props.message.text !== '' || props.message.attachments.length > 0);
+    props.message.retryable &&
+    (props.message.text !== '' ||
+      props.message.attachments.length > 0 ||
+      (props.message.quotes?.length ?? 0) > 0);
   return (
     <View
       style={{
@@ -57,7 +63,7 @@ export function PendingMessage(props: {
       <If when={props.message.text !== ''}>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.text },
+            { ...readingTextStyle(), color: C.text },
             { numberOfLines: 4, userSelect: 'text' },
           ]}
         >
@@ -74,9 +80,18 @@ export function PendingMessage(props: {
           {props.message.attachments.map((file) => file.name).join(', ')}
         </Text>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+      <View
+        role={props.message.busy ? 'status' : undefined}
+        style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}
+      >
         <If when={props.message.busy}>
-          <LoadingIndicator color={C.muted} />
+          <AgentLoader
+            state={() => 'waiting'}
+            size={14}
+            surface={() => C.card}
+            color={() => C.muted}
+            nudgeY={0}
+          />
         </If>
         <Text
           style={{
@@ -95,9 +110,8 @@ export function PendingMessage(props: {
           <Button
             accessibilityLabel={tr('Edit message in composer')}
             onPress={inputAction(session.editSend, props.message.id)}
-            style={controlStyle}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            style={controlStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit in composer')}</Text>
           </Button>
@@ -107,11 +121,10 @@ export function PendingMessage(props: {
             accessibilityLabel={tr('Retry message')}
             onPress={inputAction(session.retrySend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
-            style={controlStyle}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            style={controlStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Retry')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
           </Button>
         </If>
         <If when={props.message.state === 'unknown'}>
@@ -119,11 +132,10 @@ export function PendingMessage(props: {
             accessibilityLabel={tr('Check message status')}
             onPress={inputAction(session.checkSend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
-            style={controlStyle}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            style={controlStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('Check status')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Check status')}</Text>
           </Button>
         </If>
         <If when={!props.message.busy}>
@@ -136,10 +148,9 @@ export function PendingMessage(props: {
               height: 32,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: 16,
+              borderRadius: radius(PILL),
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.muted} />
           </Button>

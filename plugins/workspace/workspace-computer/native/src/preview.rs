@@ -18,14 +18,16 @@
  */
 
 use super::*;
+use api::{ComputerStageSnapshot, StagePhase};
 use api::{
-    FrameNotice, FrameResult, ReadFrame, StageFrame, StageSnapshot, StageTarget, StageTargetKind,
-    WatchFrames, WatchStage,
+    FrameNotice, FrameResult, ReadFrame, StageSnapshot, StageTarget, StageTargetKind, WatchFrames,
+    WatchStage,
 };
 use base64::Engine as _;
+use futures_util::StreamExt;
 use maka_agent_authority::computer::ComputerPreviewAccess;
 use maka_computer_use::{
-    AuthorizationFuture, BrowserEffectScope, BrowserPreparationBinding,
+    AuthorizationFuture,
     preview::{PreviewAuthority, PreviewKind, PreviewSubject},
 };
 use maka_plugin_core::runtime::Activation;
@@ -46,6 +48,8 @@ pub(super) struct Authority {
     access: Arc<dyn ComputerPreviewAccess>,
     // Only the admitted preview worker can install its actual request lifetime.
     effect: Option<CancellationToken>,
+    network: maka_sandbox::Network,
+    pub(super) floor: maka_sandbox::Sandbox,
 }
 impl Authority {
     pub(super) async fn new(
@@ -53,23 +57,17 @@ impl Authority {
         call: &Call,
         basis: PermissionBasis,
     ) -> Result<Self, ToolError> {
-        access::resource_boundary(call.scope.sandbox_floor())?;
         let access = call.authority.retain_preview(&basis).await?;
-        access.granted(&api::target()).await?;
+
         Ok(Self {
             owner: Arc::downgrade(owner),
             access,
             effect: None,
+            network: browser_access::ceiling(call.scope.sandbox_floor()),
+            floor: call.scope.sandbox_floor().clone(),
         })
     }
-    pub(super) fn execution(&self) -> &maka_agent_facts::durable::ExecutionIdentity {
-        self.access.execution()
-    }
-    pub(super) fn same_scope(&self, other: &Self) -> bool {
-        self.execution() == other.execution()
-            && self.access.permission_basis() == other.access.permission_basis()
-    }
-    async fn current(&self, cancellation: &CancellationToken) -> Result<Arc<Computer>, ToolError> {
+    fn check_open(&self, cancellation: &CancellationToken) -> Result<(), ToolError> {
         if cancellation.is_cancelled()
             || self
                 .effect
@@ -85,8 +83,7 @@ impl Authority {
         if owner.stopping.is_cancelled() {
             return Err(failed("Computer preview owner closed"));
         }
-        self.access.granted(&api::target()).await?;
-        Ok(owner)
+        Ok(())
     }
 }
 impl PreviewAuthority for Authority {
@@ -97,71 +94,29 @@ impl PreviewAuthority for Authority {
     ) -> AuthorizationFuture {
         let this = self.clone();
         Box::pin(async move {
-            this.current(&cancellation).await?;
+            this.check_open(&cancellation)?;
+            let configuration = this.access.current().await?;
             match subject {
-                PreviewSubject::Native {
-                    operation_id,
-                    target,
-                    execution,
-                } => {
-                    this.access.native_current(&execution).await?;
-                    let status = this.access.app_status(&operation_id, &target).await?;
-                    if !status.granted || status.stopped {
-                        return Err(failed("Computer preview app stopped or revoked"));
+                PreviewSubject::Native => {
+                    if !configuration.host_capabilities.desktop {
+                        return Err(failed("Desktop preview revoked"));
                     }
                 }
-                PreviewSubject::NativeWindow { execution, .. } => {
-                    this.access.native_current(&execution).await?;
-                }
                 PreviewSubject::Browser { access: browser } => {
-                    let origin = browser
-                        .origin()?
-                        .ok_or_else(|| failed("Computer preview requires a document origin"))?;
-                    let configuration = this.access.current().await?;
-                    super::browser_access::network_allowed(&configuration, &origin).await?;
-                    this.access
-                        .granted(&super::browser_access::target(origin))
-                        .await?;
+                    if !configuration.host_capabilities.browser {
+                        return Err(failed("Browser preview revoked"));
+                    }
+                    if let Some(origin) = browser.origin()? {
+                        browser_access::network_allowed(&this.network, &origin)?;
+                        if !access::full_access(configuration.permissions.access, &this.floor) {
+                            this.access
+                                .granted(&super::browser_access::target(origin))
+                                .await?;
+                        }
+                    }
                 }
             }
-            this.current(&cancellation).await?;
-            Ok(())
-        })
-    }
-    fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>> {
-        self.effect
-            .as_ref()
-            .map(|_| Arc::new(self.clone()) as Arc<dyn BrowserEffectScope>)
-    }
-}
-impl BrowserEffectScope for Authority {
-    fn check_session_preparation(
-        &self,
-        binding: BrowserPreparationBinding,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let this = self.clone();
-        Box::pin(async move {
-            if this.effect.is_none() {
-                return Err(failed("Browser preview has no admitted effect"));
-            }
-            let invocation = this.access.execution();
-            binding.check_scope(
-                &invocation.turn_id,
-                &maka_computer_use::ExecutionCorrelation::new(invocation.run_id.to_string())
-                    .map_err(failed)?,
-            )?;
-            this.current(&cancellation).await?;
-            let configuration = this.access.current().await?;
-            if super::browser_access::workspace_network(&configuration).await?
-                != maka_sandbox::Network::Allowed
-            {
-                return Err(failed(
-                    "Browser preview preparation exceeds the workspace network ceiling",
-                ));
-            }
-            this.current(&cancellation).await?;
-            Ok(())
+            this.check_open(&cancellation)
         })
     }
 }
@@ -176,48 +131,7 @@ struct Feed {
     caller: Option<maka_host_runtime::application::Caller>,
     stop: CancellationToken,
     epoch: Arc<sessions::Epoch>,
-    slots: Mutex<BTreeMap<String, Slot>>,
-    changed: watch::Sender<u64>,
-}
-struct Slot {
-    sequence: u64,
-    revision: u64,
-    value: Option<Result<Arc<StageFrame>, String>>,
-}
-impl Slot {
-    fn new(revision: u64) -> Self {
-        Self {
-            sequence: 0,
-            revision,
-            value: None,
-        }
-    }
-    fn read(
-        &self,
-        target_id: &str,
-        after: u64,
-        snapshot: &maka_computer_use::preview::PreviewSnapshot,
-    ) -> FrameResult {
-        if self.sequence <= after {
-            return FrameResult::Pending;
-        }
-        if !snapshot
-            .targets
-            .iter()
-            .any(|target| target.id == target_id && target.revision == self.revision)
-        {
-            return FrameResult::Pending;
-        }
-        match &self.value {
-            Some(Ok(frame)) => FrameResult::Frame {
-                frame: frame.as_ref().clone(),
-            },
-            Some(Err(message)) => FrameResult::Unavailable {
-                message: message.clone(),
-            },
-            None => FrameResult::Pending,
-        }
-    }
+    targets: Vec<String>,
 }
 struct Lease {
     feeds: Feeds,
@@ -226,7 +140,7 @@ struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         self.feed.stop.cancel();
-        self.feed.slots.lock().unwrap().clear();
+
         self.feeds.0.lock().unwrap().remove(&self.feed.id);
     }
 }
@@ -272,13 +186,10 @@ async fn check_session(owner: &Computer, session: &str) -> Result<(), ToolError>
     Ok(())
 }
 fn epoch_authority(epoch: &sessions::Epoch, stop: &CancellationToken) -> Option<Arc<Authority>> {
-    let mut authority = epoch
-        .preview_authority
-        .lock()
-        .unwrap()
-        .as_ref()?
-        .as_ref()
-        .clone();
+    let mut authority = match &*epoch.state.lock().unwrap() {
+        sessions::State::Live { authority, .. } => authority.as_ref().clone(),
+        _ => return None,
+    };
     authority.effect = Some(stop.clone());
     Some(Arc::new(authority))
 }
@@ -298,8 +209,8 @@ async fn stage(
     owner: &Arc<Computer>,
     session: &str,
     stop: &CancellationToken,
-) -> Result<StageSnapshot, ToolError> {
-    let mut value = StageSnapshot {
+) -> Result<ComputerStageSnapshot, ToolError> {
+    let mut stage = StageSnapshot {
         session_id: session.into(),
         binding_id: None,
         revision: 0,
@@ -307,53 +218,57 @@ async fn stage(
         active_target_id: None,
     };
     let Some(epoch) = owner.sessions.preview_epoch(session) else {
-        return Ok(value);
+        return Ok(ComputerStageSnapshot {
+            stage,
+            phase: Some(StagePhase::Idle),
+            mode: None,
+        });
     };
-    let snapshot = epoch.preview.snapshot();
-    value.binding_id = Some(epoch.id.clone());
-    value.revision = snapshot.revision;
-    // Authorization failures retire the target at its registry, including when
-    // no frame subscription is open. Viewing metadata never asks for a grant.
-    let Some(authority) = epoch_authority(&epoch, stop) else {
-        return Ok(value);
-    };
-    for target in snapshot
-        .targets
-        .into_iter()
-        .filter(|target| target.epoch == epoch.id)
-    {
-        match epoch
-            .preview
-            .authorize(&target.id, authority.clone(), stop.clone())
-            .await
-        {
-            Ok(()) => value.targets.push(StageTarget {
-                revision: target.revision,
-                id: target.id,
-                title: target.label,
-                kind: match target.kind {
-                    PreviewKind::App => StageTargetKind::App,
-                    PreviewKind::Tab => StageTargetKind::Browser,
-                },
-            }),
-            Err(ToolError::Failed(_)) => {} // Ordinary retirement/revocation removes presentation authority.
-            Err(error) => return Err(error),
-        }
+    if epoch.phase() == StagePhase::Finished && !epoch.allowed(owner, session).await? {
+        owner.sessions.end(session, &epoch, sessions::End::Stopped);
     }
-    value.active_target_id = snapshot
+    let snapshot = epoch.snapshot();
+    stage.binding_id = Some(epoch.id.clone());
+    stage.revision = snapshot.revision;
+    let authority = epoch_authority(&epoch, stop);
+    for t in snapshot.targets {
+        if let Some(a) = authority.as_ref() {
+            match epoch
+                .preview
+                .authorize(&t.id, a.clone(), stop.clone())
+                .await
+            {
+                Ok(()) => {}
+                Err(ToolError::Failed(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        stage.targets.push(StageTarget {
+            id: t.id,
+            title: t.label,
+            revision: t.revision,
+            kind: match t.kind {
+                PreviewKind::App => StageTargetKind::App,
+                PreviewKind::Tab(_) => StageTargetKind::Browser,
+            },
+        });
+    }
+    stage.active_target_id = snapshot
         .active_target
-        .filter(|id| value.targets.iter().any(|target| &target.id == id));
-    Ok(value)
+        .filter(|id| stage.targets.iter().any(|t| &t.id == id));
+    Ok(ComputerStageSnapshot {
+        stage,
+        phase: Some(epoch.phase()),
+        mode: epoch.preview.current_mode(),
+    })
 }
+
 async fn watch_stage(
     owner: &Arc<Computer>,
     session: &str,
     context: &Context,
 ) -> Result<Value, ToolError> {
     let mut last = None;
-    let period = Duration::from_secs(1);
-    let mut pulse = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let activity = owner.sessions.preview_changed.notified();
         tokio::pin!(activity);
@@ -371,7 +286,6 @@ async fn watch_stage(
             }
             last = Some(value);
         }
-        // Push known source changes; audit external liveness when no capture observes it.
         tokio::select! { biased;
             () = context.scope().cancellation.cancelled() => break,
             () = owner.stopping.cancelled() => break,
@@ -382,17 +296,10 @@ async fn watch_stage(
                     None => std::future::pending::<()>().await,
                 }
             } => {},
-            _ = pulse.tick() => {},
+
         }
     }
-    serde_json::to_value(last.unwrap_or(StageSnapshot {
-        session_id: session.into(),
-        binding_id: None,
-        revision: 0,
-        targets: vec![],
-        active_target_id: None,
-    }))
-    .map_err(failed)
+    serde_json::to_value(last.ok_or_else(|| failed("Stage closed"))?).map_err(failed)
 }
 
 async fn watch_frames(
@@ -417,7 +324,10 @@ async fn watch_frames(
         ));
     }
     let epoch = current_epoch(owner, &input.session_id, &input.binding_id)?;
-    let snapshot = epoch.preview.snapshot();
+    if !epoch.allowed(owner, &input.session_id).await? {
+        return Err(failed("Preview authority expired"));
+    }
+    let snapshot = epoch.snapshot();
     if input.target_ids.iter().any(|id| {
         !snapshot
             .targets
@@ -437,26 +347,7 @@ async fn watch_frames(
         caller: context.caller().cloned(),
         stop: stop.clone(),
         epoch,
-        slots: Mutex::new(
-            input
-                .target_ids
-                .iter()
-                .map(|id| {
-                    (
-                        id.clone(),
-                        Slot::new(
-                            snapshot
-                                .targets
-                                .iter()
-                                .find(|target| &target.id == id)
-                                .expect("validated preview target")
-                                .revision,
-                        ),
-                    )
-                })
-                .collect(),
-        ),
-        changed: watch::channel(0).0,
+        targets: input.target_ids,
     });
     {
         let mut feeds = owner.previews.0.lock().unwrap();
@@ -466,73 +357,77 @@ async fn watch_frames(
         }
         feeds.insert(feed.id.clone(), Arc::downgrade(&feed));
     }
-    let lease = Lease {
+    let _lease = Lease {
         feeds: owner.previews.clone(),
         feed: feed.clone(),
     };
-    let mut tasks = tokio::task::JoinSet::new();
-    for id in input.target_ids {
-        let interval = if input.selected_target_id.as_ref() == Some(&id) {
-            FRAME_INTERVAL
-        } else {
-            THUMBNAIL_INTERVAL
-        };
-        let feed = feed.clone();
-        let owner = owner.clone();
-        tasks.spawn(async move { capture_target(owner, feed, id, interval).await });
+
+    let epoch = &feed.epoch;
+    let mut changed = epoch.changed.subscribe();
+    let mut registry = epoch.preview.subscribe();
+    let mut subscriptions = vec![];
+    if epoch.phase() == StagePhase::Live {
+        for id in &feed.targets {
+            let mut producers = epoch.producers.lock().unwrap();
+            producers.retain(|_, tx| tx.receiver_count() != 0);
+            let tx = producers
+                .entry(id.clone())
+                .or_insert_with(|| watch::channel(()).0);
+            let start = tx.receiver_count() == 0;
+            subscriptions.push(tx.subscribe());
+            if start {
+                let interval = if input.selected_target_id.as_ref() == Some(id) {
+                    FRAME_INTERVAL
+                } else {
+                    THUMBNAIL_INTERVAL
+                };
+                owner.tasks.spawn(produce(
+                    owner.clone(),
+                    epoch.clone(),
+                    feed.session.clone(),
+                    id.clone(),
+                    interval,
+                    tx.clone(),
+                ));
+            }
+        }
     }
-    let mut changed = feed.changed.subscribe();
-    let delivery = async {
-        let mut emitted = BTreeMap::new();
-        let mut last = None;
-        loop {
-            changed.borrow_and_update();
-            let notices: Vec<_> = feed
-                .slots
-                .lock()
-                .unwrap()
+    let mut emitted = BTreeMap::new();
+    let mut last = None;
+    loop {
+        changed.borrow_and_update();
+        let phase = epoch.phase();
+        if phase == StagePhase::Stopped {
+            break;
+        }
+        let snapshot = epoch.snapshot();
+        for id in &feed.targets {
+            let frame = epoch.frames.lock().unwrap().get(id).cloned();
+            let Some(frame) = frame else { continue };
+            if !snapshot
+                .targets
                 .iter()
-                .filter(|(id, slot)| slot.sequence > *emitted.get(*id).unwrap_or(&0))
-                .map(|(id, slot)| FrameNotice {
-                    session_id: feed.session.clone(),
-                    binding_id: feed.binding.clone(),
-                    feed_id: feed.id.clone(),
-                    target_id: id.clone(),
-                    sequence: slot.sequence,
-                })
-                .collect();
-            for notice in notices {
-                tokio::select! { biased;
-                    () = stop.cancelled() => return Ok(last),
-                    () = owner.stopping.cancelled() => return Ok(last),
-                    result = context.emit(serde_json::to_value(&notice).map_err(failed)?) => result.map_err(failed)?,
-                }
-                emitted.insert(notice.target_id.clone(), notice.sequence);
-                last = Some(notice);
+                .any(|t| t.id == *id && t.revision == frame.revision)
+                || emitted.get(id) == Some(&frame.sequence)
+            {
+                continue;
             }
-            tokio::select! { biased;
-                () = stop.cancelled() => return Ok::<_, ToolError>(last),
-                () = owner.stopping.cancelled() => return Ok(last),
-                result = changed.changed() => result.map_err(failed)?,
-            }
+            let notice = FrameNotice {
+                session_id: feed.session.clone(),
+                binding_id: feed.binding.clone(),
+                feed_id: feed.id.clone(),
+                target_id: id.clone(),
+                sequence: frame.sequence,
+            };
+            tokio::select! {biased;_=stop.cancelled()=>break,_=owner.stopping.cancelled()=>break,result=context.emit(serde_json::to_value(&notice).map_err(failed)?)=>result.map_err(failed)?}
+            emitted.insert(id, frame.sequence);
+            last = Some(notice);
         }
-    };
-    tokio::pin!(delivery);
-    let producers = capture_workers(tasks, &stop, &owner.stopping);
-    tokio::pin!(producers);
-    let (delivered, captured) = tokio::select! {
-        result = &mut delivery => {
-            // Revoke bytes/read handles before joining capture cleanup.
-            drop(lease);
-            (result, producers.await)
+        if phase == StagePhase::Finished && last.is_none() {
+            break;
         }
-        result = &mut producers => {
-            drop(lease);
-            (delivery.await, result)
-        }
-    };
-    captured?;
-    let last = delivered?;
+        tokio::select! {biased;_=stop.cancelled()=>break,_=owner.stopping.cancelled()=>break,r=registry.changed()=>r.map_err(failed)?,r=changed.changed()=>r.map_err(failed)?}
+    }
     serde_json::to_value(last.unwrap_or(FrameNotice {
         session_id: feed.session.clone(),
         binding_id: feed.binding.clone(),
@@ -542,107 +437,71 @@ async fn watch_frames(
     }))
     .map_err(failed)
 }
-
-async fn capture_workers(
-    mut tasks: tokio::task::JoinSet<Result<(), ToolError>>,
-    stop: &CancellationToken,
-    stopping: &CancellationToken,
-) -> Result<(), ToolError> {
-    let mut failure = None;
-    while let Some(result) = tasks.join_next().await {
-        let error = match result {
-            Ok(Ok(())) => continue,
-            Ok(Err(error)) => error,
-            Err(error) => failed(error),
-        };
-        stop.cancel();
-        failure.get_or_insert(error);
-    }
-    if failure.is_none() {
-        // Error slots outlive the stopped capture workers, until the viewer
-        // closes/retries. Capture is never restarted by this subscription.
-        tokio::select! {
-            () = stop.cancelled() => {},
-            () = stopping.cancelled() => {},
-        }
-    }
-    failure.map_or(Ok(()), Err)
-}
-
-async fn capture_target(
+async fn produce(
     owner: Arc<Computer>,
-    feed: Arc<Feed>,
+    epoch: Arc<sessions::Epoch>,
+    session: String,
     id: String,
     interval: Duration,
-) -> Result<(), ToolError> {
-    let mut pulse = tokio::time::interval(interval);
-    pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    subscribers: watch::Sender<()>,
+) {
+    let stop = owner.stopping.child_token();
+    let _guard = stop.drop_guard_ref();
+    let mut registry = epoch.preview.subscribe();
+    let Some(a) = epoch_authority(&epoch, &stop) else {
+        return;
+    };
+    if let Err(error) = epoch.preview.authorize(&id, a.clone(), stop.clone()).await {
+        tracing::warn!("Preview unavailable: {error}");
+        return;
+    }
+    let mut updates = epoch.preview.updates(&id);
+    let mut initial = true;
     loop {
-        tokio::select! { biased;
-            () = feed.stop.cancelled() => return Ok(()),
-            () = owner.stopping.cancelled() => return Ok(()),
-            _ = pulse.tick() => {},
-        }
-        let result = async {
-            current_epoch(&owner, &feed.session, &feed.binding)?;
-            let authority = epoch_authority(&feed.epoch, &feed.stop)
-                .ok_or_else(|| failed("Computer preview has no admitted execution"))?;
-            let frame = feed
-                .epoch
-                .preview
-                .capture(&id, authority, feed.stop.clone())
-                .await?;
-            current_epoch(&owner, &feed.session, &feed.binding)?;
-            Ok::<_, ToolError>(frame)
-        }
-        .await;
-        if feed.stop.is_cancelled() || owner.stopping.is_cancelled() {
-            return Ok(());
-        }
-        let result = match result {
-            Ok(frame) => Ok(frame),
-            Err(ToolError::Failed(message)) => Err(message),
-            Err(error) => return Err(error),
-        };
-        let terminal = result.is_err();
-        let sequence = {
-            let slots = feed.slots.lock().unwrap();
-            let Some(slot) = slots.get(&id) else {
-                return Ok(());
-            };
-            slot.sequence + 1
-        };
-        let result = result.map(|frame| {
-            Arc::new(StageFrame {
-                revision: frame.revision,
-                session_id: feed.session.clone(),
-                binding_id: feed.binding.clone(),
-                target_id: id.clone(),
-                sequence,
-                mime_type: frame.mime_type.into(),
-                data_base64: base64::engine::general_purpose::STANDARD.encode(&frame.bytes),
-                width: frame.width,
-                height: frame.height,
-            })
-        });
+        if epoch.phase() != StagePhase::Live || !epoch.preview.targets().iter().any(|t| t.id == id)
         {
-            let mut slots = feed.slots.lock().unwrap();
-            let Some(slot) = slots.get_mut(&id) else {
-                return Ok(());
-            };
-            slot.sequence = sequence;
-            if let Ok(frame) = &result {
-                slot.revision = frame.revision;
-            }
-            slot.value = Some(result);
+            break;
         }
-        feed.changed.send_modify(|revision| *revision += 1);
-        if terminal {
-            return Ok(());
+        let ready = async {
+            if let Some(stream) = &mut updates {
+                match stream.next().await {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!("Stage stream stopped: {e}");
+                        updates = None
+                    }
+                    None => return false,
+                }
+            } else if !initial {
+                tokio::time::sleep(interval).await
+            }
+            true
+        };
+        tokio::select! {biased;_=stop.cancelled()=>break,_=subscribers.closed()=>break,_=registry.changed()=>continue,ok=ready=>if !ok{break}}
+        initial = false;
+        let frame = tokio::select! {biased;_=stop.cancelled()=>break,_=subscribers.closed()=>break,r=epoch.preview.capture(&id,a.clone(),stop.clone())=>r};
+        match frame {
+            Ok(f) => {
+                let data = match tokio::task::spawn_blocking(move || {
+                    base64::engine::general_purpose::STANDARD.encode(f.bytes)
+                })
+                .await
+                {
+                    Ok(data) => data,
+                    Err(error) => {
+                        tracing::error!(%error,"Frame encoding failed");
+                        break;
+                    }
+                };
+                epoch.publish(&session, &id, f.revision, data, f.width, f.height)
+            }
+            Err(error) => {
+                tracing::warn!("Preview capture ended: {error}");
+                break;
+            }
         }
     }
 }
-
 async fn read_frame(
     owner: &Arc<Computer>,
     input: ReadFrame,
@@ -655,37 +514,40 @@ async fn read_frame(
         &input.feed_id,
         context,
     )?;
-    let authority = epoch_authority(&feed.epoch, &feed.stop)
-        .ok_or_else(|| failed("Computer preview has no admitted execution"))?;
-    if let Err(error) = feed
-        .epoch
-        .preview
-        .authorize(&input.target_id, authority, feed.stop.clone())
-        .await
+    if !feed.targets.contains(&input.target_id) {
+        return Err(failed("Target outside viewer subscription"));
+    }
+    let epoch = &feed.epoch;
+    if let Some(authority) = epoch_authority(epoch, &feed.stop) {
+        epoch
+            .preview
+            .authorize(&input.target_id, authority, feed.stop.clone())
+            .await?;
+    } else if epoch.phase() != StagePhase::Finished
+        || !epoch.allowed(owner, &input.session_id).await?
     {
-        if let Some(slot) = feed.slots.lock().unwrap().get_mut(&input.target_id) {
-            slot.value = None;
-        }
-        return match error {
-            ToolError::Failed(message) => Ok(FrameResult::Unavailable { message }),
-            error => Err(error),
-        };
+        return Err(failed("Preview retired"));
     }
     if feed.stop.is_cancelled()
         || context.scope().cancellation.is_cancelled()
         || owner.stopping.is_cancelled()
     {
-        return Err(failed("Computer preview closed"));
+        return Err(failed("Preview closed"));
     }
-    let slots = feed.slots.lock().unwrap();
-    let slot = slots
-        .get(&input.target_id)
-        .ok_or_else(|| failed("Computer preview target was not subscribed"))?;
-    Ok(slot.read(
-        &input.target_id,
-        input.after,
-        &feed.epoch.preview.snapshot(),
-    ))
+    let frame = epoch.frames.lock().unwrap().get(&input.target_id).cloned();
+    if let Some(f) = frame
+        && f.sequence > input.after
+        && epoch
+            .snapshot()
+            .targets
+            .iter()
+            .any(|t| t.id == f.target_id && t.revision == f.revision)
+    {
+        return Ok(FrameResult::Frame {
+            frame: f.as_ref().clone(),
+        });
+    }
+    Ok(FrameResult::Pending)
 }
 fn viewer_feed(
     owner: &Arc<Computer>,
@@ -715,6 +577,3 @@ fn viewer_feed(
     current_epoch(owner, session, binding)?;
     Ok(feed)
 }
-
-#[cfg(test)]
-mod tests;

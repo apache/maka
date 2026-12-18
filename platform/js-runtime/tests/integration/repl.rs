@@ -854,7 +854,6 @@ fn persistent_repl_does_not_starve_host_blocking_work() {
             .await
             .unwrap();
         assert!(matches!(first, CellResult::Success { .. }), "{first:?}");
-        // Computer Use creates the next cell store on this same Host pool.
         let store = tokio::task::spawn_blocking(CellStore::temporary);
         let next = tokio::time::timeout(Duration::from_secs(5), async {
             let output = CellContext::new(store.await.unwrap().unwrap(), vec![]).unwrap();
@@ -879,4 +878,210 @@ fn persistent_repl_does_not_starve_host_blocking_work() {
         );
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repl_sleep_checks_remaining_budget_without_terminating_the_repl() {
+    let bootstrap = format!(
+        "{BOOTSTRAP}
+Object.defineProperty(globalThis, 'waitMs', {{ value: (ms) => sleep(ms) }});"
+    );
+    let repl = Repl::new(&bootstrap, CellLimits::default()).unwrap();
+
+    let ctx = context();
+    let first = repl
+        .evaluate(
+            r#"
+            let kept = "alive";
+            await waitMs(15);
+            let caught = null;
+            try {
+                await waitMs(10_000);
+            } catch (error) {
+                caught = String(error);
+            }
+            write({ kept, caught });
+            "#
+            .into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx.clone(),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, CellResult::Success { .. }), "{first:?}");
+    let out = ctx.take_output();
+    let [CellOutput::Text { text }] = out.as_slice() else {
+        panic!("expected single text output, got {out:?}");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["kept"], "alive");
+    assert!(
+        parsed["caught"]
+            .as_str()
+            .is_some_and(|m| m.contains("exceeds remaining execution timeout")),
+        "unexpected caught error: {parsed:?}"
+    );
+
+    let ctx2 = context();
+    let second = repl
+        .evaluate(
+            "write(kept);".into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx2.clone(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(second, CellResult::Success { .. }), "{second:?}");
+    assert!(
+        matches!(ctx2.take_output().as_slice(), [CellOutput::Text { text }] if text == r#""alive""#)
+    );
+    repl.close().await.unwrap();
+}
+
+struct ErrorExecutor(ToolError);
+impl ToolExecutor for ErrorExecutor {
+    fn names(&self) -> Vec<String> {
+        vec!["fixture".into()]
+    }
+    fn invoke(&self, _: String, _: Value, _: CancellationToken) -> ToolFuture {
+        let error = self.0.clone();
+        Box::pin(async move { Err(error) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_outcome_unknown_preserves_repl_bindings_while_unconfirmed_cleanup_closes_repl() {
+    let repl = Repl::new(BOOTSTRAP, CellLimits::default()).unwrap();
+
+    let ctx1 = context();
+    let bind = repl
+        .evaluate(
+            r#"let handle = { id: 42 };"#.into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx1,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(bind, CellResult::Success { .. }));
+
+    // Even if JS catches the thrown tool error, OutcomeUnknown still aborts
+    // this evaluation via CellAbort::Tool — while keeping the healthy V8 REPL
+    // and its bound variables intact for follow-up UI inspection.
+    let ctx2 = context();
+    let unknown = repl
+        .evaluate(
+            r#"try { await invoke(); } catch (_) {}"#.into(),
+            Arc::new(ErrorExecutor(ToolError::OutcomeUnknown(
+                "AXPress -25202".into(),
+            ))),
+            CancellationToken::new(),
+            ctx2,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert!(
+        matches!(unknown, Err(CellAbort::Tool(ToolError::OutcomeUnknown(ref msg))) if msg == "AXPress -25202"),
+        "expected OutcomeUnknown abort, got {unknown:?}"
+    );
+    assert!(
+        !repl.is_closed(),
+        "settled OutcomeUnknown must not kill the healthy REPL isolate"
+    );
+
+    let ctx3 = context();
+    let read = repl
+        .evaluate(
+            "write(handle.id);".into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx3.clone(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(read, CellResult::Success { .. }), "{read:?}");
+    assert!(matches!(
+        ctx3.take_output().as_slice(),
+        [CellOutput::Text { text }] if text == "42"
+    ));
+
+    // Unconfirmed cleanup must still retire the REPL.
+    let ctx4 = context();
+    let unconfirmed = repl
+        .evaluate(
+            "await invoke();".into(),
+            Arc::new(ErrorExecutor(ToolError::CleanupUnconfirmed(
+                "cleanup failed".into(),
+            ))),
+            CancellationToken::new(),
+            ctx4,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert!(matches!(
+        unconfirmed,
+        Err(CellAbort::Tool(ToolError::CleanupUnconfirmed(_)))
+    ));
+    assert!(repl.is_closed());
+    repl.close().await.unwrap();
+}
+
+struct ConcurrentOutcomeThenCleanup {
+    first_done: CancellationToken,
+    calls: AtomicUsize,
+}
+impl ToolExecutor for ConcurrentOutcomeThenCleanup {
+    fn names(&self) -> Vec<String> {
+        vec!["fixture".into()]
+    }
+    fn invoke(&self, _: String, _: Value, _: CancellationToken) -> ToolFuture {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let first_done = self.first_done.clone();
+        Box::pin(async move {
+            if n == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                first_done.cancel();
+                Err(ToolError::OutcomeUnknown("first unknown".into()))
+            } else {
+                first_done.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err(ToolError::CleanupUnconfirmed(
+                    "later cleanup failure".into(),
+                ))
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_cleanup_failure_after_outcome_unknown_still_closes_repl() {
+    let repl = Repl::new(BOOTSTRAP, CellLimits::default()).unwrap();
+    let executor = Arc::new(ConcurrentOutcomeThenCleanup {
+        first_done: CancellationToken::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let result = repl
+        .evaluate(
+            "await Promise.allSettled([invoke(), invoke()]);".into(),
+            executor,
+            CancellationToken::new(),
+            context(),
+            Duration::from_secs(2),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(CellAbort::Tool(ToolError::CleanupUnconfirmed(ref msg))) if msg == "later cleanup failure"),
+        "later CleanupUnconfirmed must supersede earlier OutcomeUnknown, got {result:?}"
+    );
+    assert!(
+        repl.is_closed(),
+        "REPL must close when any concurrent call ends with unconfirmed cleanup"
+    );
+    repl.close().await.unwrap();
 }

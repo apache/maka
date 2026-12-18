@@ -19,8 +19,13 @@ zlib = ["quickjs-jit-stdlib/zlib", "quickjs-jit-stdlib/zlib-zstd"]
 # The standard module `crypto` and its globals (`crypto`, `Crypto`,
 # `SubtleCrypto`, `CryptoKey`): hashes, random values, Web Crypto.
 crypto = ["quickjs-jit-stdlib/crypto"]
+# The global `WebSocket` on native hosts (tokio-tungstenite, rustls). Without
+# it, and with no host transport, the constructor throws
+# ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
+websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
 
 [dependencies]
+rquickjs.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 # The language data numbers and dates format with (English built in).
@@ -31,25 +36,41 @@ rustc-hash.workspace = true
 thiserror.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
+# Collation's decomposition (NFD): the normalizer `url` (IDNA) already
+# links into every app.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 quickjs-jit-stdlib.workspace = true
 
-# Native targets generate QuickJS bindings for Apple and Android targets.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# QuickJS ships bindings for aarch64-apple-darwin and x86_64-apple-darwin.
+# Enabling bindgen there would make the host depend on LIBCLANG_PATH, which
+# changes when the Android NDK builds its bindings.
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }
+
+# These other Darwin triples need generated bindings.
+[target.arm64e-apple-darwin.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+[target.i686-apple-darwin.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+[target.x86_64h-apple-darwin.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 quickjs-jit-stdlib = { workspace = true, features = ["url"] }
 # The heap's allocator: the system's `malloc` (as QuickJS's own).
 libc.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "sync", "io-util", "macros"] }
-futures-util.workspace = true
-tokio-tungstenite.workspace = true
-# The global `WebSocket`'s TLS: its own crypto provider (ring), since the
+futures-util = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+# The global `WebSocket`'s TLS: its own crypto provider (AWS-LC), since the
 # runner of an app that never imports `websocket` selects none.
-rustls.workspace = true
-webpki-roots.workspace = true
+rustls = { workspace = true, optional = true }
+# Its trust roots: the system trust store, as `fetch` and the `websocket`
+# module (nsh-core). On Android the host initializes it over JNI.
+rustls-platform-verifier = { workspace = true, optional = true }
 
 # The browser uses the same QuickJS and portable standard library.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rquickjs.workspace = true
 getrandom-stdlib.workspace = true
 
 [dev-dependencies]

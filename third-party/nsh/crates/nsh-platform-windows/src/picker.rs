@@ -32,8 +32,8 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
     // A window handle is an address the other thread only hands to the
-    // dialog as its owner.
-    let owner = surface.hwnd().0 as isize;
+    // dialog as its owner (null when no window of the surface is visible).
+    let owner = crate::presenting::window_for(surface).map_or(0, |h| h.0 as isize);
     let spawned = std::thread::Builder::new()
         .name("nsh-picker".into())
         .spawn(move || {
@@ -75,7 +75,8 @@ fn open(owner: HWND, request: &PickRequest) -> windows::core::Result<Vec<PathBuf
                 pszSpec: PCWSTR(pattern.as_ptr()),
             }];
             dialog.SetFileTypes(&spec)?;
-            if dialog.Show(Some(owner)).is_err() {
+            let owner = (!owner.is_invalid()).then_some(owner);
+            if dialog.Show(owner).is_err() {
                 // Cancelled.
                 return Ok(Vec::new());
             }

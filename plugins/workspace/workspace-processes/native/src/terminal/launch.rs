@@ -65,23 +65,17 @@ impl Processes {
         .map_err(failed)??;
         // A user launch uses its configured base and the actual request floor;
         // additive Agent grants do not authorize this separate resource.
-        let network = self
-            .configuration
-            .network_configuration()
-            .await
-            .map_err(|_| failed("Process network configuration unavailable"))?;
-        let route =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| failed("Process network route unavailable"))?;
         let sandbox = captured
             .executor
             .sandbox()
             .intersect(context.scope().sandbox_floor())
             .map_err(failed)?;
-        captured.executor = captured
-            .executor
-            .with_sandbox(sandbox.clone())
-            .with_network_route(route);
+        captured.executor = super::super::execute::launch_executor(
+            captured.executor,
+            sandbox.clone(),
+            self.capture_network_route(),
+        )
+        .await?;
         let workspace = captured.workspace;
         let (command, source, pty) = tokio::task::spawn_blocking(move || match input.command {
             Some(source) => captured

@@ -11,6 +11,32 @@ export function bodyWithoutFrontmatter(content: string): string {
   return content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
 }
 
+export function rewriteMarkdownLinks(body: string, file: string): string {
+  const base = BASE.replace(/\/$/, '');
+  return body.replace(/\]\(([^)\s]+?)\)/g, (whole, link: string) => {
+    if (/^[a-z][a-z\d+.-]*:/i.test(link) || link.startsWith('#') || link.startsWith('//')) return whole;
+    const at = link.search(/[?#]/);
+    const target = at === -1 ? link : link.slice(0, at);
+    const hash = at === -1 ? '' : link.slice(at);
+    if (link.startsWith('/')) {
+      const route = base && (target === base || target.startsWith(`${base}/`)) ? target.slice(base.length) || '/' : target;
+      const content = /^\/(?:[^/]+\/)?(?:docs|elements|modules)(?:\/|$)/.test(route);
+      const path = content ? `${route.replace(/\.md$/, '').replace(/\/(?:index)?$/, '')}.md` : route;
+      return `](${SITE_URL}${base}${path}${hash})`;
+    }
+    if (!target.endsWith('.md')) return whole;
+    const absolute = resolve(dirname(file), target);
+    const rel = relative(ROOT, absolute);
+    if (rel.startsWith('..')) {
+      const inRepo = relative(REPO_ROOT, absolute);
+      return inRepo.startsWith('..') ? whole : `](${REPO_URL}/blob/main/${inRepo.split(sep).join('/')}${hash})`;
+    }
+    const withoutExt = rel.replace(/\.md$/, '').replace(/^translations[/\\]/, '');
+    const route = `/${withoutExt.split(sep).join('/')}`.replace(/\/index$/, '');
+    return `](${SITE_URL}${base}${route}.md${hash})`;
+  });
+}
+
 /**
  * A page's Markdown for readers of the raw file (`<page>.md`, llms-full.txt):
  * one `# Title`, and links between pages turned into absolute `.md` URLs so a
@@ -28,21 +54,7 @@ export function plainMarkdown(page: Page): string {
     /(?:<div class="diagram-scroll">\r?\n)?<img class="diagram diagram-light" src="\/([^"]+)" alt="([^"]*)">\r?\n<img class="diagram diagram-dark"[^>]*>(?:\r?\n<\/div>)?/g,
     (_, src: string, alt: string) => `![${alt}](${SITE_URL}${BASE}${src})`,
   );
-  body = body.replace(/\]\(([^)\s]+?)\)/g, (whole, link: string) => {
-    if (/^[a-z][a-z\d+.-]*:/i.test(link) || link.startsWith('#') || link.startsWith('/') || link.startsWith('//')) return whole;
-    const at = link.search(/[?#]/);
-    const target = at === -1 ? link : link.slice(0, at);
-    const hash = at === -1 ? '' : link.slice(at);
-    if (!target.endsWith('.md')) return whole;
-    const absolute = resolve(dirname(file), target);
-    const rel = relative(ROOT, absolute);
-    if (rel.startsWith('..')) {
-      const inRepo = relative(REPO_ROOT, absolute);
-      return inRepo.startsWith('..') ? whole : `](${REPO_URL}/blob/main/${inRepo.split(sep).join('/')}${hash})`;
-    }
-    const route = `/${rel.split(sep).join('/')}`.replace(/\.md$/, '').replace(/\/index$/, '');
-    return `](${SITE_URL}${BASE.replace(/\/$/, '')}${route}.md${hash})`;
-  });
+  body = rewriteMarkdownLinks(body, file);
   return `# ${page.title}\n\n${body}`;
 }
 

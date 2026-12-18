@@ -65,7 +65,7 @@ mount(() => (
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自身的脚本之前运行。 |
 | `userAgent` | `string` | 平台默认 | 用户代理字符串。 |
-| `scrollable` | `boolean` | `true` | 用户可以滚动页面。 |
+| `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
 | `incognito` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Android 上网页视图加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `ios` | `{ allowsBackForwardNavigationGestures?: boolean }` | | 仅 iOS：从边缘轻扫以后退和前进。 |
@@ -166,8 +166,8 @@ const { value } = await web.evaluate("(async () => await Promise.resolve(42))()"
 同一文档内的历史更新、子框架加载和被拒绝的导航不影响它。结果来自页面，应视为不可信
 输入。页面的内容安全策略（CSP）同样作用于脚本。`injectJavaScript(script)` 执行脚本而不等待。
 
-`WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android 和
-macOS 可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或
+`WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android、
+macOS、Windows（WebView2）和 Linux（WebKitGTK）可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或
 `RangeError` 拒绝。
 
 | Code | 含义 |

@@ -70,7 +70,10 @@ impl<S: Statement> Statement for ControlledStatement<S> {
             control: self.control.prepare()?,
         })
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch() && self.control.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let original = self.statement.execute(c)?;
         let control = self.control.execute(c)?;
         Ok(Prepared {

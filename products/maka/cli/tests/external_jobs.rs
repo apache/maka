@@ -17,10 +17,9 @@
  * under the License.
  */
 
-#![cfg(target_os = "macos")]
-
-#[path = "support/host.rs"]
-mod host;
+#[path = "support/acp_release.rs"]
+mod acp_release;
+use crate::host_support as host;
 
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};
@@ -45,7 +44,6 @@ use serde_json::{Value, json};
 use std::{
     future::Future,
     io::Read,
-    os::unix::fs::PermissionsExt,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::Stdio,
@@ -240,18 +238,21 @@ async fn control_connection(
     stop: CancellationToken,
 ) -> Result<()> {
     let (input, mut output) = stream.into_split();
-    let mut input = BufReader::new(input);
-    let mut line = String::new();
+    let mut lines = BufReader::new(input).lines();
     loop {
-        line.clear();
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 output.write_all(format!("{}\n", command).as_bytes()).await.map_err(|e| e.to_string())?;
             }
-            read = input.read_line(&mut line) => {
-                if read.map_err(|e| e.to_string())? == 0 { return Ok(()); }
+            read = lines.next_line() => {
+                let line = match read {
+                    Ok(Some(line)) => line,
+                    Ok(None) => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
+                    Err(error) => return Err(error.to_string()),
+                };
                 if line.len() > 65536 { return Err("oversized controller frame".into()); }
                 let event: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
                 let mut state = state.lock().unwrap();
@@ -369,6 +370,23 @@ fn check_transcript(transcript: &Transcript, ready: &Value, terminal: Option<&st
     }
 }
 
+async fn node_executable() -> Result<PathBuf> {
+    let output = Command::new("node")
+        .args(["-e", "if (+process.versions.node.split('.')[0] < 24) process.exit(1); process.stdout.write(process.execPath)"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output().await.map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "Node 24+ is required: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(PathBuf::from(
+        String::from_utf8(output.stdout).map_err(|e| e.to_string())?,
+    ))
+}
+
 struct Rig {
     sandbox: Sandbox,
     endpoint: Option<PathBuf>,
@@ -392,52 +410,6 @@ impl Rig {
             controller: Controller::open().await?,
         })
     }
-    async fn node(&mut self) -> Result<PathBuf> {
-        let paths = std::env::var_os("PATH").ok_or("Node discovery requires the actual PATH")?;
-        let mut found = None;
-        for directory in std::env::split_paths(&paths) {
-            let path = directory.join("node");
-            match tokio::fs::metadata(&path).await {
-                Ok(metadata)
-                    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 =>
-                {
-                    found = Some(path);
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        let node = tokio::fs::canonicalize(found.ok_or("Node executable not found")?)
-            .await
-            .map_err(|e| e.to_string())?;
-        if node
-            .to_str()
-            .ok_or("Node path is not UTF-8")?
-            .chars()
-            .any(char::is_whitespace)
-        {
-            return Err("Node path cannot form an executable shebang".into());
-        }
-        let child = Command::new(&node).args(["--input-type=module", "-e",
-            "if(Number(process.versions.node.split('.')[0]) < 24 || typeof fetch !== 'function') process.exit(1)"])
-            .env_clear().env("HOME", &self.sandbox.home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit())
-            .spawn().map_err(|e| e.to_string())?;
-        self.commands.push(child);
-        if !self
-            .commands
-            .last_mut()
-            .unwrap()
-            .wait()
-            .await
-            .map_err(|e| e.to_string())?
-            .success()
-        {
-            return Err("discovered Node cannot execute the protocol adapter".into());
-        }
-        Ok(node)
-    }
     async fn start(&mut self) -> Result<(HostClient, Client)> {
         self.hosts.push(Host::spawn(&self.sandbox)?);
         let (anchor, address) = self.hosts.last_mut().unwrap().ready().await?;
@@ -457,21 +429,20 @@ impl Rig {
         sdk: &Client,
         runtime: &str,
     ) -> Result<DeploymentRef> {
-        let node = self.node().await?;
+        self.configure_with_env(anchor, sdk, runtime, &[]).await
+    }
+    async fn configure_with_env(
+        &mut self,
+        anchor: &mut HostClient,
+        sdk: &Client,
+        runtime: &str,
+        extra_env: &[(&str, String)],
+    ) -> Result<DeploymentRef> {
+        let node = node_executable().await?;
         let path = self.sandbox.workspace.join("external-codex-cli.mjs");
-        tokio::fs::write(
-            &path,
-            format!(
-                "#!{}\n{}",
-                node.display(),
-                include_str!("support/external_codex_cli.mjs")
-            ),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        tokio::fs::write(&path, include_bytes!("support/external_codex_cli.mjs"))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
         let external = query(sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
         assert_eq!(external["configured"], false);
         let source = query(sdk, "management", "read", json!({})).await?;
@@ -485,39 +456,46 @@ impl Rig {
         )
         .await?;
         self.root_pid = Some(status.pid.get());
-        let mut changes = vec![json!({"path":target["path"]})];
-        for (tail, value) in [
-            (
-                vec!["runtimes", runtime],
-                json!({"kind":"boolean","value":true}),
-            ),
-            (
-                vec!["commands", runtime, "executable"],
-                json!({"kind":"text","text":"./external-codex-cli.mjs"}),
-            ),
-            (
-                vec!["commands", runtime, "env", "FAKE_CONTROL"],
-                json!({"kind":"text","text":self.controller.address}),
-            ),
-            (
-                vec!["commands", runtime, "env", "FAKE_ROOT_PID"],
-                json!({"kind":"text","text":status.pid.get().to_string()}),
-            ),
-        ] {
-            let mut path = target["path"]
-                .as_array()
-                .ok_or("external target path missing")?
-                .clone();
-            path.extend(tail.into_iter().map(|part| json!(part)));
-            changes.push(json!({"path":path,"value":value}));
+        let mut deployment: maka_plugin_core::deployment::management::ManagedDeployment =
+            serde_json::from_value(source).map_err(|error| error.to_string())?;
+        let external_path: Vec<String> =
+            serde_json::from_value(target["path"].clone()).map_err(|error| error.to_string())?;
+        let mut env = serde_json::Map::from_iter([
+            ("FAKE_CONTROL".into(), json!(self.controller.address)),
+            ("FAKE_ROOT_PID".into(), json!(status.pid.get().to_string())),
+        ]);
+        for (key, value) in extra_env {
+            env.insert((*key).to_owned(), json!(value));
         }
+        let runtime_config = json!({
+            "runtimes": {runtime: true},
+            "commands": {runtime: {"executable": node, "args":[path], "env": env}}
+        });
+        deployment
+            .source
+            .input
+            .configure(
+                &["agent".into()],
+                vec![
+                    ConfigurationField {
+                        path: external_path,
+                        value: Some(runtime_config),
+                    },
+                    ConfigurationField {
+                        path: vec!["assistant".into(), "home".into()],
+                        value: Some(json!(self.sandbox.home)),
+                    },
+                ],
+            )
+            .map_err(|error| error.to_string())?;
         let configured = mutate(
             sdk,
             "management",
-            "configureBatch",
+            "replaceSource",
             json!({
-                "expectedRevision":source["source"]["reference"]["revision"],
-                "edits":[{"instance":target["source"]["namespace"],"changes":changes}]
+                "expectedRevision": deployment.source.reference.revision,
+                "document": {"input":deployment.source.input, "packages":deployment.packages,
+                    "remoteExports":deployment.source.remote_exports}
             }),
         )
         .await?;
@@ -534,7 +512,7 @@ impl Rig {
         }
         Ok(committed)
     }
-    fn resource(&self, pid: u64) -> Result<Descriptor> {
+    async fn resource(&self, pid: u64) -> Result<Descriptor> {
         let events = self.controller.events();
         if !events
             .iter()
@@ -542,32 +520,107 @@ impl Rig {
         {
             return self.controller.resource(pid);
         }
+        if let Some(pending) = events
+            .iter()
+            .find(|e| e["kind"] == "resume_pending" && e["pid"] == pid)
+            && !events
+                .iter()
+                .any(|e| e["kind"] == "ready" && e["pid"] == pid)
+        {
+            let thread = pending["thread"].as_str().unwrap().to_owned();
+            let path = self.sandbox.root.join("runtime-rust.sqlite");
+            return phase("locate pre-bind ACP resource", async {
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    tick.tick().await;
+                    let path = path.clone();
+                    let thread = thread.clone();
+                    let resource = tokio::task::spawn_blocking(move || {
+                        let db = rusqlite::Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )?;
+                        maka_event_log::content::register_sql_functions(&db)
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                        let mut stmt = db.prepare(
+                            "SELECT json_extract(maka_content_text(c.payload, c.encoding), '$.payload.privateResource.resourceRef')
+                               FROM agent_runs r JOIN contents c
+                                 ON c.content_sha256 = json_extract(r.external, '$.descriptor.digest')
+                              WHERE json_extract(r.external, '$.binding') IS NULL
+                              ORDER BY r.rowid DESC",
+                        )?;
+                        let rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?;
+                        for row in rows {
+                            if let Some(resource_ref) = row? {
+                                let stdin = PathBuf::from(&resource_ref).join("owner/stdin.bin");
+                                if let Ok(body) = std::fs::read_to_string(&stdin)
+                                    && body.contains("\"session/resume\"")
+                                    && body.contains(&thread)
+                                {
+                                    return Ok(Some(resource_ref));
+                                }
+                            }
+                        }
+                        Ok::<_, rusqlite::Error>(None)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                    if let Some(resource) = resource {
+                        return Ok(Descriptor {
+                            resource_ref: resource.into(),
+                        });
+                    }
+                }
+            })
+            .await;
+        }
         let ready = events
             .iter()
             .find(|e| e["kind"] == "ready" && e["pid"] == pid)
             .ok_or("missing ACP worker ready")?;
-        let db = rusqlite::Connection::open_with_flags(
-            self.sandbox.root.join("runtime-rust.sqlite"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())?;
-        let label = format!("\"label\":\"{}\"", ready["job"].as_str().unwrap());
-        let path: String = db.query_row(
-            "SELECT json_extract(CAST(c.payload AS TEXT), '$.payload.privateResource.resourceRef')
-               FROM agent_runs r JOIN contents c
-                 ON c.content_sha256 = json_extract(r.external, '$.binding.digest')
-              WHERE json_extract(CAST(c.payload AS TEXT), '$.payload.recovery.binding.task.session') = ?1
-                AND instr(json_extract(CAST(c.payload AS TEXT), '$.payload.request.content.text'), ?2) > 0
-              ORDER BY r.rowid DESC LIMIT 1",
-            rusqlite::params![ready["thread"].as_str(), label],
-            |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        Ok(Descriptor {
-            resource_ref: path.into(),
-        })
+        let marker = if ready["held"] == true {
+            ready["text"].as_str().unwrap().to_owned()
+        } else {
+            format!(r#""label":"{}""#, ready["job"].as_str().unwrap())
+        };
+        let thread = ready["thread"].as_str().unwrap();
+        let path = self.sandbox.root.join("runtime-rust.sqlite");
+        // The provider can report ready before the Host commits the recovery binding.
+        phase("record original ACP recovery binding", async {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                let path = path.clone();
+                let thread = thread.to_owned();
+                let marker = marker.clone();
+                let resource = tokio::task::spawn_blocking(move || {
+                    use rusqlite::OptionalExtension;
+                    let db = rusqlite::Connection::open_with_flags(
+                        path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    maka_event_log::content::register_sql_functions(&db)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    db.query_row(
+                        "SELECT json_extract(maka_content_text(c.payload, c.encoding), '$.payload.privateResource.resourceRef')
+                           FROM agent_runs r JOIN contents c
+                             ON c.content_sha256 = json_extract(r.external, '$.binding.digest')
+                          WHERE json_extract(maka_content_text(c.payload, c.encoding), '$.payload.recovery.binding.task.session') = ?1
+                            AND instr(json_extract(maka_content_text(c.payload, c.encoding), '$.payload.request.content.text'), ?2) > 0
+                          ORDER BY r.rowid DESC LIMIT 1",
+                        rusqlite::params![thread, marker],
+                        |row| row.get::<_, String>(0),
+                    ).optional()
+                }).await.map_err(|error| error.to_string())?
+                  .map_err(|error| error.to_string())?;
+                if let Some(resource) = resource {
+                    return Ok(Descriptor { resource_ref: resource.into() });
+                }
+            }
+        }).await
     }
     async fn transcript(&mut self, pid: u64) -> Result<Transcript> {
-        let descriptor = self.resource(pid)?;
+        let descriptor = self.resource(pid).await?;
         self.evidence.push(tokio::spawn(sealed(descriptor)));
         let result = self.evidence.last_mut().unwrap().await;
         self.evidence.pop();
@@ -761,6 +814,10 @@ async fn send_native(
     )
     .await?;
     assert_eq!(sent["kind"], "queued", "{sent}");
+    delivered_run(client, id, &sent["messageId"]).await
+}
+
+async fn delivered_run(client: &Client, id: &str, message: &Value) -> Result<Value> {
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
         tick.tick().await;
@@ -768,7 +825,7 @@ async fn send_native(
             client,
             "agent",
             "work",
-            json!({"sessionId":id,"target":{"kind":"message","messageId":sent["messageId"]}}),
+            json!({"sessionId":id,"target":{"kind":"message","messageId":message}}),
         )
         .await?;
         match work["kind"].as_str() {
@@ -1091,7 +1148,7 @@ async fn run_case(crash: bool) {
                 let workspace = rig.sandbox.workspace.canonicalize().map_err(|error| error.to_string())?;
                 for hello in [hello_a, hello_b] {
                     assert_eq!(Path::new(hello["home"].as_str().unwrap()).canonicalize().unwrap(), home);
-                    assert_eq!(Path::new(hello["cwd"].as_str().unwrap()), workspace);
+                    assert_eq!(Path::new(hello["cwd"].as_str().unwrap()).canonicalize().unwrap(), workspace);
                 }
                 let expected = rig.sandbox.workspace.join("direct-write-B");
                 assert_eq!(tokio::fs::read_to_string(expected).await.map_err(|error| error.to_string())?, "B");
@@ -1181,6 +1238,523 @@ async fn run_case(crash: bool) {
             }
             std::panic::resume_unwind(panic)
         }
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[path = "support/windows_sandbox.rs"]
+pub(crate) mod windows_sandbox;
+#[cfg(windows)]
+use windows_sandbox::WindowsSandboxGuard;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composed_acp_setup_checks_a_provider_without_exposing_state_root()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    async fn run(command: &mut Command) -> Result<()> {
+        let result = command
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{:?}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            ))
+        }
+    }
+
+    let sandbox = Sandbox::new().await?;
+    let deployment = Uuid::new_v4().to_string();
+    let source = sandbox.directory.path().join("composition");
+    let config = sandbox.directory.path().join("installation.json");
+    run(host::command(&sandbox)?
+        .args(["host", "init", "--root"])
+        .arg(&sandbox.root))
+    .await?;
+    let secret = dunce::canonicalize(&sandbox.root)?.join("private-probe");
+    std::fs::write(&secret, "private")?;
+
+    let executable = node_executable().await?;
+    let args = [
+        "-e",
+        r#"
+        const fs = require('node:fs');
+        const assert = require('node:assert/strict');
+        const lines = require('node:readline').createInterface({input:process.stdin});
+        const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+        const update = value => send({method:'session/update', params:{sessionId:'root',update:value}});
+        const ask = (id, sessionId) => send({id, method:'session/request_permission',
+            params:{sessionId, title:'Child consent', options:[{optionId:'no',name:'Deny',kind:'reject_once'}]}});
+        let prompt;
+        lines.on('line', line => {
+            const {id, method, params, result, error} = JSON.parse(line);
+            if (method === 'initialize') {
+                assert.throws(() => fs.readFileSync(process.env.ACP_PRIVATE_PROBE),
+                    e => ['EPERM','EACCES','ENOENT'].includes(e.code));
+                send({id,result:{protocolVersion:2,info:{name:'isolated-probe',version:'1'},
+                    capabilities:{session:{}},authMethods:[]}});
+            } else if (method === 'session/new') {
+                send({id,result:{sessionId:'root'}});
+            } else if (method === 'session/prompt') {
+                prompt = id;
+                update({sessionUpdate:'user_message',messageId:'input',content:params.prompt});
+                update({sessionUpdate:'state_update',state:'running'});
+                ask('unannounced', 'child');
+            } else if (id === 'unannounced') {
+                assert.equal(error?.code, -32602);
+                update({sessionUpdate:'subagent_update',sessionId:'child'});
+                ask('announced', 'child');
+            } else if (id === 'announced') {
+                assert.deepEqual(result?.outcome, {outcome:'selected',optionId:'no'});
+                send({id:prompt,result:{messageId:'input'}});
+                update({sessionUpdate:'agent_message',messageId:'result',
+                    content:[{type:'text',text:'Child permission denied.'}]});
+                update({sessionUpdate:'state_update',state:'idle',stopReason:'end_turn'});
+                lines.close();
+                process.stdin.destroy();
+            }
+        });
+    "#,
+    ];
+    let helper = std::env::var_os("CARGO_BIN_EXE_maka").ok_or("missing CLI helper")?;
+    let configuration = json!({
+        "locale":"en","hostDeployment":deployment,
+        "agent":{"permissions":{"access":"read_only","requestPermissions":false},"tools":[]},
+        "acpExecutors":[{"name":"probe","configuration":{"agent":{"id":"probe","displayName":"Probe",
+            "executable":executable,"args":args,"env":{"ACP_PRIVATE_PROBE":secret}}}}],
+        "executorProcesses":{"setupDirectory":sandbox.workspace, "helper":PathBuf::from(helper),
+            "filesystem":{"default":"read","rules":[],"denyGlobs":[]},"network":"denied"}
+    });
+    std::fs::write(&config, serde_json::to_vec(&configuration)?)?;
+    run(host::command(&sandbox)?
+        .args(["application", "compose", "--configuration"])
+        .arg(config)
+        .arg("--output")
+        .arg(&source))
+    .await?;
+    let mut commit = host::command(&sandbox)?;
+    commit
+        .args(["application", "commit", "--root"])
+        .arg(&sandbox.root)
+        .args([
+            "--deployment",
+            &deployment,
+            "--expected-revision",
+            "0",
+            "--input",
+        ])
+        .arg(source.join("host.json"));
+    for package in std::fs::read_dir(source.join("packages"))? {
+        commit.arg("--package").arg(package?.path());
+    }
+    run(&mut commit).await?;
+    #[cfg(windows)]
+    let sandbox_guard = WindowsSandboxGuard::setup(&sandbox.root).await?;
+    let mut serve = host::command(&sandbox)?;
+    // Account isolation walks the denied native-task directory under the Host's TEMP.
+    #[cfg(windows)]
+    serve
+        .env("TMP", sandbox.directory.path())
+        .env("TEMP", sandbox.directory.path());
+    serve
+        .args(["application", "serve", "--root"])
+        .arg(&sandbox.root)
+        .args(["--deployment", &deployment, "--endpoints"])
+        .arg(source.join("endpoints.json"));
+    let mut host = Host::spawn_service(serve)?;
+    let result = phase("composed ACP setup", async {
+        let (mut anchor, address) = host.ready().await?;
+        let client = Client::new(
+            HostClient::connect(&address, Some(anchor.epoch())).await?,
+            Journal::open(&sandbox.journal).await?,
+            "receipts".into(),
+        )?;
+        let checked = mutate(
+            &client,
+            "agent",
+            "executorSetup",
+            json!({"executor":"probe","action":{"kind":"check"}}),
+        )
+        .await?;
+        if checked != json!({
+            "kind": "checked",
+            "info": {"title": null, "name": "isolated-probe", "version": "1"},
+            "methods": []
+        }) {
+            return Err(format!("ACP provider check: {checked}"));
+        }
+        let created = mutate(&client, "agent", "create", json!({
+            "title":"ACP child permission", "automaticTitle":false, "labels":[],
+            "workspace":{"kind":"directory","path":sandbox.workspace},
+            "backend":{"kind":"executor","selection":{"executor":"probe","settings":{}}}
+        })).await?;
+        let session = created["session"]["id"].as_str().ok_or("missing ACP session")?;
+        let run = send_native(&client, session, "permission", "Child consent", false).await?;
+        let wait_form = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                let pending = query(&client, "agent", "pendingInteractions", json!({"sessionId":session})).await?;
+                if let Some(id) = pending["entries"][0]["requestId"].as_str() {
+                    break Ok::<_,String>(id.to_owned());
+                }
+            }
+        };
+        let request = tokio::select! {
+            id = wait_form => id?,
+            result = terminal_state(&client, session, &run, "completed") => return Err(format!("ACP ended before child form: {result:?}")),
+        };
+        let form = query(&client, "agent", "interaction", json!({"sessionId":session,"requestId":request})).await?;
+        let message = form["request"]["message"].as_str().ok_or_else(||format!("expected form: {form}"))?;
+        assert!(message.contains(r#""sessionId":"child""#), "{message}");
+        let answer = mutate(&client, "agent", "respond", json!({"sessionId":session,"requestId":request,
+            "answer":{"kind":"form","action":"accept","values":{"permission":"no"}}})).await?;
+        assert_eq!(answer["kind"], "recorded", "{answer}");
+        terminal_state(&client, session, &run, "completed").await?;
+        client.close().await?;
+        host.quit(&mut anchor).await?;
+        Ok(())
+    })
+    .await;
+    host.cleanup().await?;
+    #[cfg(windows)]
+    sandbox_guard.teardown().await?;
+    result?;
+    Ok(())
+}
+
+fn remove_task_resource(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn make_writable(dir: &Path) -> std::io::Result<()> {
+            let mut stack = vec![dir.to_owned()];
+            while let Some(path) = stack.pop() {
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+                    for entry in std::fs::read_dir(&path)? {
+                        stack.push(entry?.path());
+                    }
+                }
+            }
+            Ok(())
+        }
+        make_writable(root)?;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(root) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_dir_all(root)
+}
+
+fn file_digest(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut hash = sha2::Sha256::default();
+    {
+        use sha2::Digest;
+        let mut input = std::fs::File::open(path)?;
+        let mut buffer = [0; 65536];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+    }
+    Ok(sha2::Digest::finalize(hash).into())
+}
+
+async fn private_release_task(
+    source: &Path,
+    state: &Path,
+) -> std::result::Result<isolated::TaskOwner, Box<dyn std::error::Error>> {
+    use maka_sandbox::{
+        Destination, Network, Sandbox as ProcessSandbox,
+        filesystem::{Access, Policy},
+    };
+    let helper = std::env::var_os("CARGO_BIN_EXE_maka").ok_or("missing CLI helper")?;
+    let policy = ProcessSandbox::Managed {
+        filesystem: Policy::uniform(Access::Read),
+        network: Network::destination(Destination::new("127.0.0.1", 9)?),
+    };
+    let runtime = isolated::SandboxRuntime::default();
+    #[cfg(target_os = "linux")]
+    let runtime = runtime.with_network_helper(PathBuf::from(&helper));
+    #[cfg(windows)]
+    let runtime = runtime.with_backend(Arc::new(
+        maka_host_runtime::sandbox::windows::Backend::new(state, Path::new(&helper)),
+    ));
+    Ok(isolated::TaskOwner::prepare(
+        source,
+        state,
+        Path::new(&helper),
+        &policy,
+        &Policy::uniform(Access::Read),
+        &runtime,
+        CancellationToken::new(),
+    )
+    .await?)
+}
+
+#[tokio::test]
+async fn installed_program_runs_with_private_inputs_and_publishes_its_snapshot()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    let state = temp.path().join("root");
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(&state)?;
+    std::fs::write(source.join("document"), b"original")?;
+    std::fs::write(state.join("secret"), b"private")?;
+    #[cfg(windows)]
+    let sandbox_guard = WindowsSandboxGuard::setup(&state).await?;
+    let outcome: std::result::Result<(), Box<dyn std::error::Error>> = async {
+    let mut owner = private_release_task(&source, &state).await?;
+    let descriptor = owner.descriptor();
+    owner.seed_home([
+        Ok(isolated::HomeEntry {
+            relative_path: PathBuf::from(".config/profile"),
+            mode: 0o700,
+            kind: isolated::HomeEntryKind::Directory,
+        }),
+        #[cfg(unix)]
+        Ok(isolated::HomeEntry {
+            relative_path: PathBuf::from(".config/profile-link"),
+            mode: 0o777,
+            kind: isolated::HomeEntryKind::Symlink {
+                target: PathBuf::from("profile"),
+            },
+        }),
+    ])?;
+    let home = owner.home_capture().cloned().expect("managed HOME custody");
+    let candidate = owner.candidate_capture()?;
+    // Use a real native program in both release slots so the kernel must load
+    // both delivered files. The originals deliberately live under StateRoot.
+    let installation = state.join("plugin-data").join("fixture");
+    std::fs::create_dir_all(&installation)?;
+    let node = node_executable().await?;
+    let digest = file_digest(&node)?;
+    let installed_file = |name: &'static str| -> std::io::Result<isolated::ProgramFile> {
+        let path = installation.join(name);
+        std::fs::copy(&node, &path)?;
+        Ok(isolated::ProgramFile {
+            name,
+            source: std::fs::File::open(path)?,
+            sha256: digest,
+        })
+    };
+    let program = isolated::InstalledProgram {
+        executable: installed_file(if cfg!(windows) {
+            "agy_acp_server.exe"
+        } else {
+            "agy_acp_server.par"
+        })?,
+        helper: installed_file(if cfg!(windows) {
+            "localharness_external.exe"
+        } else {
+            "localharness_external"
+        })?,
+        helper_env: "ANTIGRAVITY_HARNESS_PATH",
+    };
+    let mut command =
+        maka_process::Command::private_task(installation.join(program.executable.name));
+    command.args(["-e", r#"
+        const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), assert = require('node:assert/strict');
+        assert.equal(fs.readFileSync('document', 'utf8'), 'original');
+        assert.throws(() => fs.readFileSync(process.argv[1]), e => ['EACCES','EPERM','ENOENT'].includes(e.code));
+        const helper = process.env.ANTIGRAVITY_HARNESS_PATH;
+        // Use file-backed stdout in TMP rather than libuv's default stdio:'pipe':
+        // Windows NPFS ignores TokenDefaultDacl for CreateNamedPipeW(..., NULL), so
+        // WRITE_RESTRICTED tokens (Account backend) reject libuv's pipe client open.
+        const helperOut = path.join(os.tmpdir(), 'helper.out');
+        const fd = fs.openSync(helperOut, 'w');
+        const helperRun = require('node:child_process').spawnSync(helper, ['-p', '42'], { stdio: ['ignore', fd, 'inherit'] });
+        fs.closeSync(fd);
+        assert.equal(helperRun.error, undefined);
+        assert.equal(helperRun.status, 0);
+        assert.equal(fs.readFileSync(helperOut, 'utf8').trim(), '42');
+        assert.throws(() => fs.writeFileSync(path.join(path.dirname(helper), 'extra'), ''), e => ['EACCES','EPERM','EROFS'].includes(e.code));
+        assert.ok(process.env.HTTP_PROXY);
+        fs.writeFileSync('document', 'candidate');
+        fs.writeFileSync(path.join(process.env.HOME, '.config', process.platform === 'win32' ? 'profile' : 'profile-link', 'settings'), 'config');
+    "#]).arg(dunce::canonicalize(&state)?.join("secret"));
+    owner
+        .bind_installed_program(&mut command, Arc::new(program))
+        .await?;
+    assert!(
+        !descriptor.resource_ref.join("inputs/runtime").exists(),
+        "bind must defer runtime staging until spawn"
+    );
+    let mut watch = EvidenceWatch::open(&descriptor, EvidenceInterest::Cleanup).await?;
+    let process = owner.spawn_pipe(command).await?;
+    let maka_process::pipe::Spawned {
+        mut child,
+        stdin,
+        stdout: _,
+        mut stderr,
+    } = process;
+    drop(stdin);
+    let mut diagnostics = String::new();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::try_join!(child.wait(), stderr.read_to_string(&mut diagnostics))
+    })
+    .await??;
+    let observed = tokio::time::timeout(Duration::from_secs(45), watch.wait()).await;
+    watch.close().await?;
+    observed??;
+    assert!(status.success(), "{status}: {diagnostics}");
+
+    assert!(
+        !descriptor.resource_ref.join("inputs/runtime").exists(),
+        "closed task must reclaim staged inputs/runtime"
+    );
+    let evidence = isolated::closed_evidence(&descriptor)
+        .await?
+        .expect("closed managed task evidence");
+    assert!(evidence.snapshot.is_some());
+    assert_eq!(std::fs::read(source.join("document")).unwrap(), b"original");
+    let candidate = candidate.freeze().await?;
+    let isolated::BaselineEntry::File { file, mode } =
+        candidate.open_entry(Path::new("document"))?
+    else {
+        panic!("candidate did not contain document");
+    };
+    use maka_fs_tools::{MutationExecutor, WriteCoordinator, WriteScope, publication::*};
+    let writer = MutationExecutor::new(
+        &source,
+        WriteScope::Restricted {
+            roots: vec![source.clone()],
+        },
+        WriteCoordinator::shared(),
+    )?;
+    let identity = candidate.snapshot().source_identity();
+    let content = |bytes: &[u8]| maka_agent_facts::durable::ContentRef {
+        digest: maka_agent_facts::artifact::content_digest(bytes),
+        bytes: bytes.len() as u64,
+    };
+    let source_id = SourceIdentity {
+        device: identity.device,
+        inode: identity.inode.into(),
+    };
+    let change = PublicationChange {
+        path: "document".into(),
+        expected: PublicationEntry::File {
+            content: content(b"original"),
+            mode,
+        },
+        candidate: PublicationEntry::File {
+            content: content(b"candidate"),
+            mode,
+        },
+    };
+    let published = writer
+        .publish_change(
+            change,
+            source_id,
+            Some(Box::new(file)),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(published, PublicationResult::Applied);
+    assert_eq!(std::fs::read(source.join("document"))?, b"candidate");
+    let home = home.freeze().await?;
+    let settings = home
+        .entries()?
+        .find_map(|entry| match entry {
+            Ok(entry) if entry.relative_path == Path::new(".config/profile/settings") => {
+                Some(Ok(entry.kind))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .transpose()?;
+    let Some(isolated::HomeEntryKind::File { mut file }) = settings else {
+        panic!("frozen HOME did not contain settings");
+    };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    assert_eq!(contents, "config");
+    drop((file, home, candidate, evidence, child));
+    remove_task_resource(&descriptor.resource_ref)?;
+    Ok(())
+    }
+    .await;
+    #[cfg(windows)]
+    sandbox_guard.teardown().await?;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_memory_is_skipped_for_external_executor_without_blocking_send() {
+    let mut rig = Rig::new().await.expect("owned external job fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        rig.configure(&mut anchor, &bootstrap, "codex").await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let prefs = query(&sdk, "settings", "assistantPreferences", json!({})).await?;
+        mutate(&sdk, "settings", "updateAssistantPreferences", json!({
+            "expectedRevision": prefs["revision"], "mutation": {"kind":"memory","value":{"enabled":true,"agentReadEnabled":true}}
+        })).await?;
+        let scope = json!({"kind":"personal"});
+        let entry = mutate(&sdk,"agent","changeMemory",json!({"scope":scope,"edit":{"kind":"create","body":"External boundary fixture"}})).await?;
+        let pin = mutate(&sdk,"agent","changeMemory",json!({"scope":scope,"edit":{"kind":"set_always","id":entry["id"],"expectedRevision":entry["revision"],"always":true}})).await?;
+        assert_eq!(pin["kind"], "saved", "{pin}");
+        let session = mutate(&sdk,"agent","create",json!({
+            "title":"External memory boundary","automaticTitle":false,"labels":[],
+            "workspace":{"kind":"directory","path":rig.sandbox.workspace},
+            "backend":{"kind":"executor","selection":{"executor":"external","settings":{"runtime":"codex","model":"gpt-fixture"}}}
+        })).await?;
+        assert_eq!(session["kind"],"created","{session}");
+        let session_id = session["session"]["id"].as_str().ok_or("missing session id")?;
+        let run = send_native(&sdk, session_id, "B", "External memory boundary", false).await?;
+        let ready = rig.controller.event("B", "ready").await?;
+        let pid = ready["pid"].as_u64().unwrap();
+        rig.controller.send(pid, json!({"action":"complete"}))?;
+        terminal_state(&sdk, session_id, &run, "completed").await?;
+        let loaded = query(&sdk, "agent", "loadedMemories", json!({"sessionId": session_id, "runId": run})).await?;
+        assert_eq!(loaded, json!([]), "external executor should skip pinned memories: {loaded}");
+        let wire = rig.transcript(pid).await?;
+        assert!(
+            !wire.input.iter().any(|row| row.to_string().contains("External boundary fixture")),
+            "pinned memory leaked into external executor prompt: {:?}",
+            wire.input
+        );
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].quit(&mut anchor).await?;
+        Ok::<_, String>(())
+    }).catch_unwind().await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
@@ -1296,41 +1870,182 @@ async fn antigravity_keeps_the_peer_alive_while_a_worker_fails_to_close() {
         )
         .await?;
         let peer = phase("B is live", rig.controller.event("ACP-peer", "ready")).await?;
-        assert_eq!(first["front"], peer["front"]);
+        assert_ne!(first["front"], peer["front"]);
         assert_ne!(first["pid"], peer["pid"]);
 
-        let stop = mutate(&sdk, "agent", "stop", json!({"sessionId":a,"runId":run_a}));
-        let check = async {
-            phase(
-                "A's close is outstanding",
-                rig.controller.event("ACP-stuck-close", "close_pending"),
-            )
-            .await?;
-            let original = rig.resource(first["pid"].as_u64().unwrap())?;
-            assert!(
-                isolated::cleanup_evidence(&original)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .is_none()
-            );
-            rig.controller.send(
-                peer["pid"].as_u64().unwrap(),
-                json!({"action":"complete","promptId":peer["promptId"]}),
-            )?;
-            phase("B completes", terminal_state(&sdk, &b, &run_b, "completed")).await?;
-            phase("A has original closure evidence", sealed(original)).await?;
-            Ok::<_, String>(())
-        };
-        let (stopped, ()) = tokio::try_join!(stop, check)?;
+        let original_a = rig.resource(first["pid"].as_u64().unwrap()).await?;
+        let original_b = rig.resource(peer["pid"].as_u64().unwrap()).await?;
+
+        let stopped = phase(
+            "stop A while B stays active",
+            mutate(&sdk, "agent", "stop", json!({"sessionId":a,"runId":run_a})),
+        )
+        .await?;
         assert_eq!(stopped["requested"], true);
         phase(
-            "A is cancelled",
+            "A's close is outstanding",
+            rig.controller.event("ACP-stuck-close", "close_pending"),
+        )
+        .await?;
+        // A must seal and cancel without waiting for peer B to finish.
+        phase("A seals independently of B", sealed(original_a)).await?;
+        phase(
+            "A is cancelled while B is still running",
             terminal_state(&sdk, &a, &run_a, "cancelled"),
         )
         .await?;
+        assert!(
+            isolated::cleanup_evidence(&original_b)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "B must stay physically live while A's stuck worker is reaped"
+        );
+        rig.controller.send(
+            peer["pid"].as_u64().unwrap(),
+            json!({"action":"complete","promptId":peer["promptId"]}),
+        )?;
+        phase("B completes", terminal_state(&sdk, &b, &run_b, "completed")).await?;
+        phase("B seals on completion", sealed(original_b)).await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_stop_cancels_stuck_session_resume_without_blocking_peer() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        // Establish a native Antigravity session on A first so turn 2 uses session/resume.
+        let (a, run_a1) = phase(
+            "launch A turn 1",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-steer-1",
+                "A-resume",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let first = phase(
+            "A turn 1 is live",
+            rig.controller.event("ACP-steer-1", "ready"),
+        )
+        .await?;
+        phase(
+            "A turn 1 completes",
+            terminal_state(&sdk, &a, &run_a1, "completed"),
+        )
+        .await?;
+
+        // Start a long-running peer session B that stays active across A's stuck resume.
+        let (b, run_b) = phase(
+            "launch peer B",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-peer",
+                "B-active",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let peer = phase("peer B is live", rig.controller.event("ACP-peer", "ready")).await?;
+        let original_b = rig.resource(peer["pid"].as_u64().unwrap()).await?;
+
+        // Hang A's session/resume without replying, mirroring an upstream loadCodeAssist stall.
+        let hold_resume = rig.sandbox.workspace.join("hold-acp-resume");
+        tokio::fs::write(&hold_resume, "hold")
+            .await
+            .map_err(|e| e.to_string())?;
+        let run_a2 = phase(
+            "send A turn 2 with hung session/resume",
+            send_native(&sdk, &a, "ACP-hung", "A-resume", false),
+        )
+        .await?;
+        phase(
+            "A's session/resume is hung",
+            rig.controller.event("ACP-handoff", "resume_pending"),
+        )
+        .await?;
+
+        let stopped = phase(
+            "stop hung session/resume on A",
+            mutate(&sdk, "agent", "stop", json!({"sessionId":a,"runId":run_a2})),
+        )
+        .await?;
+        assert_eq!(stopped["requested"], true);
+        phase(
+            "A turn 2 cancels immediately without waiting for B",
+            terminal_state(&sdk, &a, &run_a2, "cancelled"),
+        )
+        .await?;
+
+        // A can immediately resume and complete a new turn while B is still running.
+        tokio::fs::remove_file(&hold_resume)
+            .await
+            .map_err(|e| e.to_string())?;
+        let run_a3 = phase(
+            "send A turn 3 while B is still active",
+            send_native(&sdk, &a, "ACP-wake", "A-resume", false),
+        )
+        .await?;
+        let recovered = phase(
+            "A turn 3 resumes",
+            rig.controller.event("ACP-wake", "ready"),
+        )
+        .await?;
+        assert_eq!(recovered["thread"], first["thread"]);
+        phase(
+            "A turn 3 completes",
+            terminal_state(&sdk, &a, &run_a3, "completed"),
+        )
+        .await?;
+
+        // Peer B remained untouched the entire time and still completes cleanly.
+        assert!(
+            isolated::cleanup_evidence(&original_b)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        rig.controller.send(
+            peer["pid"].as_u64().unwrap(),
+            json!({"action":"complete","promptId":peer["promptId"]}),
+        )?;
+        phase("B completes", terminal_state(&sdk, &b, &run_b, "completed")).await?;
+        phase("B seals on completion", sealed(original_b)).await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].quit(&mut anchor).await?;
+        let facts = rig.inspect(&a, &run_a2).await?;
+        assert!(
+            facts.iter().any(|f| {
+                f["kind"] == "external_task_cleanup_observed" && f["cleanup"]["kind"] == "confirmed"
+            }),
+            "hung session/resume run must confirm cleanup independently of peer B: {facts:?}"
+        );
         Ok::<_, String>(())
     })
     .catch_unwind()
@@ -1359,16 +2074,6 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                 rig.configure(&mut anchor, &bootstrap, "antigravity"),
             )
             .await?;
-            let global_agents = rig.sandbox.home.join(".gemini/config/agents");
-            let managed_profile = rig
-                .sandbox
-                .home
-                .join(".maka/external-agents/antigravity/agent/.agents/agents/maka.md");
-            assert!(
-                !tokio::fs::try_exists(&managed_profile)
-                    .await
-                    .map_err(|error| error.to_string())?
-            );
             bootstrap.close().await?;
             rig.clients.pop();
             let sdk = connect_sdk(&mut rig, &anchor).await?;
@@ -1396,7 +2101,7 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             .await?;
             let pid = original["pid"].as_u64().unwrap();
             assert!(
-                isolated::closed_evidence(&rig.resource(pid)?)
+                isolated::closed_evidence(&rig.resource(pid).await?)
                     .await
                     .map_err(|e| e.to_string())?
                     .is_none()
@@ -1429,8 +2134,12 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             )
             .await?;
             assert_eq!(after["prefix"], before["prefix"]);
+            let maka_home = rig.sandbox.home.join(".maka");
+            tokio::fs::create_dir_all(&maka_home)
+                .await
+                .map_err(|e| e.to_string())?;
             tokio::fs::write(
-                rig.sandbox.home.join(".maka/AGENTS.md"),
+                maka_home.join("AGENTS.md"),
                 "ACP resumed instruction revision",
             )
             .await
@@ -1472,11 +2181,17 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                     .iter()
                     .find(|row| row["method"] == method)
                     .unwrap();
+                assert_eq!(
+                    Path::new(open["params"]["cwd"].as_str().unwrap())
+                        .canonicalize()
+                        .unwrap(),
+                    rig.sandbox.workspace.canonicalize().unwrap()
+                );
                 let instructions = open
                     .pointer("/params/_meta/antigravity/systemPrompt/append")
                     .and_then(Value::as_str)
                     .unwrap();
-                assert!(!instructions.trim().is_empty());
+                assert!(instructions.contains("mcp_maka_exec"));
                 assert_eq!(
                     instructions.contains("ACP resumed instruction revision"),
                     revised
@@ -1582,11 +2297,6 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                 Ok(())
             })
             .await?;
-            assert!(
-                !tokio::fs::try_exists(&global_agents)
-                    .await
-                    .map_err(|error| error.to_string())?
-            );
             recovery.close().await?;
             rig.clients.pop();
             phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
@@ -1920,15 +2630,44 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         let cancel = rig.controller.event("ACP-manual", "cancel_pending").await?;
         let rejected = steer("unexpected", Some(&manual)).await?;
         assert_eq!(rejected["reason"], "turn_stopped", "{rejected}");
-        let error = steer("unexpected", None)
-            .await
-            .expect_err("manual stop still owns the session");
-        assert!(error.contains("agent_admission_failed"), "{error}");
+        let after_manual = steer("ACP-steer-after-manual-stop", None).await?;
+        let after_manual_msg = after_manual["messageId"]
+            .as_str()
+            .ok_or_else(|| format!("queued messageId missing: {after_manual}"))?
+            .to_owned();
+        let pending_work = query(
+            &sdk,
+            "agent",
+            "work",
+            json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+        )
+        .await?;
+        assert_eq!(
+            pending_work["kind"], "pending",
+            "follow-up must stay pending while manual stop still owns the session: {pending_work}"
+        );
         rig.controller.send(
             cancel["pid"].as_u64().unwrap(),
             json!({"action":"release_cancel"}),
         )?;
         terminal_state(&sdk, &session, &manual, "cancelled").await?;
+        rig.controller
+            .event("ACP-steer-after-manual-stop", "ready")
+            .await?;
+        let after_manual_run = loop {
+            let work = query(
+                &sdk,
+                "agent",
+                "work",
+                json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+            )
+            .await?;
+            if work["kind"] == "delivered" {
+                break work["execution"]["runId"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;
@@ -2248,12 +2987,13 @@ async fn antigravity_resumes_from_a_room_mention_and_replies_in_the_room() {
         })).await?;
             assert_eq!(room["kind"], "created", "{room}");
             let room = &room["session"]["id"];
+            let post = format!("{}The patch is ready.", "details ".repeat(1200));
             let first = mutate(
                 &sdk,
                 "agent",
                 "send",
                 json!({
-                    "sessionId":room,"message":"The patch is ready."
+                    "sessionId":room,"message":post
                 }),
             )
             .await?;
@@ -2642,26 +3382,69 @@ async fn antigravity_automatic_title_falls_back_to_first_message() {
             terminal_state(&sdk, &session, &run, "completed"),
         )
         .await?;
-        let observed = phase("automatic fallback title is committed", async {
+        phase("automatic fallback title is committed", async {
             loop {
                 let state = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
                 if state["session"]["title"].as_str() == Some(expected.as_str()) {
-                    return Ok::<_, String>(state);
+                    return Ok::<_, String>(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await?;
-        let revision = observed["session"]["revision"]
-            .as_u64()
-            .ok_or("session revision missing")?;
+        let send_and_finish = |msg: String| {
+            let (sdk, session) = (&sdk, session.clone());
+            async move {
+                let sent = mutate(sdk, "agent", "send", json!({"sessionId": session, "message": msg, "delivery": "queue"})).await?;
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                let run = loop {
+                    tick.tick().await;
+                    let work = query(sdk, "agent", "work", json!({"sessionId": session, "target": {"kind": "message", "messageId": sent["messageId"]}})).await?;
+                    if work["kind"].as_str() == Some("delivered") {
+                        break work["execution"]["runId"].clone();
+                    }
+                };
+                terminal_state(sdk, &session, &run, "completed").await
+            }
+        };
+
+        // Live session_info_update overwrites fallback and ignores omitted / null / blank titles.
+        let live_case = json!({
+            "label": "ACP-steer-title-live",
+            "sessionInfoUpdates": [
+                {"sessionUpdate": "session_info_update", "updatedAt": "2026-11-26T00:00:00Z"},
+                {"sessionUpdate": "session_info_update", "title": null},
+                {"sessionUpdate": "session_info_update", "title": "  \t\n  "},
+                {"sessionUpdate": "session_info_update", "title": "  Fixing ACP\tTitle   Sync  "}
+            ]
+        });
+        phase("live session_info_update turn", send_and_finish(format!("Follow-up\nMAKA_EXTERNAL_CASE {live_case}"))).await?;
+        assert_eq!(query(&sdk, "agent", "observe", json!({"sessionId": session})).await?["session"]["title"], "Fixing ACP Title Sync");
+
+        // Setup session_info_update during session/resume refines the title while title_is_manual is false.
+        let resume_titles = rig.sandbox.home.join("acp-resume-title.json");
+        tokio::fs::write(
+            &resume_titles,
+            serde_json::to_vec(&json!([
+                {"sessionUpdate": "session_info_update", "title": "Refined via Resume Setup"},
+                {"sessionUpdate": "session_info_update", "title": null}
+            ])).unwrap(),
+        ).await.map_err(|e| e.to_string())?;
+        phase("resume setup title turn", send_and_finish(format!("Refine\nMAKA_EXTERNAL_CASE {}", json!({"label": "ACP-steer-title-resume"})))).await?;
+        let after_resume = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+        assert_eq!(after_resume["session"]["title"], "Refined via Resume Setup");
+        let resume_rev = after_resume["session"]["revision"].as_u64();
+        let same_case = json!({"label": "ACP-steer-title-same", "sessionInfoUpdates": [{"sessionUpdate": "session_info_update", "title": "  Refined via\tResume Setup  "}]});
+        phase("identical ACP title turn", send_and_finish(format!("Same\nMAKA_EXTERNAL_CASE {same_case}"))).await?;
+        assert_eq!(query(&sdk, "agent", "observe", json!({"sessionId": session})).await?["session"]["revision"].as_u64(), resume_rev);
+
         let renamed = mutate(
             &sdk,
             "agent",
             "metadata",
             json!({
                 "sessionId": session,
-                "expectedRevision": revision,
+                "expectedRevision": after_resume["session"]["revision"],
                 "title": "Manual override",
                 "labels": []
             }),
@@ -2669,6 +3452,17 @@ async fn antigravity_automatic_title_falls_back_to_first_message() {
         .await?;
         assert_eq!(renamed["kind"], "committed", "{renamed}");
         assert_eq!(renamed["session"]["title"], "Manual override");
+        let manual_rev = renamed["session"]["revision"].as_u64();
+
+        // Subsequent ACP title updates must not overwrite a manual rename.
+        let locked_case = json!({
+            "label": "ACP-steer-title-locked",
+            "sessionInfoUpdates": [{"sessionUpdate": "session_info_update", "title": "Must Not Overwrite"}]
+        });
+        phase("post-manual ACP turn", send_and_finish(format!("Locked\nMAKA_EXTERNAL_CASE {locked_case}"))).await?;
+        let after_locked = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+        assert_eq!(after_locked["session"]["title"], "Manual override");
+        assert_eq!(after_locked["session"]["revision"].as_u64(), manual_rev);
 
         let (manual_session, manual_run) = phase(
             "launch manual-title turn",
@@ -2775,12 +3569,9 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
         else {
             panic!("expected legacy [instructions, user] prompt blocks");
         };
-        assert!(
-            instructions_block["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("<maka_system_instructions>")
-        );
+        let fallback = instructions_block["text"].as_str().unwrap();
+        assert!(fallback.starts_with("<maka_system_instructions>"));
+        assert!(fallback.contains("mcp_maka_exec"));
         assert!(
             user_block["text"]
                 .as_str()
@@ -2837,6 +3628,7 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
             .and_then(Value::as_str)
             .unwrap();
         assert!(append.contains("replace all earlier Maka instruction blocks"));
+        assert!(append.contains("mcp_maka_exec"));
         assert!(append.contains("Upgraded instruction set"));
         let [upgraded_user] = upgraded_wire.task_prompt()["params"]["prompt"]
             .as_array()
@@ -2865,4 +3657,2025 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_receipt() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = phase(
+            "send first prompt",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-sigkill-front",
+                "Antigravity front crash",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let original = phase(
+            "first ACP prompt delivered",
+            rig.controller.event("ACP-sigkill-front", "ready"),
+        )
+        .await?;
+        let _before = phase(
+            "first ACP output saved",
+            checkpoint(&sdk, &session, &run, &original["checkpoint"]),
+        )
+        .await?;
+        let agy_pid = original["pid"].as_u64().unwrap();
+        let resource = rig.resource(agy_pid).await?;
+        let started: Value = serde_json::from_slice(
+            &tokio::fs::read(resource.resource_ref.join("owner/started.json"))
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let helper_pid = started["helperPid"].as_u64().unwrap() as i32;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        // Kill the front supervisor process group with SIGKILL so owner/closure.json is never written.
+        // SAFETY: sending SIGKILL to isolated test-owned child process group and worker PID.
+        unsafe {
+            libc::kill(-helper_pid, libc::SIGKILL);
+            libc::kill(agy_pid as i32, libc::SIGKILL);
+        }
+        phase("kill and reap original Host", rig.hosts[0].sigkill()).await?;
+        assert!(
+            !resource.resource_ref.join("owner/closure.json").exists(),
+            "SIGKILLed supervisor must not have written closure.json"
+        );
+
+        let (mut reopened, recovery) = phase("reopen the same Root", rig.start()).await?;
+        phase(
+            "interrupted Run converges via released session.lock",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let next = phase(
+            "send a follow-up message after unsealed crash recovery",
+            send_native(
+                &recovery,
+                &session,
+                "ACP-wake",
+                "Antigravity front crash",
+                false,
+            ),
+        )
+        .await?;
+        assert_ne!(next, run);
+        let resumed = phase(
+            "follow-up prompt reaches Antigravity",
+            rig.controller.event("ACP-wake", "ready"),
+        )
+        .await?;
+        assert_eq!(resumed["thread"], original["thread"]);
+        phase(
+            "follow-up completes",
+            terminal_state(&recovery, &session, &next, "completed"),
+        )
+        .await?;
+
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_recovery_survives_unrelated_agent_configuration_change() {
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+
+    let mut rig = Rig::new()
+        .await
+        .expect("isolated Host and external fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        let deployment = phase(
+            "enable codex runtime",
+            rig.configure(&mut anchor, &bootstrap, "codex"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+        let target = external["target"].clone();
+        let title = format!("external-unrelated-config-{}", Uuid::new_v4().simple());
+        let (session, run) = phase(
+            "launch original external task",
+            launch(&sdk, &rig.sandbox.workspace, "C", &title, true, "codex"),
+        )
+        .await?;
+        let ready = phase("original turn ready", rig.controller.event("C", "ready")).await?;
+        let pid = ready["pid"].as_u64().ok_or("original PID missing")?;
+        let before = phase(
+            "canonical bound-task output prefix",
+            checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
+        rig.controller.send(
+            pid,
+            json!({"action":"root_reaped","pid":rig.root_pid.ok_or("original Root PID missing")?}),
+        )?;
+        phase("original process observes Root death", rig.controller.event("C", "root_gone")).await?;
+        let _ = phase("original helper closed", rig.transcript(pid)).await?;
+
+        let directory = rig.sandbox.directory.path();
+        let owner = RootOwner::open(
+            &rig.sandbox.root,
+            &RootNamespaces {
+                ownership: directory.join("unrelated-config-owners"),
+                control: directory.join("unrelated-config-control"),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let store =
+            maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+                .await
+                .map_err(|e| e.to_string())?;
+        let loaded = store
+            .load_application_at(&deployment)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("deployment missing")?;
+        let (mut source, packages, plan, _) = loaded.into_parts();
+        let namespace = serde_json::from_value(target["source"]["namespace"].clone())
+            .map_err(|e| e.to_string())?;
+        let instance = plan
+            .instances()
+            .get(&namespace)
+            .ok_or("agent instance missing")?;
+        source
+            .input
+            .configure(
+                &instance.path,
+                vec![ConfigurationField {
+                    path: vec!["locale".into()],
+                    value: Some(json!("zh-CN")),
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .commit_application(
+                deployment.deployment,
+                deployment.revision,
+                source.input,
+                source.remote_exports,
+                packages,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        store.shutdown().await.map_err(|e| e.to_string())?;
+        drop(store);
+
+        let (mut reopened, recovery) = phase("reopen Host with unrelated agent config", rig.start()).await?;
+        phase(
+            "original run settles without executor-changed retirement",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let after = phase(
+            "same canonical output prefix after unrelated config change",
+            checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        assert_eq!(after["prefix"], before["prefix"]);
+        rig.controller.assert_submissions(1, 0);
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+
+        let recovered = phase("inspect reconciled facts", rig.inspect(&session, &run)).await?;
+        assert!(
+            recovered
+                .iter()
+                .any(|f| f["kind"] == "external_task_closed" && f["outcome"] == "cancelled"),
+            "expected normal replay closure, got: {recovered:?}"
+        );
+        assert!(
+            !recovered.iter().any(|f| {
+                f["diagnostic"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("external executor changed"))
+            }),
+            "unrelated agent configuration must not trigger replaced-executor retirement: {recovered:?}"
+        );
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+    let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
+        let mut rig = Rig::new().await.expect("isolated ACP Host");
+        let update_log = rig.sandbox.directory.path().join("agy-update.log");
+        let mut env = extra_env;
+        env.push(("FAKE_AGY_UPDATE_LOG", update_log.display().to_string()));
+        let outcome = AssertUnwindSafe(async {
+            let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+            phase(
+                "enable Antigravity",
+                rig.configure_with_env(&mut anchor, &bootstrap, "antigravity", &env),
+            )
+            .await?;
+            bootstrap.close().await?;
+            rig.clients.pop();
+            let sdk = connect_sdk(&mut rig, &anchor).await?;
+            let (session, first_run) = phase(
+                "run first Antigravity turn",
+                launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "ACP-followup",
+                    "Windows background update 1",
+                    false,
+                    "antigravity",
+                ),
+            )
+            .await?;
+            phase(
+                "first turn completes",
+                terminal_state(&sdk, &session, &first_run, "completed"),
+            )
+            .await?;
+            let count_lines = || async {
+                match tokio::fs::read_to_string(&update_log).await {
+                    Ok(text) => Ok::<_, String>(text.lines().count()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
+            if expect_update {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if count_lines().await? > 0 {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("expected Windows background agy update to run".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let second_run = phase(
+                "run second Antigravity turn while Host stays alive",
+                send_native(
+                    &sdk,
+                    &session,
+                    "ACP-followup",
+                    "Windows background update 2",
+                    false,
+                ),
+            )
+            .await?;
+            phase(
+                "second turn completes",
+                terminal_state(&sdk, &session, &second_run, "completed"),
+            )
+            .await?;
+            if expect_update {
+                let third_run = phase(
+                    "run third Antigravity turn to ensure second turn exited before observing log",
+                    send_native(
+                        &sdk,
+                        &session,
+                        "ACP-followup",
+                        "Windows background update 3",
+                        false,
+                    ),
+                )
+                .await?;
+                phase(
+                    "third turn completes",
+                    terminal_state(&sdk, &session, &third_run, "completed"),
+                )
+                .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines before Host shutdown",
+            );
+            sdk.close().await?;
+            rig.clients.pop();
+            phase(
+                "quit Host after background update assertions",
+                rig.hosts[0].quit(&mut anchor),
+            )
+            .await?;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines after Host shutdown",
+            );
+            Ok::<_, String>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.cleanup().await;
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+            Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+        }
+    };
+
+    run_scenario(vec![], true).await;
+    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
+}
+
+#[tokio::test]
+async fn custom_acp_v2_and_v1_persistent_stdio_agents_complete_and_redact_env() {
+    let mut rig = Rig::new().await.expect("rig");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        let node = node_executable().await?;
+
+        // Persistent stdio ACP v2 CLI: keeps listening after session/close and writes >128 KiB to stderr.
+        let v2_script = rig.sandbox.workspace.join("custom-acp-v2-persistent.cjs");
+        tokio::fs::write(
+            &v2_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'persistent-v2', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v2_live', configOptions: [] } });
+  } else if (method === 'session/resume') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    send({ jsonrpc: '2.0', id, result: { configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    const body = JSON.stringify(req.params || {});
+    if (body.includes('REJECT_PROMPT')) {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'explicit prompt rejection' } });
+      return;
+    }
+    // Wait for >160 KiB stderr write flush before responding to prove active stderr draining.
+    process.stderr.write('diag-line\n'.repeat(16000), () => {
+      send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'running' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_v2_1', content: { type: 'text', text: 'persistent-v2-ok' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    });
+  } else if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+    // Intentionally stay alive after session/close (standard persistent stdio ACP server).
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        // Persistent stdio ACP v1 CLI: downgrades from v2 on OneShotStdio and keeps listening after prompt.
+        let v1_script = rig.sandbox.workspace.join("custom-acp-v1-persistent.cjs");
+        tokio::fs::write(
+            &v1_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'persistent-v1', version: '1.0.0' },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: false } },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v1_live', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v1_live', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'persistent-v1-ok' } } } });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    // Intentionally stay alive after completing prompt.
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        let external =
+            query(&bootstrap, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert_eq!(external["configured"], false);
+        let source = query(&bootstrap, "management", "read", json!({})).await?;
+        let revision = source["source"]["reference"]["revision"]
+            .as_u64()
+            .ok_or("missing deployment revision")?;
+        let target_namespace = external["target"]["source"]["namespace"].clone();
+        let target_path: Vec<String> = serde_json::from_value(external["target"]["path"].clone())
+            .map_err(|error| error.to_string())?;
+
+        // 1. Schema boundary rejects reserved runtime IDs atomically before commit.
+        let mut bad_path = target_path.clone();
+        bad_path.extend(["acpAgents".into(), "codex".into()]);
+        let rejected = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": bad_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Bad",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+
+        // 2. First-time add from external: null succeeds with configureBatch.
+        let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+        let mut v2_path = target_path.clone();
+        v2_path.extend(["acpAgents".into(), "mock-v2".into()]);
+        let mut v1_path = target_path.clone();
+        v1_path.extend(["acpAgents".into(), "mock-v1".into()]);
+        let secret = "SECRET_ACP_TOKEN_VALUE_98765";
+        let committed = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": v2_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V2",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v2_script],
+                                    "env": {"API_SECRET_TOKEN": secret}
+                                }
+                            }
+                        },
+                        {
+                            "path": v1_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V1",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v1_script],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(committed["status"], "committed", "{committed}");
+        let new_source_ref = committed["value"].clone();
+        loop {
+            anchor.refresh().await?;
+            let current = anchor.catalogue().describe("agent")?.registration_epoch;
+            if current.is_some() && current != original_epoch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        // 3. Ordinary agent.externalAgents status query must never expose env secrets.
+        let status = query(&sdk, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert!(
+            !status.to_string().contains(secret),
+            "externalAgents leaked env secret: {status}"
+        );
+        // Authorized management.readSettings path returns the env value for the editor.
+        let mut env_path = target_path.clone();
+        env_path.extend(["acpAgents".into(), "mock-v2".into(), "env".into()]);
+        let settings_env = query(
+            &sdk,
+            "management",
+            "readSettings",
+            json!({
+                "source": new_source_ref,
+                "instance": target_namespace,
+                "path": env_path,
+                "after": null
+            }),
+        )
+        .await?;
+        assert!(
+            settings_env.to_string().contains(secret),
+            "management.readSettings must return configured env for editor: {settings_env}"
+        );
+
+        // 4. Execute a real turn on persistent stdio ACP v2 agent (must not hang on settlement).
+        let (session_v2, run_v2) = phase(
+            "run custom ACP v2 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v2",
+                "Custom ACP v2",
+                false,
+                "mock-v2",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v2 turn settles cleanly",
+            terminal_state(&sdk, &session_v2, &run_v2, "completed"),
+        )
+        .await?;
+
+        // 5. Execute a real turn on persistent stdio ACP v1 agent (one-shot downgrade + settlement).
+        let (session_v1, run_v1) = phase(
+            "run custom ACP v1 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v1",
+                "Custom ACP v1",
+                false,
+                "mock-v1",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v1 turn settles cleanly",
+            terminal_state(&sdk, &session_v1, &run_v1, "completed"),
+        )
+        .await?;
+
+        // 6. Persistent stdio ACP CLI explicitly rejecting session/prompt must terminate and confirm cleanup.
+        let reject_v2_run = phase(
+            "send prompt rejected by persistent stdio v2 CLI",
+            send_native(&sdk, &session_v2, "reject", "REJECT_PROMPT", false),
+        )
+        .await?;
+        phase(
+            "rejected prompt fails and settles physical cleanup cleanly",
+            terminal_state(&sdk, &session_v2, &reject_v2_run, "failed"),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_delayed_close_completes_without_unconfirmed_cleanup_errors() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let endpoint = rig
+            .endpoint
+            .as_ref()
+            .ok_or("missing Host endpoint")?
+            .clone();
+
+        // Phase 1: with zero active subscriptions or pending calls, idle retirement must still
+        // be rejected while the completed external executor run is in pending teardown.
+        let (session, run_idle) = phase(
+            "launch delayed-close ACP run without subscriptions",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-delayed-close-idle",
+                "Delayed close idle",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let started_idle = phase(
+            "idle-check delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-idle", "ready"),
+        )
+        .await?;
+        let pid_idle = started_idle["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_idle = rig.resource(pid_idle).await?;
+
+        rig.controller.send(
+            pid_idle,
+            json!({"action":"complete","promptId":started_idle["promptId"]}),
+        )?;
+        phase(
+            "idle-check worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_pending"),
+        )
+        .await?;
+        phase(
+            "idle-check run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_idle, "completed"),
+        )
+        .await?;
+        assert!(
+            isolated::cleanup_evidence(&original_idle)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be alive before close is released"
+        );
+        let while_closing = query(
+            &sdk,
+            "agent",
+            "workReadiness",
+            json!({"sessionId": &session, "target": {"kind": "run", "runId": &run_idle}}),
+        )
+        .await?;
+        assert_eq!(
+            while_closing["kind"], "pending",
+            "original work lease must stay pending during normal teardown: {while_closing}"
+        );
+        let retired_while_pending =
+            HostClient::retire_with_options(&endpoint, anchor.epoch(), false, true).await?;
+        assert!(
+            !retired_while_pending,
+            "idle retirement must be rejected by Agent Owner while teardown is pending"
+        );
+        rig.controller
+            .send(pid_idle, json!({"action":"release_close"}))?;
+        phase(
+            "idle-check worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_released"),
+        )
+        .await?;
+        phase("idle-check worker seals after delayed close", sealed(original_idle)).await?;
+        phase(
+            "idle-check work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_idle),
+        )
+        .await?;
+
+        // Phase 2: disconnecting sessionMcp during pending teardown awaits normal settlement
+        // without poisoning subsequent MCP attaches.
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            mcp_lease.next().await?.is_some(),
+            "sessionMcp must emit initial attached event"
+        );
+        let run_mcp = phase(
+            "send delayed-close ACP run with sessionMcp attached",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-delayed-close-mcp",
+                "Delayed close MCP",
+                true,
+            ),
+        )
+        .await?;
+        let started_mcp = phase(
+            "MCP delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-mcp", "ready"),
+        )
+        .await?;
+        let pid_mcp = started_mcp["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_mcp = rig.resource(pid_mcp).await?;
+
+        rig.controller.send(
+            pid_mcp,
+            json!({"action":"complete","promptId":started_mcp["promptId"]}),
+        )?;
+        phase(
+            "MCP worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_pending"),
+        )
+        .await?;
+        phase(
+            "MCP run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_mcp, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !mcp_close.is_finished(),
+            "sessionMcp disconnect must await pending teardown settlement rather than failing or releasing early"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original_mcp)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be awaiting release_close before MCP settlement completes"
+        );
+
+        rig.controller
+            .send(pid_mcp, json!({"action":"release_close"}))?;
+        phase(
+            "MCP worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_released"),
+        )
+        .await?;
+        phase("MCP worker seals after delayed close", sealed(original_mcp)).await?;
+        phase(
+            "sessionMcp close settles cleanly after pending teardown",
+            async {
+                mcp_close
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await?;
+        phase(
+            "MCP run work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_mcp),
+        )
+        .await?;
+
+        let reattached = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            reattached.next().await?.is_some(),
+            "sessionMcp must re-attach cleanly without poisoned cleanup state"
+        );
+        reattached.close().await?;
+
+        let follow_up = phase(
+            "send follow-up turn on same session",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-steer-after-delayed-close",
+                "Follow-up after delayed close",
+                true,
+            ),
+        )
+        .await?;
+        phase(
+            "follow-up turn completes cleanly",
+            terminal_state(&sdk, &session, &follow_up, "completed"),
+        )
+        .await?;
+        phase(
+            "follow-up work readiness settles cleanly",
+            readiness(&sdk, &session, &follow_up),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+
+        let resolved =
+            maka_event_log::root::resolve(&rig.sandbox.root).map_err(|e| e.to_string())?;
+        let namespaces = RootNamespaces::for_current_account().map_err(|e| e.to_string())?;
+        let log_source = maka_host_runtime::logs::Source::for_root(resolved.root_id(), &namespaces)
+            .map_err(|e| e.to_string())?;
+        let host_logs = std::fs::read_to_string(log_source.path()).map_err(|e| e.to_string())?;
+        assert!(
+            !host_logs.trim().is_empty(),
+            "isolated Host must write diagnostics to {}",
+            log_source.path().display()
+        );
+        for forbidden in [
+            "Original driver finish left cleanup unconfirmed",
+            "queue_cleanup_unconfirmed",
+            "Original executor cleanup remained unconfirmed after teardown",
+        ] {
+            assert!(
+                !host_logs.contains(forbidden),
+                "normal delayed ACP teardown must not log {forbidden}:\n{host_logs}"
+            );
+        }
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_pending_teardown_with_session_mcp_unblocks_host_quit() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "External job ACP-delayed-close quit",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": {"kind": "directory", "path": &rig.sandbox.workspace},
+                "backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "antigravity", "model": "default"}}},
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"]
+            .as_str()
+            .ok_or("session id missing")?
+            .to_owned();
+        let changed = mutate(
+            &sdk,
+            "agent",
+            "metadata",
+            json!({
+                "sessionId": &session,
+                "expectedRevision": created["session"]["revision"],
+                "title": created["session"]["title"],
+                "labels": [],
+                "permissions": {"settings": {"access": "danger_full_access", "requestPermissions": true}, "revokeGrants": false},
+            }),
+        )
+        .await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(mcp_lease.next().await?.is_some());
+
+        let run = phase(
+            "send delayed-close ACP run",
+            send_native(&sdk, &session, "ACP-delayed-close", "Delayed close quit", true),
+        )
+        .await?;
+        let started = phase(
+            "delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close", "ready"),
+        )
+        .await?;
+        let pid = started["pid"].as_u64().ok_or("missing worker pid")?;
+        let original = rig.resource(pid).await?;
+
+        rig.controller.send(
+            pid,
+            json!({"action":"complete","promptId":started["promptId"]}),
+        )?;
+        phase(
+            "worker enters session/close",
+            rig.controller.event("ACP-delayed-close", "close_pending"),
+        )
+        .await?;
+        phase(
+            "run commits terminal completed state",
+            terminal_state(&sdk, &session, &run, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!mcp_close.is_finished());
+
+        // Trigger interrupting Host retirement while child is still blocked in session/close:
+        // Host::drain notifies native retiring before transport drain, waking the Pending observer
+        // to escalate and unblock the MCP waiter before supervisor close timeout expires.
+        let endpoint = rig.endpoint.as_ref().ok_or("missing Host endpoint")?;
+        let retiring =
+            HostClient::retire_with_options(endpoint, anchor.epoch(), true, true).await?;
+        assert!(retiring, "interrupting Host retirement must be accepted");
+        let close_result = tokio::time::timeout(Duration::from_secs(1), mcp_close)
+            .await
+            .map_err(|_| "sessionMcp waiter did not unblock promptly on Host shutdown".to_owned())?
+            .map_err(|e| e.to_string())?;
+        assert!(
+            close_result.is_err(),
+            "sessionMcp close must not report clean confirmation when shutdown interrupts pending teardown: {close_result:?}"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "MCP waiter must unblock before child close finishes or hits supervisor timeout"
+        );
+
+        rig.controller
+            .send(pid, json!({"action":"release_close"}))?;
+        phase(
+            "worker acknowledges release_close after shutdown unblocked MCP waiter",
+            rig.controller.event("ACP-delayed-close", "close_released"),
+        )
+        .await?;
+        phase("worker seals after delayed close", sealed(original)).await?;
+        let _ = sdk.close().await;
+        rig.clients.pop();
+        let _ = anchor.close().await;
+        let host_status = phase("Host exits on its own after shutdown", rig.hosts[0].wait_exit())
+            .await?;
+        assert!(
+            host_status.code().is_some(),
+            "Host must exit cleanly on its own rather than requiring SIGKILL: {host_status}"
+        );
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+enum BridgeCut {
+    Bound,
+    Pair,
+    NestedPair,
+    LocalReturned,
+    ChildAdmitted,
+    WaitAdmitted,
+    WaitInterrupted,
+    CleanupConfirmed,
+}
+
+async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
+    let path = rig.sandbox.root.join("runtime-rust.sqlite");
+    let run = run.as_str().unwrap().to_owned();
+    let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
+    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
+    let local = matches!(cut, BridgeCut::LocalReturned);
+    let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
+        2
+    } else {
+        1
+    };
+    let wait = matches!(cut, BridgeCut::WaitAdmitted | BridgeCut::WaitInterrupted);
+    let status = if matches!(cut, BridgeCut::WaitInterrupted) {
+        "interrupted"
+    } else {
+        "running"
+    };
+    loop {
+        let path = path.clone();
+        let run = run.clone();
+        let reached = tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open_with_flags(
+                path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            if cleanup {
+                return db.query_row(
+                    "SELECT json_extract(external,'$.cleanup.kind')='confirmed' FROM agent_runs WHERE run=?",
+                    [run],
+                    |r| r.get::<_,bool>(0),
+                );
+            }
+            maka_event_log::content::register_sql_functions(&db)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            db.query_row(
+                "SELECT count(DISTINCT c.cell)=?5 AND count(DISTINCT e.operation)=?5
+                    AND (?3=0 OR max(EXISTS (
+                        SELECT 1 FROM json_each(maka_content_text(c.body,c.body_encoding),'$.children')
+                        WHERE json_extract(value,'$.admitted')=1 AND json_extract(value,'$.reply') IS NULL))=1)
+                    AND (?6=0 OR max(EXISTS (
+                        SELECT 1 FROM json_each(maka_content_text(c.body,c.body_encoding),'$.children')
+                        WHERE json_extract(value,'$.name')='todo_read'
+                        AND json_extract(value,'$.localResult') IS NOT NULL))=1)
+                    FROM agent_cells c JOIN agent_external_effects e ON e.run=c.run
+                    JOIN agent_runs r ON r.run=c.run
+                    WHERE c.run=?1 AND e.pending=1 AND json_extract(e.body,'$.admitted')=1
+                    AND json_extract(e.body,'$.returned') IS NULL
+                    AND json_extract(e.body,'$.missingReturn') IS NULL
+                    AND json_extract(r.external,'$.cleanup.kind')='unconfirmed'
+                    AND json_extract(maka_content_text(c.body,c.body_encoding),'$.vm') IS NOT NULL
+                    AND json_extract(maka_content_text(c.body,c.body_encoding),'$.status.kind')=?2
+                    AND (?4=0 OR (SELECT count(*) FROM agent_external_effects WHERE run=?1)=2)",
+                rusqlite::params![run,status,child,wait,count,local],
+                |r| r.get::<_,bool>(0),
+            )
+        }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+        if reached {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildGap {
+    Service,
+    Local,
+    MissingService,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairState {
+    Active,
+    Stopped,
+    FailedAfterStop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    AdmittedChild(ChildGap),
+    MixedPair(PairState),
+    FailedBound(Option<ChildGap>),
+    AdmittedOnly,
+    Active,
+    Stopped,
+    Failed,
+    FailedThenCleaned,
+}
+
+impl Startup {
+    fn child_gap(self) -> Option<ChildGap> {
+        match self {
+            Self::AdmittedChild(gap) => Some(gap),
+            Self::MixedPair(_) => Some(ChildGap::Service),
+            Self::FailedBound(gap) => gap,
+            _ => None,
+        }
+    }
+
+    fn historical(self) -> bool {
+        matches!(
+            self,
+            Self::Failed
+                | Self::FailedThenCleaned
+                | Self::FailedBound(_)
+                | Self::MixedPair(PairState::FailedAfterStop)
+        )
+    }
+
+    fn stopped(self) -> bool {
+        matches!(
+            self,
+            Self::Stopped | Self::MixedPair(PairState::Stopped | PairState::FailedAfterStop)
+        )
+    }
+
+    fn cleanup_before_restart(self) -> bool {
+        matches!(
+            self,
+            Self::AdmittedOnly | Self::FailedThenCleaned | Self::MixedPair(PairState::Stopped)
+        )
+    }
+}
+
+fn failed_bridge(cell: maka_agent_facts::cells::CellId, at: UnixMillis) -> Vec<Change> {
+    vec![
+        Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::CodeCellRecoveryUnavailable {
+                    cell: cell.to_string(),
+                },
+            },
+            at,
+        ),
+        Change::new(
+            Fact::RunTerminated {
+                terminal: maka_agent_facts::durable::Terminal::Failed,
+                diagnostic: Some(
+                    "Could not recover the result of the original code execution.".into(),
+                ),
+            },
+            at,
+        ),
+    ]
+}
+
+async fn append_bridge_fixture(
+    rig: &Rig,
+    run: &Value,
+    startup: Startup,
+    deployment: DeploymentRef,
+) -> Result<()> {
+    use maka_agent_facts::{
+        cells::{CellEvent, CellOwner},
+        durable::{SCHEMA_VERSION, StopRequester},
+        executor::TaskDescriptor,
+        external_effects::{ExternalEffectEvent, ExternalEffectKey},
+    };
+    use maka_agent_state::ContentBlob;
+    let root = rig.sandbox.root.clone();
+    let owner = tokio::task::spawn_blocking(move || {
+        RootOwner::open(&root, &RootNamespaces::for_current_account()?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let store =
+        maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+            .await
+            .map_err(|e| e.to_string())?;
+    let data = store.data_writer().unwrap();
+    let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let run: RunId = serde_json::from_value(run.clone()).unwrap();
+    let view = state.frontier(run).await.unwrap();
+    let at = UnixMillis(jiff::Timestamp::now().as_millisecond());
+    let task = view.external.as_ref().unwrap();
+    let stop = || {
+        Change::new(
+            Fact::StopRequested {
+                diagnostic: "stop during startup".into(),
+                requester: StopRequester::User,
+            },
+            at,
+        )
+    };
+    let cleanup = || {
+        Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task: task.task,
+                cleanup: OperationCleanup::Confirmed,
+            },
+            at,
+        )
+    };
+    if !view.cells.is_empty() {
+        let first = view.cells.values().next().unwrap();
+        let cell = first.id;
+        let operation = Uuid::new_v4();
+        let mut contents = Vec::new();
+        let mut changes = Vec::new();
+        if let Some(gap) = startup.child_gap() {
+            let (name, semantics, input) = if gap == ChildGap::Local {
+                let original = first.children.values().next().unwrap();
+                assert_eq!(original.name, "todo_read");
+                assert!(original.known_success());
+                (
+                    original.name.clone(),
+                    original.semantics,
+                    original.input.clone(),
+                )
+            } else {
+                assert!(view.cells.values().all(|c| c.children.is_empty()));
+                let input = ContentBlob::json(
+                    &json!({"command":"sleep 30","title":"Hold child","login":false}),
+                )
+                .unwrap();
+                let reference = input.reference().clone();
+                contents.push(input);
+                (
+                    "Shell".into(),
+                    maka_agent_facts::tools::ToolSemantics::ExclusiveStep,
+                    reference,
+                )
+            };
+            let selection: Value = serde_json::from_slice(
+                &state
+                    .content(run, view.spec.tool_selection.clone())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                selection["definitions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["name"] == name)
+            );
+            assert_eq!(
+                selection["services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["selection"]["name"] == name),
+                gap != ChildGap::Local
+            );
+            let events = [
+                CellEvent::ChildPrepared {
+                    cell,
+                    operation,
+                    name,
+                    semantics,
+                    input,
+                    resources: vec![],
+                },
+                CellEvent::ChildDisplayRecorded {
+                    cell,
+                    operation,
+                    display: Default::default(),
+                },
+                CellEvent::ChildAdmitted { cell, operation },
+            ];
+            changes.extend(
+                events
+                    .into_iter()
+                    .map(|event| Change::new(Fact::Cell { event }, at)),
+            );
+        }
+        if matches!(startup, Startup::MixedPair(_)) {
+            use maka_agent_facts::cells::{CellObservation, SessionPublication};
+            let second = view.cells.values().nth(1).unwrap().id;
+            let result = ContentBlob::json(&CellObservation::Completed {
+                cell_id: second,
+                content: vec![],
+                result: json!({"ok":true, "value":42, "toolCalls":[]}),
+            })
+            .unwrap();
+            let value = ContentBlob::json(&42).unwrap();
+            let event = CellEvent::Completed {
+                cell: second,
+                result: result.reference().clone(),
+                publication: SessionPublication {
+                    values: [("answer".into(), value.reference().clone())].into(),
+                    loaded_tools: Some(["todo_read".into()].into()),
+                },
+            };
+            changes.push(Change::new(Fact::Cell { event }, at));
+            contents.extend([result, value]);
+            if startup.stopped() {
+                changes.push(stop());
+            }
+            if startup.cleanup_before_restart() {
+                changes.push(cleanup());
+            }
+        }
+        if startup.historical() {
+            changes.extend(failed_bridge(cell, at));
+        }
+        let claim = state.claim(run).await.unwrap();
+        state
+            .append(&claim, (&view).into(), changes, contents)
+            .await
+            .unwrap();
+        drop(claim);
+        drop(state);
+        if startup.child_gap() == Some(ChildGap::MissingService) {
+            let loaded = store
+                .load_application_at(&deployment)
+                .await
+                .unwrap()
+                .unwrap();
+            let (mut source, packages, plan, _) = loaded.into_parts();
+            let agent = plan
+                .instances()
+                .values()
+                .find(|i| i.path == ["agent"])
+                .unwrap();
+            let mut tools = agent.configuration["tools"].as_array().unwrap().clone();
+            let shell = tools.iter().position(|t| t["name"] == "Shell").unwrap();
+            tools.remove(shell);
+            source
+                .input
+                .configure(
+                    &agent.path,
+                    vec![ConfigurationField {
+                        path: vec!["tools".into()],
+                        value: Some(Value::Array(tools)),
+                    }],
+                )
+                .unwrap();
+            store
+                .commit_application(
+                    deployment.deployment,
+                    deployment.revision,
+                    source.input,
+                    source.remote_exports,
+                    packages,
+                )
+                .await
+                .unwrap();
+        }
+        return store.shutdown().await.map_err(|e| e.to_string());
+    }
+    let binding: TaskDescriptor<Value> = serde_json::from_slice(
+        &state
+            .content(run, task.binding.clone().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let key = ExternalEffectKey {
+        task: task.task,
+        operation: Uuid::new_v4(),
+    };
+    let owner = CellOwner::External { run, key };
+    let cell = owner.cell_id().unwrap();
+    let source = ContentBlob::new(b"text(1)".to_vec());
+    let definition = ContentBlob::json(
+        &json!({"name":"exec","description":"exec","inputSchema":{"type":"object"}}),
+    )
+    .unwrap();
+    let descriptor = ContentBlob::json(&json!({
+        "schemaVersion":SCHEMA_VERSION, "protocol":"maka.external-host-effect",
+        "execution":{"sessionId":view.spec.session_id,"runId":run,"turnId":view.spec.turn_id},
+        "key":key,
+        "origin":{"kind":"external","task":task.task,"operation":key.operation,
+            "package_id":binding.source.package_id,"entry_id":binding.source.entry_id,"activation":binding.source.activation},
+        "operationId":format!("external:{}:{}",task.task,key.operation),
+        "name":"exec","input":{"code":"text(1)"},"definitionRef":definition.reference(),
+        "catalogDigest":view.spec.tool_selection.digest,"resources":[]
+    })).unwrap();
+    let mut changes = vec![
+        ExternalEffectEvent::Prepared {
+            key,
+            descriptor: descriptor.reference().clone(),
+        },
+        ExternalEffectEvent::DisplayRecorded {
+            key,
+            display: Default::default(),
+        },
+        ExternalEffectEvent::Admitted {
+            key,
+            approval: None,
+        },
+    ]
+    .into_iter()
+    .map(|event| Change::new(Fact::ExternalEffect { event }, at))
+    .collect::<Vec<_>>();
+    if startup != Startup::AdmittedOnly {
+        changes.push(Change {
+            id: cell.started_fact_id(),
+            at,
+            fact: Fact::Cell {
+                event: CellEvent::Started {
+                    cell,
+                    owner,
+                    source: source.reference().clone(),
+                },
+            },
+        });
+    }
+    if startup == Startup::Failed {
+        changes.push(Change::new(
+            Fact::ExternalTaskClosed {
+                task: task.task,
+                outcome: maka_agent_facts::durable::Terminal::Failed,
+                diagnostic: Some("Original bridge closed".into()),
+                final_message: None,
+            },
+            at,
+        ));
+    }
+    if startup.stopped() {
+        changes.push(stop());
+    }
+    if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
+        changes.extend(failed_bridge(cell, at));
+    }
+    let claim = state.claim(run).await.unwrap();
+    state
+        .append(
+            &claim,
+            (&view).into(),
+            changes,
+            vec![source, definition, descriptor],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+    if startup.cleanup_before_restart() {
+        state.observe(run, vec![cleanup()], vec![]).await.unwrap();
+    }
+    if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
+        assert!(state.frontier(run).await.unwrap().blocks_followup());
+    }
+    drop(state);
+    store.shutdown().await.map_err(|e| e.to_string())
+}
+
+fn check_bound_cells(
+    path: &Path,
+    facts: &[Value],
+    lost: usize,
+    end: usize,
+    startup: Startup,
+    pair: bool,
+) {
+    use maka_agent_facts::cells::CellInterruption;
+    use maka_process::lifetime::{self, ProcessIdentity, ProcessObservation};
+
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let read = |reference: &Value| {
+        maka_event_log::content::read(&db, reference["digest"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let events = |kind: &'static str| {
+        facts
+            .iter()
+            .map(|f| &f["event"])
+            .filter(move |e| e["kind"] == kind)
+    };
+    let bound: std::collections::BTreeMap<_, _> = events("vm_bound")
+        .map(|e| (e["cell"].as_str().unwrap(), &e["binding"]["descriptor"]))
+        .collect();
+    assert_eq!(bound.len(), if pair { 2 } else { 1 });
+    let child = events("child_admitted").next_back();
+    if pair && startup.child_gap().is_some() {
+        assert_eq!(child.unwrap()["cell"], *bound.keys().next().unwrap());
+    }
+    for (cell, descriptor) in bound {
+        let binding: Value = serde_json::from_slice(&read(descriptor)).unwrap();
+        let process: ProcessIdentity = serde_json::from_value(binding["process"].clone()).unwrap();
+        assert!(matches!(
+            lifetime::observe(&process).unwrap(),
+            ProcessObservation::Gone(_)
+        ));
+        assert_eq!(
+            events("return_unavailable")
+                .filter(|e| e["cell"] == cell)
+                .count(),
+            1
+        );
+        if matches!(startup, Startup::MixedPair(_)) && child.unwrap()["cell"] != cell {
+            let one = |kind| {
+                let mut matching = events(kind);
+                let event = matching.next().unwrap();
+                assert_eq!(event["cell"], cell);
+                assert!(matching.next().is_none(), "duplicate {kind}");
+                event
+            };
+            let draft = one("completed");
+            if startup.stopped() {
+                for kind in [
+                    "result_accepted",
+                    "session_value_published",
+                    "loaded_tools_published",
+                ] {
+                    assert!(
+                        events(kind).next().is_none(),
+                        "unexpected {kind} after Stop"
+                    );
+                }
+                continue;
+            }
+            let accepted = one("result_accepted");
+            let value = one("session_value_published");
+            let tools = one("loaded_tools_published");
+            assert_eq!(value["key"], "answer");
+            assert_eq!(value["value"], draft["publication"]["values"]["answer"]);
+            assert_eq!(read(&value["value"]), b"42");
+            assert_eq!(tools["names"], json!(["todo_read"]));
+            let interrupted = facts
+                .iter()
+                .position(|f| f["event"]["kind"] == "interrupted")
+                .unwrap();
+            for event in [accepted, value, tools] {
+                assert!(
+                    facts[interrupted + 1..end.min(lost)]
+                        .iter()
+                        .any(|f| f["event"] == *event)
+                );
+            }
+            continue;
+        }
+        let closed = facts
+            .iter()
+            .position(|f| f["event"]["cell"] == cell && f["event"]["kind"] == "interrupted")
+            .unwrap();
+        assert!(closed < lost);
+        assert_eq!(closed < end, !startup.historical());
+        let report: CellInterruption =
+            serde_json::from_slice(&read(&facts[closed]["event"]["report"])).unwrap();
+        assert_eq!(report.cell.to_string(), cell);
+        assert!(
+            report.diagnostic.contains(&format!("{process:?}")),
+            "{report:?}"
+        );
+        if let Some(admitted) = child.filter(|e| e["cell"] == cell) {
+            let operation: Uuid = serde_json::from_value(admitted["operation"].clone()).unwrap();
+            let original = &report.children[&operation];
+            assert!(original.admitted && !original.known(), "{original:?}");
+        } else {
+            assert!(report.children.is_empty());
+        }
+    }
+}
+
+async fn lost_bridge_case(label: &str, startup: Startup) {
+    let mut rig = Rig::new().await.unwrap();
+    let codex = matches!(label, "lost-wait" | "C");
+    let unbound = matches!(label, "ACP-original" | "C");
+    let automatic = startup == Startup::AdmittedOnly;
+    let pair = matches!(label, "ACP-pair" | "ACP-nested-pair");
+    let historical = startup.historical();
+    let runtime = if codex { "codex" } else { "antigravity" };
+    let work = async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        let deployment = rig.configure(&mut anchor, &bootstrap, runtime).await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = launch(
+            &sdk,
+            &rig.sandbox.workspace,
+            label,
+            "Lost MCP return",
+            label != "C",
+            runtime,
+        )
+        .await?;
+        let original = rig.controller.event(label, "ready").await?;
+        let pid = original["pid"].as_u64().unwrap();
+        let resource = rig.resource(pid).await?;
+        match label {
+            "ACP-original" | "C" => {
+                checkpoint(&sdk, &session, &run, &original["checkpoint"]).await?;
+            }
+            "ACP-nested-pair" => bridge_cut(&rig, &run, BridgeCut::NestedPair).await?,
+            "ACP-pair" => bridge_cut(&rig, &run, BridgeCut::Pair).await?,
+            "ACP-local" => bridge_cut(&rig, &run, BridgeCut::LocalReturned).await?,
+            "ACP-bound" => bridge_cut(&rig, &run, BridgeCut::Bound).await?,
+            "ACP-nested" => bridge_cut(&rig, &run, BridgeCut::ChildAdmitted).await?,
+            "lost-wait" => bridge_cut(&rig, &run, BridgeCut::WaitAdmitted).await?,
+            _ => unreachable!(),
+        }
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].sigkill().await?;
+        if startup.cleanup_before_restart() {
+            rig.transcript(pid).await?;
+        }
+        if automatic {
+            tokio::fs::write(rig.sandbox.workspace.join("hold-acp-prompt"), b"")
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let child_gap = startup.child_gap().is_some();
+        let child = matches!(label, "ACP-nested" | "ACP-nested-pair") || child_gap;
+        if unbound || child_gap || historical {
+            append_bridge_fixture(&rig, &run, startup, deployment).await?;
+        }
+        let before = rig.inspect(&session, &run).await?;
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "external_task_cleanup_observed"
+                    && f["cleanup"]["kind"] == "confirmed"),
+            startup.cleanup_before_restart()
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "stop_requested"),
+            startup.stopped()
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "run_terminated"),
+            historical
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "started"),
+            !automatic
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "external_task_closed"),
+            startup == Startup::Failed
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "vm_bound"),
+            !unbound
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "child_admitted"),
+            child
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "interrupted")
+        );
+        let (mut reopened, recovery) = rig.start().await?;
+        if codex {
+            if historical {
+                let rejected = mutate(
+                    &recovery,
+                    "agent",
+                    "send",
+                    json!({
+                        "sessionId": session, "message":"too early", "delivery":"queue"
+                    }),
+                )
+                .await?;
+                assert_eq!(
+                    rejected["reason"], "original_operation_unsettled",
+                    "{rejected}"
+                );
+            } else {
+                bridge_cut(&rig, &run, BridgeCut::WaitInterrupted).await?;
+            }
+            assert!(
+                isolated::cleanup_evidence(&resource)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            );
+            rig.controller.send(
+                pid,
+                json!({"action":"root_reaped","pid":rig.root_pid.unwrap()}),
+            )?;
+        }
+        terminal_state(
+            &recovery,
+            &session,
+            &run,
+            if startup.stopped() && !historical {
+                "cancelled"
+            } else {
+                "failed"
+            },
+        )
+        .await?;
+        bridge_cut(&rig, &run, BridgeCut::CleanupConfirmed).await?;
+        if startup.child_gap() == Some(ChildGap::MissingService) {
+            let rejected = mutate(
+                &recovery,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": session, "message":"still blocked", "delivery":"queue"
+                }),
+            )
+            .await?;
+            assert_eq!(
+                rejected["reason"], "original_operation_unsettled",
+                "{rejected}"
+            );
+            recovery.close().await?;
+            rig.clients.pop();
+            rig.hosts[1].quit(&mut reopened).await?;
+            let facts = rig.inspect(&session, &run).await?;
+            assert!(
+                facts
+                    .iter()
+                    .any(|f| f["reason"]["kind"] == "code_cell_recovery_unavailable")
+            );
+            assert!(!facts.iter().any(|f| matches!(
+                f["event"]["kind"].as_str(),
+                Some("interrupted" | "return_unavailable")
+            )));
+            return Ok(());
+        }
+        let label_next = if automatic {
+            "ACP-peer"
+        } else if codex {
+            "B"
+        } else {
+            "ACP-wake"
+        };
+        let (followup, next) = if automatic {
+            let prompt = rig.controller.event(label_next, "ready").await?;
+            let message = json!(format!("m_recover-external-{}", run.as_str().unwrap()));
+            (delivered_run(&recovery, &session, &message).await?, prompt)
+        } else {
+            let sent = send_native(&recovery, &session, label_next, "Follow-up", false).await?;
+            (sent, rig.controller.event(label_next, "ready").await?)
+        };
+        assert_ne!(followup, run);
+        let text = next["text"].as_str().unwrap();
+        assert!(
+            text.contains("outcome_unknown") && text.contains("Do not repeat them"),
+            "{text}"
+        );
+        if label == "lost-wait" {
+            assert!(text.contains(original["cell_id"].as_str().unwrap()));
+        }
+        if child {
+            let name = if startup.child_gap() == Some(ChildGap::Local) {
+                "todo_read"
+            } else {
+                "Shell"
+            };
+            assert!(text.contains(name), "{text}");
+        }
+        if matches!(startup, Startup::MixedPair(_)) {
+            assert!(text.contains("cell_completed"), "{text}");
+        }
+        if automatic {
+            assert_eq!(next["thread"], original["thread"]);
+        }
+        if codex || automatic {
+            rig.controller.send(
+                next["pid"].as_u64().unwrap(),
+                json!({"action":"complete","promptId":next["promptId"]}),
+            )?;
+        }
+        terminal_state(&recovery, &session, &followup, "completed").await?;
+        recovery.close().await?;
+        rig.clients.pop();
+        rig.hosts[1].quit(&mut reopened).await?;
+        let facts = rig.inspect(&session, &run).await?;
+        let proof = facts
+            .iter()
+            .position(|f| {
+                f["kind"] == "external_task_cleanup_observed" && f["cleanup"]["kind"] == "confirmed"
+            })
+            .unwrap();
+        let lost = facts
+            .iter()
+            .position(|f| {
+                f["kind"] == "external_effect" && f["event"]["kind"] == "return_unavailable"
+            })
+            .unwrap();
+        let end = facts
+            .iter()
+            .position(|f| f["kind"] == "run_terminated")
+            .unwrap();
+        assert_eq!(&facts[..before.len()], before);
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f["kind"] == "run_terminated")
+                .count(),
+            1
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f["event"]["kind"] == "return_unavailable")
+                .count(),
+            if pair { 2 } else { 1 }
+        );
+        if child_gap {
+            let admission = before
+                .iter()
+                .rfind(|f| f["event"]["kind"] == "child_admitted")
+                .unwrap();
+            let operation = &admission["event"]["operation"];
+            assert!(text.contains(operation.as_str().unwrap()), "{text}");
+            assert!(!facts[before.len()..].iter().any(|f| {
+                let event = &f["event"];
+                event["operation"] == *operation
+                    || matches!(
+                        event["kind"].as_str(),
+                        Some(
+                            "child_prepared"
+                                | "child_admitted"
+                                | "child_bound"
+                                | "child_observed"
+                                | "child_rejected"
+                                | "child_result_recorded"
+                                | "local_child_returned"
+                        )
+                    )
+            }));
+        }
+        assert!(proof < lost);
+        if historical {
+            assert!(end < proof);
+        } else {
+            assert!(
+                lost < end || end < proof,
+                "proof={proof} lost={lost} end={end}"
+            );
+        }
+        assert_eq!(
+            facts.iter().any(|f| f["kind"] == "cell"
+                && (f["event"]["kind"] == "interrupted"
+                    || (matches!(startup, Startup::MixedPair(_))
+                        && f["event"]["kind"] == "completed"))
+                && f["event"]["cell"] == facts[lost]["event"]["cell"]),
+            !automatic
+        );
+        let events = rig.controller.events();
+        let jobs: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "ready")
+            .map(|e| e["job"].as_str().unwrap())
+            .collect();
+        assert_eq!(jobs, [label, label_next]);
+        assert!(!events.iter().any(|e| e["kind"] == "failure"), "{events:?}");
+        if !unbound && (pair || child_gap || historical) {
+            let path = rig.sandbox.root.join("runtime-rust.sqlite");
+            tokio::task::spawn_blocking(move || {
+                check_bound_cells(&path, &facts, lost, end, startup, pair)
+            })
+            .await
+            .unwrap();
+        }
+        Ok::<_, String>(())
+    };
+    let outcome = AssertUnwindSafe(phase(label, work)).catch_unwind().await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_preserves_eligible_antigravity_notification() {
+    lost_bridge_case("ACP-original", Startup::AdmittedOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_before_vm_binding() {
+    lost_bridge_case("ACP-original", Startup::Active).await;
+    lost_bridge_case("ACP-original", Startup::Stopped).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_admitted_child() {
+    lost_bridge_case("ACP-nested", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_after_child_admission_before_caller_intent() {
+    lost_bridge_case("ACP-bound", Startup::AdmittedChild(ChildGap::Service)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_bound_vm() {
+    lost_bridge_case("ACP-bound", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_codex_wait_requires_original_cleanup() {
+    lost_bridge_case("lost-wait", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_after_late_cleanup() {
+    lost_bridge_case("ACP-original", Startup::FailedThenCleaned).await;
+    lost_bridge_case("C", Startup::Failed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_observes_both_bound_cells_before_failure() {
+    lost_bridge_case("ACP-pair", Startup::AdmittedChild(ChildGap::Service)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_concurrent_exec_and_nested_shell() {
+    lost_bridge_case("ACP-nested-pair", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_retains_unknown_local_child() {
+    lost_bridge_case("ACP-local", Startup::AdmittedChild(ChildGap::Local)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_rejects_missing_native_service() {
+    lost_bridge_case(
+        "ACP-bound",
+        Startup::AdmittedChild(ChildGap::MissingService),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_bound_cell() {
+    lost_bridge_case("ACP-bound", Startup::FailedBound(None)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_accepts_completed_peer_before_recovery_failure() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::Active)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_settles_stopped_pair_without_publishing_draft() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::Stopped)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_stopped_pair_without_publishing_draft() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::FailedAfterStop)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_with_local_child() {
+    lost_bridge_case("ACP-local", Startup::FailedBound(Some(ChildGap::Local))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_before_caller_intent() {
+    lost_bridge_case("ACP-bound", Startup::FailedBound(Some(ChildGap::Service))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_rejects_service_drift_in_failed_run() {
+    lost_bridge_case(
+        "ACP-bound",
+        Startup::FailedBound(Some(ChildGap::MissingService)),
+    )
+    .await;
 }

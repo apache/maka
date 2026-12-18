@@ -159,6 +159,11 @@ pub struct RunSpec {
     pub workspace: String,
     pub permission_basis: PermissionBasis,
     pub permission_ceiling: maka_sandbox::Permissions,
+    #[serde(
+        default,
+        skip_serializing_if = "maka_sandbox::workspace::HostCapabilities::is_empty"
+    )]
+    pub host_capabilities: maka_sandbox::workspace::HostCapabilities,
     /// Inherited network ceiling for separately approved Host requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_approval_ceiling: Option<maka_sandbox::Network>,
@@ -172,6 +177,18 @@ pub struct RunSpec {
     pub allowed_tools: Option<Vec<String>>,
     pub mcp_revision: Option<String>,
     pub compaction_prompt: Option<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_projection: Option<ContentRef>,
+    /// Historical tool output obtained under ordinary memory permission needs
+    /// the same permission at replay even when the Run had no pinned entries.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::memory::MemoryAdmission::is_unknown"
+    )]
+    pub memory_admission: crate::memory::MemoryAdmission,
+    /// Session authorization when this original request was frozen, including queued input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_memory_epoch: Option<u64>,
     pub system_prompt: ContentRef,
     pub tool_selection: ContentRef,
     pub input: ContentRef,
@@ -192,8 +209,9 @@ pub struct AdjudicationBasis {
     pub evidence: ContentRef,
 }
 
+// Unknown fields are ignored so persisted blobs with retired memoryReplay still deserialize.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestSpec {
     pub schema_version: u32,
     pub step: StepId,
@@ -204,6 +222,8 @@ pub struct RequestSpec {
     pub source_digest: String,
     pub effective_source_digest: String,
     pub provenance: ContentRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_contracts: Option<ContentRef>,
     pub projection: Option<ContentRef>,
     pub adjudications: Vec<AdjudicationBasis>,
     pub steering: Vec<ContentRef>,
@@ -645,6 +665,62 @@ pub enum Fact {
     },
 }
 impl Fact {
+    /// Canonical snake_case serde `kind` discriminator for this fact.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SessionTitleFailed { .. } => "session_title_failed",
+            Self::StopAssessed { .. } => "stop_assessed",
+            Self::BlockerResolved { .. } => "blocker_resolved",
+            Self::ModelCleanupObserved { .. } => "model_cleanup_observed",
+            Self::ExternalSteering { .. } => "external_steering",
+            Self::ExternalEffect { .. } => "external_effect",
+            Self::ExternalPublication { .. } => "external_publication",
+            Self::ToolsLoaded { .. } => "tools_loaded",
+            Self::HostToolResultRecorded { .. } => "host_tool_result_recorded",
+            Self::ContextCompacted { .. } => "context_compacted",
+            Self::Cell { .. } => "cell",
+            Self::ExternalTaskPrepared { .. } => "external_task_prepared",
+            Self::ExternalTaskAdmitted { .. } => "external_task_admitted",
+            Self::ExternalTaskBound { .. } => "external_task_bound",
+            Self::ExternalTaskObserved { .. } => "external_task_observed",
+            Self::ExternalTaskClosed { .. } => "external_task_closed",
+            Self::ExternalTaskCleanupObserved { .. } => "external_task_cleanup_observed",
+            Self::ExternalTaskCleanupDeferred { .. } => "external_task_cleanup_deferred",
+            Self::RunAdmitted { .. } => "run_admitted",
+            Self::StepPrepared { .. } => "step_prepared",
+            Self::ModelAttemptPrepared { .. } => "model_attempt_prepared",
+            Self::ProactiveSummaryPrepared { .. } => "proactive_summary_prepared",
+            Self::ModelAttemptAdmitted { .. } => "model_attempt_admitted",
+            Self::ModelFirstTokenObserved { .. } => "model_first_token_observed",
+            Self::ModelTransportSelected { .. } => "model_transport_selected",
+            Self::ModelPrivatePartialCaptured { .. } => "model_private_partial_captured",
+            Self::ModelSourceFailureCaptured { .. } => "model_source_failure_captured",
+            Self::ModelObserved { .. } => "model_observed",
+            Self::AttemptRecoveryRecorded { .. } => "attempt_recovery_recorded",
+            Self::ModelInterrupted { .. } => "model_interrupted",
+            Self::ModelClosed { .. } => "model_closed",
+            Self::ToolDecided { .. } => "tool_decided",
+            Self::ToolOriginalBound { .. } => "tool_original_bound",
+            Self::ToolAdmitted { .. } => "tool_admitted",
+            Self::ToolPreventedBeforeHostAdmission { .. } => "tool_prevented_before_host_admission",
+            Self::LocalToolReturned { .. } => "local_tool_returned",
+            Self::ToolResultAccepted { .. } => "tool_result_accepted",
+            Self::OperationObserved { .. } => "operation_observed",
+            Self::StopRequested { .. } => "stop_requested",
+            Self::ApprovalRecorded { .. } => "approval_recorded",
+            Self::ApprovalRefused { .. } => "approval_refused",
+            Self::ApprovalConsumed { .. } => "approval_consumed",
+            Self::RetryCharged { .. } => "retry_charged",
+            Self::BudgetCharged { .. } => "budget_charged",
+            Self::Blocked { .. } => "blocked",
+            Self::RiskAdjudicated { .. } => "risk_adjudicated",
+            Self::WaitRegistered { .. } => "wait_registered",
+            Self::WaitCancelled { .. } => "wait_cancelled",
+            Self::WaitSatisfied { .. } => "wait_satisfied",
+            Self::RunTerminated { .. } => "run_terminated",
+        }
+    }
+
     /// New actions require a current driver and unrevoked control frontier.
     pub fn is_admission(&self) -> bool {
         if let Self::ExternalSteering { event } = self {
@@ -810,6 +886,9 @@ impl RunSpec {
     /// the Run can do nothing the message's own Run could not.
     pub fn accepts_steering_from(&self, request: &RunSpec) -> Result<bool, maka_sandbox::Error> {
         Ok(self.permission_basis == request.permission_basis
+            && self
+                .host_capabilities
+                .is_subset_of(request.host_capabilities)
             && self.workspace == request.workspace
             && request
                 .permission_ceiling
@@ -832,6 +911,7 @@ impl RunSpec {
             }
             BackendSpec::Historical {} => {}
         }
+        refs.extend(self.memory_projection.iter());
         refs.extend(self.budget_basis.iter());
         refs.extend(self.compaction_prompt.iter());
         match &self.origin {
@@ -842,21 +922,36 @@ impl RunSpec {
     }
 }
 impl RequestSpec {
-    pub fn content_refs(&self) -> Vec<&ContentRef> {
-        {
-            let mut refs = vec![
-                &self.composition.surface,
-                &self.source_capture,
-                &self.provenance,
-                &self.request,
-                &self.recovery_contract,
-            ];
-            refs.extend(self.projection.iter());
-            refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
-            refs.extend(self.steering.iter());
+    pub fn durable_content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = vec![
+            &self.composition.surface,
+            &self.source_capture,
+            &self.request,
+            &self.provenance,
+            &self.recovery_contract,
+        ];
+        refs.extend(self.tool_contracts.iter());
+        refs.extend(self.projection.iter());
+        refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
+        refs.extend(self.steering.iter());
+        if !self.adjudications.is_empty() {
             refs.extend(self.request_contents.iter());
-            refs
         }
+        refs
+    }
+
+    pub fn ephemeral_prompt_refs(&self) -> &[ContentRef] {
+        if self.adjudications.is_empty() {
+            &self.request_contents
+        } else {
+            &[]
+        }
+    }
+
+    pub fn content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = self.durable_content_refs();
+        refs.extend(self.ephemeral_prompt_refs().iter());
+        refs
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

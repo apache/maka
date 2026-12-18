@@ -14,7 +14,8 @@ import java.io.File;
  * Starts activities for a result for Rust code ({@code nsh::activity} of the {@code nsh-platform-android} crate): an
  * app's crate or an nshm showing another app (a camera) and hearing its answer. Android gives a result only to the
  * activity that started it ({@code onActivityResult}), so a retained, headless {@link Results} fragment of the
- * activity in front ({@link Permissions#front}) starts each one and answers Rust's request by its key.
+ * activity in front ({@link Permissions#front}) starts each one and answers Rust's request by its key; Java code
+ * (a web page's file input) is answered through an {@link Answer}.
  */
 final class Activities {
     private static final String TAG = "com.longbridge.nsh.Activities";
@@ -32,18 +33,28 @@ final class Activities {
                 nativeResult(key, 0, null, "not-started", "no NshView was made yet");
                 return;
             }
-            Activity activity = Permissions.front();
-            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
-                nativeResult(key, 0, null, "no-activity", "no activity is in front to start it from");
-                return;
-            }
-            Results results = results(activity);
-            if (results == null) {
-                nativeResult(key, 0, null, "no-activity", "the app is in the background");
-                return;
-            }
-            results.start(intent, key);
+            start(Permissions.front(), intent, (code, data, reason, message) ->
+                    nativeResult(key, code, data, reason, message));
         });
+    }
+
+    /** A started activity's result, or why there is none ({@code reason} and {@code message} non-null). */
+    interface Answer {
+        void result(int code, Intent data, String reason, String message);
+    }
+
+    /** Starts {@code intent} from {@code activity}; {@code answer} is called exactly once. UI thread. */
+    static void start(Activity activity, Intent intent, Answer answer) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            answer.result(0, null, "no-activity", "no activity is in front to start it from");
+            return;
+        }
+        Results results = results(activity);
+        if (results == null) {
+            answer.result(0, null, "no-activity", "the app is in the background");
+            return;
+        }
+        results.start(intent, answer);
     }
 
     /** {@code nsh::activity::can_start}: whether an installed activity handles {@code intent}. Any thread. */
@@ -72,6 +83,20 @@ final class Activities {
             Log.w(TAG, "cannot make an output file", e);
             return null;
         }
+    }
+
+    /**
+     * {@code nsh::activity::content_uri}: the {@code content:} URI another app reads the file at {@code path} through
+     * ({@link FilesProvider}) and its MIME type, as {@code [uri, type]}; an empty array when the provider does not serve
+     * the file (it is outside the app's own storage), {@code null} before any {@code NshView} was made. Any thread.
+     */
+    static Object[] contentUri(String path) {
+        Context context = Permissions.application();
+        if (context == null) return null;
+        File file = new File(path);
+        android.net.Uri uri = FilesProvider.uriFor(context, file);
+        if (uri == null) return new Object[0];
+        return new Object[] {uri, FilesProvider.typeOf(context, file)};
     }
 
     /** How long an output file is kept: one left by a request that never finished (the app ended meanwhile). */
@@ -116,7 +141,7 @@ final class Activities {
     /** Starts the activities and hears their results: headless, kept across configuration changes. */
     @SuppressWarnings("deprecation")
     public static final class Results extends android.app.Fragment {
-        private final android.util.SparseArray<Long> keys = new android.util.SparseArray<>();
+        private final android.util.SparseArray<Answer> answers = new android.util.SparseArray<>();
         private int next = 0x4f00;
 
         @Override
@@ -129,37 +154,37 @@ final class Activities {
         public void onDestroy() {
             super.onDestroy();
             // The activity is gone for good: nothing will answer what is waiting.
-            for (int i = 0; i < keys.size(); i++) {
-                nativeResult(keys.valueAt(i), 0, null, "no-activity", "the activity finished before the result came");
+            for (int i = 0; i < answers.size(); i++) {
+                answers.valueAt(i).result(0, null, "no-activity", "the activity finished before the result came");
             }
-            keys.clear();
+            answers.clear();
         }
 
-        void start(Intent intent, long key) {
+        void start(Intent intent, Answer answer) {
             int code = next++;
             if (next > 0x4fff) next = 0x4f00;
-            keys.put(code, key);
+            answers.put(code, answer);
             try {
                 startActivityForResult(intent, code);
             } catch (ActivityNotFoundException e) {
-                keys.remove(code);
-                nativeResult(key, 0, null, "not-found", "no installed activity handles the intent");
+                answers.remove(code);
+                answer.result(0, null, "not-found", "no installed activity handles the intent");
             } catch (RuntimeException e) {
                 Log.w(TAG, "cannot start the activity", e);
-                keys.remove(code);
-                nativeResult(key, 0, null, "failed", String.valueOf(e.getMessage()));
+                answers.remove(code);
+                answer.result(0, null, "failed", String.valueOf(e.getMessage()));
             }
         }
 
         @Override
         public void onActivityResult(int code, int result, Intent data) {
-            Long key = keys.get(code);
-            if (key == null) {
+            Answer answer = answers.get(code);
+            if (answer == null) {
                 super.onActivityResult(code, result, data);
                 return;
             }
-            keys.remove(code);
-            nativeResult(key, result, data, null, null);
+            answers.remove(code);
+            answer.result(result, data, null, null);
         }
     }
 }

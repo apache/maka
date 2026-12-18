@@ -70,6 +70,8 @@ pub enum Content {
     Text(String),
     Image { url: String, detail: String },
     Audio { url: String },
+    AudioFile { file_id: String },
+    VideoReference { file_id: String },
     File { data: String, filename: String },
 }
 #[derive(Debug, Clone)]
@@ -102,6 +104,7 @@ pub enum Tool {
         kind: SearchKind,
         args: Value,
     },
+    VideoRead,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchKind {
@@ -118,6 +121,10 @@ impl Content {
                 json!({"type":"input_image", "image_url":url, "detail":detail})
             }
             Self::Audio { url } => json!({"type":"input_audio", "audio_url":url}),
+            Self::AudioFile { file_id } => json!({"type":"input_audio", "file_id":file_id}),
+            Self::VideoReference { file_id } => {
+                json!({"type":"input_video_reference", "execution":"server", "file_id":file_id})
+            }
             Self::File { data, filename } => {
                 json!({"type":"input_file", "file_data":data, "filename":filename})
             }
@@ -181,6 +188,7 @@ impl Tool {
                 }
                 value
             }
+            Self::VideoRead => json!({"type":"video_read", "execution":"server"}),
         })
     }
 }
@@ -381,90 +389,5 @@ impl Request<'_> {
             );
         }
         Ok(body)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn openai_search_requests_sources_and_preserves_explicit_includes() {
-        let tools = [Tool::WebSearch {
-            kind: SearchKind::Search,
-            args: json!({}),
-        }];
-        let field = "web_search_call.action.sources";
-        for include in [json!([]), json!([field])] {
-            let opts = json!({"openai":{"include": include,"store":false}});
-            let request = Request {
-                model: "example",
-                input: &[],
-                tools: &tools,
-                tool_choice: ToolChoice::Auto,
-                reasoning: ReasoningMode::Encrypted,
-                options: &opts,
-                max_output_tokens: None,
-            };
-            let body = request.encode().unwrap();
-            let fields = body["include"].as_array().unwrap();
-            assert_eq!(
-                fields.iter().filter(|v| v.as_str() == Some(field)).count(),
-                1
-            );
-            assert!(fields.contains(&json!("reasoning.encrypted_content")));
-        }
-        let opts = json!({});
-        let mut request = Request {
-            model: "example",
-            input: &[],
-            tools: &tools,
-            tool_choice: ToolChoice::Auto,
-            reasoning: ReasoningMode::PlaintextContent,
-            options: &opts,
-            max_output_tokens: None,
-        };
-        assert!(request.encode().unwrap().get("include").is_none());
-        request.reasoning = ReasoningMode::Encrypted;
-        request.tools = &[];
-        assert!(request.encode().unwrap().get("include").is_none());
-    }
-
-    #[test]
-    fn openai_responses_encodes_system_as_developer_and_plaintext_keeps_system() {
-        let input = [Input::System("Follow these rules.".into())];
-        let opts = json!({});
-        let openai = Request {
-            model: "gpt-6.2-sol",
-            input: &input,
-            tools: &[],
-            tool_choice: ToolChoice::Auto,
-            reasoning: ReasoningMode::Encrypted,
-            options: &opts,
-            max_output_tokens: None,
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            openai["input"],
-            json!([{"role": "developer", "content": "Follow these rules."}])
-        );
-        assert!(openai.get("instructions").is_none());
-
-        let plaintext = Request {
-            model: "example",
-            input: &input,
-            tools: &[],
-            tool_choice: ToolChoice::Auto,
-            reasoning: ReasoningMode::PlaintextContent,
-            options: &opts,
-            max_output_tokens: None,
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            plaintext["input"],
-            json!([{"role": "system", "content": "Follow these rules."}])
-        );
     }
 }

@@ -31,6 +31,7 @@ mod app_window;
 #[cfg_attr(not(feature = "media"), path = "audio_off.rs")]
 mod audio;
 mod backdrop;
+mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
@@ -43,6 +44,7 @@ mod fps;
 mod geom;
 mod gfx;
 mod global_shortcut;
+mod gpu_view;
 mod image;
 mod input;
 mod keyboard;
@@ -54,7 +56,11 @@ mod native;
 mod navigation;
 mod notifications;
 mod picker;
+mod popup;
+mod popup_menu;
 mod presence;
+mod presenting;
+mod quit_request;
 mod render;
 mod richedit;
 mod scroll;
@@ -75,6 +81,7 @@ mod tray;
 mod view;
 mod window;
 mod window_close;
+mod window_icons;
 mod window_state;
 
 pub use nsh_core::{
@@ -84,20 +91,24 @@ pub use nsh_core::{
 pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
+pub use window_icons::set_application_icon;
 pub use windows;
 
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        AppOptions, AppSource, AppView, debug_output, fatal_error, quit_app, run_app,
-        run_app_with_config, set_components, set_ui_sets, with_running_view,
+        AppOptions, AppSource, AppView, WindowModifiers, debug_output, fatal_error, quit_app,
+        run_app, run_app_with_config, set_components, set_ui_sets, with_running_view,
     },
     compose::Placement,
     image::AssetBase,
+    linking::{Claim, InstanceGuard, PreclaimedInstance, claim_single_instance},
     native::{
         ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
         Wheel,
     },
+    presenting::{ElementBounds, element_bounds, presenting_window},
+    system::system_locale_settings,
     text::DWriteTextEngine,
 };

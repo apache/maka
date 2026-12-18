@@ -19,11 +19,7 @@
 
 use super::{MAX_MESSAGE, RenderState, RenderStatus, Request, Response, Spec};
 use cursor_overlay::{CursorConfig, OverlayCommand, ReducedMotion};
-use std::{
-    collections::HashMap,
-    io::{BufRead, Read, Write},
-    time::Duration,
-};
+use std::{collections::HashMap, io::Write, time::Duration};
 
 #[cfg(target_os = "linux")]
 use platform_linux::overlay as platform;
@@ -74,9 +70,21 @@ fn status(id: &str, entries: &HashMap<String, Entry>) -> RenderState {
 }
 pub(super) fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    if !platform_macos::session::has_graphic_access() {
-        return Err("cursor_unavailable: no interactive graphic session".into());
-    }
+    let window_id = {
+        use platform_macos::confirm_pill::ConfirmPill;
+        if !platform_macos::session::has_graphic_access() {
+            return Err("cursor_unavailable: no interactive graphic session".into());
+        }
+        crate::macos::ensure_background_process();
+        objc2_app_kit::NSApplication::sharedApplication(
+            objc2::MainThreadMarker::new().expect("cursor main thread"),
+        );
+        ConfirmPill::prepare()
+            .map_err(|e| format!("preparing confirmation panel: {e:#}"))
+            .and_then(|()| {
+                ConfirmPill::window_id().ok_or_else(|| "confirmation panel has no window ID".into())
+            })
+    };
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err(
@@ -95,9 +103,14 @@ pub(super) fn run() -> Result<(), String> {
     });
     #[cfg(not(target_os = "macos"))]
     platform::run_on_thread();
-    let reader = || {
-        let result = std::panic::catch_unwind(serve)
-            .unwrap_or_else(|_| Err("cursor control worker panicked".into()));
+    let reader = move || {
+        let result = std::panic::catch_unwind(|| {
+            serve(
+                #[cfg(target_os = "macos")]
+                window_id,
+            )
+        })
+        .unwrap_or_else(|_| Err("cursor control worker panicked".into()));
         if let Err(error) = &result {
             let _ = writeln!(
                 std::io::stdout(),
@@ -127,9 +140,19 @@ pub(super) fn run() -> Result<(), String> {
         reader()
     }
 }
-fn serve() -> Result<(), String> {
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+fn serve(#[cfg(target_os = "macos")] window_id: Result<u32, String>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    use platform_macos::confirm_pill::{ConfirmOutcome, ConfirmPill, ConfirmPrompt};
+    #[cfg(not(target_os = "macos"))]
+    use std::io::{BufRead, Read};
+    #[cfg(target_os = "macos")]
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    #[cfg(target_os = "macos")]
+    let mut active: Option<(ConfirmPill, tokio::sync::oneshot::Receiver<ConfirmOutcome>)> = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut reader = std::io::stdin().lock();
+    #[cfg(target_os = "macos")]
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut entries: HashMap<String, Entry> = HashMap::new();
@@ -139,11 +162,33 @@ fn serve() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     loop {
         let mut line = String::new();
+        #[cfg(not(target_os = "macos"))]
         let count = reader
             .by_ref()
             .take(MAX_MESSAGE + 1)
             .read_line(&mut line)
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let count = runtime.block_on(async {
+            let mut input = (&mut reader).take(MAX_MESSAGE + 1);
+            let read = input.read_line(&mut line);
+            tokio::pin!(read);
+            if let Some((_, result)) = &mut active {
+                tokio::select! {
+                    count = &mut read => return count,
+                    outcome = result => {
+                        active = None;
+                        let outcome = match outcome {
+                            Ok(ConfirmOutcome::Allowed) => crate::ConfirmOutcome::Allowed,
+                            Ok(ConfirmOutcome::Cancelled) => crate::ConfirmOutcome::Cancelled,
+                            Ok(ConfirmOutcome::Dismissed) | Err(_) => crate::ConfirmOutcome::Dismissed,
+                        };
+                        respond(&mut writer, &Response::Confirm { outcome })?;
+                    }
+                }
+            }
+            read.await
+        }).map_err(|e| e.to_string())?;
         if count == 0 {
             return Ok(());
         }
@@ -153,19 +198,33 @@ fn serve() -> Result<(), String> {
         let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         let response = match request {
             #[cfg(target_os = "macos")]
-            Request::Geometry {
-                expected_pid,
-                window_id,
-            } => Response::Geometry {
-                result: window_geometry(expected_pid, window_id),
+            Request::PrepareConfirm => Response::Prepared {
+                window_id: window_id.clone(),
             },
             #[cfg(target_os = "macos")]
-            Request::MacMetadata { query } => Response::MacMetadata {
-                result: mac_metadata(query),
-            },
-            Request::State { id } => Response::Render {
-                state: status(&id, &entries),
-            },
+            Request::ShowConfirm { prompt } => {
+                if active.is_some() {
+                    Response::Confirm {
+                        outcome: crate::ConfirmOutcome::Dismissed,
+                    }
+                } else {
+                    active = Some(ConfirmPill::show(ConfirmPrompt {
+                        title: prompt.title,
+                        detail: Some(prompt.detail),
+                        allow_label: prompt.allow_label,
+                        cancel_label: prompt.cancel_label,
+                        anchor: prompt.anchor,
+                    }));
+                    continue;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Request::DismissConfirm => {
+                if let Some((pill, _)) = &active {
+                    pill.dismiss();
+                }
+                continue;
+            }
             Request::Remove { id } => {
                 platform::remove_cursor(id.clone());
                 entries.remove(&id);
@@ -227,7 +286,7 @@ fn serve() -> Result<(), String> {
                     id.clone(),
                     Entry {
                         spec: cursor,
-                        point: point.or(previous),
+                        point: previous,
                     },
                 );
                 let desired_theme = entries[&id].spec.theme_id();
@@ -256,149 +315,71 @@ fn serve() -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(8));
                     }
                 }
-                if let Some([x, y]) = point
+                let arrival_failed = if let Some([x, y]) = point
                     && entries[&id].spec.enabled
                 {
                     // The renderer owns arrival. A queued MoveTo or a visible
-                    // cursor does not acknowledge completion of its glide.
+                    // cursor does not acknowledge completion of its glide. On a
+                    // transient timeout or non-presentation (suppressed, dropped,
+                    // or cancelled move), report a per-update failure without
+                    // crashing the shared helper or poisoning later calls.
                     runtime.block_on(async {
+                        #[cfg(target_os = "macos")]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_presented(id.clone(), x, y),
+                        )
+                        .await
+                        .unwrap_or(false);
                         #[cfg(target_os = "linux")]
-                        let movement = platform::animate_cursor_to_for(id.clone(), x, y);
-                        #[cfg(not(target_os = "linux"))]
-                        let movement = platform::animate_cursor_to(id.clone(), x, y);
-                        tokio::time::timeout(Duration::from_secs(2), movement)
-                            .await
-                            .map_err(|_| "cursor renderer did not acknowledge arrival".to_owned())
-                    })?;
-                }
-                send(
-                    &id,
-                    OverlayCommand::BeginAction {
-                        action,
-                        delivery: None,
-                        target: None,
-                    },
-                );
-                Response::Render {
-                    state: status(&id, &entries),
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_for(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        !presented
+                    })
+                } else {
+                    false
+                };
+                if arrival_failed {
+                    Response::UpdateFailed {
+                        error: "cursor renderer did not acknowledge arrival".into(),
+                    }
+                } else {
+                    if let Some(p) = point
+                        && let Some(entry) = entries.get_mut(&id)
+                    {
+                        entry.point = Some(p);
+                    }
+                    send(
+                        &id,
+                        OverlayCommand::BeginAction {
+                            action,
+                            delivery: None,
+                            target: None,
+                        },
+                    );
+                    Response::Render {
+                        state: status(&id, &entries),
+                    }
                 }
             }
         };
-        serde_json::to_writer(&mut writer, &response).map_err(|e| e.to_string())?;
-        writer
-            .write_all(b"\n")
-            .and_then(|_| writer.flush())
-            .map_err(|e| e.to_string())?;
+        respond(&mut writer, &response).map_err(|e| e.to_string())?;
     }
 }
 
-#[cfg(target_os = "macos")]
-fn window_geometry(
-    expected_pid: i32,
-    window_id: u32,
-) -> Result<platform_macos::geometry::NativeWindowGeometry, String> {
-    use std::{ffi::c_void, sync::mpsc};
-
-    struct Query {
-        expected_pid: i32,
-        window_id: u32,
-        reply: mpsc::SyncSender<Result<platform_macos::geometry::NativeWindowGeometry, String>>,
-    }
-
-    extern "C" fn read(context: *mut c_void) {
-        // SAFETY: dispatch_async_f invokes this callback once with the Box
-        // transferred below; it is reclaimed here on the AppKit main queue.
-        let query = unsafe { Box::from_raw(context.cast::<Query>()) };
-        let result = std::panic::catch_unwind(|| {
-            let main_thread =
-                platform_macos::geometry::MainThreadMarker::new().ok_or_else(|| {
-                    "geometry_unavailable: AppKit main queue is not hosted".to_owned()
-                })?;
-            platform_macos::geometry::window_geometry_on_main_thread(
-                main_thread,
-                query.expected_pid,
-                query.window_id,
-            )
-            .map_err(|error| error.to_string())
-        })
-        .unwrap_or_else(|_| Err("geometry_unavailable: main-queue metadata query panicked".into()));
-        let _ = query.reply.send(result);
-    }
-
-    #[link(name = "System")]
-    unsafe extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: extern "C" fn(*mut c_void),
-        );
-    }
-
-    let (reply, receive) = mpsc::sync_channel(1);
-    let query = Box::new(Query {
-        expected_pid,
-        window_id,
-        reply,
-    });
-    // SAFETY: libdispatch owns the transferred Box until the callback runs.
-    // The helper's original AppKit run loop services this same main queue.
-    unsafe {
-        dispatch_async_f(
-            (&raw const _dispatch_main_q).cast(),
-            Box::into_raw(query).cast(),
-            read,
-        );
-    }
-    receive
-        .recv()
-        .map_err(|_| "geometry_unavailable: AppKit metadata dispatcher stopped".to_owned())?
-}
-
-#[cfg(target_os = "macos")]
-fn mac_metadata(
-    request: crate::macos::page_scroll::metadata::Query,
-) -> Result<crate::macos::page_scroll::metadata::Observation, String> {
-    use crate::macos::page_scroll::metadata::{Observation, Query};
-    use std::{ffi::c_void, sync::mpsc};
-
-    struct Pending {
-        request: Query,
-        reply: mpsc::SyncSender<Result<Observation, String>>,
-    }
-    extern "C" fn read(context: *mut c_void) {
-        // SAFETY: the original AppKit queue receives this Box once.
-        let pending = unsafe { Box::from_raw(context.cast::<Pending>()) };
-        let Pending { request, reply } = *pending;
-        let result = std::panic::catch_unwind(|| {
-            let main = platform_macos::geometry::MainThreadMarker::new().ok_or_else(|| {
-                "event_target_unavailable: AppKit main queue is not hosted".to_owned()
-            })?;
-            crate::macos::page_scroll::metadata::read(main, request)
-        })
-        .unwrap_or_else(|_| Err("event_target_unavailable: metadata query panicked".into()));
-        let _ = reply.send(result);
-    }
-    #[link(name = "System")]
-    unsafe extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: extern "C" fn(*mut c_void),
-        );
-    }
-    let (reply, receive) = mpsc::sync_channel(1);
-    let pending = Box::new(Pending { request, reply });
-    // SAFETY: ownership transfers to the same existing helper main queue.
-    unsafe {
-        dispatch_async_f(
-            (&raw const _dispatch_main_q).cast(),
-            Box::into_raw(pending).cast(),
-            read,
-        );
-    }
-    receive
-        .recv()
-        .map_err(|_| "event_target_unavailable: AppKit metadata dispatcher stopped".to_owned())?
+fn respond(mut writer: impl Write, response: &Response) -> std::io::Result<()> {
+    serde_json::to_writer(&mut writer, response)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }

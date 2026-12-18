@@ -20,30 +20,50 @@
 import {
   cleanup,
   createAnimatedValue,
+  effect,
   keymap,
   signal,
   Text,
+  untracked,
   View,
   type InputRef,
   type JSX,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { Input } from 'nsh/base';
+import { hasOpenModalSurface } from './ModalDialog';
+import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import {
+  hasComposerContent,
+  type ComposerSession,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
+import { STREAM_TOKENS } from './streamPacing';
+import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
+import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';
+import { sessionStatusCaption } from './sessionStatus';
 import { motionEnabled, ROOM_SPRING } from './roomMotion';
 import { sideFollowUps, type SideFollowUp } from './sideQuestions';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   IconButton,
+  layered,
+  lineWidth,
+  PILL,
   quietFocusStyle,
+  radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
+  fontWeights,
+  fontSizes,
 } from './ui';
 
 const INSET = 16;
@@ -62,9 +82,9 @@ export function SideCardFrame(props: { children: JSX.Element }) {
       style={{
         flexShrink: 1,
         minHeight: 0,
-        borderRadius: 14,
-        borderWidth: 1,
-        borderColor: C.line,
+        borderRadius: radius(14),
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
         // Beside the conversation, in the tone of what stands beside it (the
         // sidebar's); what is said inside steps back up to the panel's.
         backgroundColor: C.chrome,
@@ -89,7 +109,7 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
           <View style={{ borderLeftWidth: 2, borderColor: C.accent, paddingLeft: 10 }}>
             <Text
               style={[
-                { ...captionTextStyle, lineHeight: 20, color: C.secondary },
+                { ...captionTextStyle, color: C.secondary },
                 { numberOfLines: 3, textOverflow: 'ellipsis', userSelect: 'text' },
               ]}
             >
@@ -99,83 +119,6 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
         )}
       </Each>
     </View>
-  );
-}
-
-/** The passages gathered to ask about together, above the composer. */
-export function SideQuoteTray(props: {
-  quotes(): readonly string[];
-  ask(): void;
-  remove(index: number): void;
-  clear(): void;
-}) {
-  const shown = createAnimatedValue(motionEnabled() ? 0 : 1);
-  if (motionEnabled()) void shown.spring(1, { stiffness: 320, damping: 30 });
-  cleanup(() => shown.stop());
-  return (
-    <View
-      style={{
-        marginTop: 8,
-        paddingVertical: 4,
-        paddingLeft: 12,
-        paddingRight: 4,
-        borderWidth: 1,
-        borderColor: C.line,
-        borderRadius: 14,
-        backgroundColor: C.chrome,
-        opacity: shown,
-        transform: [{ translateY: shown.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) }],
-      }}
-    >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, height: 32 }}>
-        <Icon name="ask" color={C.muted} size={14} />
-        <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: '600', flex: 1 }}>
-          {tr('{count} passages quoted', { count: props.quotes().length })}
-        </Text>
-        <TrayButton label={tr('Clear quotes')} color={C.muted} onPress={props.clear} />
-        <TrayButton label={tr('Ask about them beside')} color={C.accent} onPress={props.ask} />
-      </View>
-      <Each
-        of={props.quotes().map((text, index) => ({ text, index }))}
-        key={(quote) => `${quote.index}:${quote.text}`}
-      >
-        {(quote) => (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <View style={{ flex: 1, minWidth: 0, borderLeftWidth: 2, borderColor: C.accent }}>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.secondary, paddingLeft: 10 },
-                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                ]}
-              >
-                {quote().text.replace(/\s+/g, ' ')}
-              </Text>
-            </View>
-            <IconButton
-              label={tr('Remove quote')}
-              icon="close"
-              onPress={() => props.remove(quote().index)}
-            />
-          </View>
-        )}
-      </Each>
-    </View>
-  );
-}
-
-function TrayButton(props: { label: string; color: string; onPress(): void }) {
-  return (
-    <Button
-      accessibilityLabel={props.label}
-      onPress={props.onPress}
-      style={{ height: 28, paddingHorizontal: 8, borderRadius: 8, justifyContent: 'center' }}
-      hoverStyle={{ backgroundColor: C.card }}
-      focusStyle={quietFocusStyle()}
-    >
-      <Text style={{ ...captionTextStyle, color: props.color, fontWeight: '600' }}>
-        {props.label}
-      </Text>
-    </Button>
   );
 }
 
@@ -244,8 +187,11 @@ export function SideAskCard(props: {
   const text = signal('');
   const asking = signal(false);
   const failure = signal('');
-  let unbind: (() => void) | undefined;
-  cleanup(() => unbind?.());
+  const focused = signal(false);
+  effect(() => {
+    if (focused() && !hasOpenModalSurface())
+      return keymap.bind('escape', () => props.close(), { when: 'always' });
+  });
   const ask = () => {
     const question = text().trim();
     if (asking() || question === '') return;
@@ -257,14 +203,7 @@ export function SideAskCard(props: {
     });
   };
   return (
-    <View
-      ref={(node) => {
-        unbind?.();
-        unbind = node
-          ? keymap.bind('escape', () => props.close(), { when: 'always', within: node })
-          : undefined;
-      }}
-    >
+    <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
       <SideHeader title={() => ''} close={props.close} />
       <If when={props.quotes.length > 0}>
         <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
@@ -303,6 +242,18 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const label = () => props.title() || tr('Side question');
+  const rise = createRiseMotion({
+    distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    initialVisible: true,
+  });
+  let lastLabel = untracked(label);
+  effect(() => {
+    const next = label();
+    if (next === lastLabel) return;
+    lastLabel = next;
+    rise.play();
+  });
   return (
     <View
       style={{
@@ -313,18 +264,30 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         paddingLeft: 12,
         paddingRight: 4,
         borderBottomWidth: 1,
-        borderBottomColor: C.line,
+        borderBottomColor: C.lineSoft,
       }}
     >
-      <Icon name="ask" color={C.muted} size={14} />
-      <Text
-        style={[
-          { ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary, fontWeight: '600' },
-          { numberOfLines: 1, textOverflow: 'ellipsis' },
-        ]}
+      <Icon name="ask" color={C.secondary} size={14} />
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          opacity: rise.opacity,
+          transform: [{ translateY: rise.translateY }],
+        }}
       >
-        {props.title() || tr('Side question')}
-      </Text>
+        <Text
+          style={{
+            ...captionTextStyle,
+            fontWeight: fontWeights.medium,
+            color: C.secondary,
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {label()}
+        </Text>
+      </View>
       <If when={props.expand !== undefined}>
         <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
       </If>
@@ -385,17 +348,21 @@ function Reaction(props: {
           gap: 6,
           height: 28,
           paddingHorizontal: props.labelled ? 10 : 7,
-          borderRadius: 14,
-          backgroundColor: props.labelled ? C.panel : 'transparent',
+          borderRadius: radius(PILL),
+          backgroundColor: props.labelled ? C.card : 'transparent',
         }}
-        hoverStyle={{ backgroundColor: C.card }}
-        activeStyle={{ backgroundColor: C.line }}
+        hoverStyle={{
+          backgroundColor: props.labelled ? layered(C.card, 'hover') : stateLayer('hover'),
+        }}
+        activeStyle={{
+          backgroundColor: props.labelled ? layered(C.card, 'press') : stateLayer('press'),
+        }}
         focusStyle={quietFocusStyle()}
         disabledStyle={controlDisabledStyle}
       >
         <Text
           style={{
-            fontSize: 15,
+            fontSize: fontSizes.title,
             lineHeight: 20,
             transform: [
               { scale },
@@ -435,8 +402,12 @@ export function SideReactions(props: {
         alignItems: 'center',
         gap: 6,
         paddingHorizontal: INSET - 4,
-        paddingTop: 4,
+        paddingTop: 8,
         paddingBottom: 8,
+        // With the input under it, a band apart from the answer that scrolls above.
+        borderTopWidth: 1,
+        borderTopColor: C.lineSoft,
+        backgroundColor: C.panel,
       }}
     >
       <Each of={sideFollowUps()} key={(item) => item.emoji}>
@@ -469,38 +440,48 @@ export function SideComposer(props: {
   stop(): void;
   attach(node: InputRef): void;
 }) {
-  const refused = signal('');
+  let editor: InputRef;
   const running = () => (props.session()?.run() ?? null) !== null;
   const failure = () => {
     const session = props.session();
     if (!session) return '';
+    return session.error() || session.sends().find((send) => send.state === 'failed')?.detail || '';
+  };
+  const blockWarning = sendBlockNotice(
+    () => props.session()?.sendBlock() ?? null,
+    ['attachments', 'draft'],
+  );
+  const notice = () => failure() || blockWarning();
+  const canSend = () => {
+    const session = props.session();
     return (
-      session.error() ||
-      session.sends().find((send) => send.state === 'failed')?.detail ||
-      refused()
+      session !== null &&
+      session.sendBlock() === null &&
+      hasComposerContent(session.draft().trim(), session.attachments.files(), session.quotes())
     );
   };
   const send = () => {
     const session = props.session();
-    if (!session) return;
-    const text = session.draft();
-    if (text.trim() === '') return;
-    const reason = session.blockedReason();
-    refused.set(reason);
-    if (!reason) session.submit({ text });
+    if (!session || !canSend()) return;
+    session.submit({ text: session.draft() });
   };
   return (
-    <View style={{ borderTopWidth: 1, borderTopColor: C.line }}>
+    <View style={{ borderTopWidth: 1, borderTopColor: C.lineSoft, backgroundColor: C.panel }}>
+      <If when={(props.session()?.quotes().length ?? 0) > 0}>
+        <View style={{ paddingHorizontal: INSET, paddingTop: 10 }}>
+          <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} send={send} />
+        </View>
+      </If>
       <InputRow
-        attach={props.attach}
+        attach={(node) => {
+          editor = node;
+          props.attach(node);
+        }}
         label={tr('Ask in the side question')}
         placeholder={tr('Ask a follow-up')}
         value={props.session()?.draft() ?? ''}
         readonly={!(props.session()?.editable() ?? false)}
-        change={(value) => {
-          refused.set('');
-          props.session()?.changeDraft(value);
-        }}
+        change={(value) => props.session()?.changeDraft(value)}
         submit={send}
         action={
           <If
@@ -509,7 +490,7 @@ export function SideComposer(props: {
               <IconButton
                 label={tr('Send message')}
                 icon="send"
-                disabled={(props.session()?.draft() ?? '').trim() === ''}
+                disabled={!canSend()}
                 onPress={send}
               />
             }
@@ -518,14 +499,19 @@ export function SideComposer(props: {
           </If>
         }
       />
-      <If when={failure() !== ''}>
+      <If when={notice() !== ''}>
         <Text
           style={[
-            { ...captionTextStyle, color: C.danger, paddingHorizontal: INSET, paddingBottom: 12 },
+            {
+              ...captionTextStyle,
+              color: failure() ? C.danger : C.warning,
+              paddingHorizontal: INSET,
+              paddingBottom: 12,
+            },
             { userSelect: 'text' },
           ]}
         >
-          {failure()}
+          {notice()}
         </Text>
       </If>
     </View>
@@ -533,12 +519,16 @@ export function SideComposer(props: {
 }
 
 /**
- * The side questions asked beside a reply, under it: each opens its card. They
- * stay when the reply's actions are hidden, so a reply shows what was asked of it.
+ * The side questions asked beside a reply, under it, with what each is doing: each opens
+ * its card. They stay when the reply's actions are hidden, so a reply shows what was asked
+ * of it.
  */
 export function SideNotes(props: {
-  /** Those not underlined in the reply: asked about all of it, or about text not found in it. */
-  questions(): readonly { id: string; title: string }[];
+  /**
+   * Those not underlined in the reply (asked about all of it, or about text not found in
+   * it), and underlined ones that are working, waiting or unread.
+   */
+  questions(): readonly Pick<AgentSession, 'id' | 'title' | 'activity' | 'hasUnread'>[];
   /** The side question whose card is open. */
   shown(): string | null;
   open(sessionId: string): void;
@@ -558,14 +548,16 @@ export function SideNotes(props: {
                 maxWidth: '100%',
                 height: 28,
                 paddingHorizontal: 8,
-                borderRadius: 8,
-                backgroundColor: props.shown() === item().id ? C.card : 'transparent',
+                borderRadius: radius(8),
+                ...(props.shown() === item().id
+                  ? selectedRowStyle()
+                  : { backgroundColor: 'transparent' }),
               }}
-              hoverStyle={{ backgroundColor: C.card }}
-              activeStyle={{ backgroundColor: C.cardRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
+              activeStyle={{ backgroundColor: stateLayer('press') }}
               focusStyle={quietFocusStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.accent }}>↳</Text>
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>↳</Text>
               <Text
                 style={[
                   {
@@ -578,6 +570,33 @@ export function SideNotes(props: {
               >
                 {item().title}
               </Text>
+              {/* The same states the sidebar shows for a conversation. */}
+              <If when={item().activity === 'waiting'}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  <AgentLoader
+                    state={() => 'waiting'}
+                    size={13}
+                    surface={() => C.card}
+                    nudgeY={0}
+                  />
+                  <Text style={{ ...captionTextStyle, color: C.warning }}>
+                    {sessionStatusCaption.waiting}
+                  </Text>
+                </View>
+              </If>
+              <If when={item().activity === 'working'}>
+                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
+              </If>
+              <If
+                when={
+                  item().activity !== 'waiting' &&
+                  item().activity !== 'working' &&
+                  item().hasUnread &&
+                  props.shown() !== item().id
+                }
+              >
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }} />
+              </If>
             </Button>
           )}
         </Each>

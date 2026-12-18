@@ -22,6 +22,7 @@ mod anthropic_documents;
 mod body;
 mod chat_completions;
 mod codex;
+mod compress;
 mod error;
 mod events;
 mod http;

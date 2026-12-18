@@ -236,6 +236,31 @@ pub trait JsValue: Sized {
 
     /// The value as a JS value of `host`.
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+
+    /// Whether a render function of these values (`Renderer<Self>`) gets
+    /// them as its arguments, spread from the JS array the value is
+    /// ([`InContext`]'s), so `Renderer<InContext<A, B>>` is `(value: A,
+    /// context: B) => JSX.Element`.
+    #[doc(hidden)]
+    const RENDER_SPREAD: bool = false;
+
+    /// The parameters of a render function of these values, in
+    /// TypeScript (`value: T`).
+    #[doc(hidden)]
+    fn render_params(types: &mut TsTypes) -> String {
+        format!("value: {}", Self::ts_type(types))
+    }
+}
+
+/// The parameters of a render function of `T`s ([`JsValue::render_params`]),
+/// or none in builds without declarations, as [`ts_of`].
+#[doc(hidden)]
+pub const fn render_params_of<T: JsValue>() -> TsType {
+    if super::DECLARATIONS {
+        T::render_params
+    } else {
+        |_| String::new()
+    }
 }
 
 impl JsValue for bool {
@@ -458,14 +483,14 @@ fn field_of<T: JsValue>(value: JsIn<'_>, key: &str) -> Result<T, PropError> {
 /// Reads a derived object's field, preserving absence separately from a
 /// nullable value so the caller can apply its declared default.
 #[doc(hidden)]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 pub fn object_field<T: JsValue>(
     value: JsIn<'_>,
     key: &str,
     nullable: bool,
 ) -> Result<Option<T>, PropError> {
     // Share the host calls and error formatting across fields of one type.
-    // Inlining this into every style part bloats the web runtime.
+    // Inlining this into every style part bloats the runtime.
     let owned = value.field(key)?;
     let value = owned.get();
     if value.kind() == JsKind::Undefined || (!nullable && value.is_nullish()) {
@@ -942,6 +967,53 @@ impl<T: JsValue> JsValue for Vec<T> {
     }
 }
 
+/// A value and what surrounds it: `[value, context]` in JS. A render
+/// function of these (`Renderer<InContext<T, C>>`) gets the two as its
+/// arguments, `(value: T, context: C) => JSX.Element` (`TextView`'s
+/// `renderImage(image, { link })`); a Rust closure takes
+/// `|InContext(value, context)| ..`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InContext<T, C>(pub T, pub C);
+
+impl<A: JsValue, B: JsValue> JsValue for InContext<A, B> {
+    const RENDER_SPREAD: bool = true;
+
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("[{}, {}]", A::ts_type(types), B::ts_type(types))
+    }
+
+    fn render_params(types: &mut TsTypes) -> String {
+        format!(
+            "value: {}, context: {}",
+            A::ts_type(types),
+            B::ts_type(types)
+        )
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let len = value
+            .array_len()?
+            .ok_or_else(|| value.expected("an array of two"))?;
+        if len != 2 {
+            return Err(value.expected("an array of two"));
+        }
+        let a = value.index(0)?;
+        let a = A::from_js(a.get()).map_err(|e| PropError(format!("[0]: {e}")))?;
+        let b = value.index(1)?;
+        let b = B::from_js(b.get()).map_err(|e| PropError(format!("[1]: {e}")))?;
+        Ok(InContext(a, b))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let a = self.0.to_js(host)?;
+        let b = self.1.to_js(host)?;
+        Ok(JsOwned::new(
+            host,
+            host.new_array(vec![a.into_raw(), b.into_raw()])?,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JsIn, JsValue, percent};
@@ -1082,6 +1154,29 @@ mod tests {
             .unwrap_err()
             .0;
         assert!(error.starts_with("`c`: "), "{error}");
+    }
+
+    /// `to_json` writes an object as JS sees it (an unset optional field is
+    /// `null`) and `from_json` reads it back.
+    #[test]
+    fn objects_write_to_json_and_read_back() {
+        use crate::element::{from_json, to_json};
+        let object = ObjectFields {
+            required: "yes".into(),
+            optional: None,
+            count: 2,
+            custom: 3,
+            nullable: Some(4),
+        };
+        let json = to_json(&object).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "required": "yes", "optional": null, "count": 2, "custom": 3, "nullable": 4,
+            })
+        );
+        assert_eq!(from_json::<ObjectFields>(&json).unwrap(), object);
+        assert_eq!(to_json(&vec![object]).unwrap(), serde_json::json!([json]));
     }
 
     /// An image prop takes what `<Image>`'s `src` takes, read by the same

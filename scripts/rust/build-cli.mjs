@@ -70,10 +70,13 @@ const linuxMultiarchDirs = {
 };
 
 // Zig treats glibc-versioned targets as cross-compilation and excludes host system
-// library directories; pass native dirs so GTK/X11/Vulkan link while Zig keeps its
-// bundled glibc 2.28 stubs for libc. Host .so files (e.g. Ubuntu's libvulkan.so)
-// internally reference newer host glibc symbols, so allow undefined symbols inside
-// external shared libraries while still requiring our own binary to satisfy 2.28.
+// library directories; pass native dirs via `-C link-arg=-L...` (never `-L native=...`)
+// so GTK/X11/Vulkan resolve at final link time without entering rustc's archive search
+// path ahead of crate OUT_DIRs (where host static libraries like Ubuntu's libsqlite3.a
+// silently shadow bundled -sys crates), while Zig keeps its glibc 2.28 stubs for libc.
+// Host .so files (e.g. Ubuntu's libvulkan.so) internally reference newer host glibc
+// symbols, so allow undefined symbols inside external shared libraries while still
+// requiring our own binary to satisfy 2.28.
 export function linuxSystemLibraryRustflags(triple, env = {}, exists = existsSync) {
   const multiarch = linuxMultiarchDirs[triple];
   const candidates =
@@ -85,7 +88,7 @@ export function linuxSystemLibraryRustflags(triple, env = {}, exists = existsSyn
   const hasFlag = (flag) =>
     new RegExp(`(?:^|\\s)${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`).test(existing);
   const desired = [
-    ...dirs.map((dir) => `-L native=${dir}`),
+    ...dirs.map((dir) => `-C link-arg=-L${dir}`),
     '-C link-arg=-Wl,--allow-shlib-undefined',
   ];
   const added = desired.filter((flag) => !hasFlag(flag));
@@ -98,7 +101,8 @@ export async function compileCli({
   profile,
   target,
   timings = false,
-  desktop = true,
+  headless = false,
+  desktop = !headless,
   repositoryRoot = root,
   env = process.env,
   platform = process.platform,
@@ -125,7 +129,9 @@ export async function compileCli({
     '-p',
     'maka-python-runtime',
   ];
-  if (!isRelease && triple === host) args.push(...developmentFeatures(env, platform, releaseName));
+  if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
+  else if (!isRelease && triple === host)
+    args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
   if (timings) args.push('--timings');
@@ -152,6 +158,8 @@ export async function compileCli({
       repositoryRoot,
       join(directory, 'maka-desktop-shell'),
       join(directory, 'Maka.app'),
+      [],
+      { development: !isRelease },
     );
   }
   return {
@@ -187,6 +195,22 @@ const desktopApp = {
       'NSMicrophoneUsageDescription',
       'Maka uses the microphone to transcribe speech into your message draft.',
     ],
+    // macOS ATS treats `*.localhost` (e.g. local plugin sandboxes) outside
+    // `NSAllowsLocalNetworking`; allow web content and loopback subdomains
+    // without loosening native `URLSession` TLS on public hosts.
+    [
+      'NSAppTransportSecurity',
+      {
+        NSAllowsLocalNetworking: true,
+        NSAllowsArbitraryLoadsInWebContent: true,
+        NSExceptionDomains: {
+          localhost: {
+            NSIncludesSubdomains: true,
+            NSExceptionAllowsInsecureHTTPLoads: true,
+          },
+        },
+      },
+    ],
   ],
 };
 
@@ -197,7 +221,7 @@ const desktopApp = {
  * higher version: bump `version` only when the helper must change. Every
  * bump makes users allow "Maka Host" again.
  */
-const hostApp = { id: 'org.apache.maka.host', name: 'Maka Host', version: '2' };
+const hostApp = { id: 'org.apache.maka.host', name: 'Maka Host', version: '3' };
 
 /** `[workspace.package] version`, which every Maka crate takes. */
 export function workspaceVersion(manifest) {
@@ -217,8 +241,13 @@ export async function stageDesktopBundle(
   shell,
   destination,
   resources = [],
-  { executables = [], version: versionOverride } = {},
+  { executables = [], version: versionOverride, development = false } = {},
 ) {
+  // TCC keys the grant by bundle ID and verifies its stored code requirement.
+  // An ad-hoc dev build cannot satisfy the installed release's requirement.
+  const app = development
+    ? { ...desktopApp, id: 'org.apache.maka.desktop.dev', name: 'Maka Preview' }
+    : desktopApp;
   const version =
     versionOverride ?? workspaceVersion(await readFile(join(repositoryRoot, 'Cargo.toml'), 'utf8'));
   const localizations = await readBundleLocalizations(repositoryRoot);
@@ -235,7 +264,7 @@ export async function stageDesktopBundle(
     await writeFile(join(contents, 'Resources', 'Maka.icns'), icon);
     await writeFile(
       join(contents, 'Info.plist'),
-      infoPlist({ ...desktopApp, version, localizations }),
+      infoPlist({ ...app, version, localizations, icon: 'Maka' }),
     );
     await mkdir(join(contents, 'MacOS'));
     const executable = join(contents, 'MacOS', 'maka-desktop-shell');
@@ -244,23 +273,17 @@ export async function stageDesktopBundle(
     }
     await copyFile(shell, executable, constants.COPYFILE_FICLONE);
     await chmod(executable, 0o755);
-    const entitlements = join(stage, '..', `.maka-jit-${process.pid}-${Date.now()}.entitlements`);
-    await writeFile(entitlements, jitEntitlementsPlist(), 'utf8');
-    try {
-      for (const extra of executables) {
-        const target = join(contents, 'MacOS', basename(extra));
-        await copyFile(extra, target, constants.COPYFILE_FICLONE);
-        await chmod(target, 0o755);
-        signMachO(target, `${desktopApp.id}.${basename(extra)}`, {
-          entitlements: basename(extra) === 'maka' ? entitlements : undefined,
-        });
-      }
-      await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations);
-      await chmod(stage, 0o755);
-      signBundle(stage, desktopApp.id, { entitlements });
-    } finally {
-      await rm(entitlements, { force: true });
+    for (const extra of executables) {
+      const target = join(contents, 'MacOS', basename(extra));
+      await copyFile(extra, target, constants.COPYFILE_FICLONE);
+      await chmod(target, 0o755);
     }
+    await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations, icon);
+    await chmod(stage, 0o755);
+    await signDesktopBundle(stage, {
+      development,
+      executables: executables.map((extra) => basename(extra)),
+    });
     await rm(destination, { recursive: true, force: true });
     await rename(stage, destination);
   } catch (error) {
@@ -274,12 +297,70 @@ export async function stageDesktopBundle(
  * a complete bundle signature: the linker signature does not bind its plist
  * or seal its resources, and carries a build-derived identifier.
  */
-async function stageHostBundle(hostShell, contents, localizations) {
+export async function signDesktopBundle(
+  bundle,
+  { identity, development = false, executables = ['maka', 'maka-python-worker'] } = {},
+) {
+  const app = development
+    ? { ...desktopApp, id: 'org.apache.maka.desktop.dev', name: 'Maka Preview' }
+    : desktopApp;
+  const effectiveIdentity = identity ?? resolveCodesignIdentity();
+  if (
+    effectiveIdentity === '-' &&
+    process.platform === 'darwin' &&
+    !process.env.CI &&
+    !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
+    process.stderr.isTTY
+  ) {
+    console.error(
+      "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
+    );
+  }
+  const contents = join(bundle, 'Contents');
+  const executable = join(contents, 'MacOS', 'maka-desktop-shell');
+  const hostBundle = join(contents, 'Helpers', `${hostApp.name}.app`);
+  const signingFiles = await mkdtemp(join(dirname(bundle), '.maka-entitlements-'));
+  try {
+    const jit = join(signingFiles, 'jit.plist');
+    const desktop = join(signingFiles, 'desktop.plist');
+    await writeFile(jit, jitEntitlementsPlist());
+    await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
+    for (const name of executables) {
+      const target = join(contents, 'MacOS', name);
+      signMachO(target, `${app.id}.${name}`, {
+        identity: effectiveIdentity,
+        entitlements: name === 'maka' ? jit : undefined,
+      });
+    }
+    signBundle(hostBundle, hostApp.id, { identity: effectiveIdentity });
+    signBundle(bundle, app.id, { identity: effectiveIdentity, entitlements: desktop });
+    if (developerId(effectiveIdentity)) {
+      const signed = execFileSync(
+        '/usr/bin/codesign',
+        ['-d', '--entitlements', '-', '--xml', executable],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+        input: signed,
+        encoding: 'utf8',
+      });
+      if (JSON.parse(json)['com.apple.security.device.audio-input'] !== true) {
+        throw new Error('Signed desktop shell requires audio input');
+      }
+    }
+  } finally {
+    await rm(signingFiles, { recursive: true, force: true });
+  }
+}
+
+async function stageHostBundle(hostShell, contents, localizations, icon) {
   const metadata = await lstat(hostShell);
   if (!metadata.isFile() || metadata.size === 0) {
     throw new Error(`Host shell is not a regular file: ${hostShell}`);
   }
   const host = join(contents, 'Helpers', `${hostApp.name}.app`, 'Contents');
+  await mkdir(join(host, 'Resources'), { recursive: true });
+  await writeFile(join(host, 'Resources', 'Maka.icns'), icon);
   await mkdir(join(host, 'MacOS'), { recursive: true });
   await writeFile(
     join(host, 'Info.plist'),
@@ -287,7 +368,7 @@ async function stageHostBundle(hostShell, contents, localizations) {
       ...hostApp,
       localizations,
       executable: 'maka-host-shell',
-      icon: undefined,
+      icon: 'Maka',
       extra: [
         ['LSUIElement', true],
         [
@@ -300,10 +381,49 @@ async function stageHostBundle(hostShell, contents, localizations) {
   const executable = join(host, 'MacOS', 'maka-host-shell');
   await copyFile(hostShell, executable, constants.COPYFILE_FICLONE);
   await chmod(executable, 0o755);
-  signBundle(dirname(host), hostApp.id);
 }
 
-function jitEntitlementsPlist() {
+export const LOCAL_DEV_CODESIGN_IDENTITY = 'Maka Local Dev';
+
+export function parseCodesignIdentity(output, name = LOCAL_DEV_CODESIGN_IDENTITY) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = new RegExp(
+    `^\\s*\\d+\\)\\s+([0-9A-Fa-f]{40})\\s+"${escaped}"(?:\\s+\\(([^)]*)\\))?\\s*$`,
+    'gmu',
+  );
+  let untrusted;
+  for (const match of String(output).matchAll(pattern)) {
+    const [, sha1, flags = ''] = match;
+    if (/EXPIRED|REVOKED/u.test(flags)) continue;
+    if (!flags) return sha1;
+    untrusted ??= sha1;
+  }
+  return untrusted ?? null;
+}
+
+// Ad-hoc signatures change with every build, so macOS forgets privacy grants;
+// prefer an explicit MAKA_CODESIGN_IDENTITY, then a local "Maka Local Dev"
+// certificate if installed, and fall back to ad-hoc ('-').
+export function resolveCodesignIdentity({
+  env = process.env,
+  platform = process.platform,
+  exec = execFileSync,
+} = {}) {
+  const configured = env.MAKA_CODESIGN_IDENTITY?.trim();
+  if (configured) return configured;
+  if (platform !== 'darwin') return '-';
+  try {
+    const output = exec('/usr/bin/security', ['find-identity', '-p', 'codesigning'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseCodesignIdentity(output) ?? '-';
+  } catch {
+    return '-';
+  }
+}
+
+function jitEntitlementsPlist({ microphone = false } = {}) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -311,16 +431,19 @@ function jitEntitlementsPlist() {
     '<dict>',
     '  <key>com.apple.security.cs.allow-jit</key>',
     '  <true/>',
+    ...(microphone ? ['  <key>com.apple.security.device.audio-input</key>', '  <true/>'] : []),
     '</dict>',
     '</plist>',
     '',
   ].join('\n');
 }
 
+const developerId = (identity) => /Developer ID/u.test(identity ?? '');
+
 function codesignArgs(identity, id, { entitlements } = {}) {
   // Real Developer ID signatures need hardened runtime and a secure timestamp for notarization;
   // V8 on Apple Silicon needs MAP_JIT (allow-jit) under hardened runtime.
-  const hardened = identity !== '-' && /Developer ID/u.test(identity);
+  const hardened = developerId(identity);
   return [
     '--force',
     '--sign',
@@ -339,16 +462,14 @@ function codesignArgs(identity, id, { entitlements } = {}) {
 }
 
 function signMachO(binary, id, options = {}) {
-  const identity = process.env.MAKA_CODESIGN_IDENTITY || '-';
+  const identity = options.identity ?? resolveCodesignIdentity();
   execFileSync('/usr/bin/codesign', [...codesignArgs(identity, id, options), binary], {
     stdio: 'pipe',
   });
 }
 
-// Ad-hoc signatures change with every build, so macOS forgets privacy grants;
-// a stable local identity keeps them.
 function signBundle(bundle, id, options = {}) {
-  const identity = process.env.MAKA_CODESIGN_IDENTITY || '-';
+  const identity = options.identity ?? resolveCodesignIdentity();
   execFileSync('/usr/bin/codesign', [...codesignArgs(identity, id, options), bundle], {
     stdio: 'pipe',
   });
@@ -364,7 +485,7 @@ function infoPlist({
   name,
   version,
   executable = 'maka-desktop-shell',
-  icon = 'Maka',
+  icon = null,
   localizations = ['en'],
   extra = [],
 }) {
@@ -377,6 +498,20 @@ function infoPlist({
       .replaceAll('<', '&lt;')
       .replaceAll('>', '&gt;')
       .replaceAll('"', '&quot;');
+  const plistValue = (value, indent) => {
+    if (typeof value === 'boolean') return `${indent}<${value}/>`;
+    if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return [
+        `${indent}<dict>`,
+        ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
+        `${indent}</dict>`,
+      ].join('\n');
+    }
+    throw new TypeError(`Unsupported Info.plist value: ${typeof value}`);
+  };
+  const plistEntry = (key, value, indent) =>
+    `${indent}<key>${escape(key)}</key>\n${plistValue(value, indent)}`;
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -401,11 +536,7 @@ function infoPlist({
     '  </array>',
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
-    ...extra.map(([key, value]) =>
-      value === true
-        ? `  <key>${key}</key>\n  <true/>`
-        : `  <key>${key}</key>\n  <string>${escape(value)}</string>`,
-    ),
+    ...extra.map(([key, value]) => plistEntry(key, value, '  ')),
     '</dict>',
     '</plist>',
     '',

@@ -97,17 +97,19 @@ pub(crate) fn selected(
     })
     .plain_text();
     debug_assert_eq!(formulas.len(), plain.len());
-    let found = locate(&plain, &shown(&plain), &unmarked, reported.start)
-        .or_else(|| {
-            locate(
-                &plain,
-                &sourced(&plain, &formulas),
-                &unmarked,
-                reported.start,
-            )
-        })
-        .or_else(|| locate(&plain, &shown(&masked), &unmarked, reported.start))
-        .map(|(from, to)| widen(&masked, &unmarked, from, to));
+    let find = |text: &str| {
+        locate(&plain, &shown(&plain), text, reported.start)
+            .or_else(|| locate(&plain, &sourced(&plain, &formulas), text, reported.start))
+            .or_else(|| locate(&plain, &shown(&masked), text, reported.start))
+            .map(|(from, to)| widen(&masked, text, from, to))
+    };
+    // The text as copied first: a paragraph of the document may itself
+    // start with what reads as a marker (`2. place`, #3284).
+    let found = if unmarked == text {
+        find(text)
+    } else {
+        find(text).or_else(|| find(&unmarked))
+    };
     let Some((from, to)) = found else {
         // Not found (text the document does not have, such as custom
         // rendered content or a marker made selectable by the app): the
@@ -142,7 +144,8 @@ pub(crate) fn selected(
 /// (`view.rs` puts the marker first in the item).
 fn without_list_markers(text: &str) -> std::borrow::Cow<'_, str> {
     fn marker(line: &str) -> Option<usize> {
-        let (cell, _) = line.split_once('\t')?;
+        // `•\tItem` (a marker cell) or `• Item` (a copy's marker, #3284).
+        let (cell, _) = line.split_once('\t').or_else(|| line.split_once(' '))?;
         let cell_trimmed = cell.trim_end();
         let is_marker = matches!(cell_trimmed, "•" | "◦" | "▪" | "☐" | "☑")
             || cell_trimmed
@@ -209,7 +212,7 @@ fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document 
     fn blocks(list: &mut [Block], f: &mut dyn FnMut(Atom, &mut String)) {
         for block in list {
             match block {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     inlines(content, f)
                 }
                 Block::Blockquote { children, .. } => blocks(children, f),
@@ -248,21 +251,37 @@ fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document 
     doc
 }
 
+/// A character of `plain` as a copy may give it, with the byte range it
+/// covers in `plain`. Synthetic formula delimiters (`$`) use a zero-width
+/// range at the formula's start or end so both ends stay on UTF-8
+/// character boundaries of `plain`.
+#[derive(Clone, Copy)]
+struct Hay {
+    start: usize,
+    end: usize,
+    ch: char,
+}
+
 /// The characters of `text` (the document's plain text, or it masked by
-/// [`mask_atoms`]) that a copy is compared by, with their byte offsets:
+/// [`mask_atoms`]) that a copy is compared by, with their byte ranges:
 /// all but whitespace and masked atoms.
-fn shown(text: &str) -> Vec<(usize, char)> {
+fn shown(text: &str) -> Vec<Hay> {
     text.char_indices()
         .filter(|(_, c)| !c.is_whitespace() && *c != ATOM)
+        .map(|(at, ch)| Hay {
+            start: at,
+            end: at + ch.len_utf8(),
+            ch,
+        })
         .collect()
 }
 
 /// [`shown`] of `plain` as a copy gives it when each formula in text
 /// copies as its source (`$tex$`): its TeX between two `$`s, the opening
-/// one at the TeX's first byte, the closing one ending where it ends, so
-/// a match maps back to `plain`. `formulas` is `plain` with the formulas
-/// marked by [`FORMULA`].
-fn sourced(plain: &str, formulas: &str) -> Vec<(usize, char)> {
+/// one at the TeX's start byte, the closing one at its end byte, so a
+/// match maps back to valid UTF-8 boundaries in `plain`. `formulas` is
+/// `plain` with the formulas marked by [`FORMULA`].
+fn sourced(plain: &str, formulas: &str) -> Vec<Hay> {
     let marks = formulas.as_bytes();
     let formula = |at: usize| {
         marks
@@ -275,13 +294,25 @@ fn sourced(plain: &str, formulas: &str) -> Vec<(usize, char)> {
         let mark = formula(at);
         let end = at + c.len_utf8();
         if mark.is_some() && (at == 0 || formula(at - 1) != mark) {
-            out.push((at, '$'));
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+            });
         }
         if !c.is_whitespace() {
-            out.push((at, c));
+            out.push(Hay {
+                start: at,
+                end,
+                ch: c,
+            });
         }
         if mark.is_some() && formula(end) != mark {
-            out.push((end - 1, '$'));
+            out.push(Hay {
+                start: end,
+                end,
+                ch: '$',
+            });
         }
     }
     out
@@ -318,15 +349,10 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
 
 /// The byte range of `text` in `plain`, compared without whitespace and
 /// masked atoms by `hay` (`plain`'s characters as a copy may give them,
-/// with their byte offsets: [`shown`], [`sourced`]): of the matches, the
+/// with their byte ranges: [`shown`], [`sourced`]): of the matches, the
 /// one starting nearest to `start` (UTF-16 units of the view's copy).
 /// Atoms inside the range are in it.
-fn locate(
-    plain: &str,
-    hay: &[(usize, char)],
-    text: &str,
-    start: Option<u32>,
-) -> Option<(usize, usize)> {
+fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(usize, usize)> {
     let needle: Vec<char> = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
@@ -334,27 +360,52 @@ fn locate(
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    let utf16 = |byte: usize| plain[..byte].encode_utf16().count() as i64;
-    let want = i64::from(start.unwrap_or(0));
-    let mut best: Option<(i64, usize)> = None;
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i..i + needle.len()]
-            .iter()
-            .zip(&needle)
-            .all(|((_, a), b)| a == b)
-        {
-            let distance = (utf16(hay[i].0) - want).abs();
-            if best.is_none_or(|(d, _)| distance < d) {
-                best = Some((distance, i));
-            }
-            if start.is_none() {
-                break;
-            }
+    // KMP keeps the matching prefix after a mismatch or a full match:
+    // overlapping occurrences can be closest to the reported selection.
+    let mut prefix = vec![0; needle.len()];
+    for i in 1..needle.len() {
+        let mut n = prefix[i - 1];
+        while n > 0 && needle[n] != needle[i] {
+            n = prefix[n - 1];
+        }
+        prefix[i] = n + usize::from(needle[n] == needle[i]);
+    }
+
+    let want = start.unwrap_or(0) as usize;
+    let (mut byte, mut utf16) = (0, 0usize);
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut matched = 0;
+    for (i, h) in hay.iter().enumerate() {
+        while matched > 0 && needle[matched] != h.ch {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(needle[matched] == h.ch);
+        if matched != needle.len() {
+            continue;
+        }
+        matched = prefix[matched - 1];
+        let from = hay[i + 1 - needle.len()].start;
+        let to = h.end;
+        // A synthetic delimiter alone covers no document text.
+        if from == to {
+            continue;
+        }
+        if want == 0 {
+            return Some((from, to));
+        }
+        // Starts only advance. Count each intervening UTF-16 unit once,
+        // stopping at the first match on or beyond the requested start.
+        utf16 += plain[byte..from].encode_utf16().count();
+        byte = from;
+        let distance = utf16.abs_diff(want);
+        if best.is_none_or(|(d, _, _)| distance < d) {
+            best = Some((distance, from, to));
+        }
+        if utf16 >= want {
+            break;
         }
     }
-    let (_, i) = best?;
-    let (last_at, last) = hay[i + needle.len() - 1];
-    Some((hay[i].0, last_at + last.len_utf8()))
+    best.map(|(_, from, to)| (from, to))
 }
 
 // --- Cutting ----------------------------------------------------------------
@@ -451,20 +502,25 @@ impl Cut {
 
     fn block(&mut self, block: &Block) -> Option<Block> {
         match block {
-            Block::Paragraph { content } => {
+            Block::Paragraph { content, align } => {
                 let content = self.inlines(content);
-                (!content.is_empty()).then_some(Block::Paragraph { content })
+                (!content.is_empty()).then_some(Block::Paragraph {
+                    content,
+                    align: *align,
+                })
             }
             Block::Heading {
                 level,
                 content,
                 anchor,
+                align,
             } => {
                 let content = self.inlines(content);
                 (!content.is_empty()).then(|| Block::Heading {
                     level: *level,
                     content,
                     anchor: anchor.clone(),
+                    align: *align,
                 })
             }
             Block::Blockquote { children, alert } => {
@@ -512,8 +568,8 @@ impl Cut {
                 })
             }
             Block::Table(table) => {
-                let rows: Vec<&Vec<TableCell>> =
-                    std::iter::once(&table.head).chain(&table.rows).collect();
+                let has_head = !table.head.is_empty();
+                let rows: Vec<&Vec<TableCell>> = table.all_rows().collect();
                 let mut kept = Vec::new();
                 for (i, row) in rows.iter().enumerate() {
                     if i > 0 {
@@ -542,7 +598,7 @@ impl Cut {
                 // The header stays a header; rows without it keep the
                 // table's own header.
                 let mut kept = kept.into_iter();
-                let head = if kept.as_slice()[0].0 == 0 {
+                let head = if has_head && kept.as_slice()[0].0 == 0 {
                     kept.next().map(|(_, c)| c).unwrap_or_default()
                 } else {
                     table.head.clone()
@@ -569,9 +625,7 @@ impl Cut {
                     return None;
                 }
                 if children.is_empty() {
-                    return Some(Block::Paragraph {
-                        content: summary_part,
-                    });
+                    return Some(Block::paragraph(summary_part));
                 }
                 Some(Block::Details {
                     open: *open,
@@ -627,8 +681,11 @@ fn cut(doc: &Document, from: usize, to: usize) -> Document {
     let mut cut = Cut { pos: 0, from, to };
     let mut blocks = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
-    for (i, block) in doc.blocks.iter().chain(notes).enumerate() {
-        if i > 0 {
+    for block in doc.blocks.iter().chain(notes) {
+        // Match `Document::plain_text` (`!out.is_empty()`): only separate once
+        // prior blocks emitted text, so leading empty-text blocks do not shift
+        // offsets.
+        if cut.pos > 0 {
             cut.advance("\n\n");
         }
         blocks.extend(cut.block(block));
@@ -668,7 +725,11 @@ fn md_blocks(blocks: &[Block], indent: &str, out: &mut String) {
 
 fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
-        Block::Paragraph { content } => md_inlines(content, out),
+        Block::Paragraph { content, .. } => {
+            let from = out.len();
+            md_inlines(content, out);
+            escape_block_start(out, from);
+        }
         Block::Heading { level, content, .. } => {
             out.push_str(&"#".repeat((*level).clamp(1, 6) as usize));
             out.push(' ');
@@ -757,7 +818,16 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     out.push_str(" |");
                 }
             };
-            row(&table.head, out);
+            // Markdown has no table without a header: a table with none
+            // takes its first row as one.
+            let (head, body) = match table.head.is_empty() {
+                true => table
+                    .rows
+                    .split_first()
+                    .map_or((&[][..], &[][..]), |(h, b)| (h.as_slice(), b)),
+                false => (table.head.as_slice(), table.rows.as_slice()),
+            };
+            row(head, out);
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -769,7 +839,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     ColumnAlign::Right => " --: |",
                 });
             }
-            for r in &table.rows {
+            for r in body {
                 out.push('\n');
                 out.push_str(indent);
                 row(r, out);
@@ -823,6 +893,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => wrap("~~", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => md_inlines(content, out),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
@@ -903,6 +974,23 @@ fn md_url(url: &str) -> String {
 }
 
 /// `text` with Markdown's markup characters escaped.
+/// Escapes what would make the paragraph written from `from` in `out` a
+/// list item: a number and `.` or `)` (`2. place`), or `-` or `+`, then a
+/// space or the end (#3284). Other marks are escaped where they are
+/// written ([`escape_markdown`]).
+fn escape_block_start(out: &mut String, from: usize) {
+    let line = &out[from..];
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let at = match line.as_bytes().get(digits) {
+        Some(b'.' | b')') if (1..=9).contains(&digits) => digits,
+        Some(b'-' | b'+') if digits == 0 => 0,
+        _ => return,
+    };
+    if matches!(line.as_bytes().get(at + 1), None | Some(b' ' | b'\t')) {
+        out.insert(from + at, '\\');
+    }
+}
+
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -948,7 +1036,7 @@ fn html_blocks(blocks: &[Block], out: &mut String) {
 
 fn html_block(block: &Block, out: &mut String) {
     match block {
-        Block::Paragraph { content } => {
+        Block::Paragraph { content, .. } => {
             out.push_str("<p>");
             html_inlines(content, out);
             out.push_str("</p>");
@@ -988,7 +1076,7 @@ fn html_block(block: &Block, out: &mut String) {
                 }
                 // A tight item's paragraph is its text.
                 match item.children.as_slice() {
-                    [Block::Paragraph { content }] => html_inlines(content, out),
+                    [Block::Paragraph { content, .. }] => html_inlines(content, out),
                     children => html_blocks(children, out),
                 }
                 out.push_str("</li>");
@@ -1033,9 +1121,12 @@ fn html_block(block: &Block, out: &mut String) {
                 }
                 out.push_str("</tr>");
             };
-            out.push_str("<table><thead>");
-            row(&table.head, "th", out);
-            out.push_str("</thead>");
+            out.push_str("<table>");
+            if !table.head.is_empty() {
+                out.push_str("<thead>");
+                row(&table.head, "th", out);
+                out.push_str("</thead>");
+            }
             if !table.rows.is_empty() {
                 out.push_str("<tbody>");
                 for r in &table.rows {
@@ -1090,6 +1181,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => tag("del", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => html_inlines(content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
                 out.push_str("<span style=\"color: ");
@@ -1304,9 +1396,78 @@ mod tests {
             sel(md, "two\n1.\tfirst", TextSelectionFormat::Html),
             "<ul><li>two</li></ul>\n<ol><li>first</li></ol>"
         );
+        // A copy's marker before the text, a space between (#3284).
+        assert_eq!(
+            sel(md, "• one\n• two", TextSelectionFormat::Markdown),
+            "- one\n- two"
+        );
+        assert_eq!(
+            sel(md, "rst\n2. sec", TextSelectionFormat::Markdown),
+            "1. rst\n2. sec"
+        );
         // A cell of a table row is no marker.
         assert_eq!(without_list_markers("1\t2"), "1\t2");
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
+    }
+
+    // A paragraph that starts as a list item would: its number is its
+    // text, not a marker (#3284).
+    #[test]
+    fn a_paragraph_starting_with_a_number_keeps_it() {
+        let md = "2\\. place\n\nNext • point";
+        assert_eq!(
+            sel(
+                md,
+                "2. place\n\nNext • point",
+                TextSelectionFormat::Markdown
+            ),
+            md
+        );
+        assert_eq!(sel(md, "2. pla", TextSelectionFormat::Markdown), "2\\. pla");
+        assert_eq!(
+            sel(md, "2. place\n\nNe", TextSelectionFormat::Html),
+            "<p>2. place</p>\n<p>Ne</p>"
+        );
+        assert_eq!(sel(md, "• point", TextSelectionFormat::Markdown), "• point");
+        assert_eq!(
+            sel("\\- dash\n\nx", "- da", TextSelectionFormat::Markdown),
+            "\\- da"
+        );
+        // A number that starts no list item stays as it is.
+        assert_eq!(
+            sel("2.5 kg\n\nx", "2.5 k", TextSelectionFormat::Markdown),
+            "2.5 k"
+        );
+    }
+
+    #[test]
+    fn overlapping_matches_use_utf16_distance_and_keep_the_earlier_tie() {
+        let plain = "😀  a a a a";
+        let hay = shown(plain);
+        // The overlapping matches start at UTF-16 positions 4, 6 and 8.
+        for (start, expected) in [
+            (None, (6, 9)),
+            (Some(5), (6, 9)),
+            (Some(6), (8, 11)),
+            (Some(7), (8, 11)),
+            (Some(u32::MAX), (10, 13)),
+        ] {
+            assert_eq!(locate(plain, &hay, "a a", start), Some(expected));
+        }
+        let plain = "abababac";
+        assert_eq!(locate(plain, &shown(plain), "ababac", None), Some((2, 8)));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_locate_repeated_text() {
+        let plain = "item ".repeat(20_000);
+        let hay = shown(&plain);
+        let text = "item ".repeat(8);
+        let start = std::time::Instant::now();
+        let found = locate(&plain, &hay, &text, Some(90_000));
+        eprintln!("locate repeated: {:?}", start.elapsed());
+        assert_eq!(found, Some((90_000, 90_039)));
     }
 
     #[test]
@@ -1414,11 +1575,365 @@ mod tests {
         );
     }
 
+    /// A table without a header copies without one: no empty header row
+    /// in its HTML, its first row as Markdown's (which needs one), and
+    /// its plain text has no blank line first.
+    #[test]
+    fn headless_table_copies() {
+        let html = "<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>";
+        let doc = Parser::new().html(html);
+        assert_eq!(doc.plain_text(), "a\tb\n1\t2");
+        assert_eq!(
+            to_html(&doc),
+            "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></tbody></table>"
+        );
+        assert_eq!(to_markdown(&doc), "| a | b |\n| --- | --- |\n| 1 | 2 |");
+        let reported = Reported {
+            text: "1\t2".to_owned(),
+            start: None,
+        };
+        assert_eq!(
+            selected(
+                &doc,
+                &Source::Html(html.to_owned()),
+                &reported,
+                TextSelectionFormat::Markdown
+            ),
+            "| 1 | 2 |\n| --- | --- |"
+        );
+    }
+
     #[test]
     fn unknown_text_falls_back() {
         assert_eq!(
             sel("abc", "<x>", TextSelectionFormat::Html),
             "<p>&lt;x&gt;</p>"
+        );
+    }
+
+    #[test]
+    fn preserved_line_breaks_copy_across_formats() {
+        let doc = Parser::new()
+            .options(crate::text_view::MarkdownOptions {
+                preserve_line_breaks: true,
+                ..Default::default()
+            })
+            .markdown("one\ntwo");
+        assert_eq!(doc.plain_text(), "one\ntwo");
+        assert_eq!(to_html(&doc), "<p>one<br>two</p>");
+        assert_eq!(to_markdown(&doc), "one\\\ntwo");
+    }
+
+    #[test]
+    fn leading_empty_text_blocks_do_not_shift_selection_offsets() {
+        for md in [
+            "---\n\nHello **world**",
+            "![](banner.png)\n\nHello **world**",
+            "---\n\n---\n\nHello **world**",
+            "---\n\n![](banner.png)\n\nHello **world**",
+        ] {
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Markdown),
+                "He",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Html),
+                "<p>He</p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Markdown),
+                "**world**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Html),
+                "<p><strong>world</strong></p>",
+                "html: {md:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_text_blocks_between_paragraphs_keep_selection_offsets() {
+        for md in [
+            "Hello\n\n---\n\n**world**",
+            "---\n\nHello\n\n---\n\n**world**\n\n---",
+        ] {
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Markdown),
+                "He",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Html),
+                "<p>He</p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Markdown),
+                "**world**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Html),
+                "<p><strong>world</strong></p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "llo\nwor", TextSelectionFormat::Markdown),
+                "llo\n\n---\n\n**wor**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "llo\nwor", TextSelectionFormat::Html),
+                "<p>llo</p>\n<hr>\n<p><strong>wor</strong></p>",
+                "html: {md:?}"
+            );
+        }
+
+        let with_image = "Hello\n\n![](banner.png)\n\n**world**";
+        assert_eq!(sel(with_image, "He", TextSelectionFormat::Markdown), "He");
+        assert_eq!(
+            sel(with_image, "He", TextSelectionFormat::Html),
+            "<p>He</p>"
+        );
+        assert_eq!(
+            sel(with_image, "world", TextSelectionFormat::Markdown),
+            "**world**"
+        );
+        assert_eq!(
+            sel(with_image, "world", TextSelectionFormat::Html),
+            "<p><strong>world</strong></p>"
+        );
+        assert_eq!(
+            sel(with_image, "llo\nwor", TextSelectionFormat::Markdown),
+            "llo\n\n![](banner.png)\n\n**wor**"
+        );
+        assert_eq!(
+            sel(with_image, "llo\nwor", TextSelectionFormat::Html),
+            "<p>llo</p>\n<p><img src=\"banner.png\" alt=\"\"></p>\n<p><strong>wor</strong></p>"
+        );
+    }
+
+    #[test]
+    fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
+        let formulas_of = |d: &Document| {
+            let mut next = 0;
+            mask_atoms(d, &mut |atom, s| {
+                if atom == Atom::InlineMath {
+                    next = 1 - next;
+                    mask(s, FORMULA[next]);
+                }
+            })
+            .plain_text()
+        };
+
+        // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
+        // followed immediately by multi-byte text.
+        for (tex, suffix) in [
+            ("α", "α$"),
+            ("π", "π$"),
+            ("∑", "∑$"),
+            ("∞", "∞$"),
+            ("中文", "文$"),
+            ("x + π", "π$"),
+            ("𝑥", "𝑥$"),
+        ] {
+            let md = format!("前${tex}$后");
+            let d = doc(&md);
+            let plain = d.plain_text();
+            let formulas = formulas_of(&d);
+            let hay = sourced(&plain, &formulas);
+
+            let start_of_tex = "前".len();
+            let end_of_tex = start_of_tex + tex.len();
+            let full = format!("${tex}$");
+            let with_after = format!("${tex}$后");
+            let suffix_len = suffix.trim_end_matches('$').len();
+            let near_close = plain[..end_of_tex].encode_utf16().count() as u32;
+
+            assert_eq!(
+                locate(&plain, &hay, &full, None),
+                Some((start_of_tex, end_of_tex)),
+                "full formula: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, suffix, None),
+                Some((end_of_tex - suffix_len, end_of_tex)),
+                "formula suffix: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, &with_after, None),
+                Some((start_of_tex, plain.len())),
+                "formula with trailing CJK: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "$后", None),
+                Some((end_of_tex, plain.len())),
+                "closing delimiter into trailing CJK: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "前$", None),
+                Some((0, start_of_tex)),
+                "leading CJK into opening delimiter: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "$", Some(near_close)),
+                None,
+                "closing delimiter alone: {tex:?}"
+            );
+
+            assert_eq!(sel(&md, &full, TextSelectionFormat::Markdown), full);
+            assert_eq!(sel(&md, suffix, TextSelectionFormat::Markdown), full);
+            assert_eq!(
+                sel(&md, &with_after, TextSelectionFormat::Markdown),
+                with_after
+            );
+            assert_eq!(
+                sel(&md, &with_after, TextSelectionFormat::Html),
+                format!("<p><span class=\"math\">${tex}$</span>后</p>")
+            );
+            assert_eq!(sel(&md, "$后", TextSelectionFormat::Markdown), "后");
+            assert_eq!(sel(&md, "前$", TextSelectionFormat::Markdown), "前");
+            assert_eq!(
+                selected(
+                    &d,
+                    &Source::Markdown(md),
+                    &Reported {
+                        text: "$".into(),
+                        start: Some(near_close),
+                    },
+                    TextSelectionFormat::Markdown,
+                ),
+                "\\$"
+            );
+        }
+
+        // Disambiguating `"$中"` when the formula also starts with `'中'`.
+        let repeated = "前$中文$中";
+        let d = doc(repeated);
+        let plain = d.plain_text();
+        let formulas = formulas_of(&d);
+        let hay = sourced(&plain, &formulas);
+        let near_close = plain[.."前中文".len()].encode_utf16().count() as u32;
+        assert_eq!(
+            locate(&plain, &hay, "$中", Some(near_close)),
+            Some(("前中文".len(), plain.len()))
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(repeated.to_owned()),
+                &Reported {
+                    text: "$中".into(),
+                    start: Some(near_close),
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "中"
+        );
+
+        // Formula at the very end of `plain` (end == plain.len()).
+        for md in ["$α$", "值=$∑$", "前$$π$$"] {
+            let d = doc(md);
+            let plain = d.plain_text();
+            let formulas = formulas_of(&d);
+            let hay = sourced(&plain, &formulas);
+            let near_end = plain.encode_utf16().count() as u32;
+            assert_eq!(locate(&plain, &hay, "$", Some(near_end)), None, "{md:?}");
+            assert_eq!(
+                selected(
+                    &d,
+                    &Source::Markdown(md.to_owned()),
+                    &Reported {
+                        text: "$".into(),
+                        start: Some(near_end),
+                    },
+                    TextSelectionFormat::Markdown,
+                ),
+                "\\$",
+                "{md:?}"
+            );
+        }
+        assert_eq!(sel("$α$", "$α$", TextSelectionFormat::Markdown), "$α$");
+        assert_eq!(sel("$α$", "α$", TextSelectionFormat::Markdown), "$α$");
+        assert_eq!(
+            sel("$α$", "$α$", TextSelectionFormat::Html),
+            "<p><span class=\"math\">$α$</span></p>"
+        );
+        assert_eq!(sel("值=$∑$", "$∑$", TextSelectionFormat::Markdown), "$∑$");
+        assert_eq!(sel("值=$∑$", "∑$", TextSelectionFormat::Markdown), "$∑$");
+        assert_eq!(sel("前$$π$$", "$π$", TextSelectionFormat::Markdown), "$π$");
+
+        // Adjacent inline formulas ending in multi-byte characters.
+        let adjacent = Document::new(vec![Block::paragraph(vec![
+            Inline::text("a "),
+            Inline::Math { tex: "α".into() },
+            Inline::Math { tex: "π".into() },
+            Inline::text(" b"),
+        ])]);
+        let plain = adjacent.plain_text();
+        let formulas = formulas_of(&adjacent);
+        let hay = sourced(&plain, &formulas);
+        assert_eq!(locate(&plain, &hay, "$α$", None), Some((2, 4)));
+        assert_eq!(locate(&plain, &hay, "$π$", None), Some((4, 6)));
+        assert_eq!(locate(&plain, &hay, "$$", None), None);
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$α$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$α$"
+        );
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$π$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$π$"
+        );
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "\\$\\$"
+        );
+
+        // Display/block formula containing multi-byte UTF-8 characters.
+        let block_md = "前\n\n$$\nα + ∑\n$$\n\n中";
+        assert_eq!(
+            sel(block_md, "前\n中", TextSelectionFormat::Markdown),
+            block_md
+        );
+        assert_eq!(
+            sel(block_md, "\n中", TextSelectionFormat::Markdown),
+            "$$\nα + ∑\n$$\n\n中"
+        );
+        assert_eq!(
+            sel(block_md, "前\n", TextSelectionFormat::Markdown),
+            "前\n\n$$\nα + ∑\n$$"
+        );
+        assert_eq!(
+            sel(block_md, "α + ∑", TextSelectionFormat::Markdown),
+            "$$\nα + ∑\n$$"
         );
     }
 }

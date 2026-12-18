@@ -82,7 +82,7 @@ is an entity the dock holds, and reconciliation against the `NodeId` cache keeps
 tab groups are rendered by the area for each `NodeId` and the panels by the app for each `PanelId`, and both survive
 every edit that keeps them.
 
-The other parts the app draws are render props as well (`renderTab`, `renderDragPreview` and `renderToolbar` (the toolbar at the end of a group's tab bar, for its displayed tab) with a `DockTab`,
+The other parts the app draws are render props as well (`renderTab`, `renderDragPreview` and `renderToolbar` (the toolbar at the end of a group's tab bar, for its displayed tab), `renderTabBarPrefix` (what the bar starts with, before the tabs) with a `DockTab`,
 `renderDropIndicator` with a `DockDropIndicator`, `renderDock` with a `DockInfo`, `renderEmpty`), and every part
 takes `<part>Class` / `<part>Style` (group, tab bar, tab, content, drop indicator, handle, handle thumb, dock, and
 compact's drawer, sheet and backdrop). The drop indicator moves natively: when its target changes the area asks for a
@@ -98,7 +98,7 @@ platform: a press from a pointer (a mouse, a trackpad, a pen hovering: anything 
 it), and every press on the desktop OSes (a touchscreen laptop's finger too), drags once it moves `DRAG_SLOP` (4
 points) from where it went down; a finger's press on iOS and Android only after a long press armed it, so a swipe
 over the tabs scrolls them: a bar's tabs are a row in a horizontal scroll view (`tab_group.rs` `tab_strip`), and the
-tab that becomes the displayed one reveals itself there. An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
+tab that becomes the displayed one reveals itself there, and again when the strip narrows (the strip's laid-out width is a signal its tabs track; a strip that widens is left where the user scrolled it). An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
 desktop does. In a terminal a tab also claims with `TouchClaim::on_pan`, and only there: a terminal's pointer scrolls a
 scroll view by dragging it and would take the tabs' before the `claim_touches(on_move)` above is answered, so the
 platform has to recognize the drag itself. The desktops' pointers do not drag a scroll view, so they keep the one
@@ -108,12 +108,29 @@ The grant starts the drag: every group's tab bar, tabs and content frame are mea
 view's coordinates in one task, answered with the next commit. Each move resolves the target from those bounds: over
 a tab bar, the slot between the tabs the pointer is past (counted without the dragged tab); over a content frame, its
 middle merges and its outer 35% on each side splits (`split_placement_at`), except back onto its own group when that would change
-nothing. The drop indicator part covers what the panel would take in the target group
-(`DropPlaceholderBounds::for_placement`): it is one overlay in the root view, under the drag preview (overlays stack
+nothing. Over a content frame the drop indicator part covers what the panel would take in the target group
+(`DropPlaceholderBounds::for_placement`); over a tab bar (the compact strip's too) the target carries an insertion
+line instead (`DropAt::line`, `tab_group.rs` `slot_line`: 2 points across, the bar's height, centered on the boundary
+between the measured tabs around the slot, kept inside the bar; horizontal on a vertical bar), drawn by `drop_line` in
+the theme's `ring` color (in a terminal, which draws no fills, one Cell across with a border in `terminal::ACCENT`:
+`│` across a row of tabs, `─` down a column), and neither the indicator nor
+`renderDropIndicator` is drawn for it. Each is one overlay in the root view, under the drag preview (overlays stack
 in the order they open, and the indicator opens once the drag has a target, so the preview is mounted again after it, a
 row keyed by `AreaCx::indicator_shown`: a region run again keeps its node and its place), placed with the content frame the drag measured, so it draws above the handles, whose lines lie over
 the edges of the groups beside them, and no frame clips it, and the release applies one move (`PaneTree::move_panel` within a tree,
-detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing.
+detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing, and so does
+Escape: while a drag runs the area binds it (`tab_group.rs` `cancel_drag_on_escape`, `When::Always` and
+`OverFocused::Always`, so a focused field's own Escape does not keep it), the indicator, line and preview go, and the
+held pointer's moves and release do nothing. With no drag the binding is gone and Escape reaches what else takes it.
+An open overlay's Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
+and stays open; with no drag it dismisses the drawer.
+A release with no target past the root view's edges (the size `watch_measure` reports, kept in `AreaCx::root`) is a
+tab dropped outside the window: on the desktops it reports `onPanelDropOutside` with the panel and
+the window's `contentBounds.origin` plus the pointer as the screen point (the window kept from `current_window()` when
+the area rendered). Linux gives `None`: GTK 4 reports every window's content at the origin (Wayland never tells a client
+where its window is). A modal starts its own page coordinates, so an area whose root view is narrower than the window's
+reported `contentBounds` (a `Dialog`; the title bar changes only the height) reports nothing. The layout does not change; the app opens a window for the panel itself (`Window.open`). Drags
+between windows and out to other apps are not supported (#5649, #5474).
 In a terminal a press on a tab arms its drag at once, as on the desktops (a terminal's pointer is a mouse), and the
 area grows into its parent's room (`flex-grow: 1`: a terminal keeps no percentage height for a box of content); a
 bottom dock's size is its basis in the column (its rows), and each dock keeps a Cell on the edge its handle hugs for
@@ -123,8 +140,10 @@ region's outer Cells, over what the group shows, which is not cleared; it has no
 indicator parts, and it jumps from Cell to Cell instead of easing (`tab_group.rs` `drop_indicator`).
 
 The rules of what may move are `Area::groups`', as `gpui-base`'s: a locked or zoomed area rearranges nothing, and a
-group with nothing beside it in its tree cannot give its last visible panel away (dragging or closing it would empty
-the region). Selecting tabs, resizing and toggling docks work in a locked area.
+group with nothing beside it in its tree cannot close its last visible panel, nor drag it out of the center (that would
+empty the center). Unlike `gpui-base`, a dock's last panel can be dragged out, as an editor's panel gives its last view
+away: the dock keeps its `open` and size but takes no room while it is empty (`Area::is_dock_empty`, the dock frame and
+the compact drawer hide), and shows again when a panel is added to it. Selecting tabs, resizing and toggling docks work in a locked area.
 
 ## Docks
 
@@ -214,7 +233,8 @@ panel where it was, and the app persists one layout.
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
   only drag ends and screen readers' steps report (`onResize`), never a resize of the group or a panel shown or
-  hidden.
+  hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
+  sizes).
 - `ResizeHandle` (Rust only) is the same band on a container's edge (`HandleEdge::Leading` / `Trailing` hug it from
   inside, as a clipping dock frame needs), reporting `on_drag_start`, `on_drag_move(offset)` and
   `on_drag_end(offset)`; the dock's edges use it.
@@ -230,11 +250,13 @@ panel where it was, and the app persists one layout.
 
 `nsh/base`'s `SplitView` (`crates/nsh-base/src/split_view.rs`, its module doc the long version) is two or three columns
 of the app's `NavStack`s: `sidebar`, an optional `content` and `detail` (slots), with `columnVisibility` (`automatic`,
-`all`, `doubleColumn`, `detailOnly`, SwiftUI's `NavigationSplitViewVisibility`) and `onColumnVisibilityChange`. The value
-is controlled as `Sheet`'s `open` is: the component keeps its own without one, and a change the app does not take
-is shown again once the app has answered (`after_answer`), except under `automatic`, which keeps what the user
-shows. Where the room is compact one column shows, the first the visibility shows (`automatic` the sidebar):
-`ColumnVisibility::compact_column`.
+`all`, `doubleColumn`, `detailOnly`, SwiftUI's `NavigationSplitViewVisibility`), `onColumnVisibilityChange`, and
+optional `sidebarWidth` / `contentWidth` (`SplitColumnWidth`: a preferred `ideal` number or `{ min?, ideal?, max? }`,
+normalized so non-positive/non-finite fields are unset, `min > max` shrinks `min` to `max`, and `ideal` clamps into
+`[min, max]`). The visibility value is controlled as `Sheet`'s `open` is: the component keeps its own without one, and
+a change the app does not take is shown again once the app has answered (`after_answer`), except under `automatic`,
+which keeps what the user shows. Where the room is compact one column shows, the first the visibility shows
+(`automatic` the sidebar): `ColumnVisibility::compact_column`, and configured column widths are ignored.
 
 - **iOS and Mac Catalyst**: a `UISplitViewController` (`crates/nsh-platform-ios/src/split.rs`), the native component
   `SPLIT_VIEW_COMPONENT` (`nsh/split-view`). The view renders one wrapper per column, in column order, each placing
@@ -257,13 +279,12 @@ shows. Where the room is compact one column shows, the first the visibility show
   back. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the split's place
   (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or of the
   compact stack, collapsed) has `hidesBottomBarWhenPushed`.
-- **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own and
-  `resizable` off: its docks have no handle, and its splits provide `ShowHandles(false)` to the group they make,
-  which then places no handles, nothing a pointer drags or a screen reader adjusts; the group provides handles again
-  to its panels' content), rendered in the split's own view so the slots it
-  places in the panels are its own. The full layout is the sidebar in the left dock and the content and the detail
-  splitting the center, at fixed widths (`SIDEBAR_WIDTH`, `CONTENT_WIDTH`: iPadOS's defaults); the compact one is
-  one tab group of every column, showing the first the visibility shows; no tab bar shows. The split passes the
+- **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own, `resizable`
+  on, and crate-private per-column `AreaBounds`), rendered in the split's own view so the slots it places in the panels
+  are its own. The full layout is the sidebar in the left dock and the content and the detail splitting the center,
+  starting at `sidebarWidth` / `contentWidth` (`SIDEBAR_WIDTH` 200 / `CONTENT_WIDTH` 320 when unset) and clamped during
+  user resizing to their `[min, max]` bounds; the compact one is one tab group of every column, showing the first the
+  visibility shows; no tab bar shows. The split passes the
   area its `compact`: the window's horizontal size class (`horizontal_size_class()`, below 600 points of its width),
   not the area's own width, as UIKit collapses a split by its size class, so the app decides what a selection does
   by the same value on every platform. The two layouts are made once with their ids (`Layouts`), so a change of what

@@ -46,7 +46,9 @@ impl EventLog {
             stop: None,
             observed,
             observed_idle: false,
-            wakes: self.subscribe_commits(),
+            wakes: self
+                .commits
+                .subscribe_topic(crate::CommitTopic::Deployments),
         })
     }
     /// Head identity only. Exact bytes are loaded separately at that immutable

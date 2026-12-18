@@ -3,7 +3,10 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak as SyncWeak},
+};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -43,6 +46,8 @@ pub(crate) struct NshViewIvars {
     /// The events the app listens to, which key handling reads without the
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
+    drop_contents: RefCell<Option<Box<crate::file_drop::Destination>>>,
+    url_drop: RefCell<Option<Arc<()>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -55,6 +60,11 @@ pub(crate) struct NshViewIvars {
     /// `clipPath`: outside it, touches reach neither the view nor its
     /// subviews.
     clip: std::cell::Cell<Option<ClipInset>>,
+    /// The view that holds the children inside interactive glass
+    /// (`Decor::set_glass`): a touch on it, between the children, is a touch
+    /// on this view, which must land inside the glass for it to react.
+    glass: RefCell<Option<Retained<UIView>>>,
+    glass_overflow: std::cell::Cell<bool>,
     /// An `increment` / `decrement` reported whose value has not arrived
     /// yet, and the value VoiceOver read since (`Some` once it asked).
     step: RefCell<Option<Option<String>>>,
@@ -179,11 +189,13 @@ define_class!(
         /// The same stop is a UIKit focus item, so the system's own Tab
         /// traversal reaches it from the window's initial focus (where
         /// available) and the focus engine follows the responder where it
-        /// is visible: the engine passes over a transparent one, as Tab
-        /// does.
+        /// is visible: the engine passes over a transparent one, and one
+        /// inside a `disabled` view, as Tab does.
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
-            self.is_focus_stop() && crate::keyboard::visible(self)
+            self.is_focus_stop()
+                && crate::keyboard::visible(self)
+                && !crate::keyboard::in_disabled_subtree(self)
         }
 
         /// UIKit focus entered or left this item: the first responder
@@ -380,15 +392,30 @@ impl NshView {
             }
             PointerEvents::Auto => hit(),
             PointerEvents::None => None,
-            PointerEvents::BoxNone => {
-                hit().filter(|v| !std::ptr::eq::<UIView>(&**v, self.as_ref()))
-            }
+            PointerEvents::BoxNone => hit().filter(|v| !self.is_own_box(v)),
             PointerEvents::BoxOnly => {
                 let visible =
                     self.isUserInteractionEnabled() && !self.isHidden() && self.alpha() > 0.01;
-                (visible && self.inside(point, event)).then(|| Retained::into_super(self.retain()))
+                (visible && self.inside(point, event)).then(|| {
+                    // Inside interactive glass, so that it reacts as well.
+                    let glass = self.ivars().glass.borrow().clone();
+                    glass.unwrap_or_else(|| Retained::into_super(self.retain()))
+                })
             }
         }
+    }
+
+    /// Whether `hit` is this view's own box rather than one of its children:
+    /// the view itself, or its interactive glass up to the view that holds
+    /// the children in it.
+    fn is_own_box(&self, hit: &UIView) -> bool {
+        std::ptr::eq::<UIView>(hit, self.as_ref())
+            || self
+                .ivars()
+                .glass
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| std::ptr::eq::<UIView>(hit, &**g) || g.isDescendantOfView(hit))
     }
 
     /// The point is outside the view (and its hit slop) but in the area
@@ -412,7 +439,13 @@ impl NshView {
     /// topmost subview with a target under the point; never the view itself
     /// (the point is outside it).
     fn hit_overflow(&self, point: CGPoint, event: Option<&UIEvent>) -> Option<Retained<UIView>> {
-        let subviews = self.subviews();
+        // UIKit rejects the point at both the effect view and its holder.
+        // Only a rectangular, unclipped container lets us skip those boxes.
+        let subviews = match self.ivars().glass.borrow().as_deref() {
+            Some(holder) if self.ivars().glass_overflow.get() => holder.subviews(),
+            Some(_) => return None,
+            None => self.subviews(),
+        };
         for i in (0..subviews.count()).rev() {
             let sub = subviews.objectAtIndex(i);
             let local = self.convertPoint_toView(point, Some(&sub));
@@ -580,6 +613,9 @@ impl NshView {
 
     /// Sets the touch, accessibility and test properties.
     pub(crate) fn set_props(&self, props: ViewProps, control: &EngineControl) {
+        if self.ivars().props.borrow().native_id != props.native_id {
+            self.cancel_url_drop();
+        }
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
@@ -598,6 +634,84 @@ impl NshView {
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
+        if !events.contains(EventKind::FileDrop) {
+            self.cancel_url_drop();
+        }
+        if !events.contains(EventKind::FileDrop)
+            && let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut()
+        {
+            drop.pending = None;
+        }
+    }
+
+    pub(crate) fn set_drop_request(&self, request: Option<Arc<nsh_core::picker::FilePickRequest>>) {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        if matches!((&*current, &request), (Some(d), Some(r)) if Arc::ptr_eq(&d.request, r)) {
+            return;
+        }
+        if current.is_some() || request.is_some() {
+            self.cancel_url_drop();
+        }
+        *current = request.map(|request| {
+            Box::new(crate::file_drop::Destination {
+                request,
+                pending: None,
+            })
+        });
+    }
+
+    pub(crate) fn drop_offer(
+        &self,
+        session: &objc2::runtime::AnyObject,
+    ) -> Option<crate::file_drop::Offer> {
+        let limit = self
+            .ivars()
+            .drop_contents
+            .borrow()
+            .as_ref()
+            .map(|drop| drop.request.limit as usize);
+        crate::file_drop::offer(session, self.events(), limit)
+    }
+
+    pub(crate) fn cancel_url_drop(&self) {
+        self.ivars().url_drop.borrow_mut().take();
+    }
+
+    pub(crate) fn begin_url_drop(&self) -> SyncWeak<()> {
+        let mut current = self.ivars().url_drop.borrow_mut();
+        Arc::downgrade(current.get_or_insert_with(|| Arc::new(())))
+    }
+
+    pub(crate) fn valid_url_drop(&self, token: &SyncWeak<()>) -> bool {
+        self.ivars()
+            .url_drop
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| token.ptr_eq(&Arc::downgrade(current)))
+    }
+
+    pub(crate) fn begin_drop(
+        &self,
+        count: usize,
+    ) -> (
+        Arc<nsh_core::picker::FilePickRequest>,
+        SyncWeak<crate::file_drop::Pending>,
+    ) {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let drop = current.as_mut().expect("registered contents destination");
+        let batch = std::sync::Mutex::new(crate::file_drop::Reading::new(count));
+        let token = Arc::downgrade(drop.pending.insert(Arc::new(batch)));
+        (drop.request.clone(), token)
+    }
+
+    pub(crate) fn finish_drop(&self, token: &SyncWeak<crate::file_drop::Pending>) -> bool {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let Some(drop) = current.as_mut() else {
+            return false;
+        };
+        drop.pending
+            .take_if(|t| token.ptr_eq(&Arc::downgrade(t)))
+            .is_some()
     }
 
     /// A `focusable` view that takes no presses (one that takes keys) gets
@@ -735,6 +849,16 @@ impl NshView {
     /// `clipPath`: where touches reach the view and its subviews.
     pub(crate) fn set_clip_path(&self, clip: Option<ClipInset>) {
         self.ivars().clip.set(clip);
+    }
+
+    /// The view that holds the children inside interactive glass, while
+    /// there is one.
+    pub(crate) fn set_glass(&self, glass: Option<Retained<UIView>>) {
+        self.ivars().glass.replace(glass);
+    }
+
+    pub(crate) fn set_glass_overflow(&self, visible: bool) {
+        self.ivars().glass_overflow.set(visible);
     }
 
     /// Replaces the label of the props set last (`MountItem::AccessibilityLabel`).
@@ -898,6 +1022,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
                 UIAccessibilityTraitHeader
             }
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
+            // UIKit has no status trait; a view given the role keeps no trait of
+            // its own (unlike `Summary`, which marks an app-launch summary).
+            AccessibilityRole::Status => UIAccessibilityTraitNone,
             AccessibilityRole::Progressbar | AccessibilityRole::Timer => {
                 UIAccessibilityTraitUpdatesFrequently
             }
@@ -1008,6 +1135,72 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn committed_url_drops_survive_each_other_but_not_rebinding() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let view = NshView::new(mtm);
+        let first = view.begin_url_drop();
+        let second = view.begin_url_drop();
+        assert!(view.valid_url_drop(&second));
+        assert!(view.valid_url_drop(&first));
+        let before_rebind = view.begin_url_drop();
+        view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
+        view.set_drop_request(None);
+        assert!(!view.valid_url_drop(&before_rebind));
+        let before_listener_removed = view.begin_url_drop();
+        view.set_events(EventMask::default());
+        assert!(!view.valid_url_drop(&before_listener_removed));
+    }
+
+    #[test]
+    #[ignore = "requires an iOS 26 UIKit main-thread harness"]
+    fn glass_overflow_hits_frontmost_child_only_when_visible() {
+        use crate::decor::{Decor, Kind};
+        use nsh_core::ViewStyle;
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let view = NshView::new(mtm);
+        view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(40.0, 40.0)));
+        view.set_overflow(Some(CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0))));
+        let back = UIView::new(mtm);
+        let front = UIView::new(mtm);
+        for child in [&back, &front] {
+            child.setFrame(CGRect::new(
+                CGPoint::new(50.0, 0.0),
+                CGSize::new(20.0, 20.0),
+            ));
+            view.addSubview(child);
+        }
+        let mut decor = Decor::default();
+        let mut style = ViewStyle {
+            glass_container_spacing: Points(16.0),
+            ..ViewStyle::default()
+        };
+        let mut apply = |s: &ViewStyle| decor.apply(&view, Kind::View, s, s.background_color, mtm);
+        let hit = || view.hitTest_withEvent(CGPoint::new(60.0, 10.0), None);
+        apply(&style);
+        assert_eq!(hit().as_deref(), Some(&*front));
+        front.setHidden(true);
+        view.ivars().props.borrow_mut().pointer_events = PointerEvents::BoxNone;
+        assert_eq!(hit().as_deref(), Some(&*back));
+        for mode in [PointerEvents::BoxOnly, PointerEvents::None] {
+            view.ivars().props.borrow_mut().pointer_events = mode;
+            assert!(hit().is_none());
+        }
+        view.ivars().props.borrow_mut().pointer_events = PointerEvents::Auto;
+        style.overflow_hidden = true;
+        apply(&style);
+        assert!(hit().is_none());
+        style.overflow_hidden = false;
+        style.border_radius = Points(8.0);
+        apply(&style);
+        assert!(hit().is_none());
+        style.border_radius = Points::ZERO;
+        apply(&style);
+        assert_eq!(hit().as_deref(), Some(&*back));
+    }
+
     fn props(role: AccessibilityRole, actions: &[&str]) -> ViewProps {
         let mut props = ViewProps::default();
         props.accessibility.role = role;
@@ -1048,6 +1241,8 @@ mod tests {
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
+        // UIKit has no status trait to give a status element.
+        assert_eq!(traits_of(AccessibilityRole::Status, &[]), 0);
         // Without them every role keeps its traits.
         assert_eq!(traits_of(AccessibilityRole::Image, &[]), image);
         assert_eq!(

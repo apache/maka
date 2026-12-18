@@ -8,7 +8,7 @@ demo: el-list
 
 # List
 
-`List` 用来展示很长或无上限的数据。视口附近的行才真正存在：用户滚动时，离开视口的行会被回收，用来显示新进入的行。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，所以滚动一个上千项的列表，开销和二十项的列表相当。Rust 用 `virtual_list(count, |at| row)` 创建，TSX 用从 `nsh` 导入的 `<List>`。
+`List` 用来展示很长或无上限的数据。视口附近的行才真正存在：用户滚动时，离开视口的行会被回收，用来显示新进入的行。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，所以滚动一个上千项的列表，开销和二十项的列表相当。Rust 用 `list(count, |at| row)` 创建，TSX 用从 `nsh` 导入的 `<List>`。
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -50,7 +50,7 @@ fn app() -> impl IntoElement {
     let contacts = signal(
         (0..1000).map(|i| Contact { id: i, name: format!("联系人 {}", i + 1) }).collect::<Vec<_>>(),
     );
-    virtual_list(move || contacts.with(|c| c.len()), move |at| {
+    list(move || contacts.with(|c| c.len()), move |at| {
         view().h(px(56.0)).px_4().justify_center().child(
             text(move || contacts.with(|c| format!("{}. {}", at.index() + 1, c[at.index()].name)))
                 .text_base(),
@@ -61,7 +61,7 @@ fn app() -> impl IntoElement {
 }
 ```
 
-在 TSX 中，`List` 是泛型组件：`List<T>` 会检查 `each` 与行函数的条目类型是否一致，TypeScript 会从 `each` 推断出条目类型（参见 [List API](../modules/nsh-list.md)）。在 Rust 中，`virtual_list` 接收行数（一个值、signal 或闭包：列表就地增减）和在某个 `Position` 构建行的函数；行通过 `at.index()` 读取组件的数据。
+在 TSX 中，`List` 是泛型组件：`List<T>` 会检查 `each` 与行函数的条目类型是否一致，TypeScript 会从 `each` 推断出条目类型（参见 [List API](../modules/nsh-list.md)）。在 Rust 中，`list` 接收行数（一个值、signal 或闭包：列表就地增减）和在某个 `Position` 构建行的函数；行通过 `at.index()` 读取组件的数据。
 
 如果列表很短、所有行都应该存在（设置页、表单），在[滚动视图](./scroll.md)里用 [`Each`](./control-flow.md) 更简单。分组表格样式的列表见[设置风格的列表](../docs/lists.md#a-settings-style-list)。[列表指南](../docs/lists.md) 介绍了常见模式：无限加载、聊天、分组。
 
@@ -76,7 +76,7 @@ fn app() -> impl IntoElement {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| {
+list(move || messages.with(|m| m.len()), move |at| {
     text(move || messages.with(|m| m[at.index()].body.clone()))
 })
 ```
@@ -89,14 +89,14 @@ virtual_list(move || messages.with(|m| m.len()), move |at| {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | 条目。 |
-| `children` | `virtual_list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一行。 |
+| `each` | `list(count, ..)` | `readonly T[] \| ReadonlyListSource<T>` | | 条目数组，或通过 `at(index)` 按需读取行的不可变索引快照。 |
+| `children` | `list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一行。 |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | 尚未测量的条目尺寸（点）。估值越接近，滚动条越稳定。 |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`：列表在自己的滚动视图中滚动。`"parent"`：列表没有自己的滚动视图，以完整长度排在父视图的布局中，只渲染外层滚动视图视口附近的行，随页面一起滚动（见[页面中的列表](../docs/lists.md#页面中的列表viewportparent)）。在列表创建时确定。 |
 | `numColumns` | `.columns(n)` | `number` | `1` | 每行的条目数（纵向列表）。 |
 | `inverted` | `.inverted()` | `boolean` | `false` | 从末端开始布局，第 0 项在最后（聊天样式）：初始滚动到末端，内容变化时保持与末端的距离。 |
-| `maintainVisibleContentPosition` | `.follow_end(px(threshold))` | `{ autoscrollToBottomThreshold?: number }` | | 用于非倒序列表：位于内容末端或距末端不超过该点数时，内容增长或视口缩小时列表保持在末端；向上滚得更远时，可见内容保持不动。 |
+| `maintainVisibleContentPosition` | `.follow_end(px(threshold))`、`.follow_end_animated(animated)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | 用于非倒序列表：位于内容末端或距末端不超过该点数时，内容增长或视口缩小时列表保持在末端；向上滚得更远时，可见内容保持不动。设置 `animated` 后，末端一次后移达到列表高度的四分之一或更多时，以动画滚动跟随。 |
 | `stickyHeaderIndices` | `.sticky_header_indices([..])` | `number[]` | | 滚动经过时吸附在起始端的条目（单列、非倒序）。 |
 | `contentStyle` | `.content_padding(..)`、`.content_padding_x(..)`、`.row_gap(..)`、`.column_gap(..)` 等 | `ListContentStyle` | | 内容的内边距和间距（点）：`padding`、`paddingHorizontal`、`paddingVertical`、`paddingTop`、`paddingRight`、`paddingBottom`、`paddingLeft`、`gap`、`rowGap`、`columnGap`。`alignItems` 在交叉轴上对齐单元格：`stretch`（默认）、`flex-start`、`center` 或 `flex-end`。 |
 | `contentClass` | | `string` | | 以类名给出的内容内边距、间距和交叉轴对齐（`p-*`、`gap-*`、`items-start`、`items-center`、`items-end`、`items-stretch`）；`contentStyle` 优先。 |
@@ -106,11 +106,12 @@ virtual_list(move || messages.with(|m| m.len()), move |at| {
 | `separator` | `.separator(\|\| el)` | `ListSlot` | | 条目之间的分隔（单列）。 |
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | 第一帧之前先滚动到该条目。 |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | 首帧前滚动到末尾并在行高测量时保持末尾位置。短内容从顶部排列；TSX 中优先于 `initialScrollIndex`；Rust 中最后调用的初始滚动方法生效。 |
-| `keyExtractor` | `.keys(\|\| ids)` | `(item: T, index: number) => string` | `item.key`、`item.id` 或索引 | 条目在可见性 token 中的 key。在 Rust 中是各行的标识，前面的行增删时，行保留自己的单元格和尺寸。在 TSX 中，key 相同的行就算 `each` 换成了新对象也视为同一行，因此重建行数据（例如在 `computed` 里）不会丢掉行高和阅读位置；不设置时按对象是否相同比较。 |
+| `keyExtractor` | `.keys(\|\| ids)` | `(item: T, index: number) => string` | `item.key`、`item.id` 或索引 | 条目在可见性 token 中的 key，在 TSX 中也是选区 `anchor` / `focus` 中的 key（[文字选择](./text-selection.md)；Rust 列表的行按下标命名）。在 Rust 中是各行的标识，前面的行增删时，行保留自己的单元格和尺寸。在 TSX 中，key 相同的行就算 `each` 换成了新对象也视为同一行，因此重建行数据（例如在 `computed` 里）不会丢掉行高和阅读位置；不设置时按对象是否相同比较。 |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | 快到末端了：加载更多。 |
 | `loadMoreThreshold` | `.load_more_threshold(viewports)` | `number` | `1` | 距末端多近（以视口为单位）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 用户或滚动命令移动列表后快到开头了：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(viewports)` | `number` | `1` | 距开头多近（以视口为单位）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `.on_prefetch(..)` | `(e: { first: number; last: number }) => void` | | 沿滚动方向、在已渲染的行之后即将出现第 `first` 到 `last` 项：现在就预热它们的图片（`Image.prefetch`）或准备它们的文本。 |
 | `onViewableItemsChange` | `.on_viewable_items_change(..)` | `(info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void` | | 有条目变为可见或不再可见。 |
 | `viewabilityConfig` | `.viewability(..)`、`.minimum_view_time(..)` | `ViewabilityConfig` | | 条目何时算作可见（见下文）。 |
 | `refreshing` | `.refreshing(..)` | `boolean` | | 显示下拉刷新的转圈。 |
@@ -128,10 +129,11 @@ virtual_list(move || messages.with(|m| m.len()), move |at| {
 
 所有元素通用的属性（[通用属性](./index.md#通用属性)）原样传给列表的滚动视图：`testID`、`accessibilityLabel` 等无障碍属性、样式、`onLayout`、触摸和响应者属性。UI 测试按 `testID` 找到列表，和找其他视图一样。
 
-`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold }` 与 `.minimum_view_time(..)`）：
+`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold, viewport_inset }` 与 `.minimum_view_time(..)`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `viewportInset` | `Partial<Edges>` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `number` | 条目可见部分须达到的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `number` | 条目须覆盖视口的比例，0 到 1。两个阈值都不设时，露出任何一个像素都算可见。 |
 | `minimumViewTime` | `number` | 条目须保持可见多少毫秒才会上报。 |
@@ -143,11 +145,13 @@ virtual_list(move || messages.with(|m| m.len()), move |at| {
 | 事件 | Rust | 载荷 | 时机 |
 |---|---|---|---|
 | `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移发生变化。 |
+| `onContentSizeChange` | `.on_content_size_change` | `{ size }`（`Size<Points>`） | 排版后的内容尺寸变化（在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` | 开始 / 结束拖动。 |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | 惯性滑动开始 / 结束。 |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停止。 |
 | `onLoadMore` | `.on_load_more` | 无 | 距末端不足 `loadMoreThreshold` 个视口。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start` | 无 | 滚动后距开头不足 `loadMoreAtStartThreshold` 个视口，每次接近触发一次。 |
+| `onPrefetch` | `.on_prefetch` | `{ first, last }`（`RangeInclusive<usize>`） | 沿滚动方向（列表刚打开时朝末尾）、渲染范围之外的几行内出现了新行。每行进入时报告一次；离开后再回来会再次报告，条目变化后重新开始。静止的列表不报告。 |
 | `onViewableItemsChange` | `.on_viewable_items_change` | `{ viewableItems, changed }`（`ViewableItems`） | 可见性变化。 |
 | `onRefresh` | `.on_refresh` | 无 | 下拉刷新。 |
 
@@ -188,7 +192,7 @@ let list!: ListRef;
 let visible = signal(SharedString::default());
 let list = element_ref();
 
-virtual_list(move || photos.with(|p| p.len()), move |at| {
+list(move || photos.with(|p| p.len()), move |at| {
     image(move || photos.with(|p| p[at.index()].url.clone())).h(px(120.0)).rounded(px(8.0))
 })
 .element_ref(&list)
@@ -217,7 +221,7 @@ virtual_list(move || photos.with(|p| p.len()), move |at| {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
+list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .inverted()
     .estimated_item_size(px(64.0))

@@ -1,0 +1,442 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use std::path::Path;
+use std::time::Duration;
+
+use nsh_core::{
+    EventKind, EventPayload, NodeId, Size,
+    element::Instance,
+    platform::{Environment, Idiom, Os},
+    prelude::px,
+};
+
+#[path = "fixtures/pdf_bridge.rs"]
+mod pdf_bridge;
+use pdf_bridge::{load_pdf, post, selection, wait_command};
+
+#[nsh_core::element::class]
+struct PdfViewerTestHost;
+
+#[nsh_core::element::class]
+impl PdfViewerTestHost {
+    #[getter]
+    pub fn system_locale(&self) -> String {
+        "en".into()
+    }
+}
+
+fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::Headless {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut registry = maka_workbench::bindings::ui_registry();
+    registry.value("host", || Instance::new(PdfViewerTestHost));
+    let sets = vec![nsh_base::registry(), registry];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: manifest_dir
+            .join("tests/fixtures/pdf-viewer.tsx")
+            .canonicalize()
+            .unwrap(),
+        minify: false,
+        split: false,
+        ui_sets: sets
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .map(Into::into)
+            .collect(),
+        asset_root_from: Some(manifest_dir.join("../../..")),
+        ..Default::default()
+    })
+    .unwrap();
+    let viewport = Size::new(px(760.0), px(540.0));
+    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+        viewport,
+        environment: Environment {
+            os,
+            idiom,
+            web_views,
+            ..Environment::default()
+        },
+        ui_sets: sets,
+        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+    })
+    .unwrap()
+}
+
+#[test]
+fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_desktop() {
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    let gone_timeout = Duration::from_secs(5);
+
+    app.wait_for("text:1.50 MiB").unwrap();
+    app.wait_for("text:Fit width").unwrap();
+    app.wait_for("text:100%").unwrap();
+    app.wait_for("text:fullReads=0").unwrap();
+
+    app.press("role:button[Open in default app]").unwrap();
+    app.wait_for("text:externalOpens=1").unwrap();
+
+    app.press("role:button[Mark Stale]").unwrap();
+    app.wait_for("text:This PDF changed on disk. Reload to view the latest version.")
+        .unwrap();
+    app.press("role:button[Reload]").unwrap();
+    app.wait_for_gone(
+        "text:This PDF changed on disk. Reload to view the latest version.",
+        gone_timeout,
+    )
+    .unwrap();
+
+    // Refresh failure must clear the loading overlay and surface a Retry callout.
+    app.press("role:button[Fail Next Reload]").unwrap();
+    app.wait_for("text:This PDF changed on disk. Reload to view the latest version.")
+        .unwrap();
+    app.press("role:button[Reload]").unwrap();
+    app.wait_for("text:/Disk read failed/").unwrap();
+    app.wait_for_gone("text:Loading PDF preview…", gone_timeout)
+        .unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for_gone("text:/Disk read failed/", gone_timeout)
+        .unwrap();
+
+    // Watch failure must surface the error callout rather than a misleading stale banner.
+    app.press("role:button[Fail Watch]").unwrap();
+    app.wait_for("text:/Watcher disconnected/").unwrap();
+    app.wait_for_gone(
+        "text:This PDF changed on disk. Reload to view the latest version.",
+        gone_timeout,
+    )
+    .unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for_gone("text:/Watcher disconnected/", gone_timeout)
+        .unwrap();
+
+    app.press("role:button[Open External PDF]").unwrap();
+    app.wait_for(r"text:/^/tmp/shared/manual\.pdf$/").unwrap();
+
+    app.press("role:button[Open Broken Runtime PDF]").unwrap();
+    app.wait_for("text:Viewer runtime unavailable").unwrap();
+    app.press("role:button[Reload PDF]").unwrap();
+    app.wait_for_gone("text:Viewer runtime unavailable", gone_timeout)
+        .unwrap();
+    app.wait_for("text:Loading PDF preview…").unwrap();
+
+    app.press("role:button[Open Empty PDF]").unwrap();
+    app.wait_for("text:This PDF file is empty.").unwrap();
+
+    app.press("role:button[Open Missing PDF]").unwrap();
+    app.wait_for("text:This file no longer exists.").unwrap();
+
+    app.press("role:button[Close Stage]").unwrap();
+    app.wait_for("text:Stage Closed").unwrap();
+    app.wait_for("text:fullReads=0").unwrap();
+}
+
+#[test]
+fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
+    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false);
+
+    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Format: PDF 1.7").unwrap();
+    app.wait_for("text:Size: 1.50 MiB (1,572,864 bytes)")
+        .unwrap();
+    app.wait_for("text:PDF preview runtime is unavailable in this environment.")
+        .unwrap();
+    app.wait_for("text:viewerUrlCalls=0").unwrap();
+    app.wait_for("text:fullReads=0").unwrap();
+
+    app.press("role:button[Open in default app]").unwrap();
+    app.wait_for("text:externalOpens=1").unwrap();
+}
+
+#[test]
+fn pdf_renders_graceful_summary_card_in_terminal_mode() {
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false);
+
+    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Format: PDF 1.7").unwrap();
+    app.wait_for("text:Size: 1.50 MiB (1,572,864 bytes)")
+        .unwrap();
+    app.wait_for(
+        "text:Graphical PDF preview is unavailable in terminal mode. Open this file in Maka Desktop, Web, or an external PDF viewer.",
+    )
+    .unwrap();
+    app.wait_for("text:viewerUrlCalls=0").unwrap();
+    app.wait_for("text:fullReads=0").unwrap();
+
+    app.press("role:button[Reload PDF]").unwrap();
+    app.wait_for("text:report.pdf").unwrap();
+}
+
+fn open_pdf() -> nsh_testing::Headless {
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    pdf_bridge::ready(&mut app);
+    app
+}
+
+const ASK_PAGE_1: &str = "role:button[Ask about selection · report.pdf · Page 1]";
+const ASK_PAGE_2: &str = "role:button[Ask about selection · report.pdf · Page 2]";
+const ASK_PAGE_3: &str = "role:button[Ask about selection · report.pdf · Page 3]";
+const INPUT: &str = "label:Ask about this text…";
+
+fn press_step(app: &mut nsh_testing::Headless, id: NodeId, kind: EventKind) {
+    app.engine()
+        .control()
+        .dispatch_event(id, kind, EventPayload::Press(Default::default()));
+    app.settle();
+}
+
+#[test]
+fn pdf_ask_survives_separate_native_release_and_activation_turns() {
+    let mut app = open_pdf();
+    for (seq, button) in [
+        (
+            1,
+            "role:button[Ask about selected text in report.pdf · Page 2]",
+        ),
+        (3, ASK_PAGE_2),
+    ] {
+        post(&mut app, selection(1, seq, 2));
+        app.wait_for(button).unwrap();
+        let id = app.screen().press_target(button).unwrap().unwrap();
+        press_step(&mut app, id, EventKind::PressDown);
+        if seq == 1 {
+            post(
+                &mut app,
+                serde_json::json!({"type":"clear","docId":1,"seq":2,"cancelPress":false}),
+            );
+        }
+        press_step(&mut app, id, EventKind::PressUp);
+        assert!(app.screen().matches(button).unwrap());
+        assert!(!app.screen().matches(INPUT).unwrap());
+        press_step(&mut app, id, EventKind::Press);
+        app.wait_for(INPUT).unwrap();
+        wait_command(
+            &mut app,
+            serde_json::json!({"type":"pin","docId":1,"seq":seq}),
+        );
+        app.press("role:button[Cancel]").unwrap();
+        app.wait_for_gone(INPUT, Duration::from_secs(2)).unwrap();
+    }
+}
+
+#[test]
+fn pdf_docking_on_release_hides_the_float_but_preserves_a_later_native_press() {
+    let mut app = open_pdf();
+    let floating = "role:button[Ask about selected text in report.pdf · Page 2]";
+    for (seq, button, activate) in [
+        (1, ASK_PAGE_2, false),
+        (2, floating, false),
+        (3, floating, true),
+    ] {
+        post(&mut app, selection(1, seq, 2));
+        app.wait_for(floating).unwrap();
+        let id = app.screen().press_target(button).unwrap().unwrap();
+        press_step(&mut app, id, EventKind::PressDown);
+        post(
+            &mut app,
+            serde_json::json!({"type":"dock","docId":1,"seq":seq}),
+        );
+        if activate {
+            post(
+                &mut app,
+                serde_json::json!({"type":"clear","docId":1,"seq":seq+1,"cancelPress":false}),
+            );
+        }
+        press_step(&mut app, id, EventKind::PressUp);
+        assert!(!app.screen().matches(floating).unwrap());
+        assert!(!app.screen().matches(INPUT).unwrap());
+        if activate {
+            press_step(&mut app, id, EventKind::Press);
+        } else {
+            app.press(ASK_PAGE_2).unwrap();
+        }
+        app.wait_for(INPUT).unwrap();
+        wait_command(
+            &mut app,
+            serde_json::json!({"type":"pin","docId":1,"seq":seq}),
+        );
+        app.press("role:button[Cancel]").unwrap();
+        app.wait_for_gone(INPUT, Duration::from_secs(2)).unwrap();
+    }
+}
+
+#[test]
+fn pdf_losing_the_selection_during_a_native_press_cancels_the_question() {
+    let mut app = open_pdf();
+    post(&mut app, selection(1, 1, 2));
+    app.wait_for(ASK_PAGE_2).unwrap();
+    let id = app.screen().press_target(ASK_PAGE_2).unwrap().unwrap();
+    press_step(&mut app, id, EventKind::PressDown);
+    post(
+        &mut app,
+        serde_json::json!({"type":"clear","docId":1,"seq":2}),
+    );
+    press_step(&mut app, id, EventKind::PressUp);
+    press_step(&mut app, id, EventKind::Press);
+    assert!(!app.screen().matches(ASK_PAGE_2).unwrap());
+    assert!(!app.screen().matches(INPUT).unwrap());
+    post(&mut app, selection(1, 3, 1));
+    app.press(ASK_PAGE_1).unwrap();
+    app.wait_for("text:Quoted · report.pdf · Page 1").unwrap();
+}
+
+#[test]
+fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_acceptance() {
+    let mut app = open_pdf();
+    app.wait_for("role:button[Ask about this file]").unwrap();
+    post(&mut app, selection(1, 2, 2));
+    app.wait_for(ASK_PAGE_2).unwrap();
+    post(
+        &mut app,
+        serde_json::json!({"type":"clear","docId":1,"seq":1}),
+    );
+    app.press("role:button[Ask about selected text in report.pdf · Page 2]")
+        .unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"pin","docId":1,"seq":2}),
+    );
+    app.type_text(INPUT, "When?").unwrap();
+    post(
+        &mut app,
+        serde_json::json!({"type":"clear","docId":1,"seq":3}),
+    );
+    post(&mut app, selection(1, 4, 3));
+    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.wait_for("text:Idle").unwrap();
+    app.wait_for("text:rangeReads=1").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:send / When? / report.pdf · Page 2 / Notice within 30 days.")
+        .unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"release","docId":1,"seq":2}),
+    );
+    app.wait_for("text:fullReads=0").unwrap();
+    app.wait_for("text:rangeReads=2").unwrap();
+    app.wait_for(ASK_PAGE_3).unwrap();
+    assert!(!app.shows(INPUT));
+    app.press(ASK_PAGE_3).unwrap();
+    app.wait_for("text:Quoted · report.pdf · Page 3").unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"pin","docId":1,"seq":4}),
+    );
+    app.press("role:button[Cancel]").unwrap();
+    assert!(!app.shows(ASK_PAGE_3));
+}
+
+#[test]
+fn pdf_cancel_restores_only_a_still_selected_passage() {
+    let mut app = open_pdf();
+    post(&mut app, selection(1, 1, 2));
+    app.press(ASK_PAGE_2).unwrap();
+    post(&mut app, selection(1, 2, 1));
+    post(
+        &mut app,
+        serde_json::json!({"type":"open_ask","docId":1,"seq":2}),
+    );
+    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    assert!(!app.shows(ASK_PAGE_1));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for(ASK_PAGE_1).unwrap();
+    post(
+        &mut app,
+        serde_json::json!({"type":"open_ask","docId":1,"seq":2}),
+    );
+    app.wait_for("text:Quoted · report.pdf · Page 1").unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"pin","docId":1,"seq":2}),
+    );
+    post(&mut app, selection(1, 3, 3));
+    post(
+        &mut app,
+        serde_json::json!({"type":"clear","docId":1,"seq":4}),
+    );
+    app.press("role:button[Cancel]").unwrap();
+    assert!(!app.shows(ASK_PAGE_3));
+    app.wait_for("text:Idle").unwrap();
+}
+
+#[test]
+fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
+    let mut app = open_pdf();
+    post(&mut app, selection(1, 1, 3));
+    app.wait_for(ASK_PAGE_3).unwrap();
+    post(&mut app, selection(1, 2, 4));
+    app.wait_for_gone(ASK_PAGE_3, Duration::from_secs(5))
+        .unwrap();
+    post(
+        &mut app,
+        serde_json::json!({"type":"blocked","docId":1,"seq":3,"reason":"page"}),
+    );
+    app.wait_for("text:Select text on a single PDF page.")
+        .unwrap();
+    post(&mut app, selection(1, 4, 1));
+    app.press(ASK_PAGE_1).unwrap();
+    app.type_text(INPUT, "Keep this").unwrap();
+    post(&mut app, selection(1, 5, 2));
+    app.press("text:Mark Stale").unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"clear_selection","docId":1,"seq":5}),
+    );
+    app.wait_for("text:Select text again to use your unsent question.")
+        .unwrap();
+    app.press("role:button[Reload]").unwrap();
+    load_pdf(&mut app, 2);
+    app.wait_for("text:rangeReads=3").unwrap();
+    post(&mut app, selection(1, 6, 1));
+    assert!(!app.shows(ASK_PAGE_1));
+    app.press("text:Room").unwrap();
+    post(&mut app, selection(2, 1, 3));
+    app.wait_for(ASK_PAGE_3).unwrap();
+    post(
+        &mut app,
+        serde_json::json!({"type":"open_ask","docId":2,"seq":1}),
+    );
+    app.wait_for(INPUT).unwrap();
+    assert!(!app.shows("role:button[Send]"));
+    app.press("role:button[Add to Room draft]").unwrap();
+    app.wait_for("text:insert / Keep this / report.pdf · Page 3 / Notice within 30 days.")
+        .unwrap();
+}
+
+#[test]
+fn pdf_rechecks_the_source_before_delivery_and_retains_an_unsent_question() {
+    let mut app = open_pdf();
+    post(&mut app, selection(1, 1, 2));
+    app.press(ASK_PAGE_2).unwrap();
+    app.type_text(INPUT, "Check version").unwrap();
+    app.press("text:Fail Next Read").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:/Disk read failed/").unwrap();
+    app.wait_for("text:Idle").unwrap();
+    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.press("text:Replace File").unwrap();
+    app.press("role:button[Add to draft]").unwrap();
+    app.wait_for("text:Select text again to use your unsent question.")
+        .unwrap();
+    app.wait_for("text:Idle").unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"release","docId":1,"seq":1}),
+    );
+    app.wait_for("text:fullReads=0").unwrap();
+}

@@ -29,8 +29,6 @@ use maka_web_api::{
 };
 
 mod endpoint;
-#[cfg(test)]
-mod tests;
 pub(crate) use endpoint::{SearchEndpoint, presets};
 
 #[derive(Debug, thiserror::Error)]

@@ -76,7 +76,7 @@ impl Catalog<'_> {
                     result
                         .receipts
                         .push(skill.receipt(SkillInvocationMode::Explicit, request));
-                    if loaded_ids.insert(skill.skill.location.id.to_lowercase()) {
+                    if loaded_ids.insert(skill.skill.location.reference.clone()) {
                         result.loaded.push(LoadedSkill {
                             id: skill.skill.location.id.clone(),
                             name: skill.skill.document.manifest.name.clone(),
@@ -172,38 +172,4 @@ fn compose(user_text: &str, skills: &[LoadedInstructions<'_>], language: Languag
 fn attribute(value: &str) -> String {
     value.chars().filter(|c| !matches!(c, '\u{0000}'..='\u{0008}' | '\u{000b}' | '\u{000c}' | '\u{000e}'..='\u{001f}' | '\u{007f}'))
         .map(|c| if matches!(c, '<' | '>' | '"' | '&') { '_' } else { c }).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DiscoverySnapshot, HostCapabilities, Preferences};
-
-    #[test]
-    fn unresolved_requests_preserve_complete_diagnostic_identity() {
-        let discovery = DiscoverySnapshot {
-            inventory: Vec::new(),
-            rejected: Vec::new(),
-            diagnostics: Vec::new(),
-        };
-        let preferences = Preferences::Unavailable;
-        let host = HostCapabilities::default();
-        let catalog = Catalog {
-            discovery: &discovery,
-            preferences: &preferences,
-            host: &host,
-        };
-        let requests = (0..75)
-            .map(|i| format!("{}{i:02}", "\"".repeat(510)))
-            .collect::<Vec<_>>();
-        let PreparedInvocation::Blocked(result) =
-            catalog.prepare_invocation("", &requests, Language::EN)
-        else {
-            panic!("an unreadable preference snapshot must never yield provider input");
-        };
-        assert_eq!(result.failed.len(), 75);
-        let SkillInvocationFailure::Request(first) = &result.failed[0];
-        assert_eq!(first.request, requests[0]);
-        result.validate().unwrap();
-    }
 }

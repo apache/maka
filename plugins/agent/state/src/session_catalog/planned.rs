@@ -19,7 +19,7 @@
 use super::*;
 use crate::session_history::{
     SessionHistory,
-    snapshot::{AdoptSnapshot, Snapshot},
+    snapshot::{AdoptSnapshot, IndexedRead, IndexedReadError, Snapshot, run_with_snapshot_rebuild},
 };
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 
@@ -77,14 +77,15 @@ impl SessionCatalog {
             ));
         }
         adoption.adoption()?;
-        self.data
-            .query(ReadPlanned {
+        run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadPlanned {
                 catalog: self.clone(),
                 source: source.clone(),
                 session: spec.session_id.clone(),
                 binding: spec.permission_basis.binding,
             })
-            .await
+        })
+        .await
     }
 }
 
@@ -132,7 +133,7 @@ impl PlannedCatalog {
         Ok(self)
     }
 
-    pub fn record<T: Serialize>(self, metadata: SessionRecord<T>) -> Result<Record, StoreError> {
+    pub fn record<T: Serialize>(&self, metadata: SessionRecord<T>) -> Result<Record, StoreError> {
         if metadata.id != self.session {
             return Err(invalid(
                 "planned catalog metadata belongs to another Session",
@@ -141,17 +142,22 @@ impl PlannedCatalog {
         let configuration = serde_json::to_value(&metadata.configuration)?;
         let metadata = metadata.map_configuration(|_| configuration);
         check_binding(&metadata, self.binding)?;
-        let (control_revision, lineage) = match self.control {
+        let (control_revision, lineage) = match &self.control {
             Some(ControlCommand {
                 edit: ControlEdit::EstablishLineage { lineage, .. },
                 ..
-            }) => (1, Some(lineage)),
+            }) => (1, Some(lineage.clone())),
             None => (0, None),
             Some(_) => unreachable!("with_control only accepts the original lineage command"),
         };
         let mut record = Record {
             metadata,
             is_room: false,
+            room_revision: None,
+            has_active_children: false,
+            ancestor_ids: Vec::new(),
+            parent_title: None,
+            group_id: None,
             control_revision,
             status: Status {
                 latest: None,
@@ -169,8 +175,8 @@ impl PlannedCatalog {
             last_message: None,
             lineage,
         };
-        if let PlannedHistory::Adopted(source) = self.history {
-            merge_source(&mut record, source, true);
+        if let PlannedHistory::Adopted(source) = &self.history {
+            merge_source(&mut record, source.clone(), true);
         }
         Ok(record)
     }
@@ -207,15 +213,17 @@ struct ReadPlanned {
     binding: BindingStamp,
 }
 impl Query for ReadPlanned {
-    type Output = PlannedCatalog;
+    type Output = IndexedRead<PlannedCatalog>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(PlannedCatalog {
-            catalog: self.catalog,
-            control: None,
-            session: self.session,
-            binding: Some(self.binding),
-            history: PlannedHistory::Adopted(self.source.catalog_summary_in_snapshot(c)?),
-        })
+        IndexedRead::from_result(self.source.catalog_summary_in_snapshot(c).map(|summary| {
+            PlannedCatalog {
+                catalog: self.catalog,
+                control: None,
+                session: self.session,
+                binding: Some(self.binding),
+                history: PlannedHistory::Adopted(summary),
+            }
+        }))
     }
 }
 
@@ -225,7 +233,7 @@ pub(super) fn overlay(
     mut record: Record,
     marker: Option<RunId>,
     source_unread: bool,
-) -> Result<Record, StoreError> {
+) -> Result<Record, IndexedReadError> {
     if let Some(marker) = marker {
         let history = SessionHistory::new(
             catalog.data.clone(),

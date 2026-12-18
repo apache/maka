@@ -65,10 +65,40 @@ pub enum AssetKind {
 pub struct AssetFile {
     /// `asset:/@<package>/<path>`.
     pub uri: &'static str,
-    /// The file where the crate was built (what `nsh` serves and copies).
-    pub source: &'static str,
+    /// The file where the crate was built: what `nsh` serves and copies, and
+    /// what a development build may read. `Some` in development builds and
+    /// in builds with the `declarations` feature. `None` in other release
+    /// builds, as a packaged app is, whose binary then carries no path of
+    /// the machine that built it ([`__asset_source!`](crate::__asset_source)).
+    pub source: Option<&'static str>,
     /// What it is.
     pub kind: AssetKind,
+}
+
+/// Expanded by `assets!` for each file's [`AssetFile::source`]: `Some(path)`
+/// in development builds and where the build carries declarations
+/// ([`super::DECLARATIONS`]), as the toolchain's own programs do; `None` in
+/// other release builds, which packages ship. Chosen by `cfg`, so a packaged
+/// app's binary never has the path: `--remap-path-prefix` does not reach a
+/// literal.
+///
+/// A development build is told by `debug_assertions`, so a release profile
+/// that turns on `debug-assertions` keeps the paths.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(any(test, debug_assertions, feature = "declarations"))]
+macro_rules! __asset_source {
+    ($path:literal) => {
+        ::core::option::Option::Some($path)
+    };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(any(test, debug_assertions, feature = "declarations")))]
+macro_rules! __asset_source {
+    ($path:literal) => {
+        ::core::option::Option::None
+    };
 }
 
 impl AssetFile {
@@ -228,3 +258,15 @@ crate::static_reactive!(
     String,
     &'static str
 );
+
+#[cfg(test)]
+mod tests {
+    /// Tests build like development builds: the path is kept.
+    #[test]
+    fn a_development_build_keeps_the_path() {
+        assert_eq!(
+            crate::__asset_source!("/app/assets/a.png"),
+            Some("/app/assets/a.png")
+        );
+    }
+}

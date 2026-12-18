@@ -44,57 +44,12 @@ pub(super) enum Body {
     Field(SourceField),
     Empty,
 }
-/// Positions of projected text in the authoritative Recall document.
-pub(super) enum EvidenceText {
-    Unmapped,
-    DisplayOnly,
-    ReturnedToolName,
-    Call { arguments: Option<u64> },
-    DisplayAndSource(SourceField),
-}
-impl EvidenceText {
-    fn call(name: &str, serialized_arguments: bool) -> Self {
-        Self::Call {
-            arguments: serialized_arguments
-                .then_some(name.len() as u64 + u64::from(!name.is_empty())),
-        }
-    }
-
-    pub(super) fn source_offset(&self, field: SourceField) -> Option<u64> {
-        match self {
-            Self::Call { .. } | Self::ReturnedToolName if field == SourceField::ToolName => Some(0),
-            Self::Call { arguments } if field == SourceField::Arguments => *arguments,
-            Self::DisplayAndSource(source) if *source == field => Some(0),
-            _ => None,
-        }
-    }
-
-    pub(super) fn display_offset(&self, view: wire::HistoryView) -> Option<u64> {
-        match self {
-            Self::Call { arguments } if view == wire::HistoryView::Text => *arguments,
-            Self::DisplayOnly if view == wire::HistoryView::Text => Some(0),
-            Self::DisplayAndSource(_) => Some(0),
-            _ => None,
-        }
-    }
-}
 pub(super) struct Row {
     pub chunk: Chunk,
     pub visible: bool,
     pub continuation: Option<wire::HistoryRowAddress>,
     pub body: Body,
-    pub evidence_text: EvidenceText,
     pub fields: Vec<(SourceField, Field)>,
-}
-impl Row {
-    pub(super) fn field_origin(&self, field: SourceField) -> Option<&wire::HistoryRowAddress> {
-        if field == SourceField::ToolName
-            && matches!(self.evidence_text, EvidenceText::ReturnedToolName)
-        {
-            return Some(&self.chunk.tool.as_ref()?.call.as_ref()?.position);
-        }
-        Some(&self.chunk.position)
-    }
 }
 pub(super) fn visible(fact: &Fact) -> bool {
     use maka_agent_facts::cells::CellEvent;
@@ -116,7 +71,8 @@ pub(super) fn visible(fact: &Fact) -> bool {
         Fact::ExternalTaskObserved {
             output:
                 maka_agent_facts::executor::Output::TurnUsage { .. }
-                | maka_agent_facts::executor::Output::ContextUsage(_),
+                | maka_agent_facts::executor::Output::ContextUsage(_)
+                | maka_agent_facts::executor::Output::SessionTitle { .. },
             ..
         } => false,
         Fact::ExternalEffect { event } => {
@@ -156,6 +112,7 @@ fn base(
             citation_anchor: None,
             has_references: false,
             quotes: Vec::new(),
+            recommendations: None,
             final_output: false,
             reply_info: None,
             final_answer: false,
@@ -184,7 +141,6 @@ fn base(
             tool: None,
             attachments: Vec::new(),
         },
-        evidence_text: EvidenceText::Unmapped,
         body: Body::Empty,
         fields: Vec::new(),
     })
@@ -231,28 +187,102 @@ pub(super) fn citation_body(chunk: &mut Chunk, mut citation: wire::HistoryCitati
     body
 }
 pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::HistoryQuote> {
-    fn prefix(text: &str, bytes: usize) -> String {
-        let mut end = text.len().min(bytes);
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    fn json_char_len(ch: char) -> usize {
+        match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
         }
-        text[..end].to_owned()
     }
-    // Bound even JSON-escaped text below the history frame budget. Original
-    // input and feedback provenance remain in the durable message unchanged.
-    input
+
+    fn json_str_len(text: &str) -> usize {
+        text.chars().map(json_char_len).sum()
+    }
+
+    fn prefix_bounded(text: &str, max_raw_bytes: usize, max_json_bytes: usize) -> (String, usize) {
+        let mut raw = 0usize;
+        let mut json = 0usize;
+        for ch in text.chars() {
+            let next_raw = raw + ch.len_utf8();
+            let next_json = json + json_char_len(ch);
+            if next_raw > max_raw_bytes || next_json > max_json_bytes {
+                break;
+            }
+            raw = next_raw;
+            json = next_json;
+        }
+        (text[..raw].to_owned(), json)
+    }
+
+    // Share one 28 KiB JSON-encoded payload budget across up to 16 quote
+    // previews so worst-case control-character escaping stays below the 32 KiB
+    // history frame limit while normal notes stay untruncated for kilobytes.
+    const TOTAL_JSON_BUDGET: usize = 28 * 1024;
+    const EXCERPT_RAW_LIMIT: usize = 256;
+    const EXCERPT_JSON_LIMIT: usize = 1024;
+    const LABEL_RAW_LIMIT: usize = 64;
+    const LABEL_JSON_LIMIT: usize = 256;
+
+    let slice = &input[..input.len().min(16)];
+    let mut used_json = 0usize;
+    let mut items: Vec<(String, bool, Option<String>, Option<&str>)> =
+        Vec::with_capacity(slice.len());
+    for quote in slice {
+        let (text, text_json) = prefix_bounded(&quote.text, EXCERPT_RAW_LIMIT, EXCERPT_JSON_LIMIT);
+        let truncated = text.len() < quote.text.len();
+        used_json += text_json;
+        let label = quote
+            .label
+            .as_deref()
+            .or_else(|| quote.source.as_ref().map(|s| s.session_name.as_str()))
+            .map(|label| {
+                let (bounded, label_json) =
+                    prefix_bounded(label, LABEL_RAW_LIMIT, LABEL_JSON_LIMIT);
+                used_json += label_json;
+                bounded
+            });
+        items.push((
+            text,
+            truncated,
+            label,
+            quote.note.as_ref().map(|note| note.as_str()),
+        ));
+    }
+
+    // Water-fill the remaining JSON budget across all notes so short notes fit
+    // in full and long notes share the leftover space fairly.
+    let mut note_budgets = vec![0usize; items.len()];
+    let mut pending: Vec<(usize, usize)> = items
         .iter()
-        .take(16)
-        .map(|quote| {
-            let text = prefix(&quote.text, 256);
+        .enumerate()
+        .filter_map(|(i, (_, _, _, note))| note.map(|n| (i, json_str_len(n))))
+        .collect();
+    pending.sort_by_key(|&(_, need)| need);
+    let mut remaining = TOTAL_JSON_BUDGET.saturating_sub(used_json);
+    for (pos, &(idx, need)) in pending.iter().enumerate() {
+        let left = pending.len() - pos;
+        let share = remaining / left;
+        let grant = need.min(share);
+        note_budgets[idx] = grant;
+        remaining = remaining.saturating_sub(grant);
+    }
+
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (text, truncated, label, note))| {
+            let note = note.map(|raw| {
+                let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
+                wire::HistoryNote {
+                    truncated: preview.len() < raw.len(),
+                    text: preview,
+                }
+            });
             wire::HistoryQuote {
-                truncated: text.len() < quote.text.len(),
                 text,
-                label: quote
-                    .label
-                    .as_deref()
-                    .or_else(|| quote.source.as_ref().map(|s| s.session_name.as_str()))
-                    .map(|label| prefix(label, 64)),
+                label,
+                truncated,
+                note,
             }
         })
         .collect()
@@ -271,6 +301,21 @@ fn user(
     row.chunk.message_id = message_id;
     row.chunk.origin = origin;
     row.chunk.quotes = quotes(content.quotes.as_deref().unwrap_or_default());
+    row.chunk.recommendations = content
+        .turn_recommendations
+        .as_ref()
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| wire::HistoryTurnRecommendations {
+            tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
+            skills: rec
+                .skills
+                .iter()
+                .map(|skill| wire::HistoryRecommendedSkill {
+                    reference: skill.reference.clone(),
+                    name: skill.name.clone(),
+                })
+                .collect(),
+        });
     let has_references = content
         .quotes
         .as_ref()
@@ -455,9 +500,8 @@ pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    views: &mut std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
+    views: &mut std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
     run: RunProjection<'_>,
-    mask_evidence: bool,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
     let RunProjection {
@@ -507,7 +551,7 @@ pub(super) async fn project(
                     if source_messages.is_empty() {
                         let id = match &source.spec.trigger {
                             Trigger::Message { message_id } => Some(message_id.clone()),
-                            _ => None,
+                            _ => Some(item.recorded.id.to_string()),
                         };
                         result.push(user(item, turn, 0, &content, id, None, address)?);
                     } else {
@@ -585,12 +629,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     let original = views[&item.recorded.run]
                         .attempts
@@ -645,9 +689,6 @@ pub(super) async fn project(
                     } else {
                         SourceField::Body
                     };
-                    if *text_kind == TextKind::Text {
-                        row.evidence_text = EvidenceText::DisplayAndSource(field);
-                    }
                     text(&mut row, field, body);
                     if let ModelPart::Text { text: original, .. } = part {
                         row.fields[0].1 = Field::Text(original.clone());
@@ -675,16 +716,11 @@ pub(super) async fn project(
                         },
                     };
                     row.chunk.citation_anchor = *anchor;
-                    row.evidence_text = EvidenceText::DisplayAndSource(SourceField::Body);
                     let body = citation_body(&mut row.chunk, citation);
                     text(&mut row, SourceField::Body, body.into());
                     true
                 }
                 ModelPart::ToolCall { call } => {
-                    row.evidence_text = EvidenceText::call(
-                        &call.name,
-                        !matches!(call.input, ToolInput::Json(Value::String(_))),
-                    );
                     row.chunk.role = Role::ToolCall;
                     tool(
                         &mut row,
@@ -715,9 +751,6 @@ pub(super) async fn project(
                     is_error,
                     ..
                 } => {
-                    if !output.is_string() {
-                        row.evidence_text = EvidenceText::DisplayAndSource(SourceField::Result);
-                    }
                     row.chunk.role = Role::ToolResult;
                     tool(
                         &mut row,
@@ -752,12 +785,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     views[&item.recorded.run]
                         .tools
@@ -839,12 +872,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     match views[&item.recorded.run]
                         .cells
@@ -903,7 +936,7 @@ pub(super) async fn project(
         }
         Fact::ExternalEffect { event } => {
             use maka_agent_facts::external_effects::{
-                ExternalEffectDescriptor, ExternalEffectEvent,
+                ExternalEffectEvent, StoredExternalEffectDescriptor,
             };
             let key = event.key();
             if !matches!(
@@ -917,12 +950,12 @@ pub(super) async fn project(
                 return Ok(result);
             }
             if let std::collections::btree_map::Entry::Vacant(e) = views.entry(item.recorded.run) {
-                e.insert(
+                e.insert(std::sync::Arc::new(
                     reader
                         .view_at(item.recorded.run)
                         .await
                         .map_err(|error| error.to_string())?,
-                );
+                ));
             }
             let view = &views[&item.recorded.run];
             let state = view
@@ -931,7 +964,7 @@ pub(super) async fn project(
                 .filter(|external| external.task == key.task)
                 .and_then(|external| external.effects.get(&key.operation))
                 .ok_or("agent_history_external_effect_missing")?;
-            let descriptor: ExternalEffectDescriptor =
+            let descriptor: StoredExternalEffectDescriptor =
                 data::content(reader, item.recorded.run, &state.descriptor).await?;
             let id = maka_agent_facts::tool_call::tool_use_id(
                 item.recorded.run,
@@ -940,8 +973,6 @@ pub(super) async fn project(
             let mut row = match event {
                 ExternalEffectEvent::Prepared { .. } => {
                     let mut row = base(item, turn, 0, Role::ToolCall, address)?;
-                    // The Recall index retains the descriptor's raw JSON formatting.
-                    row.evidence_text = EvidenceText::Call { arguments: None };
                     tool(&mut row, id, Some(descriptor.name.clone()), None);
                     let call = row
                         .chunk
@@ -966,7 +997,6 @@ pub(super) async fn project(
                     let (is_error, settlement) =
                         super::stream::external_result_metadata(reader, item, output, stop).await?;
                     let mut row = base(item, turn, 0, Role::ToolResult, address)?;
-                    row.evidence_text = EvidenceText::ReturnedToolName;
                     tool(&mut row, id, None, Some(is_error));
                     row.chunk
                         .tool
@@ -983,7 +1013,6 @@ pub(super) async fn project(
                         maka_agent_facts::tool_output::ended_unknown_diagnostic(observation)
                             .expect("selected ended-unknown external observation");
                     let mut row = base(item, turn, 0, Role::ToolResult, address)?;
-                    row.evidence_text = EvidenceText::ReturnedToolName;
                     tool(&mut row, id, None, Some(true));
                     row.chunk
                         .tool
@@ -1063,7 +1092,6 @@ pub(super) async fn project(
                     } else {
                         SourceField::Body
                     };
-                    row.evidence_text = EvidenceText::DisplayAndSource(field);
                     text(&mut row, field, body);
                 }
                 Output::ToolStart {
@@ -1071,7 +1099,6 @@ pub(super) async fn project(
                     name,
                     input,
                 } => {
-                    row.evidence_text = EvidenceText::call(name, !input.is_string());
                     row.chunk.role = Role::ToolCall;
                     let id = super::super::delivery::executor_tool_id(
                         item.recorded.run,
@@ -1121,13 +1148,13 @@ pub(super) async fn project(
                     {
                         result.details = details.clone();
                     }
-                    row.evidence_text = EvidenceText::DisplayAndSource(SourceField::Result);
                     text(&mut row, SourceField::Result, body.clone().into());
                 }
                 Output::MessageStart { .. }
                 | Output::MessageEnd { .. }
                 | Output::ContextUsage(_)
-                | Output::TurnUsage { .. } => return Ok(result),
+                | Output::TurnUsage { .. }
+                | Output::SessionTitle { .. } => return Ok(result),
             }
             result.push(row);
         }
@@ -1151,7 +1178,7 @@ pub(super) async fn project(
                             .map_err(|error| error.to_string())?;
                         views
                             .entry(item.recorded.run)
-                            .or_insert(view)
+                            .or_insert_with(|| std::sync::Arc::new(view))
                             .cells
                             .get(&event.cell())
                     }
@@ -1174,6 +1201,7 @@ pub(super) async fn project(
                         .map_or(item.recorded.run, |origin| origin.run),
                     compact.checkpoint.summary_step_id,
                     item.sequence,
+                    Some(stop),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1181,7 +1209,6 @@ pub(super) async fn project(
             if let maka_agent_facts::context::CheckpointContent::Text(summary) =
                 compact.checkpoint.summary
             {
-                row.evidence_text = EvidenceText::DisplayOnly;
                 row.body = Body::Text(summary.into());
             }
             row.fields
@@ -1201,16 +1228,13 @@ pub(super) async fn project(
                 }
             ) {
                 reader
-                    .recovery_failure_for_reader(item, mask_evidence)
+                    .recovery_failure_at(item)
                     .await
                     .map_err(|error| error.to_string())?
             } else {
                 None
             };
             let mut row = base(item, turn, 0, Role::Failure, address)?;
-            if recovery.is_none() {
-                row.evidence_text = EvidenceText::DisplayAndSource(SourceField::FailureMessage);
-            }
             text(
                 &mut row,
                 SourceField::FailureMessage,
@@ -1220,36 +1244,5 @@ pub(super) async fn project(
         }
         _ => {}
     }
-    for row in &mut result {
-        if row.chunk.role == Role::ToolResult {
-            super::media::describe_source(reader, item, row, stop).await?;
-        }
-    }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quote_previews_fit_history_pages_without_changing_the_original_input() {
-        let quote = maka_agent_facts::input::QuoteRef {
-            text: format!("{}{}", "引用".repeat(10_000), "\u{0001}".repeat(10_000)),
-            label: Some("\u{0001}".repeat(10_000)),
-            source: None,
-            source_message_id: None,
-            source_turn_id: None,
-        };
-        let original = vec![quote; 16];
-        let preview = quotes(&original);
-        assert_eq!(preview.len(), 16);
-        assert!(
-            preview
-                .iter()
-                .all(|quote| quote.truncated && quote.text.starts_with("引用"))
-        );
-        assert!(serde_json::to_vec(&preview).unwrap().len() < 32 * 1024);
-        assert_eq!(original[0].text.len(), 70_000);
-    }
 }

@@ -21,7 +21,7 @@ import { Text, View } from 'nsh';
 import type { InteractionRequest } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { bodyTextStyle, C, captionTextStyle, codeTextStyle } from './ui';
+import { bodyTextStyle, C, captionTextStyle, codeTextStyle, radius, fontWeights } from './ui';
 
 type Request = Extract<InteractionRequest, { kind: 'client_capability' }>;
 // The Agent's response gate accepts these exact producer-owned Computer capabilities.
@@ -42,9 +42,8 @@ export function computerCapability(request: Request): boolean {
     target.providerId === 'maka_workspace_computer' &&
     target.contractId === 'maka_workspace_computer_v1' &&
     target.serverId === 'maka_workspace_computer' &&
-    target.toolName === 'cua_repl' &&
-    (((target.capability === 'computer_use' || target.capability === 'computer_audio') &&
-      target.scope.kind === 'capability') ||
+    target.toolName === 'Browser' &&
+    ((target.capability === 'computer_audio' && target.scope.kind === 'capability') ||
       ((target.capability === 'browser' ||
         target.capability === 'browser_download' ||
         target.capability === 'browser_upload') &&
@@ -66,12 +65,12 @@ export function CapabilityRequest(props: {
           gap: 12,
           padding: 16,
           backgroundColor: C.cardRaised,
-          borderRadius: 12,
+          borderRadius: radius(12),
         }}
       >
         <Icon name="shield" color={C.warning} />
         <View style={{ flex: 1, minWidth: 0, gap: 8 }}>
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
             {computerCapability(props.request)
               ? props.request.target.capability === 'computer_audio'
                 ? tr('Computer output audio for this session')
@@ -81,15 +80,16 @@ export function CapabilityRequest(props: {
                     ? tr('Browser file uploads for this session')
                     : props.request.target.capability === 'browser_download'
                       ? tr('Browser file downloads for this session')
-                      : props.request.target.capability === 'browser'
-                        ? tr('Browser access for this session')
-                        : tr('Computer access for this session')
+                      : tr('Browser access for this session')
               : tr('Requested client capability')}
           </Text>
           <Text style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
             {tr('{tool} · Permission boundary: {revision}', {
               tool: props.request.target.toolName,
-              revision: props.request.basis?.boundaryRevision ?? tr('unavailable'),
+              revision:
+                props.request.basis?.boundaryRevision != null
+                  ? String(props.request.basis.boundaryRevision)
+                  : tr('unavailable'),
             })}
           </Text>
           <If when={computerCapability(props.request)}>
@@ -110,13 +110,9 @@ export function CapabilityRequest(props: {
                       ? tr(
                           "This allows the requesting tool to download files from the displayed browser origin. Browser page access is a separate permission. The grant lasts for this session's current permission boundary.",
                         )
-                      : props.request.target.capability === 'browser'
-                        ? tr(
-                            "This allows the requesting tool to access pages on the displayed browser origin. The grant lasts for this session's current permission boundary.",
-                          )
-                        : tr(
-                            "This allows the requesting tool to inspect and control the local computer, including screenshots, keyboard and pointer actions. The grant lasts for this session's current permission boundary.",
-                          )}
+                      : tr(
+                          "This allows the requesting tool to access pages on the displayed browser origin. The grant lasts for this session's current permission boundary.",
+                        )}
             </Text>
           </If>
         </View>

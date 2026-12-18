@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.settings',
   displayName: 'Settings',
+  icon: 'settings',
   description: 'Configure connections, models, preferences and installed UI.',
   application: {
     host: native(sdk.nativeImplementations.settings),
@@ -37,6 +38,10 @@ export default localizePackage({
         agent: one(sdk.contracts.agent),
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
+        decisions_api: {
+          contract: sdk.contracts.workspaceDecisionsApi,
+          cardinality: { kind: 'optional' },
+        },
         management: one(sdk.contracts.deploymentManager),
         receipts: one(sdk.contracts.receiptReader),
       },
@@ -50,9 +55,13 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
-        subagents: {
+        memory: {
           kind: 'settings',
-          title: localizedTitle('Subagents'),
+          title: localizedTitle('Memory'),
+        },
+        roles: {
+          kind: 'settings',
+          title: localizedTitle('Roles'),
         },
         skills: {
           kind: 'settings',
@@ -66,17 +75,29 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Web search'),
         },
+        channels: {
+          kind: 'settings',
+          title: localizedTitle('Channels'),
+        },
         network: {
           kind: 'settings',
           title: localizedTitle('Network'),
         },
+        storage: {
+          kind: 'settings',
+          title: localizedTitle('Storage'),
+        },
+        'system-permissions': {
+          kind: 'settings',
+          title: localizedTitle('System permissions'),
+        },
+        'remote-access': {
+          kind: 'settings',
+          title: localizedTitle('Remote Access'),
+        },
         plugins: {
           kind: 'settings',
-          title: localizedTitle('Installed plugins'),
-        },
-        marketplace: {
-          kind: 'settings',
-          title: localizedTitle('Plugin marketplace'),
+          title: localizedTitle('Plugins'),
         },
         appearanceTextSize: {
           kind: 'command',

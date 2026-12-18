@@ -17,7 +17,12 @@
  * under the License.
  */
 
-import type { AgentAttachmentImageRead, AgentToolImageRead } from './generated/runtime.js';
+import type {
+  AgentAttachmentImageRead,
+  AgentToolImageRead,
+  QuoteRef,
+} from './generated/runtime.js';
+import type { StageActiveContext } from './stage.js';
 import { defineUiViewContract } from './workbench.js';
 
 export interface WorkspaceFocusTarget {
@@ -31,6 +36,13 @@ export interface WorkspaceImagePreview {
   readonly uri: string;
   readonly width: number;
   readonly height: number;
+  restoreFocus?(): boolean;
+}
+
+export interface WorkspaceAttachmentPreview {
+  readonly sessionId: string;
+  readonly source: AgentAttachmentImageRead['source'];
+  readonly name: string;
   restoreFocus?(): boolean;
 }
 
@@ -64,26 +76,48 @@ export interface WorkspaceActions {
     restoreFocus: () => boolean,
   ): Promise<void>;
   openImage(image: WorkspaceImagePreview): void;
-  openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
+  openAttachment?(attachment: WorkspaceAttachmentPreview): void;
+  openLink(
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId?: string,
+  ): Promise<void>;
   attachOpener(sessionId: string, node: WorkspaceFocusTarget): void;
+}
+
+export interface SelectionConversation {
+  readonly sessionId: string;
+  dismiss(): void;
 }
 
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
   fullscreen?(): boolean;
+  stageSessionId?(): string | null;
+  selectionConversation?(): SelectionConversation | null;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
+  editingSelection?(): boolean;
   setFullscreen?(value: boolean): void;
   hide(): void;
   close(): void;
   focused(): boolean;
   modalSuppressed(): boolean;
+  activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
+export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | 'unavailable';
+
 export interface WorkspaceViewInput {
+  selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
-  prompt?(sessionId: string, input: { text: string; mode: 'insert' | 'send' }): boolean;
+  prompt?(
+    sessionId: string,
+    input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+  ): boolean;
   readonly surface: 'pane' | 'overlays';
   readonly docked: boolean;
   report(reason: unknown): void;

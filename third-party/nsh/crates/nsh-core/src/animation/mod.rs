@@ -19,11 +19,10 @@ mod motion;
 mod ops;
 mod reach;
 
-pub(crate) use self::reach::Reach;
 pub use self::{
     animator::{AnimValues, Animator},
     driver::{MAX_SAMPLES, sample_driver, sample_easing},
-    graph::{AnimationValue, Finished, Graph},
+    graph::{AnimationValue, Finished, Graph, ReachScratch},
     motion::{
         Keyframe, KeyframeTiming, MotionChannel, MotionKind, MotionPreset, MotionSpec, PRESETS,
         PlaybackDirection, PresetDef, StaggerFrom, keyframe_ends, keyframes, stagger_delay,
@@ -34,3 +33,4 @@ pub use self::{
         highest_frame_rate,
     },
 };
+pub(crate) use self::{driver::first_frame_stall, reach::Reach};

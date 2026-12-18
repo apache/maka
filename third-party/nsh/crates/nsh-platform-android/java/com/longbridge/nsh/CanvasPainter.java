@@ -3,6 +3,7 @@ package com.longbridge.nsh;
 import android.annotation.TargetApi;
 import android.graphics.Bitmap;
 import android.graphics.BlendMode;
+import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
@@ -32,6 +33,10 @@ import java.util.HashMap;
  * line widths and dashes follow it. Arcs become cubic Béziers here, so
  * transforms apply exactly.
  *
+ * Fill shadows come from blurred masks cached in {@link CanvasShadows} when
+ * the painter has a cache (a {@link CanvasBox}'s): a solid fill, drawn
+ * `source-over` or `lighter`. Every other shadow is Skia's shadow layer.
+ *
  * One replay at a time: a painter is used on one thread (the UI thread's, or
  * the offscreen render's own painter on a background thread).
  */
@@ -42,10 +47,31 @@ final class CanvasPainter {
     private float[] slots = new float[0];
     /** Images it draws, by URI, once loaded. */
     final HashMap<String, Images.Image> images = new HashMap<>();
+    void putImage(String uri, Images.Image image) {
+        Images.Image old = images.put(uri, image.retain());
+        if (old != null) old.release();
+    }
+
+    void keepImages(java.util.Collection<String> uris) {
+        images.entrySet().removeIf(entry -> {
+            if (uris.contains(entry.getKey())) return false;
+            entry.getValue().release();
+            return true;
+        });
+    }
+
     /** Composite operations or clearRect: the drawing gets a layer of its own. */
     private boolean needsLayer;
     /** The drawing sets a shadow (see {@link CanvasBox}). */
     boolean hasShadow;
+    /**
+     * Every shadow the drawing may cast is a solid fill's, drawn `source-over` or `lighter`: drawn from a mask
+     * ({@link #maskShadow}), so without Skia's shadow layers, which a hardware canvas ignores on shapes before
+     * API 28 ({@link CanvasBox}).
+     */
+    boolean shadowsFromMasks;
+    /** The cache of fill shadows' masks (UI thread); null: Skia's shadow layers, unless they do not draw. */
+    CanvasShadows shadows;
     boolean isEmpty() {
         return code.length == 0;
     }
@@ -57,13 +83,24 @@ final class CanvasPainter {
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         needsLayer = false;
         hasShadow = false;
+        // Operations whose shadows are Skia's: strokes, text, images, gradient fills, other composites.
+        boolean layered = false;
         Reader r = new Reader();
         while (r.i < code.length) {
             int op = code[r.i];
             if (op == 42) uris.add((String) objects[code[r.i + 1]]);
             if (op == 23 || op == 33 && code[r.i + 1] != 0) needsLayer = true;
             if (op == 34 && code[r.i + 1] != 0) hasShadow = true;
+            if (op == 19 || op == 22 || op == 40 || op == 41 || op == 42) layered = true;
+            if (op == 24 && code[r.i + 1] == 2) layered = true;
+            if (op == 33 && code[r.i + 1] != 0 && code[r.i + 1] != 8) layered = true;
             if (!r.skip()) break;
+        }
+        shadowsFromMasks = !layered;
+        if (hasShadow && pathShape == null) {
+            pathShape = new CanvasShadows.Shape();
+            operandShape = new CanvasShadows.Shape();
+            rectShape = new CanvasShadows.Shape();
         }
         return uris;
     }
@@ -168,12 +205,36 @@ final class CanvasPainter {
     private int i;
     private State s;
     private final ArrayDeque<State> stack = new ArrayDeque<>();
-    private Path path = new Path();
+    private final Path path = new Path();
+    /**
+     * Paths a replay reuses instead of allocating one per operation: a recording canvas keeps its own copy of each
+     * path it draws (Skia's paths copy on write), so the next operation may rewind them.
+     */
+    private final Path operand = new Path(), rect = new Path(), strokeLocal = new Path();
+    private final Matrix inverse = new Matrix(), identity = new Matrix();
+    private final float[] corners = new float[8];
     /** The path being built has a current point: `curX`, `curY` (view space), its subpath starting at `startX`, `startY`. */
     private boolean hasPoint;
     private float curX, curY, startX, startY;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] pts = new float[6];
+    /**
+     * The elements of `path`, `operand` and `rect` as they are built, for the shadow masks' keys (when the drawing
+     * sets a shadow; null until one does).
+     */
+    private CanvasShadows.Shape pathShape, operandShape, rectShape;
+    /** What draws shadow masks, reused: the mask's paint, the blur's, a mask's path and the bounds of a path. */
+    private final Paint maskPaint = new Paint(), blurPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path maskPath = new Path();
+    private final Matrix maskMatrix = new Matrix();
+    private final RectF maskBounds = new RectF();
+    private final Rect maskSource = new Rect(), maskTarget = new Rect();
+    /** A mask's slices along x and y: source start and end, target start and end, four per slice. */
+    private final int[] slicesX = new int[12], slicesY = new int[12];
+    private static final PorterDuffXfermode ADD = new PorterDuffXfermode(PorterDuff.Mode.ADD);
+    /** This replay's pixels per point, and whether Skia's shadow layers draw on its canvas. */
+    private float scale = 1;
+    private boolean shadowLayers = true;
 
     private float num() {
         int raw = code[i++];
@@ -190,10 +251,22 @@ final class CanvasPainter {
 
     /** Replays the drawing onto `canvas`, clipped to `width` × `height` pixels, at `scale` pixels per point. */
     void paint(Canvas canvas, int width, int height, float scale) {
+        paint(canvas, width, height, scale, true);
+    }
+
+    /**
+     * {@link #paint(Canvas, int, int, float)}; without `shadowLayers` (a hardware canvas before API 28, which
+     * ignores them on shapes) every fill shadow is drawn from a mask, cached or not.
+     */
+    void paint(Canvas canvas, int width, int height, float scale, boolean shadowLayers) {
         if (code.length == 0) return;
+        this.scale = scale;
+        this.shadowLayers = shadowLayers;
         s = new State();
         stack.clear();
-        path = new Path();
+        path.rewind();
+        path.setFillType(Path.FillType.WINDING);
+        if (pathShape != null) pathShape.reset();
         hasPoint = false;
         int base = canvas.save();
         // A canvas draws within its bounds (parents do not clip children).
@@ -224,7 +297,11 @@ final class CanvasPainter {
             case 4: s.ctm.preRotate((float) Math.toDegrees(num())); return true;
             case 5: { Matrix m = matrix(); s.ctm.preConcat(m); return true; }
             case 6: { Matrix m = matrix(); s.ctm.set(m); return true; }
-            case 7: path = new Path(); hasPoint = false; return true;
+            case 7:
+                path.rewind();
+                if (pathShape != null) pathShape.reset();
+                hasPoint = false;
+                return true;
             case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17:
                 i--;
                 return pathOp(path, s.ctm);
@@ -233,7 +310,7 @@ final class CanvasPainter {
                 Path p = readPath();
                 if (p == null) return false;
                 p.setFillType(rule == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
-                fill(canvas, p);
+                fill(canvas, p, shapeOf(p));
                 return true;
             }
             case 19: {
@@ -250,7 +327,7 @@ final class CanvasPainter {
                 canvas.clipPath(p);
                 return true;
             }
-            case 21: fill(canvas, rectPath()); return true;
+            case 21: fill(canvas, rectPath(), rectShape); return true;
             case 22: stroke(canvas, rectPath()); return true;
             case 23: {
                 Path p = rectPath();
@@ -321,8 +398,10 @@ final class CanvasPainter {
     /** A path operand: -1 is the current path, else a list of operations. */
     private Path readPath() {
         int n = code[i++];
-        if (n < 0) return new Path(path);
-        Path p = new Path();
+        if (n < 0) return path;
+        Path p = operand;
+        p.rewind();
+        if (operandShape != null) operandShape.reset();
         // A Path2D has a current point of its own.
         boolean had = hasPoint;
         float cx = curX, cy = curY, sx = startX, sy = startY;
@@ -337,14 +416,27 @@ final class CanvasPainter {
     /** The rectangle of fillRect / strokeRect / clearRect (not the current path). */
     private Path rectPath() {
         float x = num(), y = num(), w = num(), h = num();
-        Path p = new Path();
-        float[] q = {x, y, x + w, y, x + w, y + h, x, y + h};
+        Path p = rect;
+        p.rewind();
+        float[] q = corners;
+        q[0] = x; q[1] = y; q[2] = x + w; q[3] = y; q[4] = x + w; q[5] = y + h; q[6] = x; q[7] = y + h;
         s.ctm.mapPoints(q);
         p.moveTo(q[0], q[1]);
         p.lineTo(q[2], q[3]);
         p.lineTo(q[4], q[5]);
         p.lineTo(q[6], q[7]);
         p.close();
+        CanvasShadows.Shape shape = rectShape;
+        if (shape != null) {
+            shape.reset();
+            float[] a = pts;
+            for (int k = 0; k < 4; k++) {
+                a[0] = q[2 * k];
+                a[1] = q[2 * k + 1];
+                shape.add(k == 0 ? CanvasShadows.MOVE : CanvasShadows.LINE, a, 1);
+            }
+            shape.add(CanvasShadows.CLOSE, a, 0);
+        }
         return p;
     }
 
@@ -352,10 +444,23 @@ final class CanvasPainter {
         m.mapPoints(pts, 0, pts, 0, n);
     }
 
+    /** The elements kept of `p` (one of the painter's paths) for shadow masks; null when none are kept. */
+    private CanvasShadows.Shape shapeOf(Path p) {
+        if (pathShape == null || !hasShadow) return null;
+        return p == path ? pathShape : p == operand ? operandShape : p == rect ? rectShape : null;
+    }
+
+    /** Keeps the element of `verb` just added to `p`, its `n` points in `pts`. */
+    private void keep(Path p, int verb, int n) {
+        CanvasShadows.Shape shape = shapeOf(p);
+        if (shape != null) shape.add(verb, pts, n);
+    }
+
     private void moveTo(Path p, Matrix m, float x, float y) {
         pts[0] = x; pts[1] = y;
         map(m, 1);
         p.moveTo(pts[0], pts[1]);
+        keep(p, CanvasShadows.MOVE, 1);
         hasPoint = true;
         curX = startX = pts[0];
         curY = startY = pts[1];
@@ -369,6 +474,7 @@ final class CanvasPainter {
         pts[0] = x; pts[1] = y;
         map(m, 1);
         p.lineTo(pts[0], pts[1]);
+        keep(p, CanvasShadows.LINE, 1);
         curX = pts[0];
         curY = pts[1];
     }
@@ -378,12 +484,14 @@ final class CanvasPainter {
         pts[0] = x1; pts[1] = y1; pts[2] = x2; pts[3] = y2; pts[4] = x; pts[5] = y;
         map(m, 3);
         p.cubicTo(pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]);
+        keep(p, CanvasShadows.CUBIC, 3);
         curX = pts[4];
         curY = pts[5];
     }
 
     private void close(Path p) {
         p.close();
+        keep(p, CanvasShadows.CLOSE, 0);
         curX = startX;
         curY = startY;
     }
@@ -400,6 +508,7 @@ final class CanvasPainter {
                 pts[0] = cx; pts[1] = cy; pts[2] = x; pts[3] = y;
                 map(m, 2);
                 p.quadTo(pts[0], pts[1], pts[2], pts[3]);
+                keep(p, CanvasShadows.QUAD, 2);
                 curX = pts[2];
                 curY = pts[3];
                 return true;
@@ -615,30 +724,205 @@ final class CanvasPainter {
         return shader;
     }
 
+    /** Whether the current state casts a shadow. */
+    private boolean shadowed() {
+        return s.shadowColor >>> 24 != 0 && (s.shadowBlur > 0 || s.shadowX != 0 || s.shadowY != 0);
+    }
+
+    /** Canvas blurs by half the radius as the deviation, taken as a radius of Skia's (`setShadowLayer`'s). */
+    private float shadowRadius() {
+        return Math.max(0.01f, s.shadowBlur / 2);
+    }
+
     private void compositing() {
-        if (s.shadowColor >>> 24 != 0 && (s.shadowBlur > 0 || s.shadowX != 0 || s.shadowY != 0)) {
-            // Canvas blurs by half the radius as the deviation.
-            paint.setShadowLayer(Math.max(0.01f, s.shadowBlur / 2), s.shadowX, s.shadowY, withAlpha(s.shadowColor, s.alpha));
+        if (shadowed()) {
+            paint.setShadowLayer(shadowRadius(), s.shadowX, s.shadowY, withAlpha(s.shadowColor, s.alpha));
         }
+        blending();
+    }
+
+    private void blending() {
         if (s.composite != 0) {
             if (Build.VERSION.SDK_INT >= 29) paint.setBlendMode(blend(s.composite));
             else paint.setXfermode(new PorterDuffXfermode(porterDuff(s.composite)));
         }
     }
 
-    private void fill(Canvas canvas, Path p) {
+    /** Fills `p`; `shape` is its elements as kept for a shadow mask's key, if they are. */
+    private void fill(Canvas canvas, Path p, CanvasShadows.Shape shape) {
         paint.reset();
         paint.setAntiAlias(true);
         paint.setStyle(Paint.Style.FILL);
         applyStyle(true, s.ctm);
-        compositing();
+        if (shadowed() && !maskShadow(canvas, p, shape)) {
+            paint.setShadowLayer(shadowRadius(), s.shadowX, s.shadowY, withAlpha(s.shadowColor, s.alpha));
+        }
+        blending();
         canvas.drawPath(p, paint);
     }
 
+    // --- Shadow masks (CanvasShadows) -----------------------------------------
+
+    /**
+     * Draws the shadow of filling `p` (view space) from a blurred mask, as Skia's shadow layer would (the shadow, then
+     * the shape, both with the paint's blend mode): from the cache when `shape` keys it, else, where shadow layers do
+     * not draw, from a mask blurred for this draw alone. False when the caller sets the shadow layer instead.
+     *
+     * Only a solid fill drawn `source-over` or `lighter`: a mask's transparent pixels leave what is under them as the
+     * blur's coverage does, and the shadow layer paints a gradient's shader (not the shadow color).
+     */
+    private boolean maskShadow(Canvas canvas, Path p, CanvasShadows.Shape shape) {
+        if (s.fillKind == 2 && s.fillAt != 0) return false;
+        if (s.composite != 0 && s.composite != 8) return false;
+        if (shadows == null && shadowLayers) return false;
+        // The shadow layer's deviation is in the canvas's space (respecting its matrix): at `scale` in device
+        // pixels. Skia takes a radius r as the deviation 0.57735 r + 0.5 (`setShadowLayer` and `BlurMaskFilter`
+        // alike), so the mask's radius gives the same deviation in device pixels.
+        float sigma = scale * (0.57735f * shadowRadius() + 0.5f);
+        float radius = Math.max(0.01f, (sigma - 0.5f) / 0.57735f);
+        // The offset moves with the canvas's matrix too, not the drawing's transform (already in `p`).
+        float dx = s.shadowX * scale, dy = s.shadowY * scale;
+        boolean evenOdd = p.getFillType() == Path.FillType.EVEN_ODD;
+        CanvasShadows cache = shadows;
+        if (cache != null && shape != null && cache.prepare(shape, scale, sigma, evenOdd, dx, dy)) {
+            long now = System.nanoTime();
+            CanvasShadows.Entry entry = cache.find(now);
+            if (entry == null && cache.admits(cache.maskWidth * cache.maskHeight, now)) {
+                Bitmap mask = blurredMask(keyPath(cache), cache.maskWidth, cache.maskHeight, radius);
+                if (mask != null) entry = cache.insert(mask, cache.maskWidth * cache.maskHeight, now);
+            }
+            if (entry != null) {
+                drawMask(canvas, (Bitmap) entry.mask, cache.originX - entry.margin, cache.originY - entry.margin,
+                        cache.bandColumn, cache.extraX, cache.bandRow, cache.extraY);
+                return true;
+            }
+        }
+        if (shadowLayers) return false;
+        // No shadow layers here: this shadow blurs for this draw alone, at whole pixels.
+        p.computeBounds(maskBounds, true);
+        float left = maskBounds.left * scale + dx, top = maskBounds.top * scale + dy;
+        int m = CanvasShadows.margin(sigma);
+        float w = maskBounds.width() * scale + 2 * m + 1, h = maskBounds.height() * scale + 2 * m + 1;
+        if (!(w <= MAX_UNCACHED_SIDE && h <= MAX_UNCACHED_SIDE && Math.abs(left) < 1e7f && Math.abs(top) < 1e7f)) {
+            return true;
+        }
+        int x = (int) Math.floor(left) - m, y = (int) Math.floor(top) - m;
+        maskMatrix.setScale(scale, scale);
+        maskMatrix.postTranslate(dx - x, dy - y);
+        p.transform(maskMatrix, maskPath);
+        maskPath.setFillType(p.getFillType());
+        Bitmap mask = blurredMask(maskPath, (int) Math.ceil(w), (int) Math.ceil(h), radius);
+        if (mask != null) drawMask(canvas, mask, x, y, -1, 0, -1, 0);
+        return true;
+    }
+
+    /** A mask blurred for one draw is at most this many pixels a side (a shadow larger is not drawn). */
+    private static final int MAX_UNCACHED_SIDE = 4096;
+
+    /** The path of `cache`'s prepared key, placed in its mask: its bounds start at the margin plus the quarter. */
+    private Path keyPath(CanvasShadows cache) {
+        Path p = maskPath;
+        p.rewind();
+        int[] key = cache.key;
+        float x0 = cache.margin + cache.quarterX / 4f, y0 = cache.margin + cache.quarterY / 4f;
+        int k = 0, end = cache.keyLength - CanvasShadows.TRAILER;
+        while (k < end) {
+            int verb = key[k++];
+            switch (verb) {
+                case CanvasShadows.MOVE: p.moveTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f); k += 2; break;
+                case CanvasShadows.LINE: p.lineTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f); k += 2; break;
+                case CanvasShadows.QUAD:
+                    p.quadTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f, x0 + key[k + 2] / 64f, y0 + key[k + 3] / 64f);
+                    k += 4;
+                    break;
+                case CanvasShadows.CUBIC:
+                    p.cubicTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f, x0 + key[k + 2] / 64f, y0 + key[k + 3] / 64f,
+                            x0 + key[k + 4] / 64f, y0 + key[k + 5] / 64f);
+                    k += 6;
+                    break;
+                default: p.close();
+            }
+        }
+        p.setFillType(key[end] == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+        return p;
+    }
+
+    /** `p` (in the mask's pixels) filled and blurred by `radius` in software into an `ALPHA_8` bitmap. */
+    private Bitmap blurredMask(Path p, int width, int height, float radius) {
+        if (width <= 0 || height <= 0) return null;
+        Bitmap mask;
+        try {
+            mask = Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8);
+        } catch (OutOfMemoryError | IllegalArgumentException e) {
+            return null;
+        }
+        blurPaint.reset();
+        blurPaint.setAntiAlias(true);
+        blurPaint.setStyle(Paint.Style.FILL);
+        blurPaint.setMaskFilter(new BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL));
+        new Canvas(mask).drawPath(p, blurPaint);
+        return mask;
+    }
+
+    /**
+     * Draws `mask` with the shadow's color at (`x`, `y`) device pixels, with the paint's blend mode; its column
+     * `column` repeated `extraX` more times and its row `row` `extraY` more times (stretchable bands, -1: none).
+     */
+    private void drawMask(Canvas canvas, Bitmap mask, int x, int y, int column, int extraX, int row, int extraY) {
+        Paint p = maskPaint;
+        p.reset();
+        p.setFilterBitmap(true);
+        // An ALPHA_8 bitmap is drawn in the paint's color.
+        p.setColor(withAlpha(s.shadowColor, s.alpha));
+        if (s.composite == 8) {
+            if (Build.VERSION.SDK_INT >= 29) p.setBlendMode(BlendMode.PLUS);
+            else p.setXfermode(ADD);
+        }
+        canvas.save();
+        // Device pixels: the mask's land on the canvas's.
+        canvas.scale(1 / scale, 1 / scale);
+        if (column < 0 && row < 0) {
+            canvas.drawBitmap(mask, x, y, p);
+        } else {
+            int nx = slices(slicesX, mask.getWidth(), x, column, extraX);
+            int ny = slices(slicesY, mask.getHeight(), y, row, extraY);
+            for (int j = 0; j < ny; j += 4) {
+                for (int i = 0; i < nx; i += 4) {
+                    int[] a = slicesX, b = slicesY;
+                    maskSource.set(a[i], b[j], a[i + 1], b[j + 1]);
+                    maskTarget.set(a[i + 2], b[j + 2], a[i + 3], b[j + 3]);
+                    // A repeated row or column is stretched without filtering (every target pixel is that line).
+                    p.setFilterBitmap(a[i + 3] - a[i + 2] == a[i + 1] - a[i] && b[j + 3] - b[j + 2] == b[j + 1] - b[j]);
+                    canvas.drawBitmap(mask, maskSource, maskTarget, p);
+                }
+            }
+        }
+        canvas.restore();
+    }
+
+    /**
+     * The slices along one axis of a mask `size` pixels long drawn at `at`: the whole of it, or (with a band at
+     * `line`) what precedes the line and the line itself, the line repeated `extra` times, and what follows. Fills
+     * `out` with source start and end, target start and end per slice; returns how many ints it filled.
+     */
+    private static int slices(int[] out, int size, int at, int line, int extra) {
+        if (line < 0 || line >= size || extra <= 0) {
+            out[0] = 0; out[1] = size; out[2] = at; out[3] = at + size;
+            return 4;
+        }
+        out[0] = 0; out[1] = line + 1; out[2] = at; out[3] = at + line + 1;
+        out[4] = line; out[5] = line + 1; out[6] = at + line + 1; out[7] = at + line + 1 + extra;
+        int n = 8;
+        if (line + 1 < size) {
+            out[8] = line + 1; out[9] = size; out[10] = at + line + 1 + extra; out[11] = at + size + extra;
+            n = 12;
+        }
+        return n;
+    }
+
     private void stroke(Canvas canvas, Path p) {
-        Matrix inverse = new Matrix();
         if (!s.ctm.invert(inverse)) return;
-        Path local = new Path();
+        Path local = strokeLocal;
         p.transform(inverse, local);
         paint.reset();
         paint.setAntiAlias(true);
@@ -652,7 +936,7 @@ final class CanvasPainter {
             for (float d : s.dash) total += d;
             if (total > 0) paint.setPathEffect(new DashPathEffect(s.dash, s.dashOffset));
         }
-        applyStyle(false, new Matrix());
+        applyStyle(false, identity);
         compositing();
         canvas.save();
         canvas.concat(s.ctm);
@@ -692,7 +976,7 @@ final class CanvasPainter {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(s.lineWidth);
         }
-        applyStyle(!stroke, new Matrix());
+        applyStyle(!stroke, identity);
         compositing();
         canvas.save();
         canvas.concat(s.ctm);

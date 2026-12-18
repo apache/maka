@@ -24,14 +24,17 @@ publish.workspace = true
 
 [dependencies]
 maka-plugin-core.workspace = true
+maka-process.workspace = true
 hex.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-ports.workspace = true
+maka-session-title.workspace = true
 maka-capabilities.workspace = true
 agent-client-protocol.workspace = true
 base64 = "0.23.1"
 cap-std.workspace = true
 cap-fs-ext.workspace = true
+dunce = "1.0.5"
 futures-util.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -41,8 +44,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
-url = "2.5.8"
-zip = { version = "9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+url = "2.5.9"
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

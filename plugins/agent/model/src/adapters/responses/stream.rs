@@ -31,6 +31,7 @@ use maka_agent_ports::model::Credentials as ProviderAuth;
 use maka_agent_ports::model::Events;
 use maka_agent_ports::model::ProviderKind;
 use maka_agent_ports::model::Request as ModelRequest;
+use maka_agent_ports::model::RequestCompression;
 use maka_capabilities::http;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -127,7 +128,7 @@ async fn emit(
     cancellation: &CancellationToken,
 ) -> Result<(), ModelError> {
     for event in decoder
-        .push(value)
+        .push_with_terminal_usage(value, |usage| sender.observe_terminal_usage(usage))
         .map_err(|error| failure(error, quota_scope))?
     {
         tokio::select! {
@@ -138,6 +139,67 @@ async fn emit(
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
+async fn prepare_missing_file_retry(
+    retry_req: &ModelRequest,
+    frozen_for_retry: Option<&Arc<dyn maka_agent_ports::model::FrozenPrompt>>,
+    plaintext: Option<maka_agent_facts::model::PlaintextResponses>,
+    quota_scope: QuotaScope,
+    transport: &Shared,
+    network: &dyn maka_agent_ports::model::Transport,
+    idle_timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        super::files::StagedFiles,
+        super::body::RequestBody,
+        Decoder,
+        Option<maka_agent_ports::model::RequestSource>,
+    ),
+    ModelError,
+> {
+    let mut reopened_request = retry_req.clone();
+    let mut reopened_source = if let Some(frozen) = frozen_for_retry {
+        let reopened = frozen.open(cancellation.clone()).await?;
+        reopened_request.prompt = reopened.prompt;
+        Some(maka_agent_ports::model::RequestSource {
+            frozen: frozen.clone(),
+            cleanup: reopened.cleanup,
+        })
+    } else {
+        None
+    };
+    let prepared = async {
+        let staged = super::files::stage_request(
+            &reopened_request,
+            &transport.files,
+            network,
+            idle_timeout,
+            cancellation,
+        )
+        .await?;
+        let body = super::body::RequestBody::new(&reopened_request, plaintext, 0, staged.clone())
+            .map_err(|error| failure(error, quota_scope))?
+            .full();
+        let decoder =
+            Decoder::new(plaintext, &reopened_request.tools).operation(reopened_request.operation);
+        Ok((staged, body, decoder))
+    }
+    .await;
+    match prepared {
+        Ok((staged, body, decoder)) => Ok((staged, body, decoder, reopened_source)),
+        Err(error) => {
+            if let Some(active_source) = reopened_source.take() {
+                active_source.cleanup.close().await.map_err(|close_error| {
+                    tracing::error!(stage = "responses_missing_file_retry_source_close", error = %close_error, "cleanup unconfirmed");
+                    ModelError::CleanupUnconfirmed
+                })?;
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn run(
     request: ModelRequest,
     skip: usize,
@@ -157,7 +219,15 @@ async fn run(
         ProviderKind::OpenResponses(p) => Some(p),
         _ => None,
     };
-    let mut body = super::body::RequestBody::new(&request, plaintext, skip)
+    let mut staged = super::files::stage_request(
+        &request,
+        &transport.files,
+        network.as_ref(),
+        idle_timeout,
+        &cancellation,
+    )
+    .await?;
+    let mut body = super::body::RequestBody::new(&request, plaintext, skip, staged.clone())
         .map_err(|error| failure(error, quota_scope))?;
     let mut url = reqwest::Url::parse(&request.provider.base_url)
         .map_err(|_| ModelError::Adapter("invalid Responses endpoint".into()))?;
@@ -179,86 +249,174 @@ async fn run(
     {
         return Err(ModelError::Adapter("Responses primary conversation cannot silently use HTTP for custom headers or request overlays".into()));
     }
-    drop(request);
+    let request_compression = request.provider.request_compression;
+    let retry_request = staged.has_reused_cache().then_some(request);
+    let frozen_for_retry = retry_request
+        .as_ref()
+        .and_then(|_| source.as_ref().map(|s| s.frozen.clone()));
+    let mut source = source;
+    let mut retried_missing_file = false;
     if let Some(lane) = lane {
-        let exchange = Exchange::new(lane, cancellation.clone(), network.clone(), transport);
-        match wait(
-            idle_timeout,
-            &decoder,
-            &cancellation,
-            exchange.start(url.to_string(), headers.clone(), body),
-        )
-        .await?
-        .map_err(|error| match error {
-            super::Error::Interrupted(message) => {
-                interruption(&decoder, ProviderFailureReason::Network, message)
-            }
-            error => failure(error, quota_scope),
-        })? {
-            Some(full) => body = full,
-            None => {
-                if let Some(source) = &source {
-                    source.cleanup.close().await.map_err(|error| {
-                        tracing::error!(stage = "responses_websocket_source_close", %error, "cleanup unconfirmed");
-                        ModelError::CleanupUnconfirmed
-                    })?;
+        loop {
+            let exchange = Exchange::new(
+                lane.clone(),
+                cancellation.clone(),
+                network.clone(),
+                transport.clone(),
+            );
+            match wait(
+                idle_timeout,
+                &decoder,
+                &cancellation,
+                exchange.start(url.to_string(), headers.clone(), body),
+            )
+            .await?
+            .map_err(|error| match error {
+                super::Error::Interrupted(message) => {
+                    interruption(&decoder, ProviderFailureReason::Network, message)
                 }
-                while let Some(frame) = wait(idle_timeout, &decoder, &cancellation, exchange.next())
-                    .await?
-                    .map_err(|error| match error {
-                        super::Error::Interrupted(message) => {
-                            interruption(&decoder, ProviderFailureReason::StreamTruncated, message)
+                error => failure(error, quota_scope),
+            })? {
+                Some(full) => {
+                    body = full;
+                    break;
+                }
+                None => {
+                    if let Some(active_source) = source.take() {
+                        active_source.cleanup.close().await.map_err(|error| {
+                            tracing::error!(stage = "responses_websocket_source_close", %error, "cleanup unconfirmed");
+                            ModelError::CleanupUnconfirmed
+                        })?;
+                    }
+                    let ws_result: Result<(), ModelError> = async {
+                        while let Some(frame) =
+                            wait(idle_timeout, &decoder, &cancellation, exchange.next())
+                                .await?
+                                .map_err(|error| match error {
+                                    super::Error::Interrupted(message) => interruption(
+                                        &decoder,
+                                        ProviderFailureReason::StreamTruncated,
+                                        message,
+                                    ),
+                                    error => failure(error, quota_scope),
+                                })?
+                        {
+                            sender.progress();
+                            let value = serde_json::from_str(&frame).map_err(|_| {
+                                ModelError::Adapter("invalid Responses WebSocket JSON".into())
+                            })?;
+                            emit(&mut decoder, value, quota_scope, &sender, &cancellation).await?;
                         }
-                        error => failure(error, quota_scope),
-                    })?
-                {
-                    sender.progress();
-                    let value = serde_json::from_str(&frame).map_err(|_| {
-                        ModelError::Adapter("invalid Responses WebSocket JSON".into())
-                    })?;
-                    emit(&mut decoder, value, quota_scope, &sender, &cancellation).await?;
+                        decoder.end().map_err(|error| failure(error, quota_scope))
+                    }
+                    .await;
+                    drop(exchange);
+                    match ws_result {
+                        Ok(()) => return Ok(()),
+                        Err(err)
+                            if !retried_missing_file
+                                && !decoder.observed_output
+                                && staged.has_reused_cache()
+                                && super::files::is_missing_file_error(&err) =>
+                        {
+                            transport
+                                .files
+                                .evict_for_error(&staged.reused_entries, &err);
+                            let Some(retry_req) = retry_request.as_ref() else {
+                                return Err(err);
+                            };
+                            retried_missing_file = true;
+                            (staged, body, decoder, source) = prepare_missing_file_retry(
+                                retry_req,
+                                frozen_for_retry.as_ref(),
+                                plaintext,
+                                quota_scope,
+                                &transport,
+                                network.as_ref(),
+                                idle_timeout,
+                                &cancellation,
+                            )
+                            .await?;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                return decoder.end().map_err(|error| failure(error, quota_scope));
             }
         }
     }
-    let response = request_http(
-        network.as_ref(),
-        http::Request {
-            method: maka_plugin_core::http::Method::Post,
-            url: url.to_string(),
-            headers: headers.into_iter().collect(),
-            body: body.http(source),
-        },
-        &cancellation,
-        idle_timeout,
-        &decoder,
-    )
-    .await?;
-    let retry_at = super::super::retry::at(&response.head);
-    let result = read_response(
-        &response,
-        &mut decoder,
-        &sender,
-        idle_timeout,
-        &cancellation,
-        retry_at,
-        quota_scope,
-    )
-    .await
-    .map_err(|error| match error {
-        ModelError::Provider(failure) => ModelError::Provider(failure.with_retry_at(retry_at)),
-        error => error,
-    });
-    // A provider may finish before it consumes the complete upload. All exits,
-    // including terminal SSE, rejection, timeout and cancellation, settle the
-    // response's upload lease before this adapter returns.
-    response.body.close().await.map_err(|error| match error {
-        http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
-        other => ModelError::Adapter(other.to_string()),
-    })?;
-    result
+    let mut headers = headers;
+    super::super::compress::apply_header(&mut headers, request_compression)?;
+    loop {
+        let response = request_http(
+            network.as_ref(),
+            http::Request {
+                method: maka_plugin_core::http::Method::Post,
+                url: url.to_string(),
+                headers: headers.clone().into_iter().collect(),
+                body: super::super::compress::encode_body(
+                    body.clone().http(source.take()),
+                    request_compression,
+                ),
+            },
+            &cancellation,
+            idle_timeout,
+            &decoder,
+        )
+        .await?;
+        let retry_at = super::super::retry::at(&response.head);
+        let result = read_response(
+            &response,
+            &mut decoder,
+            &sender,
+            idle_timeout,
+            &cancellation,
+            retry_at,
+            quota_scope,
+            request_compression,
+        )
+        .await
+        .map_err(|error| match error {
+            ModelError::Provider(failure) => ModelError::Provider(failure.with_retry_at(retry_at)),
+            error => error,
+        });
+        // A provider may finish before it consumes the complete upload. All exits,
+        // including terminal SSE, rejection, timeout and cancellation, settle the
+        // response's upload lease before this adapter returns.
+        response.body.close().await.map_err(|error| match error {
+            http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
+            other => ModelError::Adapter(other.to_string()),
+        })?;
+        match result {
+            Err(err)
+                if !retried_missing_file
+                    && !decoder.observed_output
+                    && staged.has_reused_cache()
+                    && super::files::is_missing_file_error(&err) =>
+            {
+                let Some(retry_req) = retry_request.as_ref() else {
+                    return Err(err);
+                };
+                retried_missing_file = true;
+                transport
+                    .files
+                    .evict_for_error(&staged.reused_entries, &err);
+                (staged, body, decoder, source) = prepare_missing_file_retry(
+                    retry_req,
+                    frozen_for_retry.as_ref(),
+                    plaintext,
+                    quota_scope,
+                    &transport,
+                    network.as_ref(),
+                    idle_timeout,
+                    &cancellation,
+                )
+                .await?;
+            }
+            other => return other,
+        }
+    }
 }
+#[allow(clippy::too_many_arguments)]
 async fn read_response(
     response: &http::Response,
     decoder: &mut Decoder,
@@ -267,6 +425,7 @@ async fn read_response(
     cancellation: &CancellationToken,
     retry_at: Option<u64>,
     quota_scope: QuotaScope,
+    request_compression: RequestCompression,
 ) -> Result<(), ModelError> {
     let content_type = header(&response.head, "content-type");
     // Some Responses endpoints omit Content-Type even for a valid event
@@ -289,27 +448,31 @@ async fn read_response(
                 retry_at,
             )
         };
+        let is_zstd_415 = request_compression == RequestCompression::Zstd && status == 415;
         let mut bytes = Vec::new();
-        while let Some(chunk) = wait(idle_timeout, decoder, cancellation, response.body.next())
-            .await
-            .map_err(|error| {
-                if matches!(error, ModelError::Cancelled) {
-                    error
-                } else {
-                    body_failure(error.to_string())
+        loop {
+            let next = match wait(idle_timeout, decoder, cancellation, response.body.next()).await {
+                Ok(result) => result,
+                Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
+                Err(_) if is_zstd_415 => break,
+                Err(error) => return Err(body_failure(error.to_string())),
+            };
+            match next {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(http::Error::Denied) => return Err(ModelError::Cancelled),
+                Err(http::Error::CleanupUnconfirmed) => {
+                    return Err(ModelError::CleanupUnconfirmed);
                 }
-            })?
-            .map_err(|error| match error {
-                http::Error::Denied => ModelError::Cancelled,
-                http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
-                http::Error::Failed(message) => body_failure(
-                    ProviderFailure::new(ProviderFailureReason::Network, message, false, None)
-                        .to_string(),
-                ),
-                error => body_failure(error.to_string()),
-            })?
-        {
-            bytes.extend_from_slice(&chunk);
+                Err(_) if is_zstd_415 => break,
+                Err(http::Error::Failed(message)) => {
+                    return Err(body_failure(
+                        ProviderFailure::new(ProviderFailureReason::Network, message, false, None)
+                            .to_string(),
+                    ));
+                }
+                Err(error) => return Err(body_failure(error.to_string())),
+            }
         }
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if (200..300).contains(&status) {
@@ -336,6 +499,11 @@ async fn read_response(
             return Err(ModelError::Adapter(format!(
                 "Responses HTTP {status} returned {content_type}, expected text/event-stream: {message}"
             )));
+        }
+        if let Some(error) =
+            super::super::compress::unsupported_encoding_error(request_compression, status, &bytes)
+        {
+            return Err(error);
         }
         return Err(super::super::error::Evidence {
             quota_scope,
@@ -434,12 +602,13 @@ fn failure(error: super::Error, quota_scope: QuotaScope) -> ModelError {
         Error::Cancelled => ModelError::Cancelled,
         Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
         Error::Truncated {
+            message,
             replay_safe,
             retained_output_safe,
         } => ModelError::Provider(
             ProviderFailure::new(
                 ProviderFailureReason::StreamTruncated,
-                "model stream ended without finish",
+                message,
                 replay_safe,
                 None,
             )
@@ -447,17 +616,23 @@ fn failure(error: super::Error, quota_scope: QuotaScope) -> ModelError {
         ),
         Error::Provider {
             error,
+            headers,
             observed_output,
             replay_safe,
             retained_output_safe,
         } => {
+            let retry_at = super::super::retry::at_headers(
+                headers
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            );
             let evidence = super::super::error::Evidence {
                 quota_scope,
                 observed: observed_output,
                 unsafe_replay: !replay_safe,
                 ..Default::default()
             };
-            match evidence.provider(*error, None) {
+            match evidence.provider(*error, retry_at) {
                 ModelError::Provider(failure) => {
                     ModelError::Provider(failure.with_retained_output(retained_output_safe))
                 }

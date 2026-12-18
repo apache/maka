@@ -14,9 +14,11 @@
 //! places it again in the same batch. The element may be anywhere inside
 //! the view's parent, in a list's row too; its frame there is the frames
 //! summed up to the parent, a list cell's being where its list placed it.
-//! A scroll view or list in between counts as the platform last reported
-//! it scrolled, and only the part of the element its viewport shows is
-//! followed (none: the view follows nothing). A report that moved one
+//! A scroll view or list in between counts as the offset its content
+//! shows in the commit: the platform's latest report plus the instant
+//! scrolls the core sends with the batch, while an animated scroll counts
+//! as the platform reports its progress. Only the part of the element its
+//! viewport shows is followed (none: the view follows nothing). A report that moved one
 //! places the views again in the commit after it, so a view outside what
 //! scrolls follows it a frame or so behind; one in the same content as the
 //! element (a child of the scroll view) is moved with it natively. A list
@@ -83,11 +85,12 @@ impl<M: TextEngine> Core<M> {
     /// `key`'s following state, made when `make` (else `None` when it has
     /// none).
     fn following(&mut self, key: Key, make: bool) -> Option<&mut Following> {
-        if self.nodes[key as usize].follow.is_none() {
+        if self.nodes[key as usize].rare().follow.is_none() {
             if !make {
                 return None;
             }
-            self.nodes[key as usize].follow = Some(Box::default());
+            self.nodes[key as usize].rare_mut().follow = Some(Box::default());
+            self.sync_reclaim_self(key);
             self.followers.push(key);
             // Placed by `place_followers` from now on, which takes the
             // frame layout gives it: a view laid out already is laid out
@@ -99,7 +102,10 @@ impl<M: TextEngine> Core<M> {
                 self.needs_layout = true;
             }
         }
-        self.nodes[key as usize].follow.as_deref_mut()
+        self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
     }
 
     /// A follower `key` was laid out with `frame` (its parent's main axis
@@ -114,7 +120,11 @@ impl<M: TextEngine> Core<M> {
         vertical: bool,
         margins: (f32, f32),
     ) {
-        if let Some(f) = self.nodes[key as usize].follow.as_deref_mut() {
+        if let Some(f) = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
+        {
             if frame.is_none() {
                 f.placed_at = 0;
             }
@@ -141,7 +151,7 @@ impl<M: TextEngine> Core<M> {
 
     fn place_follower(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let Some(f) = node.follow.as_deref() else {
+        let Some(f) = node.rare().follow.as_deref() else {
             return;
         };
         let Some(mut frame) = f.laid else { return };
@@ -167,7 +177,11 @@ impl<M: TextEngine> Core<M> {
             _ => 0,
         };
         let node = &mut self.nodes[key as usize];
-        if let Some(f) = node.follow.as_deref_mut() {
+        if let Some(f) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
+        {
             f.placed_at = at;
         }
         if node.frame == frame {
@@ -215,7 +229,12 @@ impl<M: TextEngine> Core<M> {
             if let Some(scroll) = n.scroll.as_deref()
                 && !n.list.as_ref().is_some_and(|l| l.parent)
             {
-                frame = shown(frame, scroll.offset, scroll.zoom, n.frame.size)?;
+                frame = shown(
+                    frame,
+                    self.content_offset(n, scroll),
+                    scroll.zoom,
+                    n.frame.size,
+                )?;
             }
             frame.origin += n.frame.origin;
             k = n.parent;

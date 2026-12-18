@@ -23,6 +23,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    rc::{Rc, Weak},
 };
 
 use gtk4::{self as gtk, gio, glib, glib::prelude::*, prelude::*};
@@ -32,7 +33,7 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 
-use crate::image::AssetBase;
+use crate::{image::AssetBase, surface::Surface};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -53,7 +54,7 @@ enum Call {
         notification: Notification,
         /// The app's sound, on disk ([`Notification::sound`]).
         sound: Option<String>,
-        root: glib::WeakRef<gtk::Widget>,
+        surface: Weak<Surface>,
     },
     Close(String),
     /// Every notification this process shows, once those before it have
@@ -64,8 +65,8 @@ enum Call {
 /// A notification the daemon shows.
 struct Shown {
     number: u32,
-    /// Where the surface that showed it lives: a press brings its window up.
-    root: glib::WeakRef<gtk::Widget>,
+    /// The surface that showed it: a press brings its app up.
+    surface: Weak<Surface>,
 }
 
 #[derive(Default)]
@@ -112,7 +113,7 @@ pub(crate) fn app() -> (String, String) {
 /// Applies `command`, reporting through `control`. On the main thread.
 pub(crate) fn command(
     control: &EngineControl,
-    root: &gtk::Widget,
+    surface: &Rc<Surface>,
     command: &NotificationCommand,
     base: Option<&AssetBase>,
 ) {
@@ -139,7 +140,7 @@ pub(crate) fn command(
             id: *id,
             notification: notification.clone(),
             sound: sound_file(notification, base),
-            root: root.downgrade(),
+            surface: Rc::downgrade(surface),
         },
         NotificationCommand::Close(id) => Call::Close(id.clone()),
         NotificationCommand::CloseAll => Call::CloseAll,
@@ -235,21 +236,28 @@ fn invoked(number: u32) {
             .shown
             .iter()
             .find(|(_, n)| n.number == number)
-            .map(|(id, n)| (id.clone(), n.root.clone()));
+            .map(|(id, n)| (id.clone(), n.surface.clone()));
         (found, token)
     });
-    let Some((id, root)) = found else { return };
+    let Some((id, surface)) = found else { return };
     // The daemon took the focus away; other platforms' systems bring the app
     // up themselves.
-    if let Some(window) = root
-        .upgrade()
-        .and_then(|r| r.root())
-        .and_downcast::<gtk::Window>()
-    {
-        if let Some(token) = token {
-            window.set_startup_id(&token);
+    if let Some(surface) = surface.upgrade() {
+        if surface.standalone.get() {
+            // The standalone app's host window stays hidden (Window Model
+            // v2): its `reopen` listeners show or focus the app's own window,
+            // as on a second launch, with the daemon's token.
+            if let Some(token) = token {
+                crate::window::give_activation_token(token);
+            }
+            crate::window::reopen(&surface);
+        } else if let Some(window) = surface.root.root().and_downcast::<gtk::Window>() {
+            // An embedding host's window holds the view.
+            if let Some(token) = token {
+                window.set_startup_id(&token);
+            }
+            window.present();
         }
-        window.present();
     }
     pressed(id);
 }
@@ -284,14 +292,14 @@ fn run(bus: Option<gio::DBusConnection>, call: Call) {
             id,
             notification,
             sound,
-            root,
+            surface,
         } => {
             let Some(bus) = bus else {
                 answer_shown(&control, id, false);
                 return finished();
             };
             with_markup(&bus.clone(), move |markup| {
-                show(&bus, control, id, &notification, sound, root, markup);
+                show(&bus, control, id, &notification, sound, surface, markup);
             });
         }
         Call::Close(id) => {
@@ -342,7 +350,7 @@ fn show(
     id: u32,
     notification: &Notification,
     sound: Option<String>,
-    root: glib::WeakRef<gtk::Widget>,
+    surface: Weak<Surface>,
     markup: bool,
 ) {
     let (args, name) = STATE.with(|s| {
@@ -363,7 +371,7 @@ fn show(
     call_daemon(bus, "Notify", Some(&args), move |reply| {
         let number = reply.ok().and_then(|r| r.get::<(u32,)>());
         if let Some((number,)) = number {
-            let shown = Shown { number, root };
+            let shown = Shown { number, surface };
             STATE.with(|s| s.borrow_mut().shown.insert(name, shown));
         }
         answer_shown(&control, id, number.is_some());
@@ -604,5 +612,34 @@ mod tests {
         assert_eq!(shown["count-visible"].get::<bool>(), Some(true));
         let cleared = properties(&badge_args("com.example.app", 0));
         assert_eq!(cleared["count-visible"].get::<bool>(), Some(false));
+    }
+    #[test]
+    fn a_press_reopens_the_standalone_app_instead_of_its_hidden_host() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.standalone.set(true);
+            let host = gtk::Window::new();
+            host.set_child(Some(&surface.root));
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.shown.insert(
+                    "n".into(),
+                    Shown {
+                        number: 42,
+                        surface: Rc::downgrade(&surface),
+                    },
+                );
+                s.token = Some((42, "token-42".into()));
+            });
+            invoked(42);
+            assert!(!host.is_visible(), "the hidden host window stays hidden");
+            assert_eq!(
+                crate::window::take_activation_token(std::time::Instant::now()).as_deref(),
+                Some("token-42"),
+                "the app's next window activation gets the daemon's token"
+            );
+            STATE.with(|s| *s.borrow_mut() = State::default());
+            host.destroy();
+        });
     }
 }

@@ -7,10 +7,15 @@ demo: el-number-input
 
 # NumberInput
 
-数字输入框存放一个用户输入或步进的数字：数量、价格、尺寸。它负责自己的行为：输入框只接受数字或正在输入成数字的文本（`-`、`1.`），拒绝其他内容，其他键盘输入的数字和符号也能识别；
-按钮、Up 和 Down 以及屏幕阅读器的增加和减少操作按 `step` 步进数字，保留小数位，并止于 `min` 和 `max`；离开输入框时，输入的数字会被限制在这个范围内。外观由应用决定：
-`NumberInput` 没有自己的颜色、尺寸、边框、图标或文字。它由减少按钮、夹在应用的 `prefix` 和 `suffix` 之间的输入框、增加按钮组成（或用 `controlsRight` 变成夹在两者之间的输入框和一列放着两个按钮的控件列），
-应用为每个部件设置样式并填充按钮内容。
+数字输入框保存一个由用户输入或步进的数字，比如数量、价格或尺寸。
+
+`NumberInput` 负责行为：
+
+- 输入框只接受数字，或正在输入中的数字文本（`-`、`1.`），拒绝其他内容，包括其他键盘输入的数字和符号。
+- 按钮、Up 和 Down 键，以及屏幕阅读器的增加和减少操作，按 `step` 改变数字，保留 step 的小数位，并止于 `min` 和 `max`。
+- 输入框失去焦点时，输入的数字会被限制在 `min` 和 `max` 之间。
+
+外观由应用决定。`NumberInput` 没有自己的颜色、尺寸、边框、图标或文字。它由减少按钮、夹在 `prefix` 和 `suffix` 之间的输入框、增加按钮组成。设置 `controlsRight` 后，输入框在前，两个按钮竖排在它后面。应用为每个部件设置样式，并填充按钮内容。
 
 ```tsx tabs
 import { mount, signal, Text } from "nsh";
@@ -119,6 +124,7 @@ const price = signal<number | null>(19.95);
 | `readonly` | `.readonly(..)` | `boolean` | `false` | 文本可以选择和复制，但不能通过输入或步进修改；按钮禁用。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 输入框为空时显示。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 没有可见标签时，屏幕阅读器为输入框朗读的内容。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述输入框的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `controlsRight` | `.controls_right(..)` | `boolean` | `false` | 两个按钮竖着放在输入框右边，增加在上、减少在下。在创建时读取。 |
 | `inputClass`、`inputStyle` | `.input_style(\|s\| ..)` | `string`、`StyleProp<InputStyle>` | 无 | 输入框：它的盒子和文字（`color`、`fontSize`、`textAlign`、`placeholderColor`）。 |
 | `decrementButtonClass`、`decrementButtonStyle` | `.decrement_button_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 减少按钮。 |

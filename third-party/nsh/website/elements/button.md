@@ -72,6 +72,8 @@ the typed style methods (`.px_4()`, `.bg(..)`) for its look, the state methods (
 | `selected` | `.selected(..)` | `boolean` | `false` | Selected: the current item (a folder, a filter) or the trigger of an open menu. Something on or off is a `Toggle`. Screen readers say so. The app owns the value and styles it. |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | none | The style while `selected` and not disabled, as `selected:` classes. |
 | `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. Presses still count; set `disabled` too to refuse them. |
+| `expanded` | `.expanded(..)` | `boolean` | none | Expanded or collapsed, for a button that opens something: `true` while what it opens is shown. Screen readers say so; left out, the button opens nothing. |
+| `hasPopup` | `.has_popup(..)` | `boolean` | `false` | Opens a popup: a menu or a popover the app shows itself, whose being open `expanded` says. Without it, an `expanded` button is a disclosure that shows its content in place. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say when the content is not enough, as for an icon. |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what activating the button does, as a view's `accessibilityHint`. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | What it is for screen readers when no `nsh/base` component is that control: `"link"` (it opens a URL), ... |
@@ -264,12 +266,54 @@ fn close(open: Signal<bool>) -> impl IntoElement {
   values; setting it to `undefined` removes the hint.
 - A button is one element for screen readers, with the role `"button"` unless `role` says otherwise. Its label is its
   text content; give `accessibilityLabel` when the content is an icon or says too little.
-- `disabled`, `selected` and `busy` are announced as the platform announces them (VoiceOver, TalkBack, UI Automation, the
-  browser's accessibility tree).
+- `disabled`, `selected`, `busy` and `expanded` are announced as the platform announces them (VoiceOver, TalkBack, UI
+  Automation, the browser's accessibility tree).
+- A button that opens a menu or a popover of the app's own gives `hasPopup` and `expanded={open()}`, so screen readers
+  say that it opens a popup and whether the popup is open. The triggers of `nsh/base`'s `Menu`, `Popover` and `Select`
+  say this themselves.
 - On macOS and the web a button is a stop of the keyboard focus: Tab reaches it, Return and Space press it, and
   `focus-visible:` styles show where the focus is.
 
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.
+
+## A pressable inside a button
+
+Only the innermost pressable view responds (see [Touch and gestures](../docs/touch-and-gestures.md)): a press on a
+`Button` inside a `Button` goes to the inner one and the outer does not fire. Screen readers also read a button as one
+element with its text as the label, and on the web the role makes its children presentational, so a control inside it
+is not reached on its own. Prefer one of these:
+
+- A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
+  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
+  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
+  the title text outside it.
+- Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
+
+```tsx tabs
+<View class="flex-row items-center gap-2">
+  <Button onPress={toggle} expanded={open()} class="flex-1">
+    <Text>Transcript</Text>
+  </Button>
+  <Button onPress={openPage} role="link" accessibilityLabel="Open the transcript page">
+    <Text class="underline">Open</Text>
+  </Button>
+</View>
+```
+
+```rust tabs
+view()
+    .flex_row()
+    .items_center()
+    .gap_2()
+    .child(button().on_press(toggle).expanded(open).flex_1().child(text("Transcript")))
+    .child(
+        button()
+            .on_press(open_page)
+            .role(AccessibilityRole::Link)
+            .accessibility_label("Open the transcript page")
+            .child(text("Open").underline()),
+    )
+```
 
 ## Platform notes
 

@@ -19,17 +19,113 @@
 //! [`ViewState::natives`]: placed at their own rectangles, after the app's
 //! children.
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 
 use gtk4::{self as gtk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
 pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
-    Bounds, EventMask, NodeId, PointerEvents, Points, TransformKind, ViewKind, ViewProps,
-    ViewStyle,
+    Bounds, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind, ViewKind,
+    ViewProps, ViewStyle,
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
 };
+
+/// Safety margin (points) around the active clip rectangle when culling
+/// offscreen children in [`NshView::snapshot_children`], covering descendant
+/// shadows, outlines, text overhang and subpixel rounding.
+const CULL_MARGIN: f32 = 64.0;
+
+/// Axis-aligned clip rectangle in the current view's local coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl ClipRect {
+    fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    fn translate(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x0: self.x0 + dx,
+            y0: self.y0 + dy,
+            x1: self.x1 + dx,
+            y1: self.y1 + dy,
+        }
+    }
+
+    fn intersects_rect(self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        x1 > self.x0 && x0 < self.x1 && y1 > self.y0 && y0 < self.y1
+    }
+}
+
+/// Snapshot-time viewport clip stack on the GTK main thread.
+#[derive(Default)]
+struct ClipStack {
+    /// Active clip rectangle in the current view's local coordinates.
+    current: Option<ClipRect>,
+    /// Ancestors from the outermost active clipping view down to the current
+    /// view, so a container that culls children registers for invalidation
+    /// whenever an ancestor scrolls, moves or resizes.
+    ancestors: Vec<NshView>,
+}
+
+thread_local! {
+    /// How many times views were allocated: a count that moves when GTK
+    /// lays views out again ([`allocations`]).
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    /// Active viewport clip stack during `snapshot`.
+    static CLIP: RefCell<ClipStack> = RefCell::new(ClipStack::default());
+}
+
+/// Restores [`CLIP`] when a `draw` or `snapshot_child` scope exits.
+struct ClipGuard {
+    prev: Option<ClipRect>,
+    pushed_ancestor: bool,
+}
+
+impl Drop for ClipGuard {
+    fn drop(&mut self) {
+        CLIP.with(|c| {
+            let mut stack = c.borrow_mut();
+            stack.current = self.prev;
+            if self.pushed_ancestor {
+                stack.ancestors.pop();
+            }
+        });
+    }
+}
+
+fn set_clip_current(next: Option<ClipRect>) -> ClipGuard {
+    let prev = CLIP.with(|c| {
+        let mut stack = c.borrow_mut();
+        std::mem::replace(&mut stack.current, next)
+    });
+    ClipGuard {
+        prev,
+        pushed_ancestor: false,
+    }
+}
+
+/// A count of views' allocations: unchanged, no view moved, resized or
+/// changed its transform since it was read.
+pub(crate) fn allocations() -> u64 {
+    ALLOCATIONS.get()
+}
 
 /// A native GTK widget a view hosts at `rect` (view coordinates).
 #[derive(Debug, Clone)]
@@ -41,6 +137,10 @@ pub(crate) struct Native {
 }
 
 /// Everything the mounter set on one view.
+///
+/// Every view has one, and a long unculled list has tens of thousands of
+/// views, so state only some kinds use (scroll, image, canvas, shader) is
+/// boxed: inline, those took 2.6 KB of each view's 3 KB.
 pub(crate) struct ViewState {
     /// Node id.
     pub(crate) id: NodeId,
@@ -65,18 +165,20 @@ pub(crate) struct ViewState {
     /// Extra opacity (press feedback, screen and modal transitions).
     pub(crate) fade: f32,
     /// Scroll state (scroll views).
-    pub(crate) scroll: Option<ScrollState>,
+    pub(crate) scroll: Option<Box<ScrollState>>,
     /// Text content (text views).
     pub(crate) text: Option<crate::text::DrawnText>,
     /// The part of its selectable view's selection its text draws (UTF-16,
     /// `start < end`; [`crate::selectable_view`]).
     pub(crate) area_selection: Option<(u32, u32)>,
     /// Image content (image views).
-    pub(crate) image: Option<crate::image::ImageState>,
+    pub(crate) image: Option<Box<crate::image::ImageState>>,
     /// Canvas content.
-    pub(crate) canvas: Option<crate::canvas::CanvasState>,
+    pub(crate) canvas: Option<Box<crate::canvas::CanvasState>>,
     /// What a shader draws under the children ([`crate::shader`]).
-    pub(crate) shader: Option<crate::shader::ShaderState>,
+    pub(crate) shader: Option<Box<crate::shader::ShaderState>>,
+    /// What a GPU view's renderer drew ([`crate::gpu`]).
+    pub(crate) gpu: Option<crate::gpu::GpuState>,
     /// Text field (input views).
     pub(crate) input: Option<std::rc::Rc<crate::text_input::InputState>>,
     /// Hosted GTK widgets.
@@ -89,6 +191,9 @@ pub(crate) struct ViewState {
     /// What accessibility last gave GTK.
     pub(crate) access: crate::access::Applied,
 }
+
+// Keeps the per-view state small (see `ViewState`).
+const _: () = assert!(std::mem::size_of::<ViewState>() <= 640);
 
 impl ViewState {
     fn new(id: NodeId, kind: ViewKind) -> Self {
@@ -104,12 +209,13 @@ impl ViewState {
             states: 0,
             shift: (0.0, 0.0),
             fade: 1.0,
-            scroll: matches!(kind, ViewKind::Scroll).then(ScrollState::default),
+            scroll: matches!(kind, ViewKind::Scroll).then(Box::default),
             text: None,
             area_selection: None,
             image: None,
             canvas: None,
             shader: None,
+            gpu: None,
             input: None,
             natives: Vec::new(),
             overflow: None,
@@ -190,6 +296,148 @@ impl ViewState {
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+    }
+
+    /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
+    /// matches this view's clip without cutting off outer decorations,
+    /// text overhang, continuous-corner antialiasing, hit slop or a
+    /// draw-time extra transform.
+    pub(crate) fn gtk_clips(&self, has_children: bool) -> bool {
+        if !self.clips()
+            || self.kind == ViewKind::Input
+            || self.text.is_some()
+            || self.input.is_some()
+            || self.style.outline.is_visible()
+            || self.style.clip_path().is_some()
+            || self.props.hit_slop != EdgeInsets::default()
+            || self.uses_draw_extra(has_children)
+        {
+            return false;
+        }
+        let has_radius = self.style.border_radius.0 > 0.0
+            || self
+                .style
+                .corner_radius
+                .to_array()
+                .iter()
+                .any(|r| r.is_some_and(|v| v.0 > 0.0));
+        if self.style.continuous_corners && has_radius {
+            return false;
+        }
+        if self
+            .style
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.box_shadows.iter().any(|b| !b.inset && b.is_visible()))
+            || self.has_spatial_filter()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// True if a filter on this view samples outside a child's own box
+    /// (blur or drop-shadow), so GTK's overflow clip or viewport culling
+    /// must not cut pixels before the filter runs.
+    fn has_spatial_filter(&self) -> bool {
+        self.style.effects.as_deref().is_some_and(|e| {
+            e.filters.iter().any(|f| {
+                matches!(f, Filter::Blur(r) if r.0 > 0.0)
+                    || matches!(
+                        f,
+                        Filter::DropShadow { color, .. } if !color.is_transparent()
+                    )
+            })
+        })
+    }
+
+    /// Extra points this view's own outset shadows, outline or filters may
+    /// paint outside its frame.
+    fn outer_paint_margin(&self) -> f32 {
+        let mut m = TEXT_OVERHANG;
+        if self.style.outline.is_visible() {
+            m = m.max(
+                (self.style.outline.offset + self.style.outline.width)
+                    .0
+                    .max(0.0),
+            );
+        }
+        if let Some(e) = self.style.effects.as_deref() {
+            for b in &e.box_shadows {
+                if !b.inset && b.is_visible() {
+                    let reach = b.offset_x.0.abs().max(b.offset_y.0.abs())
+                        + b.spread.0.max(0.0)
+                        + b.blur.0.max(0.0) * 3.0;
+                    m = m.max(reach);
+                }
+            }
+            for f in &e.filters {
+                match f {
+                    Filter::Blur(r) if r.0 > 0.0 => {
+                        m = m.max(r.0 * 3.0);
+                    }
+                    Filter::DropShadow {
+                        offset_x,
+                        offset_y,
+                        blur,
+                        color,
+                    } if !color.is_transparent() => {
+                        let reach = offset_x.0.abs().max(offset_y.0.abs()) + blur.0.max(0.0) * 3.0;
+                        m = m.max(reach);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        m
+    }
+
+    /// True when `live.extra()` (keyframes / presence) can be applied inside
+    /// `draw()` via `snapshot.transform()` instead of `parent::size_allocate()`,
+    /// avoiding a GTK layout pass on every animation frame without affecting
+    /// hit-testing or decoration queries (`compute_transform`).
+    pub(crate) fn uses_draw_extra(&self, has_children: bool) -> bool {
+        let has_extra = self.live.as_ref().is_some_and(|l| l.extra().is_some());
+        if !has_extra
+            || !self.style.transform.ops().is_empty()
+            || self.anim.transform.iter().any(Option::is_some)
+            || !self.natives.is_empty()
+            || self.style.continuous_corners
+        {
+            return false;
+        }
+        let non_target = self.props.pointer_events == PointerEvents::None;
+        if !non_target && (has_children || !self.events.is_empty() || self.tracked != 0) {
+            return false;
+        }
+        if let Some(e) = self.style.effects.as_deref()
+            && e.box_shadows.iter().any(|b| !b.inset && b.is_visible())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Its live extra transform (keyframes / presence) around its transform
+    /// origin, or `None` when it has none.
+    pub(crate) fn extra_transform(&self) -> Option<gsk::Transform> {
+        let extra = self.live.as_ref().and_then(|l| l.extra())?;
+        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
+        let o = self.style.transform_origin;
+        let at = |l: DefiniteLength, side: f32| {
+            l.to_points(AbsoluteLength::Points(Points(side)), REM_SIZE)
+                .0
+        };
+        let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0);
+        let mut m = gsk::Transform::new().translate(&graphene::Point::new(ox, oy));
+        if oz != 0.0 {
+            m = m.translate_3d(&graphene::Point3D::new(0.0, 0.0, oz));
+        }
+        m = crate::transition::apply_extra(extra, m, h);
+        if oz != 0.0 {
+            m = m.translate_3d(&graphene::Point3D::new(0.0, 0.0, -oz));
+        }
+        Some(m.translate(&graphene::Point::new(-ox, -oy)))
     }
 
     /// The rounded rectangle of its bounds.
@@ -345,6 +593,14 @@ mod imp {
         /// elsewhere (`setAccessibilityFocus` on a view that takes no
         /// keyboard focus: [`crate::access::focus`]).
         pub(crate) reader_focus: std::cell::Cell<bool>,
+        /// Descendant containers that culled offscreen children against this
+        /// view's clip or placement: invalidated when this view scrolls,
+        /// moves or resizes so GTK does not reuse their stale cached render
+        /// nodes.
+        pub(crate) culled_descendants: RefCell<Vec<(NodeId, glib::WeakRef<super::NshView>)>>,
+        /// Last integer size given to `size_allocate`, to detect direct GTK
+        /// resizes that invalidate culled descendants.
+        pub(crate) last_size: Cell<(i32, i32)>,
     }
 
     impl Default for NshView {
@@ -354,6 +610,8 @@ mod imp {
                 resized: RefCell::new(None),
                 damage: Default::default(),
                 reader_focus: Default::default(),
+                culled_descendants: RefCell::new(Vec::new()),
+                last_size: Cell::new((0, 0)),
             }
         }
     }
@@ -437,6 +695,14 @@ mod imp {
             if opacity <= 0.0 {
                 return;
             }
+            let draw_extra = state
+                .uses_draw_extra(obj.first_child().is_some())
+                .then(|| state.extra_transform())
+                .flatten();
+            if let Some(t) = &draw_extra {
+                snapshot.save();
+                snapshot.transform(Some(t));
+            }
             if opacity < 1.0 {
                 snapshot.push_opacity(opacity as f64);
             }
@@ -490,6 +756,7 @@ mod imp {
                 ));
             }
             crate::shader::draw(snapshot, &state);
+            crate::gpu::draw(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
             let scale = surface_scale(&*obj) as f64;
@@ -501,11 +768,48 @@ mod imp {
                 snapshot.pop();
             }
             let effect = crate::shader::effect(&state);
+            let clip_guard = if !crate::shader::tracing()
+                && !effect
+                && draw_extra.is_none()
+                && !state.has_spatial_filter()
+            {
+                let own_clip = state.clips().then(|| {
+                    ClipRect::new(
+                        0.0,
+                        0.0,
+                        state.frame.size.width.0,
+                        state.frame.size.height.0,
+                    )
+                });
+                let (prev, pushed_ancestor) = CLIP.with(|c| {
+                    let mut stack = c.borrow_mut();
+                    let prev = stack.current;
+                    let next = match (prev, own_clip) {
+                        (Some(p), Some(o)) => Some(p.intersect(o)),
+                        (None, Some(o)) => Some(o),
+                        (Some(p), None) => Some(p),
+                        (None, None) => None,
+                    };
+                    let pushed = next.is_some();
+                    if pushed {
+                        stack.ancestors.push(obj.clone());
+                    }
+                    stack.current = next;
+                    (prev, pushed)
+                });
+                ClipGuard {
+                    prev,
+                    pushed_ancestor,
+                }
+            } else {
+                set_clip_current(None)
+            };
             drop(state);
             // An effect's children are its shader's content.
             if !effect || !crate::shader::draw_effect(snapshot, &obj) {
                 obj.snapshot_children(snapshot);
             }
+            drop(clip_guard);
             let state = self.state.borrow();
             // What a picture of what is behind a view leaves out (above it).
             let above = crate::shader::past();
@@ -535,6 +839,9 @@ mod imp {
             if opacity < 1.0 {
                 snapshot.pop();
             }
+            if draw_extra.is_some() {
+                snapshot.restore();
+            }
         }
     }
 
@@ -549,7 +856,8 @@ mod imp {
     impl WidgetImpl for NshView {
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) {
+            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            {
                 return false;
             }
             crate::key_focus::offer(&view);
@@ -564,6 +872,10 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
+            if self.last_size.replace((width, height)) != (width, height) {
+                self.obj().invalidate_culled();
+            }
             if let Some(resized) = &*self.resized.borrow() {
                 resized(width as f32, height as f32);
             }
@@ -618,7 +930,12 @@ mod imp {
                 if let Some(w) = mirror {
                     x = w - x - f.size.width.0;
                 }
-                let t = placement(x, f.origin.y.0 - sy + s.shift.1, s.transform(), scale);
+                let own_transform = if s.uses_draw_extra(view.first_child().is_some()) {
+                    None
+                } else {
+                    s.transform()
+                };
+                let t = placement(x, f.origin.y.0 - sy + s.shift.1, own_transform, scale);
                 drop(s);
                 widget.measure(gtk::Orientation::Horizontal, -1);
                 widget.allocate(
@@ -633,8 +950,12 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             // The root's snapshot is the whole tree's that changed, which
             // the performance monitor reports ([`crate::fps`]).
-            let started = (self.resized.borrow().is_some() && crate::fps::measuring())
-                .then(nsh_core::time::Instant::now);
+            let root = self.resized.borrow().is_some();
+            if root {
+                // Its window is laid out, and this frame not yet shown.
+                crate::window::root_drawing(&self.obj());
+            }
+            let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
@@ -668,12 +989,70 @@ glib::wrapper! {
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(id: NodeId, kind: ViewKind) -> Self {
-        let view: NshView = glib::Object::new();
+        let view = SPARE
+            .with_borrow_mut(|spare| spare.views.pop())
+            .unwrap_or_else(Self::blank);
         *view.imp().state.borrow_mut() = ViewState::new(id, kind);
+        view.sync_overflow();
+        view
+    }
+
+    /// A new widget that was never a node's: what [`NshView::new`] starts
+    /// from, made ahead of time by [`warm_spares`].
+    fn blank() -> Self {
+        let view: NshView = glib::Object::new();
         // Only while Tab or `focus()` picks them (`key_focus`); hosted fields
         // take it as usual.
         view.set_focusable(false);
         view
+    }
+
+    /// Synchronizes GTK's widget-level `overflow` property with this view's
+    /// clip state (`gtk::Overflow::Hidden` when clipped with no outer paint).
+    pub(crate) fn sync_overflow(&self) {
+        let desired = if self.state().gtk_clips(self.first_child().is_some()) {
+            gtk::Overflow::Hidden
+        } else {
+            gtk::Overflow::Visible
+        };
+        if self.overflow() != desired {
+            self.set_overflow(desired);
+            self.invalidate_culled();
+        }
+    }
+
+    /// Whether `live.extra()` is currently applied during `draw()` instead of
+    /// `parent::size_allocate()`.
+    pub(crate) fn uses_draw_extra(&self) -> bool {
+        self.state().uses_draw_extra(self.first_child().is_some())
+    }
+
+    /// Invalidates descendant containers that culled offscreen children
+    /// against this view's clip or placement so they re-snapshot at the new
+    /// viewport instead of reusing stale cached render nodes.
+    pub(crate) fn invalidate_culled(&self) {
+        let descendants = std::mem::take(&mut *self.imp().culled_descendants.borrow_mut());
+        for (_, weak) in descendants {
+            if let Some(view) = weak.upgrade() {
+                view.queue_draw();
+            }
+        }
+    }
+
+    fn register_culled(&self) {
+        let id = self.id();
+        CLIP.with(|c| {
+            let stack = c.borrow();
+            for ancestor in &stack.ancestors {
+                if ancestor == self {
+                    continue;
+                }
+                let mut list = ancestor.imp().culled_descendants.borrow_mut();
+                if !list.iter().any(|(existing, _)| *existing == id) {
+                    list.push((id, self.downgrade()));
+                }
+            }
+        });
     }
 
     /// Puts the screen reader's focus on it or takes it off, for GTK to
@@ -752,6 +1131,7 @@ impl NshView {
 
     /// Its frame, transform or shift changed: the parent places it again.
     pub(crate) fn moved(&self) {
+        self.invalidate_culled();
         if let Some(parent) = self.parent() {
             parent.queue_allocate();
         }
@@ -766,6 +1146,30 @@ impl NshView {
     /// picture reaches that view ([`crate::shader::past`]).
     pub(crate) fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
         let tracing = crate::shader::tracing();
+        let active_clip = if tracing {
+            None
+        } else {
+            CLIP.with(|c| c.borrow().current)
+        };
+        let (sx, sy, mirror) = if active_clip.is_some() {
+            let state = self.state();
+            let (sx, sy) = match &state.scroll {
+                Some(s) => {
+                    let inset = s.behavior.content_inset.map(|v| v.0);
+                    (s.x.0 - inset.left, s.y.0 - inset.top)
+                }
+                None => (0.0, 0.0),
+            };
+            let mirror = state
+                .scroll
+                .as_ref()
+                .is_some_and(|s| s.mirrored)
+                .then_some(state.frame.size.width.0);
+            (sx, sy, mirror)
+        } else {
+            (0.0, 0.0, None)
+        };
+        let mut culled_any = false;
         let mut child = self.first_child();
         while let Some(widget) = child {
             child = widget.next_sibling();
@@ -797,8 +1201,29 @@ impl NshView {
                 // drawn after the view the picture is behind is above it,
                 // as a view would be ([`crate::shader::skipped`]).
                 _ if tracing && crate::shader::past() => {}
-                _ => self.snapshot_child(&widget, snapshot),
+                // An overlay shown in a popup of its own draws there.
+                _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
+                Some(view) => {
+                    if let Some(clip) = active_clip {
+                        let (child_clip, cull) = child_clip_rect(view, clip, sx, sy, mirror);
+                        if cull {
+                            culled_any = true;
+                            continue;
+                        }
+                        let _guard = set_clip_current(child_clip);
+                        self.snapshot_child(&widget, snapshot);
+                    } else {
+                        self.snapshot_child(&widget, snapshot);
+                    }
+                }
+                None => {
+                    let _guard = active_clip.map(|_| set_clip_current(None));
+                    self.snapshot_child(&widget, snapshot);
+                }
             }
+        }
+        if culled_any {
+            self.register_culled();
         }
     }
 
@@ -829,6 +1254,7 @@ impl NshView {
     /// Hosts `widget` at `rect` (or moves it there).
     pub(crate) fn set_native(&self, widget: &impl IsA<gtk::Widget>, rect: Bounds<Points>) {
         let widget = widget.as_ref();
+        let was_draw_extra = self.uses_draw_extra();
         {
             let mut s = self.state_mut();
             match s.natives.iter_mut().find(|n| &n.widget == widget) {
@@ -842,15 +1268,24 @@ impl NshView {
         if widget.parent().as_ref() != Some(self.upcast_ref()) {
             widget.set_parent(self);
         }
+        if was_draw_extra != self.uses_draw_extra() {
+            self.sync_overflow();
+            self.moved();
+        }
         self.queue_allocate();
     }
 
     /// Stops hosting `widget`.
     pub(crate) fn remove_native(&self, widget: &impl IsA<gtk::Widget>) {
         let widget = widget.as_ref();
+        let was_draw_extra = self.uses_draw_extra();
         self.state_mut().natives.retain(|n| &n.widget != widget);
         if widget.parent().as_ref() == Some(self.upcast_ref()) {
             widget.unparent();
+        }
+        if was_draw_extra != self.uses_draw_extra() {
+            self.sync_overflow();
+            self.moved();
         }
     }
 
@@ -858,6 +1293,62 @@ impl NshView {
     pub(crate) fn on_resize(&self, f: impl Fn(f32, f32) + 'static) {
         *self.imp().resized.borrow_mut() = Some(Box::new(f));
     }
+}
+
+/// Computes the active clip rectangle in `view`'s local coordinates and
+/// whether `view` lies completely outside `clip` (in its parent's local
+/// coordinates) and can be skipped during [`NshView::snapshot_children`].
+fn child_clip_rect(
+    view: &NshView,
+    clip: ClipRect,
+    sx: f32,
+    sy: f32,
+    mirror: Option<f32>,
+) -> (Option<ClipRect>, bool) {
+    let s = view.state();
+    if s.transform().is_some() {
+        return (None, false);
+    }
+    let f = s.frame;
+    let mut cx = f.origin.x.0 - sx + s.shift.0;
+    if let Some(w) = mirror {
+        cx = w - cx - f.size.width.0;
+    }
+    let cy = f.origin.y.0 - sy + s.shift.1;
+    let child_clip = Some(clip.translate(-cx, -cy));
+    let can_cull = s.live.is_none()
+        && s.natives.is_empty()
+        && !matches!(
+            s.kind,
+            ViewKind::Modal
+                | ViewKind::HeaderItem
+                | ViewKind::InputAccessory
+                | ViewKind::WebView
+                | ViewKind::Video
+                | ViewKind::Native
+                | ViewKind::Input
+        );
+    if !can_cull {
+        return (child_clip, false);
+    }
+    let (mut bx0, mut by0, mut bx1, mut by1) = (0.0f32, 0.0f32, f.size.width.0, f.size.height.0);
+    if !s.clips()
+        && let Some(ov) = s.overflow
+    {
+        bx0 = bx0.min(ov.origin.x.0);
+        by0 = by0.min(ov.origin.y.0);
+        bx1 = bx1.max(ov.origin.x.0 + ov.size.width.0);
+        by1 = by1.max(ov.origin.y.0 + ov.size.height.0);
+    }
+    let margin = CULL_MARGIN.max(s.outer_paint_margin());
+    let x0 = cx + bx0 - margin;
+    let y0 = cy + by0 - margin;
+    let x1 = cx + bx1 + margin;
+    let y1 = cy + by1 + margin;
+    if !clip.intersects_rect(x0, y0, x1, y1) {
+        return (None, true);
+    }
+    (child_clip, false)
 }
 
 #[cfg(test)]
@@ -936,5 +1427,543 @@ mod tests {
         assert_eq!(exact_damage(10.0, 3.0), 10.0);
         assert_eq!(exact_damage(10.25, 3.5), 10.25);
         assert_eq!(exact_damage(-4.5, 0.0), -4.5);
+    }
+
+    #[test]
+    fn gtk_overflow_tracks_clipping_and_outer_paint() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            BorderStyle, BoxShadow, Color, Effects, MountItem, Outline, Points, ROOT_ID, ViewStyle,
+        };
+
+        use crate::gtk_test::{apply, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            let box_view = view(&surface, 4);
+            assert_eq!(scroll.overflow(), gtk::Overflow::Hidden);
+            assert_eq!(box_view.overflow(), gtk::Overflow::Visible);
+
+            let hidden = ViewStyle {
+                overflow_hidden: true,
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(hidden.clone()),
+                }],
+            );
+            assert_eq!(box_view.overflow(), gtk::Overflow::Hidden);
+
+            // An outset box-shadow paints outside bounds, so GTK must not clip it.
+            let mut shadowed = hidden.clone();
+            shadowed.effects = Some(Arc::new(Effects {
+                box_shadows: vec![BoxShadow {
+                    offset_x: Points(0.0),
+                    offset_y: Points(4.0),
+                    blur: Points(12.0),
+                    spread: Points(0.0),
+                    color: Color::rgba(0, 0, 0, 128),
+                    inset: false,
+                }],
+                ..Effects::default()
+            }));
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(shadowed),
+                }],
+            );
+            assert_eq!(box_view.overflow(), gtk::Overflow::Visible);
+
+            // A visible outline also paints outside bounds.
+            let mut outlined = hidden;
+            outlined.outline = Outline {
+                width: Points(2.0),
+                color: Color::rgba(0, 120, 255, 255),
+                style: BorderStyle::Solid,
+                offset: Points(2.0),
+            };
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(outlined),
+                }],
+            );
+            assert_eq!(box_view.overflow(), gtk::Overflow::Visible);
+        });
+    }
+
+    #[test]
+    fn same_parent_reorder_keeps_child_mapped_and_updates_order() {
+        use std::{cell::Cell, rc::Rc};
+
+        use nsh_core::{MountItem, ROOT_ID};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let window = show(&surface);
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 50.0, 20.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(0.0, 20.0, 50.0, 20.0),
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: frame(0.0, 40.0, 50.0, 20.0),
+                    },
+                ],
+            );
+            let child6 = view(&surface, 6);
+            assert!(wait_until(|| child6.is_mapped()));
+
+            let unmaps = Rc::new(Cell::new(0u32));
+            let count = unmaps.clone();
+            child6.connect_unmap(move |_| count.set(count.get() + 1));
+
+            // Reorder child 6 before child 2 inside the same parent.
+            apply(
+                &surface,
+                &[MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 6,
+                    before: Some(2),
+                }],
+            );
+            let ids = || -> Vec<u32> {
+                surface
+                    .root
+                    .child_views()
+                    .into_iter()
+                    .map(|v| v.id())
+                    .collect()
+            };
+            assert_eq!(ids(), [6, 2, 4]);
+            assert_eq!(unmaps.get(), 0, "same-parent reorder must not unmap child");
+
+            // Re-inserting in the exact same position is a no-op.
+            apply(
+                &surface,
+                &[MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 6,
+                    before: Some(2),
+                }],
+            );
+            assert_eq!(ids(), [6, 2, 4]);
+            assert_eq!(unmaps.get(), 0);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn viewport_culling_skips_offscreen_rows_and_tracks_overflow() {
+        use super::{ClipRect, child_clip_rect};
+
+        crate::gtk_test::run(|| {
+            let clip = ClipRect::new(0.0, 0.0, 300.0, 400.0);
+
+            let visible = NshView::new(2, ViewKind::View);
+            visible.state_mut().frame =
+                bounds(point(px(0.0), px(120.0)), size(px(300.0), px(40.0)));
+            let (child_clip, culled) = child_clip_rect(&visible, clip, 0.0, 0.0, None);
+            assert!(!culled);
+            assert_eq!(child_clip, Some(ClipRect::new(0.0, -120.0, 300.0, 280.0)));
+
+            let offscreen = NshView::new(4, ViewKind::View);
+            offscreen.state_mut().frame =
+                bounds(point(px(0.0), px(2000.0)), size(px(300.0), px(40.0)));
+            let (child_clip, culled) = child_clip_rect(&offscreen, clip, 0.0, 0.0, None);
+            assert!(culled);
+            assert!(child_clip.is_none());
+
+            // Once scrolled down so y=2000 enters the viewport, it is no longer culled.
+            let (_, culled) = child_clip_rect(&offscreen, clip, 0.0, 1800.0, None);
+            assert!(!culled);
+
+            // An offscreen row whose overflow extent reaches back into the viewport is kept.
+            offscreen.state_mut().overflow = Some(bounds(
+                point(px(0.0), px(-1900.0)),
+                size(px(300.0), px(1940.0)),
+            ));
+            let (_, culled) = child_clip_rect(&offscreen, clip, 0.0, 0.0, None);
+            assert!(!culled);
+        });
+    }
+
+    #[test]
+    fn spin_and_pulse_keyframes_tick_without_parent_reallocation() {
+        use nsh_core::{KeyframeAnimation, Keyframes, MountItem, ROOT_ID, ViewStyle};
+
+        use super::allocations;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let window = show(&surface);
+            let spin_style = ViewStyle {
+                animation: Some(KeyframeAnimation::new(Keyframes::Spin)),
+                ..Default::default()
+            };
+            let pulse_style = ViewStyle {
+                animation: Some(KeyframeAnimation::new(Keyframes::Pulse)),
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(10.0, 10.0, 20.0, 20.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(40.0, 10.0, 20.0, 20.0),
+                    },
+                    MountItem::ViewStyle {
+                        id: 2,
+                        style: Box::new(spin_style),
+                    },
+                    MountItem::ViewStyle {
+                        id: 4,
+                        style: Box::new(pulse_style),
+                    },
+                ],
+            );
+            let spinner = view(&surface, 2);
+            let pulser = view(&surface, 4);
+            assert!(wait_until(|| spinner.width() == 20 && pulser.width() == 20));
+
+            let before = allocations();
+            let now = gtk::glib::monotonic_time() as f64 / 1000.0;
+            crate::transition::step_for_test(&spinner, now + 250.0);
+            crate::transition::step_for_test(&pulser, now + 250.0);
+            assert!(spinner.uses_draw_extra());
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            wait_until(|| std::time::Instant::now() >= until);
+            assert_eq!(
+                allocations(),
+                before,
+                "spin and pulse ticks must not trigger GTK parent allocation"
+            );
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_linux_reorder_and_culling() {
+        use std::time::Instant;
+
+        use gtk::prelude::WidgetExt;
+        use nsh_core::{MountItem, ROOT_ID, ViewKind, ViewStyle};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let n = 1_500u32;
+            let surface = surface();
+            let window = show(&surface);
+            let mut items = Vec::with_capacity(n as usize * 16 + 6);
+            items.push(MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            });
+            items.push(MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            });
+            items.push(MountItem::Frame {
+                id: 2,
+                frame: frame(0.0, 0.0, 400.0, 400.0),
+            });
+            let row_style = ViewStyle {
+                background_color: nsh_core::Color::from(nsh_core::Hsla::blue()),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            for i in 0..n {
+                let row_id = 10 + i * 5;
+                items.push(MountItem::Create {
+                    id: row_id,
+                    kind: ViewKind::View,
+                });
+                items.push(MountItem::Insert {
+                    parent: 2,
+                    child: row_id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id: row_id,
+                    frame: frame(0.0, i as f32 * 40.0, 400.0, 38.0),
+                });
+                items.push(MountItem::ViewStyle {
+                    id: row_id,
+                    style: Box::new(row_style.clone()),
+                });
+                for c in 1..=4u32 {
+                    let cid = row_id + c;
+                    items.push(MountItem::Create {
+                        id: cid,
+                        kind: ViewKind::View,
+                    });
+                    items.push(MountItem::Insert {
+                        parent: row_id,
+                        child: cid,
+                        before: None,
+                    });
+                    items.push(MountItem::Frame {
+                        id: cid,
+                        frame: frame((c - 1) as f32 * 90.0, 4.0, 80.0, 30.0),
+                    });
+                    items.push(MountItem::ViewStyle {
+                        id: cid,
+                        style: Box::new(row_style.clone()),
+                    });
+                }
+            }
+            apply(&surface, &items);
+            let scroll = view(&surface, 2);
+            let last = view(&surface, 10 + (n - 1) * 5 + 4);
+            assert!(wait_until(|| last.is_mapped() && last.width() == 80));
+
+            // 1. Snapshot culling benchmark (before reorder): count total GSK nodes emitted for 1,500 rows with vs without viewport clip.
+            fn count_gsk_nodes(node: &gtk::gsk::RenderNode) -> usize {
+                if let Ok(c) = node.clone().downcast::<gtk::gsk::ContainerNode>() {
+                    (0..c.n_children())
+                        .map(|i| count_gsk_nodes(&c.child(i)))
+                        .sum::<usize>()
+                        + 1
+                } else if let Ok(c) = node.clone().downcast::<gtk::gsk::ClipNode>() {
+                    count_gsk_nodes(&c.child()) + 1
+                } else if let Ok(c) = node.clone().downcast::<gtk::gsk::RoundedClipNode>() {
+                    count_gsk_nodes(&c.child()) + 1
+                } else if let Ok(c) = node.clone().downcast::<gtk::gsk::TransformNode>() {
+                    count_gsk_nodes(&c.child()) + 1
+                } else if let Ok(c) = node.clone().downcast::<gtk::gsk::OpacityNode>() {
+                    count_gsk_nodes(&c.child()) + 1
+                } else {
+                    1
+                }
+            }
+            let invalidate_rows = || {
+                for i in 0..n {
+                    view(&surface, 10 + i * 5).queue_draw();
+                }
+            };
+
+            let mut culled_nodes = 0usize;
+            let t2 = Instant::now();
+            for _ in 0..10 {
+                invalidate_rows();
+                let snap = gtk::Snapshot::new();
+                scroll.draw(&snap);
+                culled_nodes = snap.to_node().as_ref().map_or(0, count_gsk_nodes);
+            }
+            let culled_snap = t2.elapsed() / 10;
+
+            let mut unculled_nodes = 0usize;
+            let t3 = Instant::now();
+            for _ in 0..10 {
+                invalidate_rows();
+                let snap = gtk::Snapshot::new();
+                scroll.snapshot_children(&snap);
+                unculled_nodes = snap.to_node().as_ref().map_or(0, count_gsk_nodes);
+            }
+            let unculled_snap = t3.elapsed() / 10;
+
+            // 2. Reorder benchmark: before (unparent + insert_before) vs after (in-place MountItem::Insert).
+            let mut reverse_ops = Vec::with_capacity(n as usize);
+            let mut anchor = Some(10u32);
+            for i in (1..n).rev() {
+                let id = 10 + i * 5;
+                reverse_ops.push(MountItem::Insert {
+                    parent: 2,
+                    child: id,
+                    before: anchor,
+                });
+                anchor = Some(id);
+            }
+
+            let t0 = Instant::now();
+            let mut before_anchor: Option<NshView> = Some(view(&surface, 10));
+            for i in (1..n).rev() {
+                let child = view(&surface, 10 + i * 5);
+                child.unparent();
+                child.insert_before(&scroll, before_anchor.as_ref());
+                before_anchor = Some(child);
+            }
+            let unparent_reorder = t0.elapsed();
+
+            let t1 = Instant::now();
+            apply(&surface, &reverse_ops);
+            let inplace_reorder = t1.elapsed();
+
+            eprintln!(
+                "bench_linux_reorder_and_culling ({n} rows × 5 views = {} widgets): reorder unparent={:.2}ms vs in_place={:.2}ms ({:.1}x); snapshot unculled={:.2}ms ({unculled_nodes} gsk nodes) vs culled={:.2}ms ({culled_nodes} gsk nodes) ({:.1}x)",
+                n * 5,
+                unparent_reorder.as_secs_f64() * 1e3,
+                inplace_reorder.as_secs_f64() * 1e3,
+                unparent_reorder.as_secs_f64() / inplace_reorder.as_secs_f64().max(1e-9),
+                unculled_snap.as_secs_f64() * 1e3,
+                culled_snap.as_secs_f64() * 1e3,
+                unculled_snap.as_secs_f64() / culled_snap.as_secs_f64().max(1e-9),
+            );
+            window.destroy();
+        });
+    }
+}
+
+/// How many blank widgets [`warm_spares`] keeps ready.
+const SPARE_TARGET: usize = 256;
+/// How long one idle pass of [`warm_spares`] may make widgets for.
+const SPARE_SLICE: std::time::Duration = std::time::Duration::from_micros(500);
+
+#[derive(Default)]
+struct Spare {
+    views: Vec<NshView>,
+    scheduled: bool,
+}
+
+thread_local! {
+    /// Blank widgets made while the main thread is idle. Making a GTK widget
+    /// (its CSS node and accessibility context) is most of a view's mount
+    /// cost, about 2.5 us each; a first frame of a thousand views otherwise
+    /// pays it all at once on the main thread, while the engine was building
+    /// that frame on its own thread and the main thread had nothing to do.
+    static SPARE: RefCell<Spare> = RefCell::new(Spare::default());
+}
+
+/// Tops the spare widgets up to [`SPARE_TARGET`] at low priority, in
+/// slices of [`SPARE_SLICE`], so frames and input always go first.
+pub(crate) fn warm_spares() {
+    let schedule = SPARE.with_borrow_mut(|spare| {
+        let needed = spare.views.len() < SPARE_TARGET && !spare.scheduled;
+        spare.scheduled |= needed;
+        needed
+    });
+    if !schedule {
+        return;
+    }
+    glib::idle_add_local_full(glib::Priority::LOW, || {
+        let started = std::time::Instant::now();
+        loop {
+            let full = SPARE.with_borrow(|spare| spare.views.len() >= SPARE_TARGET);
+            if full {
+                SPARE.with_borrow_mut(|spare| spare.scheduled = false);
+                return glib::ControlFlow::Break;
+            }
+            let view = NshView::blank();
+            SPARE.with_borrow_mut(|spare| spare.views.push(view));
+            if started.elapsed() >= SPARE_SLICE {
+                return glib::ControlFlow::Continue;
+            }
+        }
+    });
+}
+
+/// The spare widgets ready now.
+#[cfg(test)]
+pub(crate) fn spare_count() -> usize {
+    SPARE.with_borrow(|spare| spare.views.len())
+}
+
+/// Drops the spare widgets, as before the first idle pass.
+#[cfg(test)]
+pub(crate) fn drop_spares() {
+    SPARE.with_borrow_mut(|spare| spare.views.clear());
+}
+
+/// Runs the main loop until [`warm_spares`] filled the spares.
+#[cfg(test)]
+pub(crate) fn fill_spares() {
+    warm_spares();
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while spare_count() < SPARE_TARGET && std::time::Instant::now() < deadline {
+        context.iteration(false);
     }
 }

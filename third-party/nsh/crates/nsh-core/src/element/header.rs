@@ -1,4 +1,5 @@
-//! Trailing iOS navigation-bar buttons (`ios={{ headerRightItems }}`).
+//! iOS navigation-bar buttons (`ios={{ headerLeftItems }}`, `ios={{
+//! headerRightItems }}`).
 //!
 //! Rust apps build [`HeaderItem`]s with per-item [`HeaderItem::on_press`]
 //! and menus of [`super::desktop::MenuItem`]s (their
@@ -13,13 +14,41 @@ use std::{fmt, rc::Rc, sync::Arc};
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
 use crate::{HeaderItemContent, HeaderSystemItem};
 
-/// A trailing iOS bar button for [`super::host::Screen::header_right_items`]:
+/// Shared by a JS menu, its native actions and queued selections.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MenuLifetime {
+    pub screen: crate::NodeId,
+    pub release: std::sync::Weak<dyn Fn(crate::NodeId) + Send + Sync>,
+}
+
+impl PartialEq for MenuLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Drop for MenuLifetime {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.upgrade() {
+            release(self.screen);
+        }
+    }
+}
+
+/// An iOS bar button for [`super::host::Screen::header_left_items`] and
+/// [`super::host::Screen::header_right_items`]:
 /// what it shows, an optional native menu of [`desktop::MenuItem`]s, and
 /// handlers that run when the platform reports their ids as the root's
 /// `Menu` event.
 ///
 /// ```ignore
 /// HeaderItem::system(HeaderSystemItem::Edit).on_press(edit)
+/// HeaderItem::symbol_title("sparkles", "Upgrade").on_press(upgrade)
+/// HeaderItem::symbol("envelope")
+///     .label("Messages")
+///     .badge("3")
+///     .on_press(open_messages)
 /// HeaderItem::symbol("ellipsis.circle")
 ///     .label("More")
 ///     .menu([
@@ -38,17 +67,23 @@ pub struct HeaderItem {
     disabled: bool,
     on_press: Option<MenuHandler>,
     menu: Option<Vec<desktop::MenuItem>>,
+    transition_id: Option<Arc<str>>,
+    shares_background: bool,
+    badge: Option<Arc<str>>,
 }
 
 impl HeaderItem {
     fn of(content: HeaderItemContent) -> Self {
         Self {
             key: None,
+            transition_id: None,
             content,
             label: None,
             disabled: false,
             on_press: None,
             menu: None,
+            shares_background: true,
+            badge: None,
         }
     }
 
@@ -67,6 +102,15 @@ impl HeaderItem {
         Self::of(HeaderItemContent::Label(label.into()))
     }
 
+    /// A button showing an SF Symbol and `title` after it; VoiceOver reads
+    /// the title unless [`Self::label`] is set.
+    pub fn symbol_title(name: impl Into<Arc<str>>, title: impl Into<Arc<str>>) -> Self {
+        Self::of(HeaderItemContent::SymbolTitle {
+            symbol: name.into(),
+            title: title.into(),
+        })
+    }
+
     /// Optional key for keeping a `UIBarButtonItem` across updates; also
     /// the button's accessibility identifier, which tests name it by
     /// (`id:<key>`).
@@ -75,9 +119,38 @@ impl HeaderItem {
         self
     }
 
+    /// Match this button across iOS 26+ navigation transitions without sharing handlers.
+    pub fn transition_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.transition_id = Some(id.into());
+        self
+    }
+
     /// VoiceOver's label when the content is a system item or symbol.
     pub fn label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true): on iOS 26 and later, false gives it a glass
+    /// capsule of its own instead of the one its neighbors share
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions ignore
+    /// it.
+    pub fn shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
+    }
+
+    /// Its badge, on the button's corner: a text (`"3"`, `"New"`), or `""`
+    /// for a badge with no text, a dot. Without one (the default) it shows
+    /// none. iOS 26 and later draw the system's badge
+    /// (`UIBarButtonItem.badge`). Earlier versions have no badge on bar
+    /// buttons: a symbol button shows the symbol's badge variant instead
+    /// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`, its badge
+    /// in red) where SF Symbols has one, a dot for a text too, and other
+    /// buttons show none.
+    pub fn badge(mut self, text: impl Into<Arc<str>>) -> Self {
+        self.badge = Some(text.into());
         self
     }
 
@@ -105,9 +178,12 @@ impl fmt::Debug for HeaderItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeaderItem")
             .field("key", &self.key)
+            .field("transition_id", &self.transition_id)
             .field("content", &self.content)
             .field("label", &self.label)
             .field("disabled", &self.disabled)
+            .field("shares_background", &self.shares_background)
+            .field("badge", &self.badge)
             .field("menu", &self.menu.as_ref().map(|m| m.len()))
             .finish_non_exhaustive()
     }
@@ -115,7 +191,8 @@ impl fmt::Debug for HeaderItem {
 
 /// Decodes `items` into the platform's form, keeps their handlers under a
 /// generation that a cleanup drops when this binding is replaced or the
-/// owner goes, and returns what [`crate::ScreenConfig::right_items`] holds.
+/// owner goes, and returns what [`crate::ScreenConfig::left_items`] /
+/// [`crate::ScreenConfig::right_items`] holds.
 pub(crate) fn register(items: Vec<HeaderItem>) -> Vec<crate::HeaderItem> {
     let menus = view_menus();
     let owner = Owner::current();
@@ -157,31 +234,36 @@ fn decode_item(
     });
     crate::HeaderItem {
         key: item.key,
+        transition_id: item.transition_id,
         content: item.content,
         label: item.label,
         disabled: item.disabled,
         press_id,
         menu,
+        menu_lifetime: None,
+        shares_background: item.shares_background,
+        badge: item.badge,
     }
 }
 
-/// Whether two lists keep the same trailing `UIBarButtonItem`s: count,
+/// Whether two lists keep the same `UIBarButtonItem`s: count,
 /// keys (or unkeyed contents), content kind that can update in place, and
 /// whether each has a menu. A label's title or a symbol's image can change
 /// without rebuilding; a system-item change or a content-kind change needs
-/// a new button. Menus' contents, accessibility labels and `disabled` can
-/// change either way.
+/// a new button. Menus' contents, accessibility labels, `disabled` and
+/// badges can change either way ([`kept_button`]).
 #[doc(hidden)]
-pub fn same_right_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
+pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(x, y)| keepable(x, y) && x.menu.is_some() == y.menu.is_some())
 }
 
-/// What a kept button ([`same_right_buttons`]) shows once updated to an
+/// What a kept button ([`same_buttons`]) shows once updated to an
 /// item: the platforms apply it to the button they kept, so a changed
-/// label, symbol, accessibility label or `disabled` reaches the screen.
+/// label, symbol, accessibility label, `disabled` or badge reaches the
+/// screen.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptButton<'a> {
@@ -189,6 +271,11 @@ pub struct KeptButton<'a> {
     /// VoiceOver's label; `None` clears the one set before.
     pub label: Option<&'a str>,
     pub enabled: bool,
+    /// Whether it shares its background with its neighbors (iOS 26+).
+    pub shares_background: bool,
+    /// Its badge's text (`""`: a dot); `None` takes the one set before
+    /// away.
+    pub badge: Option<&'a str>,
 }
 
 /// A kept button's content after an update.
@@ -200,6 +287,9 @@ pub enum KeptContent<'a> {
     /// This SF Symbol, and no title; `fallback` is the title where the
     /// platform has no such symbol.
     Symbol { name: &'a str, fallback: &'a str },
+    /// This SF Symbol with this title after it (the title alone where the
+    /// platform has no such symbol).
+    SymbolTitle { name: &'a str, title: &'a str },
     /// A system item: kept only while it is the same item, so its look
     /// stays as it is.
     Unchanged,
@@ -214,12 +304,18 @@ pub fn kept_button(item: &crate::HeaderItem) -> KeptButton<'_> {
             name,
             fallback: item.label.as_deref().unwrap_or(name),
         },
+        HeaderItemContent::SymbolTitle { symbol, title } => KeptContent::SymbolTitle {
+            name: symbol,
+            title,
+        },
         _ => KeptContent::Unchanged,
     };
     KeptButton {
         content,
         label: item.label.as_deref(),
         enabled: !item.disabled,
+        shares_background: item.shares_background,
+        badge: item.badge.as_deref(),
     }
 }
 
@@ -232,12 +328,14 @@ fn keepable(a: &crate::HeaderItem, b: &crate::HeaderItem) -> bool {
     }
 }
 
-/// Label and symbol content update in place; a system item only when it is
-/// the same item (UIKit cannot change a system item on an existing button).
+/// Label, symbol and symbol-with-title content update in place; a system
+/// item only when it is the same item (UIKit cannot change a system item on
+/// an existing button).
 fn content_keeps_button(a: &HeaderItemContent, b: &HeaderItemContent) -> bool {
     match (a, b) {
         (HeaderItemContent::Label(_), HeaderItemContent::Label(_)) => true,
         (HeaderItemContent::Symbol(_), HeaderItemContent::Symbol(_)) => true,
+        (HeaderItemContent::SymbolTitle { .. }, HeaderItemContent::SymbolTitle { .. }) => true,
         (HeaderItemContent::SystemItem(x), HeaderItemContent::SystemItem(y)) => x == y,
         _ => false,
     }
@@ -253,11 +351,15 @@ mod tests {
     fn keyed(key: &str, content: HeaderItemContent) -> PlatformHeaderItem {
         PlatformHeaderItem {
             key: Some(Arc::from(key)),
+            transition_id: None,
             content,
             label: None,
             disabled: false,
             press_id: 0,
             menu: None,
+            menu_lifetime: None,
+            shares_background: true,
+            badge: None,
         }
     }
 
@@ -266,7 +368,7 @@ mod tests {
         let a = keyed("edit", HeaderItemContent::Label(Arc::from("Edit")));
         let b = keyed("edit", HeaderItemContent::Label(Arc::from("Done")));
         assert!(
-            same_right_buttons(&[a], &[b]),
+            same_buttons(&[a], &[b]),
             "same key + Label→Label: update title in place"
         );
     }
@@ -276,7 +378,7 @@ mod tests {
         let a = keyed("star", HeaderItemContent::Symbol(Arc::from("star")));
         let b = keyed("star", HeaderItemContent::Symbol(Arc::from("star.fill")));
         assert!(
-            same_right_buttons(&[a], &[b]),
+            same_buttons(&[a], &[b]),
             "same key + Symbol→Symbol: update image in place"
         );
     }
@@ -315,11 +417,76 @@ mod tests {
     }
 
     #[test]
+    fn keyed_symbol_title_change_keeps_button() {
+        let a = keyed(
+            "plan",
+            HeaderItemContent::SymbolTitle {
+                symbol: Arc::from("sparkles"),
+                title: Arc::from("Upgrade"),
+            },
+        );
+        let b = keyed(
+            "plan",
+            HeaderItemContent::SymbolTitle {
+                symbol: Arc::from("star"),
+                title: Arc::from("Plans"),
+            },
+        );
+        assert!(same_buttons(&[a], std::slice::from_ref(&b)));
+        assert_eq!(
+            kept_button(&b).content,
+            KeptContent::SymbolTitle {
+                name: "star",
+                title: "Plans"
+            }
+        );
+        // A symbol alone is a different button (an image, no title).
+        let c = keyed("plan", HeaderItemContent::Symbol(Arc::from("star")));
+        assert!(!same_buttons(&[b], &[c]));
+    }
+
+    #[test]
+    fn a_badge_change_keeps_the_button_and_reaches_it() {
+        let plain = keyed("inbox", HeaderItemContent::Symbol(Arc::from("bell")));
+        let mut dot = plain.clone();
+        dot.badge = Some(Arc::from(""));
+        let mut count = plain.clone();
+        count.badge = Some(Arc::from("3"));
+        // No badge → a dot → a text → none: one button throughout, and
+        // each update differs from the one before (the platform applies
+        // only a changed list).
+        for (a, b) in [(&plain, &dot), (&dot, &count), (&count, &plain)] {
+            assert!(same_buttons(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b)
+            ));
+            assert_ne!(a, b);
+        }
+        assert_eq!(kept_button(&dot).badge, Some(""));
+        assert_eq!(kept_button(&count).badge, Some("3"));
+        assert_eq!(kept_button(&plain).badge, None);
+        // Unkeyed, the same content keeps the button whatever its badge.
+        let mut unkeyed = dot.clone();
+        unkeyed.key = None;
+        let mut unkeyed_plain = plain.clone();
+        unkeyed_plain.key = None;
+        assert!(same_buttons(&[unkeyed], &[unkeyed_plain]));
+    }
+
+    #[test]
+    fn the_badge_builder_sets_it() {
+        assert_eq!(HeaderItem::symbol("bell").badge, None);
+        let item = HeaderItem::symbol("bell").badge("12");
+        assert_eq!(item.badge.as_deref(), Some("12"));
+        assert_eq!(item.badge("").badge.as_deref(), Some(""));
+    }
+
+    #[test]
     fn keyed_system_item_change_rebuilds() {
         let a = keyed("x", HeaderItemContent::SystemItem(HeaderSystemItem::Edit));
         let b = keyed("x", HeaderItemContent::SystemItem(HeaderSystemItem::Done));
         assert!(
-            !same_right_buttons(&[a], &[b]),
+            !same_buttons(&[a], &[b]),
             "UIKit cannot change a system item in place"
         );
     }
@@ -329,7 +496,7 @@ mod tests {
         let a = keyed("x", HeaderItemContent::Label(Arc::from("Edit")));
         let b = keyed("x", HeaderItemContent::Symbol(Arc::from("pencil")));
         assert!(
-            !same_right_buttons(&[a], &[b]),
+            !same_buttons(&[a], &[b]),
             "Label→Symbol needs a new UIBarButtonItem"
         );
     }

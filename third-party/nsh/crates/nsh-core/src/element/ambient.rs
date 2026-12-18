@@ -29,7 +29,7 @@ use super::{
     },
 };
 use crate::{
-    Command, Dialog, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
+    AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
@@ -70,6 +70,9 @@ pub(crate) struct Ambient {
     /// What the performance monitor measured last, as the engine reports
     /// it ([`perf_stats`]).
     perf_stats: Option<Signal<Option<crate::platform::PerfStats>>>,
+    /// What the user last gave the surface input with, as the platform
+    /// reports it ([`input_modality`]).
+    input_modality: Option<Signal<Option<crate::platform::InputModality>>>,
     /// The main window's close presses: how many, and the last one's
     /// reason ([`crate::element::desktop::WindowRef::on_close_press`]).
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
@@ -92,11 +95,13 @@ struct EnvSignals {
     horizontal_size_class: Memo<crate::platform::SizeClass>,
     vertical_size_class: Memo<crate::platform::SizeClass>,
     safe_area: Memo<EdgeInsets>,
+    reserved_regions: Memo<crate::platform::ReservedRegions>,
     title_bar: Memo<crate::geometry::Edges<crate::geometry::Points>>,
     window_state: Memo<Option<crate::desktop::WindowState>>,
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
+    accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
@@ -109,6 +114,7 @@ struct EnvSignals {
     network: Memo<Network>,
     screen_color: Memo<bool>,
     shaders: Memo<bool>,
+    idiom: Memo<Idiom>,
 }
 
 impl EnvSignals {
@@ -138,11 +144,13 @@ impl EnvSignals {
                     })
                 }),
                 safe_area: part!(safe_area),
+                reserved_regions: part!(reserved_regions),
                 title_bar: part!(title_bar),
                 window_state: part!(window_state),
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
+                accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
@@ -155,6 +163,7 @@ impl EnvSignals {
                 network: part!(network),
                 screen_color: part!(screen_color),
                 shaders: part!(shaders),
+                idiom: computed(move || signal.with(|e| e.idiom.reported_on(e.os))),
             }
         })
     }
@@ -253,6 +262,16 @@ impl super::Runtime {
         let signal = perf_stats_signal();
         if signal.get_untracked() != stats {
             signal.set(stats);
+        }
+    }
+
+    /// What the user last gave the surface input with: what read it runs
+    /// again.
+    pub(crate) fn set_input_modality(&self, modality: crate::platform::InputModality) {
+        let _entered = self.enter();
+        let signal = input_modality_signal();
+        if signal.get_untracked() != Some(modality) {
+            signal.set(Some(modality));
         }
     }
 
@@ -356,6 +375,16 @@ pub fn safe_area() -> EdgeInsets {
     env(|e| e.safe_area)
 }
 
+/// The parts of the surface the device reserves inside the safe area, in
+/// the surface's points (reactive; TS: `reservedRegions()`): the fold of a
+/// partly folded display ([`crate::platform::ReservedRegionKind::Division`]),
+/// a camera that shows through it. Keep what matters clear of them, with
+/// small adjustments rather than a new layout. Empty where the platform
+/// reports none.
+pub fn reserved_regions() -> crate::platform::ReservedRegions {
+    env(|e| e.reserved_regions)
+}
+
 /// The software keyboard's height over the surface, 0 when hidden (TS:
 /// `keyboardFrame().height`).
 pub fn keyboard_height() -> Points {
@@ -378,6 +407,15 @@ pub fn dark() -> bool {
 pub fn color(color: impl Into<AdaptiveColor>) -> Hsla {
     let color = color.into();
     if dark() { color.dark } else { color.light }
+}
+
+/// The accent color the user chose in the system's settings, in a shade
+/// for each appearance (reactive; TS: `accentColor()`, the shade of the
+/// appearance shown). `None` where the system has none (iOS, the terminal)
+/// or does not say (a browser without the `AccentColor` system color), so
+/// an app falls back to its own: `accent_color().unwrap_or(theme().ring)`.
+pub fn accent_color() -> Option<AdaptiveColor> {
+    env(|e| e.accent_color)
 }
 
 /// The user's text size relative to the default (TS: `fontScale()`).
@@ -526,6 +564,13 @@ pub(crate) fn has_tab_bar() -> bool {
         .with_untracked(|e| matches!(e.os, Os::Ios | Os::Android) && e.tab_bar)
 }
 
+/// Whether the platform provides native Liquid Glass.
+pub fn has_liquid_glass() -> bool {
+    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+        .expect("the core sets the environment")
+        .with_untracked(|e| e.liquid_glass)
+}
+
 /// [`os`] where an engine runs (its thread, while it runs Rust code),
 /// else `None`: for code that also runs outside an engine (a unit test of
 /// a component's model).
@@ -545,11 +590,12 @@ pub fn os_version() -> (u16, u16) {
 
 /// The kind of device (TS: `platform.idiom`): [`Idiom::Terminal`] in a
 /// terminal, else [`Idiom::Desktop`] exactly where [`is_desktop`] holds
-/// ([`Idiom::reported_on`]).
+/// ([`Idiom::reported_on`]). Reactive: an Android window resized across
+/// 600 points of smallest width (split screen, a freeform window, a
+/// foldable) changes it between phone and pad, and that can come after the
+/// window's new size, so code that also reads the size class reads both.
 pub fn idiom() -> Idiom {
-    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .expect("the core sets the environment")
-        .with_untracked(|e| e.idiom.reported_on(e.os))
+    env(|e| e.idiom)
 }
 
 /// The size of one Cell of a grid surface (a terminal), in points, as
@@ -669,7 +715,7 @@ pub(crate) fn insets_of(host: NodeId) -> EdgeInsets {
 ///
 /// The core's part of `nsh_base::alert_dialog`, which apps use.
 #[doc(hidden)]
-pub fn dialog(dialog: Dialog) -> DialogAnswer {
+pub fn dialog(dialog: AlertDialogRequest) -> DialogAnswer {
     let (answer, slot) = DialogAnswer::new();
     act(Action::Dialog(dialog, slot));
     answer
@@ -713,15 +759,17 @@ pub(crate) fn with_storage<R>(f: impl FnOnce(&crate::storage::Store) -> R) -> R 
     f(&storage)
 }
 
-/// The app's own data directory (TS: `process.dataDir`): where its files
-/// are kept, `<data_dir>/<app id>` of the engine, beside its
-/// `storage.json`, on every platform. `None` when the host keeps no files
-/// for the app (the web). The directory may not exist yet: create it
-/// before writing.
+/// The NSH app's data directory, also reported by `process.dataDir` in TSX.
+/// By default, NSH keeps the app's `storage.json` here. Returns `None` when
+/// the host has no data directory, such as on the web. Create the directory
+/// before writing to it.
 ///
-/// ```ignore
-/// let db = data_dir().map(|dir| dir.join("app.sqlite"));
-/// ```
+/// [`crate::data_dir`] gives the same path in native module calls outside
+/// the reactive runtime.
+///
+/// # Panics
+///
+/// Panics when called outside the reactive runtime.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     with_data(|d| d.ambient.data_dir.clone())
 }
@@ -825,7 +873,7 @@ pub fn open_url(url: impl Into<String>) -> Answer<bool> {
 /// answer says whether the system clipboard took it
 /// ([`ClipboardWrite`]); drop it when that does not matter, the write
 /// happens either way.
-pub fn set_clipboard(text: impl Into<String>) -> Answer<ClipboardWrite> {
+pub fn set_clipboard_text(text: impl Into<String>) -> Answer<ClipboardWrite> {
     let (answer, action) = super::services::set_clipboard(text.into());
     act(action);
     answer
@@ -846,7 +894,7 @@ pub fn set_clipboard_item(item: ClipboardItem) -> Answer<ClipboardWrite> {
 
 /// The text on the system clipboard, `""` when it holds none (TS:
 /// `Clipboard.readText`), to await in a task.
-pub fn clipboard_string() -> Answer<String> {
+pub fn clipboard_text() -> Answer<String> {
     let (answer, action) = super::services::clipboard_string();
     act(action);
     answer
@@ -862,7 +910,7 @@ pub(crate) fn clipboard_checked_string() -> Answer<Option<String>> {
 }
 
 /// Whether the system clipboard holds text (TS: `Clipboard.hasText`).
-pub fn clipboard_has_string() -> Answer<bool> {
+pub fn clipboard_has_text() -> Answer<bool> {
     let (answer, action) = super::services::clipboard_has_string();
     act(action);
     answer
@@ -925,74 +973,6 @@ pub fn can_pick_screen_color() -> bool {
 pub fn pick_screen_color() -> Answer<Option<crate::Hsla>> {
     let (answer, action) = super::services::pick_screen_color();
     act(action);
-    answer
-}
-
-/// Shows the system's share sheet for `request` (TS: `Share.show`;
-/// [`crate::share`]): text, a link or local files the user sends to
-/// another app, a message or mail. To await in a task: the
-/// [`ShareOutcome`](crate::share::ShareOutcome) says whether the user
-/// shared or dismissed it; it fails with the
-/// [`ShareError`](crate::share::ShareError) `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
-/// where the platform shows no share sheet ([`share_available`]),
-/// `ERR_ACCESS_DENIED` where the app's capabilities do not grant `share`,
-/// and with no code for a request [`ShareRequest::check`](crate::share::ShareRequest::check)
-/// refuses or the platform could not share.
-pub fn share(
-    request: crate::share::ShareRequest,
-) -> Answer<Result<crate::share::ShareOutcome, crate::share::ShareError>> {
-    let (answer, action) = super::services::share(request);
-    act(action);
-    answer
-}
-
-/// Opens a web sign-in session for `request` ([`crate::auth_session`]):
-/// the provider's sign-in page, which redirects to a URL of the request's
-/// callback scheme when the user is done. iOS shows it in an
-/// `ASWebAuthenticationSession`, Android in a Custom Tab, the macOS,
-/// Windows and Linux backends in the system browser. To await in a task: the
-/// [`AuthSessionOutcome`](crate::auth_session::AuthSessionOutcome) is the
-/// callback URL, or a cancellation (the user closed the page or came back
-/// without signing in, or a later session replaced it). Outside iOS the
-/// callback comes back as a link of a scheme the app claims (`nsh.json`
-/// `schemes`), which the session takes instead of
-/// [`next_url_scheme_open`]; where nothing brings it back (an unclaimed
-/// scheme, or a platform that hears no links of the app's schemes: the
-/// web, the GPUI and terminal backends), the session fails at once with the
-/// [`AuthSessionError`](crate::auth_session::AuthSessionError)
-/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. It fails with `ERR_ACCESS_DENIED`
-/// where the app's `openUrl` capability does not grant the page's URL, and
-/// with no code for a request
-/// [`AuthSessionRequest::check`](crate::auth_session::AuthSessionRequest::check)
-/// refuses or a page the platform could not show.
-pub fn open_auth_session(
-    request: crate::auth_session::AuthSessionRequest,
-) -> Answer<Result<crate::auth_session::AuthSessionOutcome, crate::auth_session::AuthSessionError>>
-{
-    let (answer, slot) = Answer::new();
-    act(Action::AuthSession(request, slot));
-    answer
-}
-
-/// Closes the app's web sign-in session ([`open_auth_session`]) while it
-/// still waits, as when the app learned the user signed in some other way
-/// (a device code approved on the page, which never redirects back): its
-/// answer resolves now as
-/// [`Cancelled`](crate::auth_session::AuthSessionOutcome::Cancelled), and
-/// iOS and Android take the page off the screen, bringing the app back.
-/// A page in the system browser elsewhere stays open. Only the app's own
-/// session closes; with none waiting, nothing happens.
-pub fn close_auth_session() {
-    act(Action::CloseAuthSession);
-}
-
-/// Whether the system's share sheet shows here (TS: `Share.available()`):
-/// the platform has one (iOS, Android, macOS, browsers with
-/// `navigator.share`) and the app's capabilities grant `share`. To await
-/// in a task.
-pub fn share_available() -> Answer<bool> {
-    let (answer, slot) = Answer::new();
-    act(Action::ShareAvailable(slot));
     answer
 }
 
@@ -1192,8 +1172,9 @@ pub fn next_notification_press() -> Answer<String> {
 /// launch or while it runs, as absolute paths. Those that came before
 /// anything listened, the files that launched the app included, come at
 /// once (at most [`crate::file_type::MAX_PENDING`]). Links of the app's
-/// schemes come apart ([`next_url_scheme_open`]). One call waits at a time,
-/// as with [`next_url_scheme_open`]. To await in a task.
+/// schemes come apart ([`next_url_scheme_open`]). One call waits at a time:
+/// a newer call takes the next files and the one before gets none. To
+/// await in a task.
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
@@ -1214,12 +1195,55 @@ pub fn next_second_instance() -> Answer<crate::single_instance::SecondInstance> 
 }
 
 /// The next link that opens the app (TS: `UrlScheme.on("open", ...)`): a
-/// URL of a scheme the app claims (`nsh.json` `schemes`), those
-/// that came before anything listened first, the one that launched the app
-/// included ([`crate::url_scheme`]). To await in a task.
+/// URL of a scheme the app claims (`nsh.json` `schemes`,
+/// [`crate::url_scheme`]). Every call waiting when a link comes gets it, as
+/// TS's `open` listeners all do.
+///
+/// A task that called it is a listener for as long as it lives: its next
+/// call first gets the links that came since its last one, at most the
+/// last [`crate::url_scheme::MAX_PENDING`] (16). So a loop hears every
+/// link, those that came while it handled the one before included. Await
+/// it in a loop, or in a task that ends once it stops listening: a task
+/// that calls it again much later gets every link that came meanwhile,
+/// though others may have handled them long ago.
+///
+/// Links that came while nothing listened, the one that launched the app
+/// included, go to the first call that asks (at most 16 are kept); a
+/// listener that starts later does not get the links that came before it.
+/// A link a call of [`next_url_scheme_open_for`] waits for goes to that
+/// call alone. To await in a task.
 pub fn next_url_scheme_open() -> Answer<String> {
     let (answer, slot) = Answer::new();
-    act(Action::NextUrlSchemeOpen(slot));
+    let executor = executor();
+    let listener = executor.current_task();
+    executor.act(Action::NextUrlSchemeOpen(listener, slot));
+    answer
+}
+
+/// The next link of `scheme` (without `:`, compared ignoring case) that
+/// opens the app while this call waits, for the caller alone: a module
+/// that waits for one link, as a sign-in session for the provider's
+/// redirect, takes it without the app hearing it and without taking the
+/// app's other links. While it waits, a link of `scheme` goes to it and to
+/// no [`next_url_scheme_open`] or `UrlScheme.on("open", ...)` listener,
+/// and it does not become the app's address ([`app_url`]); links of other
+/// schemes go to the app as before. Links that came before the call are
+/// the app's, never this call's. Calls waiting for the same scheme take
+/// its links in the order they were made. The app must claim `scheme`
+/// (`nsh.json` `schemes`, or `https` with its web links), else no link of
+/// it comes. The wait claims the whole scheme: waiting for `https` takes
+/// every `https` link of the app meanwhile (its Universal Links and App
+/// Links), so a callback should use a scheme of the app's own; matching by
+/// host or path would be another function. The wait starts at the call,
+/// not at the first poll, so a module calls it before it opens what will
+/// send the link. Dropping the answer (a task cancelled, the losing branch
+/// of a `select!`) ends the wait. To await in a task.
+pub fn next_url_scheme_open_for(scheme: impl Into<String>) -> Answer<String> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextUrlSchemeOpenFor(
+        scheme.into().to_ascii_lowercase(),
+        slot,
+    ));
     answer
 }
 
@@ -1229,10 +1253,10 @@ pub fn next_url_scheme_open() -> Answer<String> {
 /// the user typed ([`crate::url_scheme::AppUrlChange`]). [`app_url`] reads
 /// it already. Moves while nothing listened since the app started are not
 /// kept; once something listened, at most
-/// [`crate::url_scheme::MAX_PENDING`] wait. One call waits at a time, as
-/// with [`next_url_scheme_open`]: a newer call takes the next move and the
-/// one before gets none, so an app awaits it in one task (TS's `change`
-/// listeners share one). To await in a task.
+/// [`crate::url_scheme::MAX_PENDING`] wait. One call waits at a time: a
+/// newer call takes the next move and the one before gets none, so an app
+/// awaits it in one task (TS's `change` listeners share one). To await in a
+/// task.
 pub fn next_app_url_change() -> Answer<crate::url_scheme::AppUrlChange> {
     let (answer, slot) = Answer::new();
     act(Action::NextAppUrlChange(slot));
@@ -1289,7 +1313,7 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS) and the app's capabilities grant
+/// the platform delivers it (macOS, Windows) and the app's capabilities grant
 /// `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
@@ -1463,6 +1487,16 @@ pub fn set_color_scheme(appearance: Appearance) {
     act(Action::Appearance(appearance));
 }
 
+/// Shows the app's text at `scale` times its size whatever the user's text
+/// size (TS: `setFontScale`): [`font_scale`] reads it and every text that
+/// allows font scaling is laid out again, as when the user changes the
+/// setting, until `None` follows the user's again. It holds over an
+/// embedding app's text size too. A scale that is not finite and positive
+/// counts as `None`.
+pub fn set_font_scale(scale: Option<f32>) {
+    act(Action::FontScale(scale));
+}
+
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`
 /// with the built-in bar `source` makes of `theme` (the UI set's, which
 /// `source` gets back: [`BuiltInScrollbar::app_theme`](super::BuiltInScrollbar::app_theme)),
@@ -1601,10 +1635,12 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
     spawn(async move {
-        let mut next = crate::time::now() + period;
-        loop {
-            timer_until(next).await;
-            next = (next + period).max(crate::time::now());
+        let mut next = crate::time::now().checked_add(period);
+        while let Some(at) = next {
+            timer_until(at).await;
+            next = at
+                .checked_add(period)
+                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
         }
     })
@@ -1622,13 +1658,20 @@ pub fn request_animation_frame(f: impl FnOnce(Instant) + 'static) -> Spawned<()>
 
 /// Waits `delay` (in a task; TS: what `setTimeout` waits for).
 pub fn timer(delay: Duration) -> Delay {
-    timer_until(crate::time::now() + delay)
+    // A duration no instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
+    Delay {
+        at,
+        timer: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        elsewhere: None,
+    }
 }
 
 /// Waits until `at` (in a task).
 pub fn timer_until(at: Instant) -> Delay {
     Delay {
-        at,
+        at: Some(at),
         timer: None,
         #[cfg(not(target_arch = "wasm32"))]
         elsewhere: None,
@@ -1641,7 +1684,7 @@ pub fn timer_until(at: Instant) -> Delay {
 /// thread (in [`background`]), it is tokio's.
 #[derive(Debug)]
 pub struct Delay {
-    at: Instant,
+    at: Option<Instant>,
     /// Its timer in the core, which dropping the delay takes back (a task
     /// cancelled before its time).
     timer: Option<task::TimerKey>,
@@ -1660,7 +1703,10 @@ impl Future for Delay {
         if let Some(sleep) = &mut self.elsewhere {
             return sleep.as_mut().poll(cx);
         }
-        if crate::time::now() >= self.at {
+        let Some(at) = self.at else {
+            return std::task::Poll::Pending;
+        };
+        if crate::time::now() >= at {
             // Its timer goes too if it has not fired yet (the task was
             // polled for something else).
             self.timer = None;
@@ -1672,12 +1718,11 @@ impl Future for Delay {
         }
         match super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten() {
             Some(executor) => {
-                self.timer = Some(executor.add_timer(self.at, cx.waker().clone()));
+                self.timer = Some(executor.add_timer(at, cx.waker().clone()));
                 std::task::Poll::Pending
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let at = self.at;
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -1694,9 +1739,7 @@ impl Future for Delay {
 /// `requestAnimationFrame` waits for). Awaited in a loop, it runs once per
 /// frame.
 pub fn next_frame() -> Answer<Instant> {
-    let (answer, action) = super::services::frame();
-    act(action);
-    answer
+    executor().next_frame()
 }
 
 /// Runs `f` once the app has handled every event emitted so far
@@ -1832,11 +1875,16 @@ pub struct KeyOptions {
     /// give way to the control the focus is on (default)
     /// ([`crate::keymap::KeyBinding::for_focus`]).
     pub for_focus: bool,
-    /// Comes before the views' bindings of the keystroke, so it takes a key
-    /// a focused component binds itself (a query editor's mod+enter over
-    /// the editor's own) while it is kept (default: the views' come first)
-    /// ([`crate::keymap::KeyBinding::over_focused`]).
-    pub over_focused: bool,
+    /// What it takes from the control with the keyboard focus
+    /// ([`crate::keymap::OverFocused`]; default: nothing, a focused
+    /// component's own bindings and press win). `Always`: it comes before
+    /// the views' bindings of the keystroke, so it takes a key a focused
+    /// component binds itself (a query editor's mod+enter over the
+    /// editor's own) while it is kept. `Pointer`: Return and Space from a
+    /// control a pointer gave the focus (a press, a popup a press used
+    /// giving it back), where they would press it; one the keyboard
+    /// focused still takes them.
+    pub over_focused: crate::keymap::OverFocused,
 }
 
 /// Where a keyboard shortcut fires ([`on_key_with`]; TS: `keymap.bind`'s
@@ -1902,35 +1950,42 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 /// As [`on_key`].
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
-    bind_key(keystroke, options, None, handler);
+    let _ = on_key_with_handle(keystroke, options, handler);
 }
 
-fn native_focus_scopes() -> bool {
-    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .expect("the core sets the environment")
-        .with_untracked(|e| e.native_focus_scopes)
+/// Handle to an active [`on_key_with_handle`] binding for updating
+/// `pass_through` in place without churning its binding id.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct KeyBindingHandle {
+    keys: std::rc::Weak<std::cell::RefCell<super::keys::ViewKeys>>,
+    id: u32,
 }
 
+impl KeyBindingHandle {
+    /// Updates `pass_through` on this binding while keeping its binding id stable.
+    #[doc(hidden)]
+    pub fn set_pass_through(&self, pass_through: bool) {
+        if let Some(keys) = self.keys.upgrade() {
+            keys.borrow_mut().set_pass_through(self.id, pass_through);
+        }
+    }
+}
+
+/// [`on_key_with`] returning a handle that can update `pass_through` in place.
+#[doc(hidden)]
 #[track_caller]
-fn bind_key(
+pub fn on_key_with_handle(
     keystroke: &str,
     options: KeyOptions,
-    within: Option<super::ElementRef>,
     handler: impl Fn(&str) + 'static,
-) {
+) -> KeyBindingHandle {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
     if let Some(why) = parsed.reserved(os) {
         panic!("on_key: {keystroke:?} cannot be bound: {why}");
     }
-    let within = match within.filter(|_| native_focus_scopes()) {
-        Some(element) => match element.target() {
-            Some(target) => Some(target),
-            None => return,
-        },
-        None => None,
-    };
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
@@ -1952,12 +2007,76 @@ fn bind_key(
                 .focus_keys(options.for_focus)
                 .over_focused(options.over_focused)
         },
-        within,
         keystroke.into(),
         handler,
         window,
         app,
         owner,
+        false,
+    );
+    let weak = Rc::downgrade(&keys);
+    let handle = KeyBindingHandle {
+        keys: weak.clone(),
+        id,
+    };
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove(id);
+            drop(removed);
+        }
+    });
+    handle
+}
+
+/// Runs `handler` with the characters a key types while no text input
+/// edits and the current owner lives: what the key types on the layout in
+/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
+/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
+/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
+/// list's typeahead takes them, which no keystroke can name.
+///
+/// Only text comes: a key a binding of [`on_key`] takes goes there; Space
+/// alone, named keys and control characters do not come; nor a key typed
+/// with Command, or with Control or Alt unless AltGr typed it (Option,
+/// which types characters on Apple platforms, does); nor anything while an
+/// input method composes or a text input has the focus. The key is
+/// consumed. The newest binding of the window takes it, as with `on_key`;
+/// `options` say which window ([`KeyOptions::scope`]) and whether a held
+/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
+/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
+/// platforms and browsers deliver it; elsewhere it is kept but nothing
+/// comes.
+pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    // Its keystroke is not matched: any stands in.
+    let stroke = crate::keymap::Keystroke {
+        modifiers: crate::keymap::Modifiers::default(),
+        key: crate::keymap::Key::Char(' '),
+    };
+    let keys = executor().keys.clone();
+    let id = keys.borrow_mut().add(
+        |id| {
+            crate::keymap::KeyBinding::new(
+                id,
+                stroke,
+                crate::keymap::When::NotEditing,
+                options.repeat,
+            )
+        },
+        "".into(),
+        handler,
+        window,
+        app,
+        owner,
+        true,
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {
@@ -1990,25 +2109,6 @@ pub fn watch_scroll(
 }
 
 impl super::ElementRef {
-    /// [`on_key`] scoped to native keyboard focus on this element or a
-    /// descendant where the host tracks native focus scopes.
-    #[track_caller]
-    pub fn on_key(&self, keystroke: &str, handler: impl Fn(&str) + 'static) {
-        self.on_key_with(keystroke, KeyOptions::default(), handler);
-    }
-
-    /// [`on_key_with`] scoped to native keyboard focus on this element or a
-    /// descendant where the host tracks native focus scopes.
-    #[track_caller]
-    pub fn on_key_with(
-        &self,
-        keystroke: &str,
-        options: KeyOptions,
-        handler: impl Fn(&str) + 'static,
-    ) {
-        bind_key(keystroke, options, Some(*self), handler);
-    }
-
     /// Listens to the keyboard focus coming into the element: onto it or
     /// an element inside it, from outside (GPUI's `on_focus_in` of a focus
     /// handle; the element enters `focus-within`). Moving between elements
@@ -2018,8 +2118,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
@@ -2119,6 +2220,43 @@ pub fn watch_order(
         }
     });
     super::OrderWatch::new(dirty)
+}
+
+/// Watches where the element `target` names is while the current owner
+/// lives: `handler` hears what [`super::ElementRef::measure`] would answer
+/// (its frame in its parent and its place in its root view, scroll offsets
+/// applied, transforms not) and the size of that root view (a window's
+/// content, a modal, the surface) from the same layout, when the element
+/// is first laid out and whenever any of them changes, also when only an
+/// ancestor moved it. A view whose look depends on where it sits in its
+/// window (`nsh-base`'s `TitleBar`, keeping clear of the window controls)
+/// follows its place this way, in the batch that moves it: `on_layout`
+/// hears only its frame in its parent, a `measure()` started from it
+/// answers after the batch went out, and the window's reported state may
+/// arrive before or after the layout of its new size.
+///
+/// `target` is asked again whenever the core looks (untracked), so a ref
+/// set later in the same render is found when its element is mounted;
+/// while it names no laid out element, nothing is heard. The core looks at
+/// the end of every commit round, walking up the element's ancestors; the
+/// handler runs there, and what it changes goes out in the same batch.
+#[doc(hidden)]
+pub fn watch_measure(
+    target: impl Fn() -> Option<NodeId> + 'static,
+    handler: impl Fn(&crate::Measurement, Size<Points>) + 'static,
+) {
+    let owner = Owner::current();
+    let handler =
+        Rc::new(move |m: &crate::Measurement, root: Size<Points>| owner.run(|| handler(m, root)));
+    let watches = executor().watches.clone();
+    let id = watches.borrow_mut().add_measure(Rc::new(target), handler);
+    let weak = Rc::downgrade(&watches);
+    cleanup(move || {
+        if let Some(watches) = weak.upgrade() {
+            let removed = watches.borrow_mut().remove_measure(id);
+            drop(removed);
+        }
+    });
 }
 
 fn add_watch(target: Rc<dyn Fn() -> Option<NodeId>>, handler: super::watch::ScrollHandler) {
@@ -2257,6 +2395,45 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
     signal
 }
 
+/// What the user last gave the surface input with (TS: `inputModality()`):
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
+/// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
+/// down, `None` before either. It is the input `focus-visible:` follows.
+/// Reading it in a binding subscribes it, and it changes only when the
+/// user switches between the two.
+///
+/// The platform reports each input before it acts on it, so a handler
+/// reads the input that caused its event: a press reads `Pointer`, the
+/// Return or Space that pressed a focused control `Keyboard`. A menu that
+/// closes on a choice can give the focus back by it: to its trigger when
+/// the keyboard chose (WAI-ARIA's menu button pattern), wherever the app
+/// wants it when a pointer did.
+///
+/// On phones and tablets a finger is a pointer and a hardware keyboard's
+/// keys are the keyboard. Typing on an on-screen keyboard is not a choice
+/// of the keyboard: whether its keys count is the platform's (a browser
+/// counts every `keydown` it reports), so do not rely on either value
+/// while the user types there.
+///
+/// [`InputModality::Keyboard`]: crate::platform::InputModality::Keyboard
+/// [`InputModality::Pointer`]: crate::platform::InputModality::Pointer
+pub fn input_modality() -> Option<crate::platform::InputModality> {
+    input_modality_signal().get()
+}
+
+/// The input modality's signal, `None` until the platform reports one.
+fn input_modality_signal() -> Signal<Option<crate::platform::InputModality>> {
+    if let Some(signal) = with_data(|d| d.ambient.input_modality) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(None));
+    with_data(|d| d.ambient.input_modality = Some(signal));
+    signal
+}
+
 /// How the performance monitor shows (TS: `setFpsMode`), now and whenever it
 /// shows later: its whole panel ([`crate::FpsMode::Expanded`], the
 /// default), collapsed to its frame rate, or nothing while it still
@@ -2299,6 +2476,16 @@ pub(crate) fn desktop_command(command: crate::desktop::DesktopCommand) {
     ));
 }
 
+/// Sets the distance every overlay without a `margin` of its own (menus,
+/// submenus, popovers, tooltips, hover cards, popups) keeps from the edges
+/// of the window's safe area: placed, flipped and shrunk within it, so
+/// none touches the window's edge. Default
+/// [`crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN`] (8 points); `0` lets them
+/// reach the edges. TS: `setSnapToWindowMargin(points)` from `nsh`.
+pub fn set_snap_to_window_margin(margin: crate::geometry::Points) {
+    act(Action::SnapToWindowMargin(margin));
+}
+
 /// Asks the core whether the app launches at login (`enabled` `None`) or
 /// to change it ([`Action::LoginItem`]).
 pub(crate) fn login_item_request(
@@ -2326,5 +2513,34 @@ mod tests {
             text_measurer()
         };
         assert_eq!(measure("16px sans-serif", "选择 text"), px(7.0));
+    }
+
+    #[test]
+    fn a_timer_no_instant_can_hold_stays_pending() {
+        let mut delay = Box::pin(timer(Duration::MAX));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(delay.as_mut().poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn an_interval_no_instant_can_hold_exits_without_leaking() {
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+        let runs = Rc::new(Cell::new(0));
+        let interval_runs = runs.clone();
+        let spawned = set_interval(Duration::MAX, move || {
+            interval_runs.set(interval_runs.get() + 1);
+        });
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+        assert!(executor.take_failures().is_empty());
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(runs.get(), 0);
+        drop(spawned);
     }
 }

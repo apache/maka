@@ -153,8 +153,21 @@ pub(super) async fn compile(
     if cancellation.is_cancelled() {
         return Err(RunError::Cancelled);
     }
-    // The frozen Responses codec has already applied the plaintext-content
-    // policy to these recipes. Keep that policy with the prepared request.
+    install(
+        prompt,
+        provider,
+        PreparedWire {
+            format: encoding.format(),
+            codec: encoding.codec().to_owned().into(),
+            identity: frozen.identity.into(),
+            source: frozen.source,
+        },
+    );
+    Ok(())
+}
+
+pub(super) fn install(prompt: &mut PreparedPrompt, provider: &ProviderConfig, wire: PreparedWire) {
+    // Both the full and prefix encoders apply the plaintext-content policy.
     if matches!(
         provider.kind,
         maka_model::ProviderKind::OpenResponses(contract)
@@ -166,11 +179,5 @@ pub(super) async fn compile(
             .clone()
             .with_normalization(provider.kind.clone());
     }
-    prompt.wire = Some(PreparedWire {
-        format: encoding.format(),
-        codec: encoding.codec().to_owned().into(),
-        identity: frozen.identity.into(),
-        source: frozen.source,
-    });
-    Ok(())
+    prompt.wire = Some(wire);
 }

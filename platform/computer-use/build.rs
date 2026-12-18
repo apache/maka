@@ -19,18 +19,4 @@
 
 fn main() {
     maka_i18n_build::compile_catalog("locales", "i18n_catalog.rs");
-    #[cfg(feature = "native-desktop")]
-    {
-        maka_i18n_build::compile_docs(
-            "locales/docs",
-            "api",
-            "i18n_docs.rs",
-            &["<!-- named-browser-documents -->"],
-            &[
-                "<!-- named-browser-documents -->",
-                "<!-- browser-document:",
-                "<!-- /browser-document -->",
-            ],
-        );
-    }
 }

@@ -28,9 +28,14 @@ use std::{io, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) enum Mode {
+    Shell,
+    Protocol { input: Vec<u8>, stdout_limit: usize },
+}
+
 pub(crate) async fn run(
     plan: crate::Command,
-    input: Option<Vec<u8>>,
+    mode: Mode,
     timeout_ms: Option<u64>,
     cancellation: CancellationToken,
     observer: Option<tokio::sync::mpsc::Sender<PipeEvent>>,
@@ -51,11 +56,18 @@ pub(crate) async fn run(
         stdout,
         stderr,
     } = crate::pipe::spawn_prepared(plan).await?;
+    let started = std::time::Instant::now();
     if let Some(observer) = &observer {
         let _ = observer.try_send(PipeEvent::Started);
     }
     let exited = CancellationToken::new();
-    let owns_tree = input.is_some();
+    let (input, owns_tree, stdout_limit) = match mode {
+        Mode::Shell => (None, false, tail::TAIL_BYTES),
+        Mode::Protocol {
+            input,
+            stdout_limit,
+        } => (Some(input), true, stdout_limit),
+    };
     let lifecycle = async {
         let outcome = settle(&mut child, timeout_ms, cancellation, owns_tree).await;
         exited.cancel();
@@ -77,19 +89,22 @@ pub(crate) async fn run(
         tail::capture(
             stdout,
             exited.clone(),
+            stdout_limit,
             observer.clone().map(|o| (o, PipeStream::Stdout))
         ),
         tail::capture(
             stderr,
             exited.clone(),
+            tail::TAIL_BYTES,
             observer.map(|o| (o, PipeStream::Stderr))
         ),
     );
     let outcome = outcome?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if matches!(&outcome, Outcome::Exited(status) if status.success()) {
         input.map_err(failed)?;
     }
-    Ok(Captured::new(outcome, stdout, stderr))
+    Ok(Captured::new(outcome, stdout, stderr, duration_ms))
 }
 
 async fn settle(
@@ -118,11 +133,13 @@ async fn settle(
         _ = crate::timeout(timeout_ms) => Termination::Timeout,
     };
     #[cfg(unix)]
-    let signal_applied = {
-        let applied = child.interrupt().await.map_err(unknown)?;
-        // The original unreaped root pins its group until the final signal.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        applied
+    let signal_applied = match child.interrupt().await {
+        Ok(true) => {
+            // The original unreaped root pins its group until the final signal.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            true
+        }
+        Ok(false) | Err(_) => false,
     };
     child.terminate().await.map_err(unknown)?;
     #[cfg(windows)]

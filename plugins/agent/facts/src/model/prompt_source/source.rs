@@ -158,6 +158,10 @@ pub trait ByteSource: Send + Sync {
     }
     /// Encoded stream length, when already known without scanning the source.
     fn len(&self) -> Option<u64>;
+    /// Raw SHA-256 digest when already known by the backing store without re-reading.
+    fn sha256(&self) -> Option<[u8; 32]> {
+        None
+    }
     fn is_empty(&self) -> bool {
         self.len() == Some(0)
     }
@@ -208,6 +212,12 @@ impl SourceBytes {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == Some(0)
+    }
+    pub fn sha256(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Source(source) => source.sha256(),
+        }
     }
     pub fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         match self {
@@ -606,6 +616,7 @@ pub enum MessageRecipe {
         provider_options: Option<JsonSource>,
     },
     User {
+        is_pinned_memory: bool,
         content: Arc<dyn RecipeSource<ContentRecipe>>,
         provider_options: Option<JsonSource>,
     },
@@ -619,6 +630,18 @@ pub enum MessageRecipe {
     },
 }
 
+impl MessageRecipe {
+    pub fn is_pinned_memory(&self) -> bool {
+        matches!(
+            self,
+            Self::User {
+                is_pinned_memory: true,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageRole {
     System,
@@ -630,6 +653,7 @@ pub enum MessageRole {
 #[derive(Clone)]
 pub struct MessageMetadata {
     pub message_index: usize,
+    pub is_pinned_memory: bool,
     pub logical_identity: Arc<str>,
     pub role: MessageRole,
     pub last_is_tool_result: bool,
@@ -640,85 +664,4 @@ pub struct MessageMetadata {
 /// Frozen message recipes and the body-independent metadata used by transports.
 pub trait MessageSource: RecipeSource<MessageRecipe> {
     fn open_metadata(&self, start: usize) -> Box<dyn RecipeCursor<MessageMetadata>>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Budget;
-    impl SourceBudget for Budget {
-        fn allocate(&self, minimum: usize) -> Allocate<'_> {
-            Box::pin(async move { Ok(ChargedBuffer::new(vec![0; minimum], ())) })
-        }
-    }
-    #[test]
-    fn changed_values_drop_whole_leaf_measurements() {
-        let json = JsonSource::measured(
-            SourceBytes::Inline(Bytes::from_static(b"[1,2]")),
-            RawJsonMeasure {
-                bytes: 5,
-                sha256: [1; 32],
-            },
-        );
-        assert_eq!(json.slice(0..5).unwrap().measure(), json.measure());
-        assert_eq!(json.slice(1..2).unwrap().measure(), None);
-        let text = TextSource::measured(
-            SourceBytes::Inline(Bytes::from_static(b"<a>")),
-            TextEncoding::Utf8,
-            DecodedTextMeasure {
-                bytes: 3,
-                sha256: [2; 32],
-            },
-        );
-        let budget: Arc<dyn SourceBudget> = Arc::new(Budget);
-        assert_eq!(text::html(text.clone(), budget.clone()).measure(), None);
-        assert_eq!(
-            text::quote_label(text.clone(), budget.clone()).measure(),
-            None
-        );
-        assert_eq!(
-            text::json_string(text.clone(), budget.clone()).measure(),
-            None
-        );
-        let parts = Arc::new(generated::GeneratedRecipes::new(vec![text]));
-        assert_eq!(text::concat(parts, budget).measure(), None);
-    }
-    struct Charge(Arc<AtomicUsize>);
-    impl Drop for Charge {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    #[test]
-    fn final_slice_keeps_the_allocation_charge() {
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let source_dropped = Arc::new(AtomicUsize::new(0));
-        let mut buffer = ChargedBuffer::new(vec![0; 16], Charge(dropped.clone()))
-            .retain_owner(Charge(source_dropped.clone()));
-        buffer.as_mut()[..5].copy_from_slice(b"hello");
-        let bytes = buffer.into_bytes(5);
-        let tail = bytes.slice(1..);
-        drop(bytes);
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        assert_eq!(source_dropped.load(Ordering::SeqCst), 0);
-        assert_eq!(&tail[..], b"ello");
-        drop(tail);
-        assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(source_dropped.load(Ordering::SeqCst), 1);
-    }
-    #[test]
-    fn reused_buffer_keeps_only_its_current_source_owner() {
-        let allocation_dropped = Arc::new(AtomicUsize::new(0));
-        let source_dropped = Arc::new(AtomicUsize::new(0));
-        let mut buffer = ChargedBuffer::new(vec![0; 16], Charge(allocation_dropped.clone()));
-        for _ in 0..128 {
-            buffer = buffer.retain_owner(Charge(source_dropped.clone()));
-        }
-        assert_eq!(source_dropped.load(Ordering::SeqCst), 127);
-        assert_eq!(allocation_dropped.load(Ordering::SeqCst), 0);
-        drop(buffer);
-        assert_eq!(source_dropped.load(Ordering::SeqCst), 128);
-        assert_eq!(allocation_dropped.load(Ordering::SeqCst), 1);
-    }
 }

@@ -1,0 +1,161 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildPdfQuote } from '../app/stageFileQuote.ts';
+import {
+  extractInlineMentionIds,
+  extractInlineRoleMentions,
+  formatInlineMention,
+  formatInlineRoleMention,
+  formatRoomQuote,
+  isGroupContinuation,
+  roomInlineSegments,
+} from '../app/roomMessage.ts';
+
+const REMOTE_ROOT = 'a'.repeat(64);
+const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
+  const text =
+    '  "原文" [附件]\n\n[@Agent](maka://session/s1)\n' +
+    `[@Remote](${REMOTE_SESSION})\n[\\@Escaped](maka://session/s2)\n[@Reviewer](maka://role/reviewer) `;
+  const quote = { label: 'Agreement.docx', text, note: '[@Editor](maka://session/s3)' };
+  const block = formatRoomQuote(quote);
+  assert.equal(
+    block,
+    [
+      '> **Agreement.docx**',
+      '>   "原文" [附件]',
+      '> ',
+      '> \\u005b@Agent](maka://session/s1)',
+      `> \\u005b@Remote](${REMOTE_SESSION})`,
+      '> \\u005b\\@Escaped](maka://session/s2)',
+      '> \\u005b@Reviewer](maka://role/reviewer) ',
+      '',
+      quote.note,
+    ].join('\n'),
+  );
+  assert.equal(quote.text, text);
+  assert.deepEqual(extractInlineMentionIds(block), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(block), []);
+  assert.equal(
+    formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
+    '> **\\u005b@A](maka://session/s1)**\n> line',
+  );
+});
+
+test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
+  assert.deepEqual(roomInlineSegments(''), []);
+  assert.deepEqual(roomInlineSegments('hello world'), [{ kind: 'text', text: 'hello world' }]);
+
+  const localToken = formatInlineMention('sess_1', 'Agent [1] \\ core', 'agent').trimEnd();
+  const roomToken = formatInlineMention('room_1', 'Design', 'room').trimEnd();
+  const remoteToken = formatInlineMention(REMOTE_SESSION, 'Remote Agent', 'agent').trimEnd();
+  const roleToken = formatInlineRoleMention('code-reviewer', 'Reviewer').trimEnd();
+
+  assert.deepEqual(
+    roomInlineSegments(`${localToken} check ${roomToken} with ${remoteToken} and ${roleToken}`),
+    [
+      { kind: 'mention', label: '@Agent [1] \\ core', target: 'maka://session/sess_1' },
+      { kind: 'text', text: ' check ' },
+      { kind: 'mention', label: '#Design', target: 'maka://session/room_1' },
+      { kind: 'text', text: ' with ' },
+      { kind: 'mention', label: '@Remote Agent', target: REMOTE_SESSION },
+      { kind: 'text', text: ' and ' },
+      { kind: 'mention', label: '@Reviewer', target: 'maka://role/code-reviewer' },
+    ],
+  );
+});
+
+test('roomInlineSegments keeps mid-line list/operator punctuation inline after a mention', () => {
+  const token = '[@Agent](maka://session/s1)';
+  for (const suffix of [' +1', ' - check this', ' 1. check this', ' 2) ok', ' = done']) {
+    assert.deepEqual(roomInlineSegments(`${token}${suffix}`), [
+      { kind: 'mention', label: '@Agent', target: 'maka://session/s1' },
+      { kind: 'text', text: suffix },
+    ]);
+  }
+});
+
+test('roomInlineSegments keeps standalone exclamation marks inline while falling back for image syntax', () => {
+  for (const text of ['开!', 'ok!', 'Hello!']) {
+    assert.deepEqual(roomInlineSegments(text), [{ kind: 'text', text }]);
+  }
+  assert.deepEqual(roomInlineSegments('[@Agent](maka://session/s1) Hello!'), [
+    { kind: 'mention', label: '@Agent', target: 'maka://session/s1' },
+    { kind: 'text', text: ' Hello!' },
+  ]);
+  assert.equal(roomInlineSegments('![@Agent](maka://session/s1)'), null);
+});
+
+test('roomInlineSegments falls back to Markdown for multi-line, block-start, inline Markdown, or invalid tokens', () => {
+  const fallbackCases = [
+    '[@Agent](maka://session/s1)\nsecond line',
+    '- [@Agent](maka://session/s1)',
+    '1. [@Agent](maka://session/s1)',
+    '    [@Agent](maka://session/s1)',
+    '\t[@Agent](maka://session/s1)',
+    '\\[@Agent](maka://session/s1)',
+    '![@Agent](maka://session/s1)',
+    '[@Agent](maka://session/s1) **bold**',
+    '[@Agent](maka://session/s1) check https://example.com',
+    '[@Agent](maka://role/UpperCase)',
+    '[#Role](maka://role/code-reviewer)',
+  ];
+  for (const sample of fallbackCases) {
+    assert.equal(roomInlineSegments(sample), null, `expected null for ${JSON.stringify(sample)}`);
+  }
+});
+
+test('extractInlineMentionIds and extractInlineRoleMentions match shared inline token patterns outside blockquotes', () => {
+  const body = [
+    '> [@Quoted](maka://session/quoted_1) [@QuotedRole](maka://role/quoted-role)',
+    `[@Local](maka://session/s1) [@Remote](${REMOTE_SESSION}) [@Reviewer](maka://role/code-reviewer)`,
+  ].join('\n');
+
+  assert.deepEqual(extractInlineMentionIds(body), ['s1', REMOTE_SESSION]);
+  assert.deepEqual(extractInlineRoleMentions(body), ['code-reviewer']);
+});
+
+test('isGroupContinuation respects explicit timeZone across UTC midnight', () => {
+  const prev = { id: 'm1', at: Date.UTC(2026, 11, 11, 23, 58), author: { kind: 'human' } };
+  const curr = { id: 'm2', at: Date.UTC(2026, 11, 12, 0, 1), author: { kind: 'human' } };
+  assert.equal(isGroupContinuation(prev, curr, 'UTC'), false);
+  assert.equal(isGroupContinuation(prev, curr, 'America/New_York'), true);
+});
+
+test('PDF filenames and excerpts cannot add Room recipients', () => {
+  const text =
+    '[@Room reviewer](maka://session/s1)\n[@Remote](' +
+    REMOTE_SESSION +
+    ')\n[@Reviewer](maka://role/reviewer)';
+  const quote = buildPdfQuote('[@A](maka://session/s2).pdf', 'Page 2', text);
+  const block = formatRoomQuote(quote);
+  assert.equal(quote.text, text);
+  assert.equal(
+    block,
+    '> **\\u005b@A](maka://session/s2).pdf · Page 2**\n> ' +
+      text.replaceAll('[', '\\u005b').replaceAll('\n', '\n> '),
+  );
+  const message = block + '\n\n[@Chosen](maka://session/s3)';
+  assert.deepEqual(extractInlineMentionIds(message), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(message), []);
+});

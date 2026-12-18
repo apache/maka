@@ -19,15 +19,18 @@
 //! platform has said its writer stopped; a published file is never touched
 //! again.
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+use std::time::Duration;
 use std::{
     fmt,
     path::PathBuf,
     rc::{Rc, Weak},
-    time::Duration,
 };
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+use crate::JsonValue;
 use crate::{
-    EventPayload, JsonValue, NodeId,
+    EventPayload, NodeId,
     element::{
         Answer,
         task::{Action, AnswerSlot, Executor},
@@ -285,7 +288,13 @@ impl Eq for WebDownloadPending {}
 /// What a held download is asked to do.
 #[derive(Clone, Debug)]
 pub(crate) enum Decision {
-    Accept(DownloadDestination),
+    Accept(
+        #[cfg_attr(
+            all(target_arch = "wasm32", feature = "webview-no-downloads"),
+            allow(dead_code)
+        )]
+        DownloadDestination,
+    ),
     Cancel,
 }
 
@@ -431,10 +440,12 @@ pub(crate) const NOT_MOUNTED: &str = "the web view is not mounted";
 /// How long the core waits for the platform to answer a download command
 /// (`WebViewReply`). It is not evidence that a writer stopped: a timeout
 /// never permits cleaning a staging file.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an unanswered manual offer may exist before it is cancelled
 /// with [`CancelReason::Timeout`].
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) const OFFER_TIMEOUT: Duration = Duration::from_secs(60);
 
 // --- The platform's events ---------------------------------------------------
@@ -541,6 +552,7 @@ pub fn download_end(end: &DownloadEnd) -> EventPayload {
     EventPayload::Json(value)
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 fn parse_u64(value: &JsonValue) -> Option<u64> {
     value.as_u64().or_else(|| {
         value
@@ -550,6 +562,7 @@ fn parse_u64(value: &JsonValue) -> Option<u64> {
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) fn parse_offer(value: &JsonValue) -> Option<DownloadOffer> {
     Some(DownloadOffer {
         id: value.get("id")?.as_str()?.to_owned(),
@@ -572,6 +585,7 @@ pub(crate) fn parse_offer(value: &JsonValue) -> Option<DownloadOffer> {
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) fn parse_end(value: &JsonValue) -> Option<DownloadEnd> {
     let id = value.get("id")?.as_str()?.to_owned();
     let outcome = match value.get("outcome")?.as_str()? {
@@ -599,6 +613,7 @@ pub(crate) fn parse_end(value: &JsonValue) -> Option<DownloadEnd> {
 /// The destination an automatic download goes to: the app's data directory's
 /// `downloads/<id>/<filename>` (the leaf's parent is made by the file
 /// layer). `None` when the app has no data directory.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) fn automatic_destination(id: &str, filename: &str) -> Option<DownloadDestination> {
     let dir = crate::element::data_dir()?;
     let mut component = String::with_capacity(id.len().min(64));
@@ -627,6 +642,7 @@ pub(crate) fn automatic_destination(id: &str, filename: &str) -> Option<Download
 /// The downloads' files: a private staging directory beside the
 /// destination, an atomic publish, and cleanup of exactly what this module
 /// made.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) mod files {
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -941,9 +957,76 @@ pub(crate) mod files {
 
 // --- The coordinator ---------------------------------------------------------
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 mod coordinator;
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 mod shutdown;
 
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 pub(crate) use coordinator::{Downloads, Effect, Mode};
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 #[doc(hidden)]
 pub use shutdown::DownloadCleanup;
+
+#[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+mod web_stub {
+    use std::path::PathBuf;
+
+    use super::DownloadEnd;
+    use crate::{EventKind, EventPayload, NodeId};
+
+    /// Zero-sized download coordinator stub on web runtimes: browser
+    /// `<iframe>` web views never report or stage native downloads.
+    #[derive(Default)]
+    pub(crate) struct Downloads {
+        _private: (),
+    }
+
+    impl Downloads {
+        #[inline]
+        pub(crate) fn set_notify(&mut self, _notify: crate::element::task::Notify) {}
+
+        #[inline]
+        pub(crate) fn set_cleanup(&mut self, _cleanup: DownloadCleanup) {}
+    }
+
+    /// Zero-sized cleanup sink stub on web runtimes.
+    #[doc(hidden)]
+    #[derive(Clone, Default)]
+    pub struct DownloadCleanup {
+        _private: (),
+    }
+
+    impl DownloadCleanup {
+        /// An empty sink.
+        #[inline]
+        pub fn new() -> Self {
+            Self { _private: () }
+        }
+
+        /// No-op on web runtimes.
+        #[doc(hidden)]
+        #[inline]
+        pub fn close(&self) {}
+
+        /// No-op on web runtimes.
+        #[doc(hidden)]
+        #[inline]
+        pub fn register_staging(&self, _node: NodeId, _id: &str, _dir: PathBuf, _leaf: PathBuf) {}
+
+        /// No-op on web runtimes.
+        #[inline]
+        pub fn dispatch(&self, _node: NodeId, _kind: EventKind, _payload: &EventPayload) {}
+
+        /// No-op on web runtimes.
+        #[doc(hidden)]
+        #[inline]
+        pub fn stopped(&self, _node: NodeId, _end: &DownloadEnd) {}
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+#[doc(hidden)]
+pub use web_stub::DownloadCleanup;
+#[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+pub(crate) use web_stub::Downloads;

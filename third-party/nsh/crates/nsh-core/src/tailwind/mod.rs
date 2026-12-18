@@ -26,16 +26,13 @@ pub(crate) mod palette;
 mod theme;
 mod utilities;
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
 pub use self::theme::{Theme, ThemeError};
 pub(crate) use self::utilities::{Decl, Len, Part, PropDecl};
-use self::{
-    theme::ClassTokens,
-    utilities::{Parts, touched},
-};
+use self::{theme::ClassTokens, utilities::Parts};
 use crate::{
     geometry::{Points, Size},
     props::PointerEvents,
@@ -144,6 +141,11 @@ pub mod deps {
     /// The pointer's precision and the terminal (`pointer-fine:`,
     /// `pointer-coarse:`, `terminal:`).
     pub const DEVICE: u16 = 4096;
+    /// The platform (`ios:`, `android:`, `web:`).
+    pub const PLATFORM: u16 = 8192;
+    /// The width of an ancestor `@container` (`@md:`, `@max-[480px]:`),
+    /// known after layout: the core resolves them again when it changes.
+    pub const CONTAINER: u16 = 16384;
 }
 
 /// CSS's `ch` where no font is known ([`ClassList::apply`]): half a `rem`,
@@ -163,6 +165,7 @@ pub(crate) struct CurrentColor {
 
 /// The platform classes run on (`ios:`, `android:`, `web:`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Platform {
     /// iOS and Mac Catalyst.
     #[default]
@@ -171,6 +174,9 @@ pub enum Platform {
     Android,
     /// A web browser.
     Web,
+    /// Any other platform (macOS, Windows, Linux): no platform variant
+    /// applies.
+    Other,
 }
 
 /// How precise the primary pointer is (`pointer-fine:`, `pointer-coarse:`),
@@ -223,12 +229,24 @@ pub struct Context<'a> {
 /// named (without `data-`): `data-range-start:`, `group-data-range-start:`.
 /// Components set them on their parts (`Interactive::project_data`); only
 /// the core has them, so they stay out of the public [`Context`].
-pub(crate) type Data<'a> = &'a dyn Fn(Option<&str>, &str) -> bool;
-
-/// No `data-*` attribute: what classes resolved outside a tree see.
-pub(crate) fn no_data(_: Option<&str>, _: &str) -> bool {
-    false
+///
+/// [`Tree::container`] is the content width of the nearest ancestor
+/// `@container` with this name (`""`: any), `None` without one: what
+/// `@md:` and `@[480px]:` compare against. Only the core has the layout.
+pub(crate) struct Tree<'a> {
+    pub(crate) data: &'a dyn Fn(Option<&str>, &str) -> bool,
+    pub(crate) container: &'a dyn Fn(&str) -> Option<f32>,
 }
+
+/// What a node's tree gives its classes ([`Tree`]).
+pub(crate) type Data<'a> = &'a Tree<'a>;
+
+/// No `data-*` attribute and no container: what classes resolved outside
+/// a tree see.
+pub(crate) const NO_TREE: Tree<'static> = Tree {
+    data: &|_, _| false,
+    container: &|_| None,
+};
 
 /// Conditions of one rule (all must hold).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -250,10 +268,15 @@ pub(crate) struct Condition {
     group: Option<(Box<str>, u16)>,
     /// `data-*` attributes the node must have (`data-<name>:`), by name.
     data: Vec<Box<str>>,
+    /// The `@container` queried (`@md/sidebar:`; `""`: the nearest), and
+    /// the content widths its own must be at least and below.
+    container: Option<Box<str>>,
+    container_min: Option<f32>,
+    container_max: Option<f32>,
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Allowed [`position`] bits (any of them).
+    /// Required [`position`] bits (all of them).
     position: u8,
     /// Applies to an input's placeholder.
     placeholder: bool,
@@ -281,17 +304,28 @@ impl Condition {
         {
             return false;
         }
-        if self.position != 0 && cx.position & self.position == 0 {
+        if cx.position & self.position != self.position {
             return false;
         }
-        if !self.data.iter().all(|d| data(None, d)) {
+        if !self.data.iter().all(|d| (data.data)(None, d)) {
             return false;
         }
         if let Some((name, states)) = &self.group
             && ((cx.group)(name) & states != *states
-                || !self.group_data.iter().all(|d| data(Some(name), d)))
+                || !self.group_data.iter().all(|d| (data.data)(Some(name), d)))
         {
             return false;
+        }
+        if let Some(name) = &self.container {
+            // As CSS: without such a container the query does not match.
+            let Some(w) = (data.container)(name) else {
+                return false;
+            };
+            if self.container_min.is_some_and(|m| w < m)
+                || self.container_max.is_some_and(|m| w >= m)
+            {
+                return false;
+            }
         }
         true
     }
@@ -344,6 +378,9 @@ impl Condition {
         if self.pointer.is_some() || self.terminal.is_some() {
             d |= deps::DEVICE;
         }
+        if self.platform.is_some() {
+            d |= deps::PLATFORM;
+        }
         if self.states != 0 || self.not_states != 0 {
             d |= deps::STATE;
         }
@@ -352,6 +389,9 @@ impl Condition {
         }
         if !self.data.is_empty() {
             d |= deps::DATA;
+        }
+        if self.container.is_some() {
+            d |= deps::CONTAINER;
         }
         if self.position != 0 {
             d |= deps::POSITION;
@@ -363,7 +403,7 @@ impl Condition {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rule {
     cond: Condition,
-    decls: Vec<Decl>,
+    decls: Rc<[Decl]>,
     /// Variant order: plain utilities first, then by Tailwind's order.
     rank: Rank,
     /// `!`: applied after everything else.
@@ -485,6 +525,11 @@ pub(crate) mod rank {
     pub(crate) const MAX: u16 = 50;
     /// Breakpoints and `min-*`, narrowest first.
     pub(crate) const MIN: u16 = 51;
+    /// `@max-*` container queries, widest first (Tailwind registers them
+    /// after the breakpoints).
+    pub(crate) const CONTAINER_MAX: u16 = 52;
+    /// `@*` and `@min-*` container queries, narrowest first.
+    pub(crate) const CONTAINER_MIN: u16 = 53;
     pub(crate) const PORTRAIT: Key = Key::new(60);
     pub(crate) const LANDSCAPE: Key = Key::new(61);
     pub(crate) const LTR: Key = Key::new(62);
@@ -509,7 +554,7 @@ impl Rule {
                 states,
                 ..Condition::default()
             },
-            decls,
+            decls: Rc::from(decls),
             rank: rank.into(),
             important: false,
             theme: false,
@@ -656,6 +701,15 @@ impl Space {
     }
 }
 
+/// Precomputed rule capabilities on [`ClassList`], maintained by [`ClassList::add`]
+/// so [`ClassList::apply_with_current`] skips unnecessary passes and `Parts` allocations.
+mod rule_flags {
+    pub(super) const DEFAULTS: u8 = 1 << 0;
+    pub(super) const PSEUDO: u8 = 1 << 1;
+    pub(super) const PARTS: u8 = 1 << 2;
+    pub(super) const INTERACTIVE_BG: u8 = 1 << 3;
+}
+
 /// A parsed class string.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClassList {
@@ -664,10 +718,40 @@ pub struct ClassList {
     deps: u16,
     /// [`state`] bits the platform must report for this view.
     tracked: u16,
+    /// [`rule_flags`] bits summarizing declarations and pseudo rules.
+    flags: u8,
     /// The view is a `group` (`""`) or named groups (`group/item`).
     groups: Vec<Box<str>>,
+    /// The groups its `group-*:` variants read ([`GroupRead`]), one entry
+    /// per name: a group's state change restyles only the views that read
+    /// the bits it changed.
+    group_reads: Vec<GroupRead>,
+    /// The view is an `@container` (`""`) or named ones
+    /// (`@container/sidebar`).
+    containers: Vec<Box<str>>,
     /// Classes that are not known utilities.
     unknown: Vec<Box<str>>,
+}
+
+/// What a view's `group-*:` variants read of the nearest ancestor group
+/// named [`GroupRead::name`] ([`ClassList::group_reads`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GroupRead {
+    /// The group's name (`""`: an unnamed `group`).
+    pub(crate) name: Box<str>,
+    /// The [`state`] bits its variants require (`group-hover/<name>:`).
+    pub(crate) states: u16,
+    /// Its variants read the group's `data-*` attributes
+    /// (`group-data-<name>/<group>:`).
+    pub(crate) data: bool,
+}
+
+/// Interaction states do not match a disabled view.
+fn normalized(mut rule: Rule) -> Rule {
+    if rule.cond.states & state::INTERACTION != 0 {
+        rule.cond.not_states |= state::DISABLED;
+    }
+    rule
 }
 
 impl ClassList {
@@ -683,9 +767,29 @@ impl ClassList {
         self.tracked
     }
 
+    /// Whether any rule writes native stacking. Rows with one can change
+    /// stack rank when moving changes their position or joining a parent
+    /// changes their group and direction.
+    pub(crate) fn may_set_stack_rank(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
+    }
+
     /// Group names this view defines (`""`: an unnamed `group`).
     pub fn groups(&self) -> &[Box<str>] {
         &self.groups
+    }
+
+    /// What this view's `group-*:` variants read, by group name.
+    pub(crate) fn group_reads(&self) -> &[GroupRead] {
+        &self.group_reads
+    }
+
+    /// Container names this view defines (`""`: an unnamed `@container`):
+    /// descendants' `@md:` classes read its content width.
+    pub fn containers(&self) -> &[Box<str>] {
+        &self.containers
     }
 
     /// Classes that are not known utilities or variants.
@@ -712,7 +816,7 @@ impl ClassList {
     ) {
         self.apply_with(
             cx,
-            &no_data,
+            &NO_TREE,
             theme,
             CurrentColor::default(),
             DEFAULT_CH,
@@ -736,32 +840,55 @@ impl ClassList {
         props: &mut ClassProps,
         inline: impl FnOnce(&mut Style),
     ) {
-        let mut parts = Parts::default();
-        parts.ch = ch;
+        self.apply_with_current(cx, data, theme, current, None, ch, style, props, inline);
+    }
+
+    /// [`ClassList::apply_with`] taking a precomputed `resolved_current` when
+    /// the caller already resolved `current_color` for an inline style.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_with_current(
+        &self,
+        cx: &Context<'_>,
+        data: Data<'_>,
+        theme: &Theme,
+        current: CurrentColor,
+        resolved_current: Option<Color>,
+        ch: f32,
+        style: &mut Style,
+        props: &mut ClassProps,
+        inline: impl FnOnce(&mut Style),
+    ) {
+        let mut parts = (self.flags & rule_flags::PARTS != 0).then(Parts::default);
         let mut important = false;
         let current = if self.deps & deps::CURRENT_COLOR != 0 {
-            self.current_color(cx, data, current)
+            resolved_current.unwrap_or_else(|| self.current_color(cx, data, current))
         } else {
             Color::BLACK
         };
-        parts.current = current;
-        for rule in &self.rules {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
-                continue;
-            }
-            for decl in &rule.decls {
-                match decl {
-                    Decl::Default(key, value) => {
-                        let _ = style.apply_value(*key, value);
+        if let Some(p) = parts.as_mut() {
+            p.current = current;
+            p.ch = ch;
+        }
+        if self.flags & rule_flags::DEFAULTS != 0 {
+            for rule in &self.rules {
+                if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+                    continue;
+                }
+                for decl in rule.decls.iter() {
+                    match decl {
+                        Decl::Default(key, value) => {
+                            let _ = style.apply_value(*key, value);
+                        }
+                        Decl::CurrentColor(key) => style.set_color(*key, current),
+                        _ => {}
                     }
-                    Decl::CurrentColor(key) => style.set_color(*key, current),
-                    _ => {}
                 }
             }
         }
         // A background color of an interaction state (`active:bg-*`) hides
         // the gradients unless that state sets one too: drawn over the
         // color, they would hide the feedback (CSS would keep them).
+        let track_interactive_bg = self.flags & rule_flags::INTERACTIVE_BG != 0;
         let mut state_background = false;
         let mut state_image = false;
         for rule in &self.rules {
@@ -769,36 +896,56 @@ impl ClassList {
                 continue;
             }
             important |= rule.important;
-            for decl in &rule.decls {
-                decl.apply(cx.env.dark, rule.important, style, props, &mut parts);
+            for decl in rule.decls.iter() {
+                decl.apply(
+                    cx.env.dark,
+                    rule.important,
+                    current,
+                    ch,
+                    style,
+                    props,
+                    parts.as_mut(),
+                );
             }
-            let background = rule.decls.iter().any(Decl::sets_background_color);
-            if rule.cond.interactive() {
-                if background {
-                    state_background = true;
-                    state_image = false;
-                }
-                state_image |= rule.decls.iter().any(Decl::sets_background_image);
-            } else if background {
-                // A later rule's color (`dark:bg-*`) is not feedback.
-                state_background = false;
-            }
-        }
-        let state_color = style.view.background_color;
-        // `placeholder:` and `selection:` rules only carry a color.
-        for rule in self.rules.iter().filter(|r| r.cond.pseudo()) {
-            if !rule.cond.matches(cx, data) {
-                continue;
-            }
-            if let Some(c) = rule.cond.pseudo_color(&rule.decls) {
-                if rule.cond.placeholder {
-                    props.placeholder_color = Some(c);
-                } else {
-                    props.selection_color = Some(c);
+            if track_interactive_bg {
+                let background = rule.decls.iter().any(Decl::sets_background_color);
+                if rule.cond.interactive() {
+                    if background {
+                        state_background = true;
+                        state_image = false;
+                    }
+                    state_image |= rule.decls.iter().any(Decl::sets_background_image);
+                } else if background {
+                    // A later rule's color (`dark:bg-*`) is not feedback.
+                    state_background = false;
                 }
             }
         }
-        parts.finish(style, props, theme, cx.window, touched::ALL);
+        let state_color = if state_background {
+            style.view.background_color
+        } else {
+            Color::TRANSPARENT
+        };
+        if self.flags & rule_flags::PSEUDO != 0 {
+            // `placeholder:` and `selection:` rules only carry a color.
+            for rule in self.rules.iter().filter(|r| r.cond.pseudo()) {
+                if !rule.cond.matches(cx, data) {
+                    continue;
+                }
+                if let Some(c) = rule.cond.pseudo_color(&rule.decls) {
+                    if rule.cond.placeholder {
+                        props.placeholder_color = Some(c);
+                    } else {
+                        props.selection_color = Some(c);
+                    }
+                }
+            }
+        }
+        if let Some(p) = parts.as_ref()
+            && p.touched != 0
+        {
+            p.finish(style, props, theme, cx.window, p.touched);
+        }
         inline(style);
         if self.deps & deps::CURRENT_COLOR != 0 {
             // What the classes set to `currentColor` inside a value.
@@ -809,21 +956,35 @@ impl ClassList {
             // parts keep every rule's values (a `!scale-*` still composes
             // with a plain `translate-*`); only the groups the important
             // rules touch are written again.
-            parts.touched = 0;
-            parts.transform_parts = 0;
-            parts.screen.clear();
+            if let Some(p) = parts.as_mut() {
+                p.touched = 0;
+                p.transform_parts = 0;
+                p.screen.clear();
+            }
             for rule in self
                 .rules
                 .iter()
                 .filter(|r| r.important && !r.cond.pseudo())
             {
                 if rule.cond.matches(cx, data) {
-                    for decl in &rule.decls {
-                        decl.apply(cx.env.dark, rule.important, style, props, &mut parts);
+                    for decl in rule.decls.iter() {
+                        decl.apply(
+                            cx.env.dark,
+                            rule.important,
+                            current,
+                            ch,
+                            style,
+                            props,
+                            parts.as_mut(),
+                        );
                     }
                 }
             }
-            parts.finish(style, props, theme, cx.window, parts.touched);
+            if let Some(p) = parts.as_ref()
+                && p.touched != 0
+            {
+                p.finish(style, props, theme, cx.window, p.touched);
+            }
             if self.deps & deps::CURRENT_COLOR != 0 {
                 style.apply_current_color(current);
             }
@@ -861,7 +1022,7 @@ impl ClassList {
             if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
                 continue;
             }
-            for decl in &rule.decls {
+            for decl in rule.decls.iter() {
                 if let Some(c) = decl.sets_text_color(cx.env.dark) {
                     out[usize::from(rule.important)] = c;
                 }
@@ -886,17 +1047,45 @@ impl ClassList {
         list
     }
 
-    fn add(&mut self, mut rule: Rule) {
-        if rule.cond.states & state::INTERACTION != 0 {
-            rule.cond.not_states |= state::DISABLED;
-        }
+    fn add(&mut self, rule: Rule) {
+        let rule = normalized(rule);
         self.deps |= rule.cond.deps();
+        if let Some((name, states)) = &rule.cond.group {
+            let data = !rule.cond.group_data.is_empty();
+            match self.group_reads.iter_mut().find(|r| r.name == *name) {
+                Some(read) => {
+                    read.states |= states;
+                    read.data |= data;
+                }
+                None => self.group_reads.push(GroupRead {
+                    name: name.clone(),
+                    states: *states,
+                    data,
+                }),
+            }
+        }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
             self.tracked |= state::FOCUS_WITHIN;
         }
-        for d in &rule.decls {
+        let pseudo = rule.cond.pseudo();
+        if pseudo {
+            self.flags |= rule_flags::PSEUDO;
+        }
+        let interactive = !pseudo && rule.cond.interactive();
+        for d in rule.decls.iter() {
             self.deps |= d.deps();
+            if !pseudo {
+                if d.is_default() {
+                    self.flags |= rule_flags::DEFAULTS;
+                }
+                if d.needs_parts() {
+                    self.flags |= rule_flags::PARTS;
+                }
+                if interactive && d.sets_background_color() {
+                    self.flags |= rule_flags::INTERACTIVE_BG;
+                }
+            }
         }
         if rule.theme {
             self.deps |= deps::THEME;
@@ -911,7 +1100,13 @@ impl ClassList {
         for rule in &over.rules {
             list.add(rule.clone());
         }
+        list.deps |= over.deps;
         list.groups.extend(over.groups.iter().cloned());
+        for name in &over.containers {
+            if !list.containers.contains(name) {
+                list.containers.push(name.clone());
+            }
+        }
         list.unknown.extend(over.unknown.iter().cloned());
         list.tracked |= over.tracked;
         list.rules
@@ -920,11 +1115,49 @@ impl ClassList {
     }
 }
 
+/// The greatest number of parsed class tokens kept before the cache is cleared.
+const TOKEN_CACHE: usize = 4096;
+
+/// Parsed class tokens shared by class strings of one engine.
+#[derive(Debug, Default)]
+struct TokenCache {
+    entries: FxHashMap<Box<str>, Option<Token>>,
+}
+
+impl TokenCache {
+    fn parse(&mut self, theme: &Theme, token: &str) -> Option<Token> {
+        if let Some(parsed) = self.entries.get(token) {
+            return parsed.clone();
+        }
+        let parsed = parse_token(theme, token);
+        if self.entries.len() >= TOKEN_CACHE {
+            self.entries.clear();
+        }
+        self.entries.insert(token.into(), parsed.clone());
+        parsed
+    }
+
+    /// Token values changed under the same names: entries that cannot
+    /// substitute them are still valid. Unknown entries are not: they may
+    /// be substitutions whose old values did not parse.
+    fn retain_token_independent(&mut self) {
+        self.entries.retain(|_, parsed| {
+            match parsed {
+                // `rounded-md` read a `radius-md` token.
+                Some(Token::Rule(rule)) => !rule.theme,
+                Some(Token::Group(_) | Token::Ignored) => true,
+                _ => false,
+            }
+        });
+    }
+}
+
 /// The class cache and theme of one engine.
 #[derive(Debug, Default)]
 pub struct Tailwind {
     theme: Theme,
     cache: FxHashMap<Box<str>, std::rc::Rc<ClassList>>,
+    token_cache: TokenCache,
 }
 
 impl Tailwind {
@@ -939,6 +1172,7 @@ impl Tailwind {
         theme.share_tokens(&self.theme);
         self.theme = theme;
         self.cache.clear();
+        self.token_cache.entries.clear();
     }
 
     /// Takes design tokens `theme`. Returns which classes
@@ -953,9 +1187,11 @@ impl Tailwind {
         }
         let changed = if current.same_names(&tokens) {
             self.cache.retain(|_, list| list.deps & deps::THEME == 0);
+            self.token_cache.retain_token_independent();
             deps::THEME
         } else {
             self.cache.clear();
+            self.token_cache.entries.clear();
             u16::MAX
         };
         self.theme.replace_tokens(Arc::new(tokens));
@@ -978,7 +1214,11 @@ impl Tailwind {
         if let Some(c) = self.cache.get(classes) {
             return (c.clone(), false);
         }
-        let parsed = std::rc::Rc::new(parse(&self.theme, classes));
+        let parsed = std::rc::Rc::new(parse_with_cache(
+            &self.theme,
+            classes,
+            &mut self.token_cache,
+        ));
         // Class strings are static in practice; a bound keeps generated
         // ones (`w-[${n}px]`) from growing the cache forever.
         if self.cache.len() >= 4096 {
@@ -991,9 +1231,18 @@ impl Tailwind {
 
 /// Parses a class string.
 pub fn parse(theme: &Theme, classes: &str) -> ClassList {
+    parse_tokens(classes, |token| parse_token(theme, token))
+}
+
+/// [`parse`] with its tokens shared through `cache`.
+fn parse_with_cache(theme: &Theme, classes: &str, cache: &mut TokenCache) -> ClassList {
+    parse_tokens(classes, |token| cache.parse(theme, token))
+}
+
+fn parse_tokens(classes: &str, mut parse_token: impl FnMut(&str) -> Option<Token>) -> ClassList {
     let mut list = ClassList::default();
     for token in classes.split_ascii_whitespace() {
-        match parse_token(theme, token) {
+        match parse_token(token) {
             Some(Token::Rule(rule)) => list.add(rule),
             Some(Token::Themed(rule, dark)) => {
                 list.add(rule);
@@ -1005,7 +1254,16 @@ pub fn parse(theme: &Theme, classes: &str) -> ClassList {
                 list.tracked |= state::PRESSED | state::HOVERED | state::FOCUS_WITHIN;
                 list.groups.push(name);
             }
+            Some(Token::Container(name)) => {
+                if !list.containers.contains(&name) {
+                    list.containers.push(name);
+                }
+            }
             Some(Token::Ignored) => {}
+            Some(Token::UnknownThemed) => {
+                list.deps |= deps::THEME;
+                list.unknown.push(token.into());
+            }
             None => list.unknown.push(token.into()),
         }
     }
@@ -1015,39 +1273,89 @@ pub fn parse(theme: &Theme, classes: &str) -> ClassList {
     list
 }
 
+#[derive(Debug, Clone)]
 enum Token {
     Rule(Rule),
     /// A utility naming theme tokens: one rule, or one per appearance.
     Themed(Rule, Option<Box<Rule>>),
     Group(Box<str>),
-    /// Accepted, but has no effect natively (`antialiased`; [`ignored`]).
+    /// `@container`, `@container/name`.
+    Container(Box<str>),
+    /// Accepted, but has no effect natively (`isolation-auto`; [`ignored`]).
     Ignored,
+    /// A utility naming theme tokens whose substituted values do not parse.
+    UnknownThemed,
 }
 
-/// Splits `token` at `:` outside brackets: variants, then the utility.
-fn split_variants(token: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in token.char_indices() {
-        match c {
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth -= 1,
-            ':' if depth == 0 => {
-                parts.push(&token[start..i]);
-                start = i + 1;
+/// `token` split at `:` outside brackets: an iterator over its variants,
+/// then the utility.
+struct VariantSplit<'a> {
+    utility: &'a str,
+    variants: Variants<'a>,
+    has_variants: bool,
+}
+
+struct Variants<'a> {
+    rest: &'a str,
+    done: bool,
+}
+
+impl<'a> Iterator for Variants<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut depth = 0i32;
+        for (i, b) in self.rest.bytes().enumerate() {
+            match b {
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth -= 1,
+                b':' if depth == 0 => {
+                    let part = &self.rest[..i];
+                    self.rest = &self.rest[i + 1..];
+                    return Some(part);
+                }
+                _ => {}
             }
+        }
+        self.done = true;
+        Some(self.rest)
+    }
+}
+
+/// Splits `token` at `:` outside brackets, without collecting the parts.
+fn split_variants(token: &str) -> VariantSplit<'_> {
+    let mut depth = 0i32;
+    let mut utility_start = 0;
+    for (i, b) in token.bytes().enumerate() {
+        match b {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth -= 1,
+            b':' if depth == 0 => utility_start = i + 1,
             _ => {}
         }
     }
-    parts.push(&token[start..]);
-    parts
+    let has_variants = utility_start != 0;
+    let variants = if has_variants {
+        &token[..utility_start - 1]
+    } else {
+        ""
+    };
+    VariantSplit {
+        utility: &token[utility_start..],
+        variants: Variants {
+            rest: variants,
+            done: !has_variants,
+        },
+        has_variants,
+    }
 }
 
 fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
-    let parts = split_variants(token);
-    let (utility, variants) = parts.split_last()?;
-    let mut utility = *utility;
+    let split = split_variants(token);
+    let mut utility = split.utility;
     // `!p-4` (v3) or `p-4!` (v4): important.
     let mut important = false;
     if let Some(u) = utility.strip_prefix('!') {
@@ -1057,17 +1365,26 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         utility = u;
         important = true;
     }
-    if variants.is_empty() {
+    if !split.has_variants {
         if utility == "group" {
             return Some(Token::Group("".into()));
         }
         if let Some(name) = utility.strip_prefix("group/") {
             return Some(Token::Group(name.into()));
         }
+        if utility == "@container" {
+            return Some(Token::Container("".into()));
+        }
+        if let Some(name) = utility
+            .strip_prefix("@container/")
+            .filter(|n| !n.is_empty())
+        {
+            return Some(Token::Container(name.into()));
+        }
     }
     let mut cond = Condition::default();
     let mut rank = Rank::default();
-    for v in variants {
+    for v in split.variants {
         rank.add(variant(theme, v, &mut cond)?);
     }
     if ignored(utility) {
@@ -1084,10 +1401,12 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
     }
     Some(Token::Rule(Rule {
         cond,
-        decls,
+        decls: Rc::from(decls),
         rank,
         important,
-        theme: false,
+        // `rounded-md` with a `radius-md` token: one rule, since numbers
+        // are the same in both appearances, that follows the tokens.
+        theme: utilities::reads_token(theme, utility),
     }))
 }
 
@@ -1097,9 +1416,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
 fn ignored(utility: &str) -> bool {
     matches!(
         utility,
-        "antialiased"
-            | "subpixel-antialiased"
-            | "isolation-auto"
+        "isolation-auto"
             | "appearance-none"
             | "appearance-auto"
             | "will-change-auto"
@@ -1127,22 +1444,39 @@ fn themed(
         selection: cond.selection,
         ..Condition::default()
     };
-    let parse = |dark: bool| {
-        let decls = utilities::parse(theme, &tokens.substitute(utility, dark)?)?;
+    // Substituting is what makes the utility theme-dependent; whether the
+    // value then parses decides only if it is a rule or an unknown class.
+    let dark_only = cond.dark == Some(true);
+    let light_substitution = if dark_only {
+        None
+    } else {
+        tokens.substitute(utility, false)
+    };
+    let dark_substitution = tokens.substitute(utility, true);
+    if light_substitution.is_none() && dark_substitution.is_none() {
+        return None;
+    }
+    let parse = |substituted: Option<String>| {
+        let decls = utilities::parse(theme, &substituted?)?;
         (!pseudo.pseudo() || pseudo.pseudo_color(&decls).is_some()).then_some(decls)
     };
     let rule = |cond: Condition, decls: Vec<Decl>| Rule {
         cond,
-        decls,
+        decls: Rc::from(decls),
         rank: rank.clone(),
         important,
         theme: true,
     };
     // `dark:bg-primary` only needs the dark values.
-    if cond.dark == Some(true) {
-        return Some(Token::Themed(rule(cond, parse(true)?), None));
+    if dark_only {
+        return Some(match parse(dark_substitution) {
+            Some(decls) => Token::Themed(rule(cond, decls), None),
+            None => Token::UnknownThemed,
+        });
     }
-    let (light, dark) = (parse(false)?, parse(true)?);
+    let (Some(light), Some(dark)) = (parse(light_substitution), parse(dark_substitution)) else {
+        return Some(Token::UnknownThemed);
+    };
     if light == dark {
         return Some(Token::Themed(rule(cond, light), None));
     }
@@ -1372,6 +1706,9 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 group.add_group(&inner, name);
                 return group.0.pop();
             }
+            if let Some(query) = v.strip_prefix('@') {
+                return container_variant(theme, query, cond);
+            }
             // Breakpoints: `md:`, `max-md:`, `min-[600px]:`, `max-[600px]:`.
             let (max, name) = match v.strip_prefix("max-") {
                 Some(n) => (true, n),
@@ -1379,27 +1716,10 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
             };
             // Tailwind orders breakpoints by their unit's name, then by
             // their value (`max-*` widest first).
-            let (width, unit, value) =
-                match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-                    Some(arbitrary) => {
-                        let arbitrary = arbitrary.trim();
-                        let digits = arbitrary
-                            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-                            .unwrap_or(arbitrary.len());
-                        let unit = BREAKPOINT_UNITS
-                            .iter()
-                            .position(|u| *u == &arbitrary[digits..])?;
-                        let value = crate::css::number(&arbitrary[..digits])?;
-                        (crate::css::length(arbitrary)?, unit, value)
-                    }
-                    None => {
-                        let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
-                        match b.2 {
-                            true => (b.1, 3, b.1 / theme.rem),
-                            false => (b.1, 2, b.1),
-                        }
-                    }
-                };
+            let (width, unit, value) = width_query(theme, name, |name| {
+                let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
+                Some((b.1, b.2))
+            })?;
             let thousandths = (f64::from(value) * 1000.0).round() as i64;
             let key = |order, value| Key {
                 order,
@@ -1415,6 +1735,80 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 key(rank::MIN, thousandths)
             }
         }
+    })
+}
+
+/// A breakpoint's width (points), its unit's place in
+/// [`BREAKPOINT_UNITS`] and its value in that unit: `[600px]`, or `name`
+/// in `named` (width, whether the theme gave it in `rem`).
+fn width_query(
+    theme: &Theme,
+    name: &str,
+    named: impl FnOnce(&str) -> Option<(f32, bool)>,
+) -> Option<(f32, usize, f32)> {
+    match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(arbitrary) => {
+            let arbitrary = arbitrary.trim();
+            let digits = arbitrary
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(arbitrary.len());
+            let unit = BREAKPOINT_UNITS
+                .iter()
+                .position(|u| *u == &arbitrary[digits..])?;
+            let value = crate::css::number(&arbitrary[..digits])?;
+            Some((crate::css::length(arbitrary)?, unit, value))
+        }
+        None => {
+            let (width, rem) = named(name)?;
+            Some(match rem {
+                true => (width, 3, width / theme.rem),
+                false => (width, 2, width),
+            })
+        }
+    }
+}
+
+/// A container query (`@md`, `@max-md`, `@min-[480px]`, `@[480px]`, each
+/// with an optional `/name`), without its `@`: Tailwind 4's, against the
+/// content width of the nearest ancestor `@container` (of that name).
+fn container_variant(theme: &Theme, query: &str, cond: &mut Condition) -> Option<Key> {
+    // The name follows the last `/` outside the brackets (`@[30rem]/main`).
+    let (query, name) = match query.rfind('/') {
+        Some(i) if !query[i..].contains(']') => (&query[..i], &query[i + 1..]),
+        _ => (query, ""),
+    };
+    if name.contains(['[', ']']) || query.ends_with('/') {
+        return None;
+    }
+    // One container per rule: `@md/a:@max-lg/b:` cannot hold at once.
+    match &cond.container {
+        Some(n) if **n != *name => return None,
+        _ => {}
+    }
+    let (max, size) = match query.strip_prefix("max-") {
+        Some(n) => (true, n),
+        None => (false, query.strip_prefix("min-").unwrap_or(query)),
+    };
+    if size.is_empty() {
+        return None;
+    }
+    // The theme's container sizes are in `rem` (`--container-md: 28rem`).
+    let (width, unit, value) =
+        width_query(theme, size, |n| theme.containers.get(n).map(|w| (*w, true)))?;
+    let thousandths = (f64::from(value) * 1000.0).round() as i64;
+    cond.container = Some(name.into());
+    let key = |order, value| Key {
+        order,
+        unit: unit as u8,
+        value,
+        name: (!name.is_empty()).then(|| name.into()),
+    };
+    Some(if max {
+        cond.container_max = Some(cond.container_max.map_or(width, |w| w.min(width)));
+        key(rank::CONTAINER_MAX, -thousandths)
+    } else {
+        cond.container_min = Some(cond.container_min.map_or(width, |w| w.max(width)));
+        key(rank::CONTAINER_MIN, thousandths)
     })
 }
 

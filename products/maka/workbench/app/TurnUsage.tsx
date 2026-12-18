@@ -17,13 +17,12 @@
  * under the License.
  */
 
-import { formatCount } from './numberFormat';
 import { UiError, errorText, renderText, type UiText } from './text';
 import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
+import { formatCompactCount, formatCount } from './numberFormat';
 import { TokenCount } from './TokenCount';
 import { cleanup, computed, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ExecutorTurnUsage,
   PromptCacheUsage,
@@ -34,7 +33,7 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import { C, controlStyle, controlHoverStyle, controlFocusStyle } from './ui';
+import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 
@@ -68,8 +67,8 @@ function withCoverage(value: string, reported: number, requests: number): string
     ? value
     : tr('{value} ({reported}/{requests} requests)', {
         value,
-        reported: formatCount(reported),
-        requests: formatCount(requests),
+        reported,
+        requests,
       });
 }
 
@@ -82,6 +81,24 @@ export function cacheHitRate(cache: PromptCacheUsage): string {
   if (rate > 0 && rate < 0.001) return `<${format.format(0.001)}`;
   if (rate > 0.999 && rate < 1) return `>${format.format(0.999)}`;
   return format.format(rate);
+}
+
+function positiveCount(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function executorUsageSummary(usage: ExecutorTurnUsage, exact = false): string {
+  const format = exact ? formatCount : formatCompactCount;
+  const total = positiveCount(usage.totalTokens);
+  if (total !== null) return tr('{count} tokens', { count: format(total) });
+  const input = positiveCount(usage.tokens.input_tokens);
+  const output = positiveCount(usage.tokens.output_tokens);
+  return [
+    input === null ? '' : tr('{count} input tokens', { count: format(input) }),
+    output === null ? '' : tr('{count} output tokens', { count: format(output) }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function ExecutorTokenCounts(props: {
@@ -239,7 +256,7 @@ export function TurnUsage(props: {
       : tr('Unavailable');
   };
   return (
-    <ModalDialog size="form" onCancel={props.close}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
       <DialogHeader title={props.reported ? tr('Turn usage') : tr('Main model usage')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ gap: 8 }}>
@@ -271,7 +288,7 @@ export function TurnUsage(props: {
           <If when={!props.reported && reading().kind === 'loading'}>
             <Text style={{ color: C.muted }}>
               {tr('Reading original usage… {count} records checked', {
-                count: formatCount((reading() as Extract<Reading, { kind: 'loading' }>).checked),
+                count: (reading() as Extract<Reading, { kind: 'loading' }>).checked,
               })}
             </Text>
           </If>
@@ -283,16 +300,15 @@ export function TurnUsage(props: {
             </Text>
             <Button
               accessibilityLabel={tr('Retry original turn usage')}
-              style={controlStyle}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              style={controlStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={inputAction(read, {
                 sessionId: props.sessionId,
                 turnId: props.turnId,
                 through,
               })}
             >
-              <Text style={{ color: C.accent }}>{tr('Retry')}</Text>
+              <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
             </Button>
           </If>
           <If when={reading().kind === 'ready' && attempts().length === 0}>
@@ -306,7 +322,6 @@ export function TurnUsage(props: {
             <Text style={{ color: C.muted }}>
               {tr('turn.main_model_requests_count', {
                 count: attempts().length,
-                formatted: formatCount(attempts().length),
               })}
             </Text>
             <Each of={counters()} key={(counter) => counter.key}>

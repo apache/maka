@@ -187,6 +187,8 @@ the texts. It does not prove:
   press hits when something covers the view.
 - **Native presentation.** Modals show at once, dialogs are answered by the driver, and the header is not a real system bar.
 - **Performance.** Use `nsh test nsh.json --trace` for what is mounted and the time per commit; on a device for frame rates.
+  To keep a step's work from growing, assert the difference of two `Headless::work_counts()` readings (`app.workCounts()`
+  in TSX): layouts, text measures and mount items are the same on every machine, timings are not.
 
 Layout is computed by the real layout engine, but on the headless text measure, so do not assert exact text widths.
 
@@ -212,7 +214,7 @@ nsh test --filter "counts"     # by name
 nsh test nsh.json --trace      # headless: what the root mounts, and the time of each commit
 ```
 
-`open` options include `width`, `height`, `safeArea`, `colorScheme`, `locale`, `reducedMotion`, `platform`, `storage`,
+`open` options include `width`, `height`, `safeArea`, `colorScheme`, `locale`, `reducedMotion`, `fontScale`, `platform`, `storage`,
 `network`, `clock`. Headless, `platform` defaults to `"ios"`, so `platform: "macos"` tests a desktop idiom. All steps and
 options: `website/docs/testing-and-trace.md`.
 
@@ -254,7 +256,7 @@ For each feature, at least:
 - **Persistence**: `MemoryStorage` seeded and read back after an action.
 - **Back**: `app.back()` on a pushed page, then assert that the route left and the page below kept its state. A missing
   `.on_dismiss` shows up here.
-- **Recycling**: for a `virtual_list`, `scroll` far enough to reuse cells, then assert that the rows show the right data. A
+- **Recycling**: for a `list`, `scroll` far enough to reuse cells, then assert that the rows show the right data. A
   value read once outside a binding passes without this.
 - **Width**: when the app has a phone and a desktop layout, run both with `viewport`.
 - **Dialogs**: answer each button with `on_dialog`, including cancel.

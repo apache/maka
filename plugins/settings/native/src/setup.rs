@@ -69,7 +69,7 @@ pub(crate) async fn discover(
     };
     let network = ticket.network_configuration();
     let Ok(policy) =
-        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref()).await
     else {
         return encode(SetupResult::Failed);
     };

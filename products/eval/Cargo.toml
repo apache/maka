@@ -30,6 +30,7 @@ path = "src/main.rs"
 clap = { workspace = true, features = ["derive"] }
 maka-agent-api.workspace = true
 maka-agent-facts.workspace = true
+maka-agent-ports.workspace = true
 maka-agent-state.workspace = true
 maka-app-client.workspace = true
 maka-capabilities.workspace = true
@@ -39,8 +40,13 @@ maka-sandbox.workspace = true
 maka-settings-native.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
+toml.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 maka-mock-ai.workspace = true

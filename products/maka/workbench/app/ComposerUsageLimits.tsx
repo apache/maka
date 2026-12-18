@@ -17,24 +17,29 @@
  * under the License.
  */
 
-import { Canvas, platform, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Canvas, platform, Scroll, signal, Text, View } from 'nsh';
+import { Popover } from 'nsh/base';
 import type { ComposerBackend } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar, useToolbarCompact } from './composerToolbar';
 import { summarizeComposerUsage, type ComposerUsageSummary } from './composerUsageSummary';
 import { tr } from './locale';
+import { formatDecimal } from './numberFormat';
 import {
+  Button,
   C,
   captionTextStyle,
+  composerToolbarControlStyle,
   floatingStyle,
   menuDetailTextStyle,
+  stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  fontSizes,
+  fontWeights,
 } from './ui';
 import {
   usageLabel,
   UsageLimitsList,
-  usageNumber,
+  usageToneColor,
   useUsageLimits,
   type UsageLimit,
 } from './UsageLimits';
@@ -60,7 +65,9 @@ function usageTooltip(source: string, summary: ComposerUsageSummary | null): str
   if (summary.kind === 'balance') {
     return [source, `${usageLabel(summary.limit)} ${summary.text}`].filter(Boolean).join(' · ');
   }
-  const remaining = tr('{percent}% remaining', { percent: usageNumber(summary.remainingPercent) });
+  const remaining = tr('{percent}% remaining', {
+    percent: formatDecimal(summary.remainingPercent, 2),
+  });
   return [source, `${usageLabel(summary.limit)} · ${remaining}`].filter(Boolean).join(' · ');
 }
 
@@ -71,6 +78,7 @@ function ComposerUsagePopover(props: {
   summary: () => ComposerUsageSummary | null;
 }) {
   const open = signal(false);
+  const availableHeight = signal<number | undefined>(undefined);
   const windowSummary = () => {
     const current = props.summary();
     return current?.kind === 'window' ? current : null;
@@ -79,14 +87,7 @@ function ComposerUsagePopover(props: {
     const current = props.summary();
     return current?.kind === 'balance' ? current : null;
   };
-  const fillColor = () => {
-    const tone = windowSummary()?.tone;
-    return tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.accent;
-  };
-  const labelColor = () => {
-    const tone = windowSummary()?.tone;
-    return tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
-  };
+  const toneColor = () => usageToneColor(windowSummary()?.tone);
   const windowWideText = () => {
     const current = windowSummary();
     if (!current) return '';
@@ -99,7 +100,11 @@ function ComposerUsagePopover(props: {
   return (
     <Popover
       open={open()}
-      onOpenChange={({ open: next }) => open.set(next)}
+      onOpenChange={({ open: next }) => {
+        if (!next) availableHeight.set(undefined);
+        open.set(next);
+      }}
+      onPosition={({ available }) => availableHeight.set(available.height)}
       closeOnEscape
       closeOnPressOutside
       placement="top"
@@ -108,7 +113,8 @@ function ComposerUsagePopover(props: {
       margin={8}
       popupStyle={{
         ...floatingStyle(),
-        width: 272,
+        width: 304,
+        maxHeight: availableHeight(),
         padding: 12,
         gap: 10,
       }}
@@ -117,44 +123,51 @@ function ComposerUsagePopover(props: {
           accessibilityLabel={tooltipText()}
           tooltip={textTooltip(() => (open() ? undefined : tooltipText()))}
           style={{
-            ...toolbarControlStyle,
+            ...composerToolbarControlStyle(),
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 6,
+            gap: 4,
             flexShrink: 0,
           }}
-          hoverStyle={{ backgroundColor: C.line }}
-          focusStyle={{ backgroundColor: C.line }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
-            <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
-              {balanceSummary()?.text ?? ''}
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {(useToolbarCompact() ? balanceSummary()?.compactText : balanceSummary()?.text) ?? ''}
             </Text>
           </If>
           <If when={windowSummary() !== null && useToolbarCompact()}>
             <Canvas
               accessibilityElementsHidden
-              style={[{ width: 15, height: 15 }, { pointerEvents: 'none' }]}
+              style={[{ width: 14, height: 14 }, { pointerEvents: 'none' }]}
               draw={(cx) => {
                 const current = windowSummary();
                 if (!current) return;
                 cx.lineWidth = 1.5;
                 cx.lineCap = 'round';
-                cx.strokeStyle = C.line;
+                cx.strokeStyle = C.pressed;
                 cx.beginPath();
-                cx.arc(7.5, 7.5, 5.75, 0, Math.PI * 2);
+                cx.arc(7, 7, 5.5, 0, Math.PI * 2);
                 cx.stroke();
                 const start = -Math.PI / 2;
                 const share = Math.max(0.04, current.remainingPercent / 100);
-                cx.strokeStyle = fillColor();
+                cx.strokeStyle = toneColor();
                 cx.beginPath();
-                cx.arc(7.5, 7.5, 5.75, start, start + share * Math.PI * 2);
+                cx.arc(7, 7, 5.5, start, start + share * Math.PI * 2);
                 cx.stroke();
               }}
             />
             <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: labelColor() }, { numberOfLines: 1 }]}
+              style={[
+                { ...menuDetailTextStyle, color: toneColor() },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
               {`${windowSummary()?.remainingPercent ?? 0}%`}
             </Text>
@@ -166,7 +179,7 @@ function ComposerUsagePopover(props: {
                 width: 24,
                 height: 4,
                 borderRadius: 2,
-                backgroundColor: C.line,
+                backgroundColor: C.pressed,
                 overflow: 'hidden',
               }}
             >
@@ -175,12 +188,15 @@ function ComposerUsagePopover(props: {
                   width: `${windowSummary()?.remainingPercent ?? 0}%`,
                   height: 4,
                   borderRadius: 2,
-                  backgroundColor: fillColor(),
+                  backgroundColor: toneColor(),
                 }}
               />
             </View>
             <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: labelColor() }, { numberOfLines: 1 }]}
+              style={[
+                { ...menuDetailTextStyle, color: toneColor() },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
               {windowWideText()}
             </Text>
@@ -188,28 +204,29 @@ function ComposerUsagePopover(props: {
         </Button>
       }
     >
-      <View style={{ gap: 10 }}>
-        <If when={props.sourceName()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>
-              {props.sourceName()}
+      <If when={props.sourceName()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <Text style={{ ...menuDetailTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+            {props.sourceName()}
+          </Text>
+          <If when={props.refreshFailed()}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+              {tr('Last usage refresh failed')}
             </Text>
-            <If when={props.refreshFailed()}>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                {tr('Last usage refresh failed')}
-              </Text>
-            </If>
-          </View>
-        </If>
-        <UsageLimitsList limits={props.limits} />
-      </View>
+          </If>
+        </View>
+      </If>
+      <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
+        <UsageLimitsList limits={props.limits} layout="compact" />
+      </Scroll>
     </Popover>
   );
 }
@@ -228,7 +245,8 @@ export function ComposerUsageLimits(props: {
     const result = observation()?.reading.result;
     return result?.kind === 'ready' ? result.limits : [];
   };
-  const summary = () => summarizeComposerUsage(limits(), usageNumber, props.model());
+  const summary = () =>
+    summarizeComposerUsage(limits(), (value) => formatDecimal(value, 2), props.model());
 
   return (
     <If when={composerToolbar.usageLimits() && summary() !== null}>

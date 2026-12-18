@@ -3,13 +3,14 @@
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
-    element::{JsHost, JsIn, JsOwned, JsValue, PropError, Style, TsTypes, layout_rtl},
+    element::{JsHost, JsIn, JsOwned, JsValue, PropError, Renderer, Style, TsTypes, layout_rtl},
     geometry::{Along, Axis},
     prelude::*,
 };
 
+use self::SliderThumb as Thumb;
 use crate::{
-    keys::{bind_while, bind_while_directed},
+    keys::bind_while,
     numeric::{self, Range},
     terminal::{self, SLIDER_THUMB, columns_in, is_terminal, slider_track, track_cell},
 };
@@ -155,6 +156,16 @@ impl From<SliderScale> for numeric::Scale {
     }
 }
 
+/// What a slider's `renderThumb` is told about the thumb it draws in:
+/// which thumb it is, never its state (the thumb's classes follow that).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct SliderThumbContext {
+    /// It is a range's start thumb; a range's end thumb and a single
+    /// value's only thumb are not (`gpui-base`'s `SliderThumb::start`).
+    pub start: bool,
+}
+
 /// The props of [`Slider`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct SliderProps {
@@ -197,6 +208,10 @@ pub struct SliderProps {
     /// What screen readers say for a range's start thumb (default
     /// `accessibilityLabel`).
     pub start_accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the slider for screen readers (its
+    /// error or help line), read on each thumb after its name, as a view's
+    /// `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The Tailwind classes of the track: the area that takes presses and
     /// drags, around the indicator (taller than it for a finger:
     /// `h-6 justify-center`). `active:` while a press on it drags, and it
@@ -221,13 +236,28 @@ pub struct SliderProps {
     pub range_style: Prop<Style>,
     /// The Tailwind classes of each thumb, centered on its value on the
     /// indicator (`size-4 rounded-full bg-background`); `hover:` under the
-    /// pointer, `active:` while it is dragged, `focus-visible:` with the
-    /// keyboard focus (`focus:` after a press or a drag too), `disabled:`
-    /// with the slider.
+    /// pointer, `active:` while it is dragged, `data-dragging:` while a
+    /// press on it or on the track moves it (from the press, before any
+    /// move, to the release), `focus-visible:` with the keyboard focus
+    /// (`focus:` after a press or a drag too), `disabled:` with the
+    /// slider. Each thumb is a `group`: the content `renderThumb` draws in
+    /// it follows these with `group-hover:`, `group-active:`,
+    /// `group-data-dragging:` and `group-focus-visible:`.
     pub thumb_class: Prop<Option<SharedString>>,
     /// The style of each thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    /// Draws content in each thumb (`gpui-base`'s `SliderThumb` children)
+    /// from which thumb it is, never its state: a value bubble above it,
+    /// which moves with the thumb in the same frame as the pointer, and
+    /// shows with `group-hover:`, `group-data-dragging:` and
+    /// `group-focus-visible:` classes. Drawn once per thumb, laid out in
+    /// the thumb's box (over it, never sizing it); the content takes no
+    /// pointer (presses go to the thumb or the track under it) and is
+    /// hidden from screen readers (the thumb tells its label and value).
+    /// A range's end thumb draws over its start thumb. A terminal shows
+    /// its own thumb glyph without it.
+    pub render_thumb: Prop<Option<Renderer<SliderThumbContext>>>,
     /// The content after the track: a label, the value as text.
     pub children: Prop<Children>,
 }
@@ -247,12 +277,37 @@ pub enum SliderEvent {
     ChangeEnd(SliderValue),
 }
 
-/// One of a slider's thumbs: a range's start, or the end (a single
-/// value's only thumb).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Thumb {
+/// Which thumb of a range to focus, in value order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum SliderThumb {
+    /// The lower value.
     Start,
+    /// The upper value, or a single slider's only value.
     End,
+}
+
+/// The methods of a [`Slider`]'s ref.
+pub struct SliderApi {
+    start: ElementRef,
+    end: ElementRef,
+    disabled: Prop<bool>,
+}
+
+#[methods]
+impl SliderApi {
+    /// Moves keyboard focus to the thumb without changing its value.
+    /// A range defaults to its start, the first Tab stop. A single
+    /// value always focuses its only thumb. A disabled slider does nothing.
+    pub fn focus(&self, thumb: Option<SliderThumb>) {
+        if self.disabled.get_untracked() {
+            return;
+        }
+        if thumb != Some(Thumb::End) && self.start.node().is_some() {
+            self.start.focus();
+        } else {
+            self.end.focus();
+        }
+    }
 }
 
 /// What a key or a screen reader's action does to the focused thumb.
@@ -260,6 +315,8 @@ enum Thumb {
 enum Nudge {
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     Min,
@@ -270,9 +327,9 @@ enum Nudge {
 /// Left and Up on a horizontal one in a right-to-left layout, which has its
 /// `min` at the right); arrows and pages repeat while held.
 const KEYS: &[(&str, bool, Nudge)] = &[
-    ("right", true, Nudge::Up),
+    ("right", true, Nudge::Right),
     ("up", true, Nudge::Up),
-    ("left", true, Nudge::Down),
+    ("left", true, Nudge::Left),
     ("down", true, Nudge::Down),
     ("pageup", true, Nudge::PageUp),
     ("pagedown", true, Nudge::PageDown),
@@ -315,6 +372,9 @@ struct Ctl {
     /// The indicator's frame in the track.
     rail: Stored<Bounds<Points>>,
     drag: Stored<Option<Drag>>,
+    /// The thumb a pointer's drag moves, from the press to the release
+    /// (its `data-dragging`).
+    dragging: Signal<Option<Thumb>>,
     /// The drag's value, shown from its first move until the app has
     /// answered the drag's last change: the thumb and the range follow the
     /// pointer in the same frame, natively, rather than after `onChange` has
@@ -364,12 +424,16 @@ impl Ctl {
     }
 
     /// The user asks for `next`: the slider keeps it when the app does not
-    /// control the value, and reports it.
+    /// control the value, and reports it — unless nobody hears changes, in
+    /// which case building and routing each drag step's event is waste the
+    /// kept value does not need.
     fn request(self, next: SliderValue) {
         if self.controlled.get_untracked().is_none() {
             self.own.set(next);
         }
-        self.cx.emit(SliderEvent::Change(next));
+        if self.cx.has_listeners() {
+            self.cx.emit(SliderEvent::Change(next));
+        }
     }
 
     /// A key or a screen reader's step on `thumb`: a whole change, so it
@@ -384,6 +448,10 @@ impl Ctl {
         let to = match nudge {
             Nudge::Up => range.step_by(v, 1.0),
             Nudge::Down => range.step_by(v, -1.0),
+            Nudge::Left | Nudge::Right => {
+                let raises = (nudge == Nudge::Right) != self.mirrored.get_untracked();
+                range.step_by(v, if raises { 1.0 } else { -1.0 })
+            }
             Nudge::PageUp => range.page(v, 1.0),
             Nudge::PageDown => range.page(v, -1.0),
             Nudge::Min => range.min(),
@@ -435,9 +503,28 @@ impl Ctl {
         Some(range.snap(range.value_at(points / length)))
     }
 
+    /// The thumb a drag moves is now `thumb` (none once it ends).
+    fn set_dragging(self, thumb: Option<Thumb>) {
+        if self.dragging.get_untracked() != thumb {
+            self.dragging.set(thumb);
+        }
+    }
+
+    /// Drops any active drag without emitting `ChangeEnd`.
+    fn cancel_drag(self) {
+        self.drag.replace(None);
+        self.set_dragging(None);
+        if self.pending.get_untracked().is_some() {
+            self.pending.set(None);
+        }
+    }
+
     /// A press on the track: the nearer thumb (a single value's only one)
     /// jumps to the value under the pointer, and a drag goes on from there.
     fn press_track(self, e: &ResponderEvent) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let at = self.along(e.location);
         let thumb = match now {
@@ -460,11 +547,15 @@ impl Ctl {
             moved: false,
             undecided: false,
         }));
+        self.set_dragging(Some(thumb));
         self.drag_to(0.0);
     }
 
     /// A press on `thumb`: a drag moves it by the pointer's offset.
     fn press_thumb(self, thumb: Thumb) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let from = untracked(|| self.fraction(thumb)) * self.length();
         let undecided = matches!(now, SliderValue::Range(start, end) if start == end);
@@ -475,10 +566,15 @@ impl Ctl {
             moved: false,
             undecided,
         }));
+        self.set_dragging(Some(thumb));
     }
 
     /// The drag moved `offset` points toward `max` since it started.
     fn drag_to(self, offset: f64) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         let Some(mut drag) = self.drag.get() else {
             return;
         };
@@ -495,6 +591,7 @@ impl Ctl {
         {
             drag.thumb = if v < start { Thumb::Start } else { Thumb::End };
             drag.undecided = false;
+            self.set_dragging(Some(drag.thumb));
         }
         drag.moved = true;
         let next = drag.value.with(drag.thumb, v);
@@ -510,11 +607,16 @@ impl Ctl {
 
     /// The pointer lifted (or the system took the drag): the change ends.
     fn release(self) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         if let Some(drag) = self.drag.replace(None)
             && drag.moved
         {
             self.cx.emit(SliderEvent::ChangeEnd(drag.value));
         }
+        self.set_dragging(None);
         if self.pending.get_untracked().is_some() {
             let (pending, drag) = (self.pending, self.drag);
             self.owner.run(|| {
@@ -545,6 +647,7 @@ impl Ctl {
             max: Some(high as f32),
             now: Some(now as f32),
             text: Some(range.format(now).into()),
+            ..Default::default()
         }
     }
 }
@@ -559,15 +662,20 @@ impl Ctl {
 /// range and the thumbs on the indicator, then its children; the app's
 /// `class` and `style` style the slider, `<part>Class` / `<part>Style` the
 /// parts, whose `disabled:` follow the slider and whose thumbs show
-/// `hover:`, `active:` and `focus-visible:`.
+/// `hover:`, `active:`, `data-dragging:` and `focus-visible:`. Content the
+/// app draws in a thumb (`renderThumb`: a value bubble) moves with it and
+/// shows each thumb's own states through `group-*:` classes, natively: a
+/// range's bubble follows the thumb the pointer or the keyboard is on.
 ///
 /// In a terminal it shows the terminal's slider in place of the parts: a
 /// row of `─` as wide as the slider, `━` from `min` to the value (a range:
 /// between its thumbs), and a `●` for each thumb on the Cell of its value;
 /// a vertical slider is a column of `│` and `┃` ([`crate::terminal`]).
-#[component]
+#[component(methods = SliderApi)]
 pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
+    let track_ref = (axis == Axis::Horizontal).then(element_ref);
+    let rtl = track_ref.map(|track| track.layout_rtl());
     let ctl = Ctl {
         controlled: props.value,
         own: signal(props.default_value.get_untracked()),
@@ -577,9 +685,10 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         scale: props.scale,
         disabled: props.disabled,
         axis,
-        mirrored: computed(move || axis == Axis::Horizontal && layout_rtl()),
+        mirrored: computed(move || rtl.is_some_and(|rtl| rtl.get().unwrap_or_else(layout_rtl))),
         rail: stored(Bounds::default()),
         drag: stored(None),
+        dragging: signal(None),
         pending: signal(None),
         owner: Owner::current(),
         cx,
@@ -590,19 +699,47 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let disabled = props.disabled;
     // In a terminal: the Cell grid the terminal's slider is drawn on.
     let grid = is_terminal().then(Grid::new);
+    let start = element_ref();
+    let end = element_ref();
+    cx.methods(SliderApi {
+        start,
+        end,
+        disabled,
+    });
     let focused = signal(None::<Thumb>);
     let nudge = move |nudge| {
         if let Some(thumb) = focused.get_untracked() {
             ctl.nudge(thumb, nudge);
         }
     };
+    // Disabling cancels any active drag immediately and drops keyboard focus
+    // so no thumb stays dragging or holds key bindings while disabled.
+    effect(move || {
+        if disabled.get() {
+            untracked(|| {
+                ctl.cancel_drag();
+                if let Some(which) = focused.get_untracked() {
+                    focused.set(None);
+                    match which {
+                        Thumb::Start => start.blur(),
+                        Thumb::End => end.blur(),
+                    }
+                }
+            });
+        }
+    });
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
-    match axis {
-        Axis::Horizontal => bind_while_directed(move || focused.get().is_some(), KEYS, nudge),
-        Axis::Vertical => bind_while(move || focused.get().is_some(), KEYS, nudge),
-    }
+    bind_while(
+        move || focused.get().is_some() && !disabled.get(),
+        KEYS,
+        nudge,
+    );
     let thumb = move |which: Thumb| {
+        let thumb_ref = match which {
+            Thumb::Start => start,
+            Thumb::End => end,
+        };
         let label = move || match which {
             Thumb::Start => props
                 .start_accessibility_label
@@ -616,6 +753,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         };
         let said = stored(None::<AccessibilityValue>);
         view()
+            .element_ref(&thumb_ref)
             .absolute()
             .map(|v| match grid {
                 // On the Cell the value falls on, one glyph.
@@ -652,7 +790,9 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             .disabled(disabled)
             .accessible(true)
             .role(AccessibilityRole::Adjustable)
+            .accessibility_orientation(Some(axis))
             .optional_label(label)
+            .accessibility_described_by_target(props.accessibility_described_by)
             .accessibility_value(move || {
                 if quiet.get()
                     && let Some(value) = said.get()
@@ -673,7 +813,13 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             // platforms that move it between pressables; the drag is the
             // responder's.
             .on_press(|| {})
-            .on_focus(move || focused.set(Some(which)))
+            .on_focus(move || {
+                if disabled.get_untracked() {
+                    thumb_ref.blur();
+                    return;
+                }
+                focused.set(Some(which));
+            })
             .on_blur(move || {
                 if focused.get_untracked() == Some(which) {
                     focused.set(None);
@@ -693,8 +839,34 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             .map(|v| match grid {
                 Some(_) => v,
                 None => v
+                    .group()
+                    .project_data("dragging", move || ctl.dragging.get() == Some(which))
                     .app_class(props.thumb_class)
-                    .inline_style(props.thumb_style),
+                    .inline_style(props.thumb_style)
+                    .child(dynamic(move || {
+                        props.render_thumb.get().map(|render| {
+                            let (key, start) = match which {
+                                Thumb::Start => ("start", true),
+                                Thumb::End => ("end", false),
+                            };
+                            // Over the thumb's box, so the content places
+                            // itself from the thumb (a bubble above it)
+                            // without sizing it. Decoration: the drag is
+                            // the thumb's, a press beside it the track's,
+                            // and screen readers hear the thumb's own
+                            // label and value, never a bubble's text
+                            // taken for the thumb's name.
+                            render
+                                .render(key, SliderThumbContext { start })
+                                .absolute()
+                                .top(px(0.0))
+                                .right(px(0.0))
+                                .bottom(px(0.0))
+                                .left(px(0.0))
+                                .pointer_events(PointerEvents::None)
+                                .accessibility_elements_hidden(true)
+                        })
+                    })),
             })
     };
     if let Some(grid) = grid {
@@ -740,6 +912,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         ))
         .child(thumb(Thumb::End));
     let track = view()
+        .when_some(track_ref, |view, track| view.element_ref(&track))
         .group()
         .project_disabled(disabled)
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {

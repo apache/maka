@@ -76,28 +76,9 @@ impl Owner {
     pub(super) async fn execution_for_reader(
         &self,
         view: &RunView,
-        scope: &maka_capabilities::call::Scope,
+        _scope: &maka_capabilities::call::Scope,
     ) -> Result<Execution, String> {
-        use durable::BlockerKind;
-        let mut execution = project(view);
-        if scope.identity.agent().is_some()
-            && let ExecutionState::Failed {
-                reason:
-                    Some(
-                        BlockerKind::ExternalPublicationUnavailable { diagnostic, .. }
-                        | BlockerKind::CurrentAuthorityUnavailable { diagnostic, .. }
-                        | BlockerKind::ToolCleanupUnconfirmed { diagnostic, .. }
-                        | BlockerKind::ModelCleanupUnconfirmed { diagnostic, .. },
-                    ),
-            } = &mut execution.state
-        {
-            *diagnostic = crate::service::history::scoped_state(self, scope)?
-                .session_history(view.spec.owner.clone(), view.spec.session_id.clone())
-                .mask_terminal_diagnostic(view.run, std::mem::take(diagnostic))
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(execution)
+        Ok(project(view))
     }
 
     pub(super) async fn session_run(
@@ -106,13 +87,10 @@ impl Owner {
         run: RunId,
     ) -> Result<Option<RunView>, String> {
         self.session(session).await?;
-        let view = self
-            .durable
-            .find_run(run)
+        self.durable
+            .find_run_in_session(&self.run_owner(), session, run)
             .await
-            .map_err(|error| error.to_string())?;
-        Ok(view
-            .filter(|view| view.spec.session_id == session && view.spec.owner == self.run_owner()))
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn work_readiness(&self, input: WorkRead) -> Result<WorkReadiness, String> {
@@ -184,7 +162,6 @@ impl Owner {
         use maka_agent_state::queue::MessageResolution;
         self.scoped_session(scope, &input.session_id).await?;
         let state = crate::service::history::scoped_state(self, scope)?;
-        let model_read = scope.identity.agent().is_some();
         let cursor = input.cursor.map(|cursor| (cursor.run_id, cursor.offset));
         let (run, shared, observed) = match input.target {
             WorkTarget::Run { run_id } => {
@@ -192,12 +169,7 @@ impl Owner {
                     return Ok(Work::Changed);
                 }
                 let work = state
-                    .work_for_reader(
-                        run_id,
-                        cursor.map_or(0, |(_, offset)| offset),
-                        8192,
-                        model_read,
-                    )
+                    .work(run_id, cursor.map_or(0, |(_, offset)| offset), 8192)
                     .await
                     .map_err(|error| error.to_string())?;
                 (run_id, false, work)
@@ -205,13 +177,7 @@ impl Owner {
             WorkTarget::Message { message_id } => {
                 let (resolution, work) = state
                     .queue()
-                    .message_work(
-                        input.session_id.clone(),
-                        message_id,
-                        cursor,
-                        8192,
-                        model_read,
-                    )
+                    .message_work(input.session_id.clone(), message_id, cursor, 8192)
                     .await
                     .map_err(|error| error.to_string())?;
                 match resolution {
@@ -250,9 +216,10 @@ impl Owner {
                 }),
             })
         };
+        let execution = self.execution_for_reader(&observed.view, scope).await?;
         Ok(Work::Delivered {
             shared,
-            execution: self.execution_for_reader(&observed.view, scope).await?,
+            execution,
             answer,
             pending_interactions,
         })
@@ -284,9 +251,6 @@ impl Owner {
                 ContinuationResult::Rejected { reason },
             ))
         };
-        if !self.may_control(parent, &input.session_id).await? {
-            return rejected(ContinuationRejection::SourceMissing);
-        }
         let Some(source) = self
             .session_run(&input.session_id, input.source_run_id)
             .await?

@@ -17,11 +17,7 @@
  * under the License.
  */
 
-// Windows' default installation uses account_home rather than an isolated HOME.
-#![cfg(unix)]
-
-#[path = "support/host.rs"]
-mod host;
+use crate::host_support as host;
 #[path = "support/portable.rs"]
 mod portable;
 #[path = "support/restore_crash.rs"]
@@ -301,7 +297,7 @@ async fn start_mainline_mock(
         .unwrap()
 }
 
-async fn identities(sandbox: &Sandbox, session: &str, run: &Value) -> Vec<Value> {
+async fn inspect_session(sandbox: &Sandbox, session: &str) -> Value {
     let output = host::command(sandbox)
         .unwrap()
         .kill_on_drop(true)
@@ -317,7 +313,11 @@ async fn identities(sandbox: &Sandbox, session: &str, run: &Value) -> Vec<Value>
     );
     let inspection: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(inspection["truncated"], false);
-    inspection["facts"]
+    inspection
+}
+
+async fn identities(sandbox: &Sandbox, session: &str, run: &Value) -> Vec<Value> {
+    inspect_session(sandbox, session).await["facts"]
         .as_array()
         .unwrap()
         .iter()
@@ -595,14 +595,14 @@ mod steering;
 #[path = "mainline_reopen/background_compaction.rs"]
 mod background_compaction;
 
-#[path = "mainline_reopen/host_load_stress.rs"]
-mod host_load_stress;
+#[path = "mainline_reopen/chaos_soak.rs"]
+mod chaos_soak;
 
-#[path = "mainline_reopen/host_nightmare_stress.rs"]
-mod host_nightmare_stress;
+#[path = "mainline_reopen/acp_prompt_key.rs"]
+mod acp_prompt_key;
 
-#[path = "mainline_reopen/host_hell_stress.rs"]
-mod host_hell_stress;
+#[path = "mainline_reopen/micro_chaos.rs"]
+mod micro_chaos;
 
-#[path = "mainline_reopen/host_forever_soak.rs"]
-mod host_forever_soak;
+#[path = "mainline_reopen/contracts.rs"]
+mod contracts;

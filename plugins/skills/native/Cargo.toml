@@ -34,6 +34,7 @@ maka-config.workspace = true
 maka-network.workspace = true
 maka-process.workspace = true
 maka-fs-tools.workspace = true
+maka-packages.workspace = true
 maka-plugin-core.workspace = true
 maka-host-runtime.workspace = true
 maka-sandbox.workspace = true
@@ -47,7 +48,7 @@ tokio-util.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
-url = "2.5.8"
+url = "2.5.9"
 percent-encoding = "2.3.2"
 which = "8.0.6"
 

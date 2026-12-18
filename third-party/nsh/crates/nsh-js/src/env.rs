@@ -41,6 +41,7 @@ enum Part {
     SafeArea,
     Keyboard,
     ColorScheme,
+    AccentColor,
     FontScale,
     ScreenReader,
     ReduceMotion,
@@ -58,9 +59,11 @@ enum Part {
     Network,
     HorizontalSizeClass,
     VerticalSizeClass,
+    ReservedRegions,
+    InputModality,
 }
 
-const PARTS: usize = 21;
+const PARTS: usize = 24;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -90,6 +93,52 @@ pub(crate) struct Env {
     displays: RefCell<Vec<Display>>,
     /// What `appInfo()` reports: the build's ([`set_app_info`]).
     app: RefCell<AppInfo>,
+    /// The header of the verified package the bundle came from
+    /// ([`set_package_app_info`]): its known fields win over the build's.
+    package: RefCell<Option<nsh_core::platform::AppInfo>>,
+    /// The release the bundle was built for ([`set_target`]); `None`: a
+    /// bundle that names none, the first compatible release's.
+    target: Cell<Option<Release>>,
+}
+
+/// A release of NSH: what a bundle is built for (`target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Release(pub u32, pub u32, pub u32);
+
+impl Release {
+    /// The first compatible release: what a bundle that names no target
+    /// is built for (docs/dev/compatibility.md).
+    pub const FIRST_COMPATIBLE: Release = Release(0, 9, 0);
+
+    /// `major.minor.patch`, a pre-release or build suffix left out.
+    pub fn parse(text: &str) -> Option<Release> {
+        let core = text.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let release = Release(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(release)
+    }
+}
+
+/// The release the VM's bundle was built for.
+pub(crate) fn target(cx: *mut JsContext) -> Release {
+    env(cx).target.get().unwrap_or(Release::FIRST_COMPATIBLE)
+}
+
+/// `target(release)` of `nsh:rt`: the release the bundle was built for, as
+/// its compiler writes it before any module of the app runs. One this
+/// runtime cannot read is left out (the first compatible release's).
+pub(crate) unsafe extern "C" fn set_target(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let release = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    match release.as_deref().and_then(Release::parse) {
+        Some(release) => env(cx).target.set(Some(release)),
+        None => log::warn!("target: {release:?} is no release, ignored"),
+    }
+    UNDEFINED
 }
 
 /// The app as it was built (`appInfo()`), from the JSON the bundler writes.
@@ -118,6 +167,8 @@ impl Default for Env {
             built_theme: RefCell::default(),
             displays: RefCell::default(),
             app: RefCell::default(),
+            package: RefCell::default(),
+            target: Cell::new(None),
         }
     }
 }
@@ -131,25 +182,46 @@ pub(crate) fn set_app_info(cx: *mut JsContext, json: &str) {
     }
 }
 
-/// `appInfo()`: the app as it was built.
+/// Takes in the app as the verified package the bundle came from names it
+/// (its signed header): its known fields win over what the build wrote,
+/// which may be older (a bundle signed again under a new build number).
+pub(crate) fn set_package_app_info(cx: *mut JsContext, info: nsh_core::platform::AppInfo) {
+    *env(cx).package.borrow_mut() = Some(info);
+}
+
+/// `appInfo()`: the app as it was built, or as its verified package's
+/// header names it.
 unsafe extern "C" fn app_info(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    let app = env(cx).app.borrow();
-    let text = |value: &Option<String>| match value {
+    let e = env(cx);
+    let app = e.app.borrow();
+    let package = e.package.borrow();
+    let signed = package.as_ref();
+    // The header's known fields first, then the build's.
+    let id = signed.and_then(|p| p.id.as_ref()).or(app.id.as_ref());
+    let name = signed.and_then(|p| p.name.as_ref()).or(app.name.as_ref());
+    let version = signed
+        .and_then(|p| p.version.as_ref())
+        .or(app.version.as_ref());
+    let build = signed
+        .and_then(|p| p.build)
+        .map(|build| build as f64)
+        .or(app.build);
+    let text = |value: Option<&String>| match value {
         Some(value) => string(cx, value),
         None => qjs::JS_NULL,
     };
     object(
         cx,
         &[
-            (c"id", text(&app.id)),
-            (c"name", text(&app.name)),
-            (c"version", text(&app.version)),
-            (c"build", app.build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
+            (c"id", text(id)),
+            (c"name", text(name)),
+            (c"version", text(version)),
+            (c"build", build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
             (c"development", boolean(app.development)),
         ],
     )
@@ -160,7 +232,7 @@ pub(crate) const APP_INFO_EXPORT: crate::modules::Item = (
     "appInfo",
     Export::Function(app_info, 0),
     Ts::function(
-        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a package's as `nsh package` and `nsh publish` name and\nversion it, `--id`, `--name`, `--version` and `--build` included, with\nversion `1.0.0` and build `1` where nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
+        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a signed package's as its verified header names and\nversions it, which `nsh package` and `nsh publish` write from `--id`,\n`--name`, `--version` and `--build`, with version `1.0.0` and build `1`\nwhere nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
         &["(): AppInfo"],
     ),
 );
@@ -189,16 +261,17 @@ impl Env {
 pub(crate) fn init(cx: *mut JsContext) {
     let e = env(cx);
     for i in 0..PARTS {
-        // The displays are an empty list until the platform reports any
-        // (off desktops, for good).
-        let initial = if i == Part::Displays as usize {
+        // The displays and the reserved regions are empty lists until the
+        // platform reports any (displays off desktops, for good).
+        let initial = if i == Part::Displays as usize || i == Part::ReservedRegions as usize {
             // SAFETY: a new array, borrowed by the signal and freed after.
             unsafe { qjs::JS_NewArray(cx) }
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
-        } else if i == Part::PerfStats as usize {
-            // No stats until the monitor measured a second.
+        } else if i == Part::PerfStats as usize || i == Part::InputModality as usize {
+            // No stats until the monitor measured a second, no input
+            // modality until the user gave any input.
             qjs::JS_NULL
         } else {
             UNDEFINED
@@ -325,8 +398,46 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     "setTheme",
     Export::Function(set_theme, 1),
     Ts::function(
-        "Makes `theme` the app's theme while it runs, in place of `nsh.json`'s\n`\"theme\"` and over shadcn/ui's tokens as that one is: `token()` reads it\nat once, and classes naming tokens, `nsh/base` and Rust components'\n`theme()` follow with the next frame. An embedding app's theme overrides\nstill win. `null` gives back the theme the app was built with. The theme\nis read whole: a value NSH cannot read (a color it does not know, a value\nthat is no color in one appearance where the other's is) throws a\n`TypeError` naming it, and the theme shown stays.",
+        "Makes `theme` the app's theme while it runs, in place of `nsh.json`'s\n`\"theme\"` and over shadcn/ui's tokens as that one is: `token()` reads it\nat once, and classes naming tokens, `nsh/base` and Rust components'\n`theme()` follow with the next frame. An embedding app's theme overrides\nstill win. `null` gives back the theme the app was built with. The theme\nis read whole: a value NSH cannot read (a color it does not know, a `var()`\nthat names no color or number, an unreadable `calc()`, or a value that is\nno color in one appearance where the other's is) throws a `TypeError`\nnaming it, and the theme shown stays.",
         &["(theme: Theme | null): void"],
+    ),
+);
+
+/// `setSnapToWindowMargin(points)`: the distance overlays without a `margin`
+/// keep from the window's edges ([`nsh_core::element::set_snap_to_window_margin`]).
+unsafe extern "C" fn set_snap_to_window_margin(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let v = arg(argc, argv, 0);
+    let mut n = 0.0f64;
+    // SAFETY: an inline tag check, then a number read on a live context.
+    let number = unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 };
+    if !number || !n.is_finite() || n < 0.0 {
+        return type_error(
+            cx,
+            "setSnapToWindowMargin: expected a number of points, 0 or more",
+        );
+    }
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::SnapToWindowMargin(nsh_core::geometry::Points(n as f32)),
+    };
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
+
+/// `setSnapToWindowMargin` of `nsh`.
+pub(crate) const SET_SNAP_TO_WINDOW_MARGIN_EXPORT: crate::modules::Item = (
+    "setSnapToWindowMargin",
+    Export::Function(set_snap_to_window_margin, 1),
+    Ts::function(
+        "Sets the distance, in points, that every overlay without a `margin` of its\nown (menus and their submenus, popovers, tooltips, hover cards, popups)\nkeeps from the edges of the window's safe area: it is placed, flipped and\nshrunk within it, so none touches the window's edge. The default is 8;\n`0` lets them reach the edges. A `TypeError` for a negative or non-finite\nnumber.",
+        &["(points: number): void"],
     ),
 );
 
@@ -410,6 +521,34 @@ fn number(v: f32) -> JsValue {
     qjs::JS_NewFloat64(shortest)
 }
 
+/// `reservedRegions()`'s list: `{ kind, bounds: { origin, size } }` each.
+fn reserved_regions(cx: *mut JsContext, regions: &nsh_core::platform::ReservedRegions) -> JsValue {
+    let mut items: Vec<JsValue> = regions
+        .iter()
+        .map(|r| {
+            let b = r.bounds;
+            let origin = object(
+                cx,
+                &[(c"x", number(b.origin.x.0)), (c"y", number(b.origin.y.0))],
+            );
+            let size = object(
+                cx,
+                &[
+                    (c"width", number(b.size.width.0)),
+                    (c"height", number(b.size.height.0)),
+                ],
+            );
+            let bounds = object(cx, &[(c"origin", origin), (c"size", size)]);
+            object(
+                cx,
+                &[(c"kind", string(cx, r.kind.name())), (c"bounds", bounds)],
+            )
+        })
+        .collect();
+    // SAFETY: the array takes the objects.
+    unsafe { qjs::JS_NewArrayFrom(cx, items.len() as c_int, items.as_mut_ptr()) }
+}
+
 fn boolean(v: bool) -> JsValue {
     if v { qjs::JS_TRUE } else { qjs::JS_FALSE }
 }
@@ -441,9 +580,28 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     if let Err(err) = crate::dom::push_op(cx, op) {
         return err;
     }
-    let value = string(cx, scheme(e, &current(cx)));
+    let env = current(cx);
+    let value = string(cx, scheme(e, &env));
     reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
+    // The accent's shade follows the appearance shown.
+    let value = accent(cx, e, &env);
+    reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// The system's accent in the shade of the appearance shown, as `#RRGGBB`;
+/// `null` where the system reports none.
+fn accent(cx: *mut JsContext, e: &Env, env: &Environment) -> JsValue {
+    match env.accent_color {
+        Some(color) => {
+            let shade = match e.appearance.get().resolve(env.color_scheme) {
+                ColorScheme::Light => color.light,
+                ColorScheme::Dark => color.dark,
+            };
+            string(cx, &shade.to_hex())
+        }
+        None => qjs::JS_NULL,
+    }
 }
 
 /// `"light"` / `"dark"` / `"system"`.
@@ -474,6 +632,58 @@ unsafe extern "C" fn set_color_scheme(
             )
         },
     }
+}
+
+/// `setFontScale(scale)`: a number above 0, or `"system"`.
+unsafe extern "C" fn set_font_scale(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let value = arg(argc, argv, 0);
+    // SAFETY: inline tag checks, then a conversion of a number.
+    let scale = unsafe {
+        if qjs::JS_IsNumber(value) {
+            let mut n = 0f64;
+            qjs::JS_ToFloat64(cx, &mut n, value);
+            // Checked as the f32 the core keeps: 1e300 is no scale.
+            Some(n as f32)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(Some)
+        } else if qjs::JS_IsString(value) {
+            crate::dom::string_arg(cx, value)
+                .filter(|name| name == "system")
+                .map(|_| None)
+        } else {
+            None
+        }
+    };
+    let Some(scale) = scale else {
+        // SAFETY: throws on a live context.
+        return unsafe {
+            qjs::JS_ThrowTypeError(
+                cx,
+                c"setFontScale: expected a finite number above 0 or \"system\"".as_ptr(),
+            )
+        };
+    };
+    if let Some(scale) = scale {
+        show_font_scale(cx, scale);
+    }
+    // The engine keeps it over what the platform reports, and gives the
+    // core and JS the system's again for `"system"`.
+    let op = nsh_core::Op::Rust(nsh_core::element::RustOp {
+        call: 0,
+        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+            nsh_core::element::set_font_scale(scale);
+            Ok(Box::new(()))
+        })),
+    });
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
 }
 
 /// Takes in what the platform reports: writes the parts that changed.
@@ -515,6 +725,12 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     if changed(&|p| p.safe_area == next.safe_area) {
         writes.push((Part::SafeArea, object(cx, &insets(&next.safe_area))));
     }
+    if changed(&|p| p.reserved_regions == next.reserved_regions) {
+        writes.push((
+            Part::ReservedRegions,
+            reserved_regions(cx, &next.reserved_regions),
+        ));
+    }
     if changed(&|p| p.title_bar == next.title_bar) {
         let t = next.title_bar;
         writes.push((
@@ -545,6 +761,9 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.color_scheme == next.color_scheme) {
         writes.push((Part::ColorScheme, string(cx, scheme(e, next))));
+    }
+    if changed(&|p| p.accent_color == next.accent_color && p.color_scheme == next.color_scheme) {
+        writes.push((Part::AccentColor, accent(cx, e, next)));
     }
     if changed(&|p| p.font_scale == next.font_scale) {
         writes.push((Part::FontScale, number(next.font_scale)));
@@ -704,6 +923,31 @@ pub(crate) fn set_perf_stats(
     }
 }
 
+/// Takes in what the user last gave the surface input with
+/// (`inputModality()`).
+pub(crate) fn set_input_modality(
+    cx: *mut JsContext,
+    modality: nsh_core::platform::InputModality,
+) -> Result<(), ()> {
+    let name = match modality {
+        nsh_core::platform::InputModality::Keyboard => "keyboard",
+        nsh_core::platform::InputModality::Pointer => "pointer",
+    };
+    let value = string(cx, name);
+    reactive::set_signal(
+        cx,
+        env(cx).signals[Part::InputModality as usize].get(),
+        value,
+    );
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
 /// `value` as JS (owned): what Rust's conversion makes of it, `undefined`
 /// when it fails (it does not for the environment's plain objects).
 pub(crate) fn to_js<T: nsh_core::element::JsValue>(cx: *mut JsContext, value: &T) -> JsValue {
@@ -788,6 +1032,22 @@ pub(crate) fn show_locale(cx: *mut JsContext, locale: nsh_core::platform::Locale
     );
 }
 
+/// Shows the app's text at `scale` at once (`setFontScale`):
+/// `fontScale()` reads it from now on; the engine keeps it in the
+/// environment it reports after.
+fn show_font_scale(cx: *mut JsContext, scale: f32) {
+    let e = env(cx);
+    let mut current = e.current.borrow_mut();
+    let mut next = current.unwrap_or_default();
+    if next.font_scale == scale {
+        return;
+    }
+    next.font_scale = scale;
+    *current = Some(next);
+    drop(current);
+    reactive::set_signal(cx, e.signals[Part::FontScale as usize].get(), number(scale));
+}
+
 /// The user's locale (`Intl`'s default), read where it is used: a change
 /// applies to what is formatted next.
 pub(crate) fn locale(cx: *mut JsContext) -> nsh_core::platform::Locale {
@@ -866,7 +1126,8 @@ pub(crate) const ELEMENTS: &[Item] = &[(
     "Input",
     Export::Value(|cx| crate::dom::host_component(cx, "input", true)),
     Ts::function(
-        "A native text input (UITextField / UITextView, EditText); `ref` has\n`focus()`, `blur()`, `setSelection(start, end)` and `insertText(text)`.",
+        "A native text input (UITextField / UITextView, EditText); `ref` has\n`focus()`, `blur()`, `setSelection(start, end)`, `insertText(text)` and
+`commitComposition()`.",
         &["(props: InputProps): JSX.Element"],
     ),
 )];
@@ -994,6 +1255,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "reservedRegions",
+        Export::Value(|cx| accessor(cx, Part::ReservedRegions)),
+        Ts::value(
+            "The parts of the surface the device reserves inside the safe area, in\nthe surface's points (reactive): the fold of a partly folded display\n(`\"division\"`, iPhone Duo's inner display while it is partly open), a\ncamera that shows through it (`\"occlusion\"`). Keep what matters clear of\nthem, with small adjustments rather than a new layout; the system's own\ncontrols (alerts, menus, sheets) move by themselves. Empty where the\nplatform reports none.",
+            "Accessor<readonly ReservedRegion[]>",
+        ),
+    ),
+    (
         "windowSize",
         Export::Value(|cx| accessor(cx, Part::Window)),
         Ts::value(
@@ -1007,6 +1276,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "The appearance shown (reactive): the system's, unless the app set its\nown (`nsh.json` `\"appearance\"`, `setColorScheme`).",
             "Accessor<\"light\" | \"dark\">",
+        ),
+    ),
+    (
+        "accentColor",
+        Export::Value(|cx| accessor(cx, Part::AccentColor)),
+        Ts::value(
+            "The accent color the user chose in the system's settings, as `#RRGGBB`\nin the shade of the appearance shown (reactive): macOS's accent color,\nWindows' accent color, the desktop portal's `accent-color`, Android's\ndynamic colors, a browser's `AccentColor`. `null` where the system has\nnone (iOS, the terminal) or does not say.",
+            "Accessor<string | null>",
         ),
     ),
     (
@@ -1034,11 +1311,27 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "inputModality",
+        Export::Value(|cx| accessor(cx, Part::InputModality)),
+        Ts::value(
+            "What the user last gave the surface input with (reactive): `\"keyboard\"`\nafter a key that is not a modifier alone, `\"pointer\"` after a mouse\nbutton, a pen or a finger went down, `null` before either; the input\n`focus-visible:` follows. The platform reports each input before it acts\non it, so a handler reads the input that caused its event: a menu that\ncloses on a choice gives the focus back to its trigger when the keyboard\nchose, and where the app wants it when a pointer did. On phones and\ntablets a finger is a pointer and a hardware keyboard's keys are the\nkeyboard; whether an on-screen keyboard's keys count is the platform's\n(a browser counts every `keydown`).",
+            "Accessor<\"keyboard\" | \"pointer\" | null>",
+        ),
+    ),
+    (
         "fontScale",
         Export::Value(|cx| accessor(cx, Part::FontScale)),
         Ts::value(
-            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own.",
+            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own; the app's own while\nit sets one (`setFontScale`).",
             "Accessor<number>",
+        ),
+    ),
+    (
+        "setFontScale",
+        Export::Function(set_font_scale, 1),
+        Ts::function(
+            "Shows the app's text at `scale` times its size whatever the user's text\nsize, at once: `fontScale()` reads it and every text that allows font\nscaling is laid out again, as when the user changes the setting; lengths\nand `rem` stay as they are. It holds when the system's setting changes\nand over an embedding app's text size; `\"system\"` follows them again.\nA desktop app gives its users a text size of its own with it. A scale\nthat is not a finite number above 0 throws a `TypeError`.",
+            &["(scale: number | \"system\"): void"],
         ),
     ),
     (
@@ -1053,7 +1346,7 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         "locale",
         Export::Value(|cx| accessor(cx, Part::Locale)),
         Ts::value(
-            "The user's locale as a BCP 47 tag (`\"en-US\"`, `\"zh-Hans-CN\"`), which\n`Intl` formats for by default (reactive): the system's, unless the\nembedding app set its own.",
+            "The user's locale as a BCP 47 tag (`\"en-US\"`, `\"zh-Hans-CN\"`), which\n`Intl` formats for by default (reactive): the system's, unless the\nembedding app set its own. `Intl` formats a language other than English\nonly when the app carries its data (`nsh.json` `locales`, or its\ntranslations); otherwise it falls back to `en-US`, and\n`resolvedOptions().locale` tells which one it used.",
             "Accessor<string>",
         ),
     ),
@@ -1111,6 +1404,17 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
 pub(crate) const DEVICE_TYPES: &str = r#"/** Space available along one axis of the surface. */
 export type SizeClass = "compact" | "regular";
 
+/** A part of the surface the device reserves (`reservedRegions()`). */
+export interface ReservedRegion {
+  /** What it asks of the content in it: `"occlusion"`, something covers it
+   * (a camera); `"division"`, the display divides there (a fold), so keep
+   * content on either side of it. */
+  readonly kind: "occlusion" | "division";
+  /** Where it is, in the surface's points (as layout places views), with
+   * the margin interactive content keeps from it. */
+  readonly bounds: Bounds;
+}
+
 export interface PlatformSelectSpec<T> {
   ios?: T;
   android?: T;
@@ -1143,6 +1447,10 @@ export interface PerfStats {
   /** The share of recent frames that took longer than one refresh, from 0
    * to 1 (`0.05` is 5%), as Rust's `dropped` (a `Percentage`) reads it. */
   readonly dropped: number;
+  /** Memory the process owns, in bytes: the physical footprint on Apple
+   * platforms (Activity Monitor's Memory column), the resident set
+   * elsewhere; `null` where the platform does not say, and on the web. */
+  readonly memory: number | null;
 }
 
 /** The kind of link the device's default route takes (`network().kind`):

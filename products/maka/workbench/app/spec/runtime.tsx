@@ -53,10 +53,21 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { tr } from '../locale';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
-import { C, captionTextStyle, controlFocusStyle, controlHoverStyle, controlStyle } from '../ui';
+import {
+  Button,
+  actionActiveStyle,
+  actionFocusStyle,
+  actionHoverStyle,
+  C,
+  captionTextStyle,
+  controlFocusStyle,
+  controlHoverStyle,
+  controlStyle,
+  lineWidth,
+  fontWeights,
+} from '../ui';
 import type { SpecSession } from './session.ts';
 
 export type SpecElementRenderContext = {
@@ -534,8 +545,7 @@ export function SpecRenderer(props: {
               <Button
                 accessibilityLabel={pendingConfirm()!.resolved.confirm!.cancelLabel ?? tr('Cancel')}
                 onPress={() => pendingConfirm.set(null)}
-                style={{ ...controlStyle, borderWidth: 1, borderColor: C.line }}
-                hoverStyle={controlHoverStyle()}
+                style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
                 focusStyle={controlFocusStyle()}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -552,14 +562,36 @@ export function SpecRenderer(props: {
                   if (current) void current.run();
                 }}
                 style={{
-                  ...controlStyle,
+                  ...controlStyle(),
                   backgroundColor:
-                    pendingConfirm()!.resolved.confirm!.variant === 'danger' ? C.danger : C.accent,
+                    pendingConfirm()!.resolved.confirm!.variant === 'danger' ? C.danger : C.action,
                 }}
-                hoverStyle={{ opacity: 0.9 }}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? { opacity: 0.9 }
+                    : actionHoverStyle()
+                }
+                activeStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? { opacity: 0.8 }
+                    : actionActiveStyle()
+                }
+                focusStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? controlFocusStyle()
+                    : actionFocusStyle()
+                }
               >
-                <Text style={{ ...captionTextStyle, color: C.background, fontWeight: '600' }}>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    color:
+                      pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                        ? C.background
+                        : C.onAction,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
                   {pendingConfirm()!.resolved.confirm!.confirmLabel ?? tr('Confirm')}
                 </Text>
               </Button>

@@ -49,6 +49,7 @@ fn heading(level: u8, text: &str, anchor: &str) -> Block {
         level,
         content: vec![t(text)],
         anchor: Some(anchor.into()),
+        align: ColumnAlign::None,
     }
 }
 
@@ -80,6 +81,23 @@ fn paragraphs_and_emphasis() {
             ]),
             p(vec![t("Second")]),
         ]
+    );
+}
+
+#[test]
+fn single_tildes_are_literal_alongside_double_tilde_strikethrough() {
+    assert_eq!(
+        blocks("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，~~删~~"),
+        vec![p(vec![
+            t("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，"),
+            Inline::Strikethrough {
+                content: vec![t("删")]
+            },
+        ])]
+    );
+    assert_eq!(
+        blocks("About ~5 and ~10 items, 3~4 days."),
+        vec![p(vec![t("About ~5 and ~10 items, 3~4 days.")])]
     );
 }
 
@@ -163,7 +181,7 @@ fn emphasis_beside_cjk_text() {
     assert_eq!(blocks("中_“x”_中"), vec![p(vec![t("中_“x”_中")])]);
     // Code, HTML and links keep their text as written.
     let doc = md("`**涨幅：**5%` <span>中**“引号”**中</span>");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert_eq!(content[0], code("**涨幅：**5%"));
@@ -440,12 +458,79 @@ fn soft_and_hard_breaks() {
                 preserve_line_breaks: true,
                 ..options()
             })
-            .markdown("one\ntwo")
+            .markdown("one\ntwo\n*three\nfour*")
             .blocks,
-        vec![p(vec![t("one\ntwo")])]
+        vec![p(vec![
+            t("one"),
+            Inline::Break,
+            t("two"),
+            Inline::Break,
+            em(vec![t("three"), Inline::Break, t("four")]),
+        ])]
+    );
+    // Unresolved references and non-tag HTML preserve line breaks too.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                html: false,
+                ..options()
+            })
+            .markdown("[missing\nref] <raw\ntag>")
+            .blocks,
+        vec![p(vec![
+            t("[missing"),
+            Inline::Break,
+            t("ref] <raw"),
+            Inline::Break,
+            t("tag>"),
+        ])]
     );
     // CRLF reads as LF.
     assert_eq!(blocks("a\r\nb\r\n\r\nc"), blocks("a\nb\n\nc"));
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("a\r\nb")
+            .blocks,
+        vec![p(vec![t("a"), Inline::Break, t("b")])]
+    );
+    // Multiline Setext headings (soft or hard break) keep their default content and anchor.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("Getting\nstarted\n-------")
+            .blocks,
+        vec![Block::Heading {
+            level: 2,
+            content: vec![t("Getting started")],
+            anchor: Some("getting-started".into()),
+            align: ColumnAlign::None,
+        }]
+    );
+    for preserve in [false, true] {
+        assert_eq!(
+            Parser::new()
+                .options(MarkdownOptions {
+                    preserve_line_breaks: preserve,
+                    ..options()
+                })
+                .markdown("Getting  \nstarted\n-------")
+                .blocks,
+            vec![Block::Heading {
+                level: 2,
+                content: vec![t("Getting"), Inline::Break, t("started")],
+                anchor: Some("gettingstarted".into()),
+                align: ColumnAlign::None,
+            }]
+        );
+    }
 }
 
 #[test]
@@ -461,6 +546,7 @@ fn headings_and_anchors() {
                 level: 6,
                 content: vec![t("Getting "), em(vec![t("started")]), t("!")],
                 anchor: Some("getting-started".into()),
+                align: ColumnAlign::None,
             },
         ]
     );
@@ -894,6 +980,29 @@ fn tex_delimiters() {
     );
 }
 
+/// A closing fence is followed by spaces or tabs only (CommonMark): after
+/// a no-break space or an ideographic space the line is content, so the
+/// TeX rewrite and the streaming repair leave the code after it as written.
+#[test]
+fn fence_closer_with_unicode_space_is_content() {
+    let streamed = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        ..options()
+    });
+    for space in ['\u{a0}', '\u{3000}'] {
+        let code = format!("a\n```{space}\n\\(x\\) **b");
+        let expected = vec![Block::CodeBlock(CodeBlock::new(None, &code))];
+        let source = format!("```\n{code}\n```\n");
+        assert_eq!(super::latex::rewrite(&source), source.as_str());
+        assert_eq!(blocks(&source), expected, "{space:?}");
+        assert_eq!(streamed.markdown(&source).blocks, expected, "{space:?}");
+        // Still open: the code runs to the end, repaired as written.
+        let open = format!("```\n{code}");
+        assert_eq!(super::streaming::repair_streaming(&open), open.as_str());
+        assert_eq!(streamed.markdown(&open).blocks, expected, "{space:?}");
+    }
+}
+
 #[test]
 fn escaped_brackets_are_text() {
     // Reference numbers written with escaped brackets: text, not display
@@ -936,7 +1045,7 @@ fn frontmatter() {
 #[test]
 fn html_in_markdown() {
     let doc = md("Press <kbd>Ctrl</kbd> + <b>x</b>, E=mc<sup>2</sup><br>next");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert_eq!(content[0], t("Press "));
@@ -1023,7 +1132,7 @@ fn tags_of_no_element_are_text() {
     let doc = Parser::new()
         .extension(MarkdownExtension::tag("ticker", "Ticker"))
         .markdown("Buy <Ticker sym=\"AAPL\">Apple</Ticker> now");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert!(
@@ -1116,6 +1225,7 @@ fn pattern_extension() {
                 level: 1,
                 content: vec![t("Hi "), mention("ann")],
                 anchor: Some("hi-ann".into()),
+                align: ColumnAlign::None,
             },
             p(vec![
                 strong(vec![mention("bo")]),
@@ -1780,7 +1890,7 @@ fn source_leaves(document: &Document) -> Vec<SourceLeaf> {
     fn block_leaves(blocks: &[Block], out: &mut Vec<SourceLeaf>) {
         for block in blocks {
             match block {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     inlines(content, out)
                 }
                 Block::Blockquote { children, .. } => block_leaves(children, out),
@@ -2028,7 +2138,7 @@ fn native_images_tables_and_references_retain_their_own_source_atoms() {
         "same [late][r]"
     );
     let resolved = parser.markdown_projection("same [late][r]\n\n[r]: file.txt");
-    let Block::Paragraph { content } = &resolved.blocks[0] else {
+    let Block::Paragraph { content, .. } = &resolved.blocks[0] else {
         panic!("paragraph")
     };
     assert!(matches!(&content[1],Inline::Link {url,..} if url=="file.txt"));
@@ -2214,5 +2324,148 @@ fn inline_html_text_colors_hold_markdown() {
     assert_eq!(
         blocks(r#"a <span class="x">**b**</span>"#),
         vec![p(vec![t("a **b**")])]
+    );
+}
+
+#[test]
+fn prose_math_does_not_leak_escapes_into_inline_code_autolinks_or_math() {
+    let prices_and_code = "**估算 ~$2,400（窗口 $600）**，按 `$3/M in + $0.15/M cache + $15/M out` 计费，折合 **$24**。";
+    assert_eq!(
+        blocks(prices_and_code),
+        vec![p(vec![
+            strong(vec![t("估算 ~$2,400（窗口 $600）")]),
+            t("，按 "),
+            Inline::Code {
+                code: "$3/M in + $0.15/M cache + $15/M out".into(),
+            },
+            t(" 计费，折合 "),
+            strong(vec![t("$24")]),
+            t("。"),
+        ])]
+    );
+    assert!(
+        node_sources(prices_and_code)
+            .contains(&"InlineCode: `$3/M in + $0.15/M cache + $15/M out`".to_owned())
+    );
+
+    let autolink = "$0 https://example.com/$1/$2 $3";
+    assert_eq!(
+        blocks(autolink),
+        vec![p(vec![
+            t("$0 "),
+            link(
+                "https://example.com/$1/$2",
+                vec![t("https://example.com/$1/$2")],
+            ),
+            t(" $3"),
+        ])]
+    );
+
+    assert_eq!(
+        blocks("$1 $a+$ 2$c$"),
+        vec![p(vec![
+            t("$1 "),
+            Inline::Math { tex: "a+".into() },
+            t(" 2"),
+            Inline::Math { tex: "c".into() },
+        ])]
+    );
+
+    // Leading prose `$` at paragraph or emphasis start.
+    assert_eq!(
+        blocks("**$10** and $20"),
+        vec![p(vec![strong(vec![t("$10")]), t(" and $20")])]
+    );
+    assert_eq!(blocks("\\\\$1 $2"), vec![p(vec![t("\\$1 $2")])]);
+
+    // Surrounding spaces inside `$ ... $` are prose even though `markdown-rs`
+    // strips one padding space from `InlineMath.value`.
+    assert_eq!(
+        blocks("costs $ 5 and $ more"),
+        vec![p(vec![t("costs $ 5 and $ more")])]
+    );
+
+    let many = (1..=100)
+        .map(|n| format!("${n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(blocks(&many), vec![p(vec![t(&many)])]);
+}
+
+#[test]
+fn container_multiline_inline_code_and_leading_escape_provenance() {
+    let parser = Parser::new();
+    let prices_and_code = "**估算 ~$2,400（窗口 $600）**，按 `$3/M in + $0.15/M cache + $15/M out` 计费，折合 **$24**。";
+    let streaming = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        preserve_line_breaks: true,
+        ..options()
+    });
+    for (i, _) in prices_and_code
+        .char_indices()
+        .chain(std::iter::once((prices_and_code.len(), '\0')))
+    {
+        let _ = streaming.markdown_projection(&prices_and_code[..i]);
+    }
+
+    for (input, expected) in [
+        ("> ` foo\n> `", " foo\n"),
+        ("> ` foo\n>  `", "foo\n"),
+        ("> ` > `", ">"),
+        ("- ` foo\n  `", " foo\n"),
+        ("- ` foo\n   `", "foo\n"),
+        ("1. ` foo\n   `", " foo\n"),
+        ("> - ` foo\n>   `", " foo\n"),
+        ("- > ` foo\n  > `", " foo\n"),
+        ("- - ` foo\n    `", " foo\n"),
+        ("- a\n\ta", "a \ta"),
+        ("\\\\-\\>", "\\->"),
+        ("\\\\(\\[", "\\(["),
+        ("\\&amp;\n)", "&amp; )"),
+        ("https://example.com/\\.", "https://example.com/\\."),
+    ] {
+        assert_eq!(
+            parser.markdown_projection(input).plain_text(),
+            expected,
+            "input: {input:?}"
+        );
+    }
+}
+
+#[test]
+fn markdown_inside_an_aligned_div_takes_its_alignment() {
+    let source = concat!(
+        "<div align=\"center\">\n",
+        "<img src=\"logo.png\" alt=\"Logo\">\n",
+        "\n",
+        "# Title\n",
+        "\n",
+        "A **fast** shell.\n",
+        "\n",
+        "<div>\n\nNested\n\n</div>\n",
+        "\n",
+        "</div>\n",
+        "\n",
+        "After.\n",
+    );
+    let got: Vec<(String, ColumnAlign)> = blocks(source)
+        .iter()
+        .filter_map(|b| match b {
+            Block::Paragraph { align, .. } | Block::Heading { align, .. } => {
+                Some((b.plain_text(), *align))
+            }
+            _ => None,
+        })
+        .collect();
+    let a = |s: &str, align| (s.to_owned(), align);
+    assert_eq!(
+        got,
+        vec![
+            a("Logo", ColumnAlign::Center),
+            a("Title", ColumnAlign::Center),
+            a("A fast shell.", ColumnAlign::Center),
+            a("Nested", ColumnAlign::Center),
+            a("After.", ColumnAlign::None),
+        ]
     );
 }

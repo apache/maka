@@ -262,6 +262,9 @@ final class SystemMenus {
             });
             root.setClipToOutline(true);
             window.setContentView(root);
+            // The menu is focusable: it takes the focus from the window it opens over, and the app keeps it
+            // (`lifecycle()`).
+            AppFocus.watch(root);
             fill(title, entries, false);
         }
 
@@ -586,6 +589,11 @@ final class SystemMenus {
 
     /** Rasterized icons by document and size: a menu reopened draws the same ones. */
     private static final LruCache<String, Bitmap> BITMAPS = new LruCache<>(64);
+
+    /** Drops the rasterized icons ({@link Caches}): an open menu keeps its own, the next one draws them again. */
+    static void clearCaches() {
+        BITMAPS.evictAll();
+    }
 
     /**
      * The SVG {@code svg} drawn with its shorter side {@code px} pixels long;

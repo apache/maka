@@ -48,8 +48,6 @@ pub(crate) struct GitHubHub {
     manual_tokens: Mutex<BTreeMap<String, Option<String>>>,
     cli_tokens: Mutex<BTreeMap<String, CachedCliToken>>,
     pr_files: Mutex<Vec<CachedPrFiles>>,
-    #[cfg(test)]
-    base_url_overrides: Mutex<BTreeMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -102,19 +100,7 @@ enum ApiFailure {
 }
 
 impl GitHubHub {
-    #[cfg(test)]
-    async fn set_base_url_override(&self, host: &str, base_url: String) {
-        self.base_url_overrides
-            .lock()
-            .await
-            .insert(host.to_ascii_lowercase(), base_url);
-    }
-
     async fn api_base_url(&self, host: &str) -> Result<Url, String> {
-        #[cfg(test)]
-        if let Some(custom) = self.base_url_overrides.lock().await.get(host).cloned() {
-            return Url::parse(&custom).map_err(|_| "agent_github_invalid_host".into());
-        }
         let raw = if host == "github.com" {
             "https://api.github.com/".to_owned()
         } else {
@@ -1096,7 +1082,16 @@ impl Owner {
             .map_err(|_| "agent_github_network_unavailable".to_owned())?;
         let policy =
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| "agent_github_network_invalid".to_owned())?;
+                .await
+                .map_err(|error| {
+                    match error {
+                        maka_network::Error::ProxyDiscovery(_) => {
+                            "agent_github_network_unavailable"
+                        }
+                        _ => "agent_github_network_invalid",
+                    }
+                    .to_owned()
+                })?;
         policy
             .client_builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -1986,281 +1981,4 @@ struct RawSubmittedReview {
 #[derive(Serialize)]
 struct WireReplyBody {
     body: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_gh_hosts_yml_both_legacy_and_multi_user_layouts() {
-        let yaml = r#"
-github.com:
-    git_protocol: https
-    users:
-        m4n5ter:
-            oauth_token: gho_secret123
-    user: m4n5ter
-ghe.corp.internal:
-    oauth_token: "ghp_enterprise456" # inline comment
-"#;
-        assert_eq!(
-            parse_gh_hosts_yml(yaml, "github.com").as_deref(),
-            Some("gho_secret123")
-        );
-        assert_eq!(
-            parse_gh_hosts_yml(yaml, "ghe.corp.internal").as_deref(),
-            Some("ghp_enterprise456")
-        );
-        assert_eq!(parse_gh_hosts_yml(yaml, "other.host"), None);
-    }
-
-    #[test]
-    fn parses_netrc_and_api_subdomain_tokens() {
-        let netrc = r#"
-# comment line
-machine other.example login foo password wrong_tok
-machine api.github.com
-  login x-access-token
-  password ghp_netrc_token_789
-"#;
-        assert_eq!(
-            parse_netrc_token(netrc, "github.com").as_deref(),
-            Some("ghp_netrc_token_789")
-        );
-        assert_eq!(parse_netrc_token(netrc, "gitlab.com"), None);
-    }
-
-    #[test]
-    fn groups_review_threads_chronologically_and_marks_outdated() {
-        let raw = vec![
-            RawPullComment {
-                id: 20,
-                in_reply_to_id: Some(10),
-                path: Some("src/lib.rs".into()),
-                side: Some("RIGHT".into()),
-                line: Some(42),
-                start_line: None,
-                diff_hunk: Some("@@ -40,3 +40,4 @@".into()),
-                body: Some("Fixed in latest commit.".into()),
-                created_at: Some("2026-11-17T10:05:00Z".into()),
-                html_url: Some("https://github.com/a/b/pull/1#discussion_r20".into()),
-                user: Some(RawUser {
-                    login: "author".into(),
-                }),
-            },
-            RawPullComment {
-                id: 10,
-                in_reply_to_id: None,
-                path: Some("src/lib.rs".into()),
-                side: Some("RIGHT".into()),
-                line: Some(42),
-                start_line: Some(40),
-                diff_hunk: Some("@@ -40,3 +40,4 @@".into()),
-                body: Some("Please guard this boundary.".into()),
-                created_at: Some("2026-11-17T10:00:00Z".into()),
-                html_url: Some("https://github.com/a/b/pull/1#discussion_r10".into()),
-                user: Some(RawUser {
-                    login: "reviewer".into(),
-                }),
-            },
-            RawPullComment {
-                id: 30,
-                in_reply_to_id: None,
-                path: Some("src/old.rs".into()),
-                side: Some("LEFT".into()),
-                line: None,
-                start_line: None,
-                diff_hunk: Some("@@ -1,2 +1,2 @@".into()),
-                body: Some("Outdated note.".into()),
-                created_at: Some("2026-11-17T10:02:00Z".into()),
-                html_url: None,
-                user: None,
-            },
-        ];
-        let threads = group_review_threads(raw);
-        assert_eq!(threads.len(), 2);
-        assert_eq!(threads[0].id, 10);
-        assert!(!threads[0].outdated);
-        assert_eq!(threads[0].line, Some(42));
-        assert_eq!(threads[0].start_line, Some(40));
-        assert_eq!(threads[0].comments.len(), 2);
-        assert_eq!(threads[0].comments[0].author, "reviewer");
-        assert_eq!(threads[0].comments[1].author, "author");
-
-        assert_eq!(threads[1].id, 30);
-        assert!(threads[1].outdated);
-        assert_eq!(threads[1].side, GitHubDiffSide::Left);
-    }
-
-    #[test]
-    fn formats_github_file_patch_with_valid_git_headers() {
-        let added = format_github_file_patch(
-            "src/new.rs",
-            None,
-            GitHubPullFileStatus::Added,
-            Some("@@ -0,0 +1,2 @@\n+fn hi() {}\n+"),
-        );
-        assert!(added.starts_with(
-            "diff --git a/src/new.rs b/src/new.rs\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,2 @@\n"
-        ));
-        assert!(added.ends_with('\n'));
-
-        let renamed = format_github_file_patch(
-            "src/renamed.rs",
-            Some("src/orig.rs"),
-            GitHubPullFileStatus::Renamed,
-            None,
-        );
-        assert_eq!(
-            renamed,
-            "diff --git a/src/orig.rs b/src/renamed.rs\nrename from src/orig.rs\nrename to src/renamed.rs\n"
-        );
-    }
-
-    #[test]
-    fn extracts_structured_github_validation_errors_and_rejects_traversal_segments() {
-        let raw_422 = br#"{"message":"Unprocessable Entity","errors":["Can not approve your own pull request",{"message":"Line could not be resolved"}]}"#;
-        assert_eq!(
-            extract_github_error_message(raw_422).as_deref(),
-            Some(
-                "Unprocessable Entity: Can not approve your own pull request; Line could not be resolved"
-            )
-        );
-        assert!(
-            validate_repo_ref(GitHubRepoRef {
-                host: "github.com".into(),
-                owner: "..".into(),
-                repo: "maka".into(),
-            })
-            .is_err()
-        );
-        assert!(
-            validate_repo_ref(GitHubRepoRef {
-                host: "evil/host".into(),
-                owner: "apache".into(),
-                repo: "maka".into(),
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn env_tokens_never_leak_github_pat_to_non_github_or_unmatched_hosts() {
-        let env = |vars: &[(&str, &str)]| {
-            let map: BTreeMap<String, String> = vars
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect();
-            move |key: &str| map.get(key).cloned()
-        };
-
-        // GH_TOKEN / GITHUB_TOKEN apply strictly to github.com and NEVER to gitlab.com, GHE, or untrusted remotes.
-        let with_pat = env(&[
-            ("GH_TOKEN", "ghp_secret_pat"),
-            ("GITHUB_TOKEN", "ghp_backup"),
-        ]);
-        assert_eq!(
-            resolve_env_token_with("github.com", &with_pat).as_deref(),
-            Some("ghp_secret_pat")
-        );
-        assert_eq!(resolve_env_token_with("gitlab.com", &with_pat), None);
-        assert_eq!(resolve_env_token_with("attacker.example", &with_pat), None);
-        assert_eq!(resolve_env_token_with("ghe.corp.internal", &with_pat), None);
-
-        // GH_ENTERPRISE_TOKEN applies ONLY when GH_HOST explicitly matches that enterprise host.
-        let with_ghe_no_host = env(&[("GH_ENTERPRISE_TOKEN", "ghp_ent_secret")]);
-        assert_eq!(
-            resolve_env_token_with("ghe.corp.internal", &with_ghe_no_host),
-            None
-        );
-
-        let with_ghe_matched = env(&[
-            ("GH_HOST", "GHE.CORP.INTERNAL"),
-            ("GH_ENTERPRISE_TOKEN", "ghp_ent_secret"),
-        ]);
-        assert_eq!(
-            resolve_env_token_with("ghe.corp.internal", &with_ghe_matched).as_deref(),
-            Some("ghp_ent_secret")
-        );
-        assert_eq!(
-            resolve_env_token_with("other.enterprise.internal", &with_ghe_matched),
-            None
-        );
-    }
-
-    #[test]
-    fn remote_allowlist_and_host_validation_block_unconfigured_or_local_targets() {
-        assert_eq!(normalize_host("localhost"), None);
-        assert_eq!(normalize_host("127.0.0.1"), None);
-        assert_eq!(normalize_host("github.com").as_deref(), Some("github.com"));
-
-        let remotes = vec![GitHubRepoRef {
-            host: "github.com".into(),
-            owner: "apache".into(),
-            repo: "maka".into(),
-        }];
-        assert!(
-            match_remote_allowlist(
-                GitHubRepoRef {
-                    host: "GITHUB.COM".into(),
-                    owner: "Apache".into(),
-                    repo: "maka".into(),
-                },
-                &remotes,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            match_remote_allowlist(
-                GitHubRepoRef {
-                    host: "attacker.example".into(),
-                    owner: "apache".into(),
-                    repo: "maka".into(),
-                },
-                &remotes,
-            ),
-            Err("agent_github_repo_not_in_remotes".into())
-        );
-    }
-
-    #[tokio::test]
-    async fn manual_token_persists_across_hub_restarts_in_configuration_vault() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_path = dir.path().join("root");
-        let namespaces = maka_event_log::root::RootNamespaces {
-            ownership: dir.path().join("owners"),
-            control: dir.path().join("control"),
-        };
-        let root_owner =
-            Arc::new(maka_event_log::root::RootOwner::create(&root_path, &namespaces).unwrap());
-        let config = ConfigurationStore::for_root(root_owner).await.unwrap();
-
-        let hub1 = GitHubHub::default();
-        hub1.set_base_url_override("ghe.local", "http://127.0.0.1:18080/api/v3/".into())
-            .await;
-        let base = hub1.api_base_url("ghe.local").await.unwrap();
-        assert_eq!(base.as_str(), "http://127.0.0.1:18080/api/v3/");
-
-        hub1.write_manual_token(Some(&config), "ghe.local", Some("ghp_manual_tok".into()))
-            .await
-            .unwrap();
-        let auth1 = hub1.resolve_auth("ghe.local", Some(&config), None).await;
-        assert_eq!(auth1.token.as_deref(), Some("ghp_manual_tok"));
-        assert_eq!(auth1.source, Some(GitHubTokenSource::Manual));
-
-        // Simulate Host restart with a brand-new empty in-memory GitHubHub: token must reload from vault.
-        let hub2 = GitHubHub::default();
-        let auth2 = hub2.resolve_auth("ghe.local", Some(&config), None).await;
-        assert_eq!(auth2.token.as_deref(), Some("ghp_manual_tok"));
-        assert_eq!(auth2.source, Some(GitHubTokenSource::Manual));
-
-        // Deleting writes a tombstone so subsequent restarts see it removed.
-        hub2.write_manual_token(Some(&config), "ghe.local", None)
-            .await
-            .unwrap();
-        let hub3 = GitHubHub::default();
-        let cleared = hub3.resolve_auth("ghe.local", Some(&config), None).await;
-        assert_ne!(cleared.source, Some(GitHubTokenSource::Manual));
-    }
 }

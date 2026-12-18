@@ -20,10 +20,9 @@
 use super::Spawned;
 use crate::Command;
 use crate::group::Group;
-use std::{
-    io,
-    process::{ExitStatus, Stdio},
-};
+#[cfg(not(target_os = "macos"))]
+use std::process::Stdio;
+use std::{io, process::ExitStatus};
 use tokio::signal::unix::{SignalKind, signal};
 
 pub struct Child {
@@ -48,6 +47,15 @@ pub(crate) async fn spawn_prepared(
     mut plan: crate::command::Prepared,
 ) -> Result<Spawned, maka_agent_facts::tools::ToolError> {
     let external = plan.take_external_owner();
+    #[cfg(target_os = "macos")]
+    let spawned = (|| -> io::Result<_> {
+        // Subscribe before spawn/check so an immediate exit cannot lose its wake.
+        let changed = signal(SignalKind::child())?;
+        let pipe = plan.spawn_piped()?;
+        let group = Group::from_pid(pipe.pid, changed);
+        Ok((pipe.stdin, pipe.stdout, pipe.stderr, group))
+    })();
+    #[cfg(not(target_os = "macos"))]
     let spawned = (|| -> io::Result<_> {
         // Subscribe before spawn/check so an immediate exit cannot lose its wake.
         let changed = signal(SignalKind::child())?;
@@ -59,20 +67,20 @@ pub(crate) async fn spawn_prepared(
             .process_group(0)
             .kill_on_drop(external.is_none());
         plan.isolate_stdio(&mut command)?;
-        let child = command.spawn()?;
-        Ok((child, changed))
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let group = Group::new(child, changed);
+        Ok((stdin, stdout, stderr, group))
     })();
-    let (mut child, changed) = match spawned {
+    let (stdin, stdout, stderr, mut group) = match spawned {
         Ok(spawned) => spawned,
         Err(error) => {
             plan.abort().await?;
             return Err(crate::failed(error));
         }
     };
-    let stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let mut group = Group::new(child, changed);
     if external.is_some() {
         group.detach_on_drop();
     }

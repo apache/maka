@@ -17,68 +17,115 @@
  * under the License.
  */
 
-import { inputAction } from 'nsh';
+import { SettingsAnchor } from './SettingsAnchor';
+import { BrandIcon } from './BrandIcon';
+import { computed, inputAction, signal } from 'nsh';
+import type { DecisionModelSettingsOwner } from './decisionModelSettingsState';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import {
+  imageGenerationChoiceKey,
+  imageGenerationPolicyValue,
+  type ImageGenerationSettingsOwner,
+} from './imageGenerationSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
-import { ExternalAgentConfirmation, ExternalAgentSection } from './ExternalAgentSettings';
-import { ProviderPicker } from './ProviderPicker';
+import { DecisionModelEditor, DecisionModelSection } from './DecisionModelSettings';
+import {
+  CustomAcpAgentEditor,
+  ExternalAgentConfirmation,
+  ExternalAgentRemoval,
+  ExternalAgentSection,
+} from './ExternalAgentSettings';
+import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
-import { LoadingIndicator } from './Loading';
-import { tr } from './locale';
+import { SettingsSkeleton } from './Loading';
+import { currentLocale, tr } from './locale';
+import { popularCatalogEntries, subscriptionRiskDetail } from './providerCatalog';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
+  SettingsButton,
   SettingsConfirm,
+  SettingsConsentCheck,
   SettingsDiscard,
   SettingsLede,
-  SettingsMonogram,
   SettingsProblem,
   SettingsRow,
   SettingsSearch,
   SettingsSection,
   SettingsSelect,
 } from './SettingsPage';
+import { sameValue } from '../../../../plugins/shared/value';
 
 export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
+  const editingDecision = () => !!props.decisionModel?.editing();
+  const editingAcp = () => !!props.externalAgents?.editor();
+  const subEditor = () => editingDecision() || editingAcp();
   return (
-    <If
-      when={!props.externalAgents?.confirmation()}
-      else={<ExternalAgentConfirmation owner={props.externalAgents!} />}
-    >
-      <If when={!owner.discardTarget()} else={<Discard owner={owner} />}>
-        <If when={!owner.confirmation()} else={<Removal owner={owner} />}>
-          <If when={owner.page() === 'connections'}>
-            <ConnectionList owner={owner} externalAgents={props.externalAgents} />
-          </If>
-          <If when={owner.page() === 'providers'}>
-            <ProviderPicker owner={owner} />
-          </If>
-          <If when={owner.page() === 'connection' && owner.editor()}>
-            <ConnectionForm settings={owner} />
-          </If>
-          <If when={owner.page() === 'advanced' && owner.editor()}>
-            <ConnectionAdvanced settings={owner} />
-          </If>
-          <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
-            <ConnectionModel settings={owner} />
-          </If>
-        </If>
+    <>
+      <If when={editingDecision()}>
+        <DecisionModelEditor owner={props.decisionModel!} />
       </If>
-    </If>
+      <If when={!editingDecision() && editingAcp()}>
+        <CustomAcpAgentEditor owner={props.externalAgents!} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'connections'}>
+        <ConnectionList
+          owner={owner}
+          externalAgents={props.externalAgents}
+          decisionModel={props.decisionModel}
+          imageGeneration={props.imageGeneration}
+        />
+      </If>
+      <If when={!subEditor() && owner.page() === 'providers'}>
+        <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
+        <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'advanced' && owner.editor()}>
+        <ConnectionAdvanced settings={owner} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'model' && owner.editor() && owner.model()}>
+        <ConnectionModel settings={owner} />
+      </If>
+      <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>
+        <ExternalAgentConfirmation owner={props.externalAgents!} />
+      </If>
+      <If when={props.externalAgents?.removeTarget() && !owner.discardTarget()}>
+        <ExternalAgentRemoval owner={props.externalAgents!} />
+      </If>
+      <If when={owner.signInConfirmation() && !owner.discardTarget()}>
+        <SignInRiskConfirmation owner={owner} />
+      </If>
+      <If when={owner.confirmation() && !owner.discardTarget()}>
+        <Removal owner={owner} />
+      </If>
+      <If when={owner.discardTarget()}>
+        <Discard owner={owner} />
+      </If>
+    </>
   );
 }
 
 function ConnectionList(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
-  const unavailable = () => owner.busy() || !owner.pendingKnown() || owner.pending().length > 0;
+  const unavailable = () =>
+    owner.busy() ||
+    !owner.pendingKnown() ||
+    owner.pending().length > 0 ||
+    owner.openingProvider() !== null;
   const current = () => {
     const model = owner.defaultModel();
     return model?.kind === 'ready'
@@ -95,35 +142,116 @@ function ConnectionList(props: {
       group: choice.connectionName,
     })),
   ];
+  const providerByModel = computed(
+    () =>
+      new Map(
+        owner
+          .modelChoices()
+          .map((choice) => [settingsModelKey(choice.selection), choice.providerId]),
+      ),
+  );
+  const preview = (value: string) => (
+    <If when={value}>
+      <BrandIcon id={providerByModel().get(value) ?? ''} size={16} />
+    </If>
+  );
   const empty = () =>
     !owner.loading() &&
-    !props.externalAgents?.loading() &&
-    !owner.error() &&
+    !owner.connectionsFailed() &&
     !owner.connections().length &&
-    !owner.connectionQuery().trim();
+    !owner.connectionQuery().trim() &&
+    !props.externalAgents?.loading() &&
+    !props.externalAgents?.runtimes().some((r) => r.enabled || r.kind === 'acp');
+  const popular = computed(() =>
+    popularCatalogEntries(
+      owner.providers(),
+      currentLocale(),
+      props.externalAgents?.runtimeOptions(),
+    ),
+  );
   return (
     <SettingsBody>
       <If when={empty()}>
         <SettingsLede>{tr('Add your first connection, then fetch or add a model.')}</SettingsLede>
+        <If when={popular().length > 0}>
+          <SettingsAnchor id="external-agents">
+            <SettingsSection title={tr('Popular')}>
+              <Each of={popular()} key={(e) => e.id}>
+                {(e) => (
+                  <CatalogProviderRow
+                    e={e()}
+                    opening={e().variants.some((v) =>
+                      sameValue(v.identity, owner.openingProvider()),
+                    )}
+                    disabled={unavailable()}
+                    onPress={inputAction(owner.chooseProvider, e().defaultProvider.identity)}
+                  />
+                )}
+              </Each>
+            </SettingsSection>
+          </SettingsAnchor>
+        </If>
       </If>
       <If when={owner.connections().length > 0}>
         <SettingsSection>
-          <SettingsSelect
-            label={tr('Default model')}
-            description={tr('Used for new conversations.')}
-            value={current()}
-            choices={choices()}
-            disabled={unavailable() || owner.loading()}
-            placeholder={
-              owner.defaultModel()?.kind === 'unavailable' ? tr('Unavailable') : tr('None')
-            }
-            change={(value) => {
-              const choice = owner
-                .modelChoices()
-                .find((item) => settingsModelKey(item.selection) === value);
-              void owner.setDefault(choice?.selection ?? null);
-            }}
-          />
+          <SettingsAnchor id="default-model">
+            <SettingsSelect
+              label={tr('Default model')}
+              description={tr('Used for new conversations.')}
+              value={current()}
+              choices={choices()}
+              choicePreview={preview}
+              preview={preview(current())}
+              disabled={unavailable() || owner.loading()}
+              placeholder={
+                owner.defaultModel()?.kind === 'unavailable' ? tr('Unavailable') : tr('None')
+              }
+              change={(value) => {
+                const choice = owner
+                  .modelChoices()
+                  .find((item) => settingsModelKey(item.selection) === value);
+                void owner.setDefault(choice?.selection ?? null);
+              }}
+            />
+          </SettingsAnchor>
+          <If when={props.imageGeneration && props.imageGeneration.loaded()}>
+            <SettingsAnchor id="image-generation">
+              <SettingsSelect
+                label={tr('Image generation')}
+                value={imageGenerationPolicyValue(props.imageGeneration!.policy())}
+                choices={(() => {
+                  const ig = props.imageGeneration!;
+                  const currentPolicy = ig.policy();
+                  const resolved = ig.resolved();
+                  const autoTitle =
+                    currentPolicy.mode === 'auto' && resolved
+                      ? `${tr('Automatic')} · ${resolved.label} (${resolved.connectionName})`
+                      : tr('Automatic');
+                  const items = [
+                    { value: 'auto', title: autoTitle },
+                    { value: 'disabled', title: tr('Off') },
+                    ...ig.choices().map((item) => ({
+                      value: imageGenerationChoiceKey(item),
+                      title: `${item.label} · ${item.connectionName}`,
+                    })),
+                  ];
+                  if (currentPolicy.mode === 'target') {
+                    const targetKey = imageGenerationChoiceKey(currentPolicy);
+                    if (!items.some((item) => item.value === targetKey)) {
+                      items.push({
+                        value: targetKey,
+                        title: `${currentPolicy.modelId} · ${tr('Unavailable')}`,
+                      });
+                    }
+                  }
+                  return items;
+                })()}
+                disabled={unavailable() || owner.loading() || props.imageGeneration!.disabled()}
+                onOpen={() => void props.imageGeneration!.load()}
+                change={(value) => void props.imageGeneration!.select(value)}
+              />
+            </SettingsAnchor>
+          </If>
         </SettingsSection>
       </If>
       <If when={owner.connections().length > 8 || owner.connectionQuery().trim()}>
@@ -134,52 +262,57 @@ function ConnectionList(props: {
         />
       </If>
       <If when={owner.connections().length > 0}>
-        <SettingsSection title={tr('Connections')}>
-          <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
-            {(item) => (
+        <SettingsAnchor id="connections">
+          <SettingsSection title={tr('Connections')}>
+            <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
+              {(item) => (
+                <SettingsRow
+                  label={item().name}
+                  accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
+                  tone={item().enabled ? undefined : 'muted'}
+                  description={
+                    item().enabled
+                      ? tr('{count} models', { count: item().enabledModelCount })
+                      : tr('Disabled')
+                  }
+                  status={
+                    item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
+                  }
+                  leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
+                  below={
+                    <If when={item().enabled && item().usageLimits}>
+                      <UsageLimits
+                        target={() => ({
+                          kind: 'connection',
+                          connectionId: item().basis.connectionId,
+                          basis: item().basis,
+                          sourceName: item().name,
+                        })}
+                      />
+                    </If>
+                  }
+                  opens
+                  disabled={unavailable() || !item().editable}
+                  onPress={inputAction(owner.openConnection, item().basis)}
+                />
+              )}
+            </Each>
+            <If when={!owner.filteredConnections().length && !owner.loading()}>
+              <SettingsRow label={tr('No matching connections.')} tone="muted" />
+            </If>
+            <If when={owner.next() !== null && !owner.connectionsFailed()}>
               <SettingsRow
-                label={item().name}
-                accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
-                tone={item().enabled ? undefined : 'muted'}
-                description={
-                  item().enabled
-                    ? tr('{count} models', { count: item().enabledModelCount })
-                    : tr('Disabled')
-                }
-                status={
-                  item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
-                }
-                leading={<SettingsMonogram name={item().name} muted={!item().enabled} />}
-                detail={
-                  <If when={item().enabled && item().usageLimits}>
-                    <UsageLimits
-                      target={() => ({
-                        kind: 'connection',
-                        connectionId: item().basis.connectionId,
-                        basis: item().basis,
-                        sourceName: item().name,
-                      })}
-                    />
-                  </If>
-                }
-                opens
-                disabled={unavailable() || !item().editable}
-                onPress={inputAction(owner.openConnection, item().basis)}
+                label={tr('Show more')}
+                tone="muted"
+                disabled={owner.loading()}
+                onPress={() => void owner.loadConnections(true)}
               />
-            )}
-          </Each>
-          <If when={!owner.filteredConnections().length && !owner.loading()}>
-            <SettingsRow label={tr('No matching connections.')} tone="muted" />
-          </If>
-          <If when={owner.next() !== null && !owner.error()}>
-            <SettingsRow
-              label={tr('Show more')}
-              tone="muted"
-              disabled={owner.loading()}
-              onPress={() => void owner.loadConnections(true)}
-            />
-          </If>
-        </SettingsSection>
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
+      </If>
+      <If when={props.decisionModel && !owner.connectionQuery().trim()}>
+        <DecisionModelSection owner={props.decisionModel!} />
       </If>
       <If when={props.externalAgents}>
         <ExternalAgentSection owner={props.externalAgents!} query={owner.connectionQuery()} />
@@ -192,10 +325,10 @@ function ConnectionList(props: {
 export function Status(props: { owner: ModelSettingsOwner; retry(): void }) {
   return (
     <>
-      <If when={props.owner.loading()}>
-        <LoadingIndicator label={tr('Loading settings…')} />
+      <If when={props.owner.loading() && !props.owner.connections().length}>
+        <SettingsSkeleton padded={false} rows={3} label={tr('Loading settings…')} />
       </If>
-      <If when={!props.owner.loading() && props.owner.error()}>
+      <If when={!props.owner.loading() && props.owner.connectionsFailed()}>
         <SettingsProblem retry={props.retry} />
       </If>
     </>
@@ -247,10 +380,39 @@ function Removal(props: { owner: ModelSettingsOwner }) {
             : tr('Remove this model from the connection?')
       }
       confirm={label()}
+      error={owner.error()}
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={inputAction(owner.remove, owner.removalAction())}
       onCancel={inputAction(owner.cancelRemoval, owner.removalAction())}
     />
+  );
+}
+
+function SignInRiskConfirmation(props: { owner: ModelSettingsOwner }) {
+  const o = props.owner;
+  const dis = () => o.busy() || o.loading() || !o.pendingKnown() || o.pending().length > 0;
+  const ack = signal(false);
+  const submit = () =>
+    !o.editor()?.baseline || o.dirty() ? tr('Save and sign in') : tr('Sign in with ChatGPT');
+  const provider = () => o.editor()?.provider.identity.name;
+  return (
+    <SettingsConfirm
+      title={tr('ChatGPT sign-in')}
+      titleIcon={provider() ? <BrandIcon id={provider()!} /> : undefined}
+      body={subscriptionRiskDetail()}
+      confirm={submit()}
+      confirmDisabled={!ack()}
+      disabled={dis()}
+      onConfirm={inputAction(o.confirmSignIn, o.action())}
+      onCancel={inputAction(o.cancelSignIn, o.action())}
+    >
+      <SettingsConsentCheck
+        label={tr('I understand the account risk')}
+        checked={ack()}
+        disabled={dis()}
+        onChange={() => !dis() && ack.set(!ack())}
+      />
+    </SettingsConfirm>
   );
 }

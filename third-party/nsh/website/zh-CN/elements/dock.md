@@ -142,9 +142,11 @@ fn workspace() -> impl IntoElement {
 | `closable` | `boolean` | 区域会关闭它：它可以关闭，区域没有锁定，它的组也可以交出它。 |
 | `zoomed` | `boolean` | 它的组已放大。 |
 
-标签页在标签栏里的横向滚动视图中排成一行：放不下的标签页可以滚动，而不是超出标签栏的末尾；成为当前显示的标签页会滚动到可见位置。标签栏的类名只设置标签栏本身的样式，所以标签页之间的间距用 `tabClass`（外边距）设置，而不是 `tabBarClass` 上的 `gap`。
+标签页在标签栏里的横向滚动视图中排成一行：放不下的标签页可以滚动，而不是超出标签栏的末尾；成为当前显示的标签页会滚动到可见位置，标签栏变窄时它仍保持可见。标签栏的类名只设置标签栏本身的样式，所以标签页之间的间距用 `tabClass`（外边距）设置，而不是 `tabBarClass` 上的 `gap`。
 
-`renderToolbar` 为组当前显示的标签页绘制标签栏末尾的工具栏：这个面板自己的操作，例如新建标签页或放大按钮，对应 GPUI dock 面板的 toolbar buttons。它拿到的是和 `renderTab` 相同的 `DockTab`（`panel`、`group`、`index`、`zoomed` 等），所以不同面板可以显示不同的操作，ref 的 `toggleZoom(tab.group)` 作用于它所在的组。它是标签栏里位于标签页滚动视图之后的子元素，标签页滚动时它保持原位，由标签栏自己的布局摆放（在 `flex-row` 的标签栏里，给返回的元素加 `ml-auto` 可以把它推到末尾）。在紧凑方式中，唯一的标签栏以当前显示的标签页的工具栏结尾。
+`renderToolbar` 为组当前显示的标签页绘制标签栏末尾的工具栏：这个面板自己的操作，例如新建标签页或放大按钮，对应 GPUI dock 面板的 toolbar buttons。它拿到的是和 `renderTab` 相同的 `DockTab`（`panel`、`group`、`index`、`zoomed` 等），所以不同面板可以显示不同的操作，ref 的 `toggleZoom(tab.group)` 作用于它所在的组。它是标签栏里位于标签页滚动视图之后的子元素，标签页滚动时它保持原位。它占据标签页之后标签栏剩下的空间，且不窄于返回内容所需的宽度：给返回的元素加 `ml-auto` 可以把它推到标签栏末尾，加 `flex-1` 则填满标签栏剩余部分，例如让底部分隔线一直延伸到标签栏末尾。在紧凑方式中，唯一的标签栏以当前显示的标签页的工具栏结尾。
+
+`renderTabBarPrefix` 对应标签栏开头，位于标签页滚动视图之前，拿到同样的 `DockTab`：放标签页滚动时保持原位的留白或控件，例如只给左上角的组给窗口按钮留位（`tabBarStyle` 会给所有组都留）。
 
 ```tsx
 renderToolbar={(tab) => (
@@ -194,9 +196,29 @@ let area!: DockAreaRef;
 | 组内容的中间 | 加入那个组 |
 | 组内容的边缘（每侧外沿 35%） | 分开那个组：在那一侧新建一个只有它的组 |
 
-拖动悬停时，区域在面板将占据的那部分组上显示放置指示（加入时是全部内容，分开时是一半）：这是由应用设置样式的部件（`dropIndicatorClass`），应用也可以绘制其中的内容（`renderDropIndicator`，它会得到 `group`、要分出的 `side` 或标签栏的 `index`）。放置指示以原生方式移到每个新位置：缓动过去，换到另一个组时淡入，上一个组的淡出（用户要求减少动态效果时直接到位）。跟随指针或手指的内容也属于应用（`renderDragPreview`）。一次放下是布局的一次改动，只报告一次；不会带来变化的放下什么也不改变。
+拖动悬停在组的内容上时，区域在面板将占据的那部分组上显示放置指示（加入时是全部内容，分开时是一半）：这是由应用设置样式的部件（`dropIndicatorClass`），应用也可以绘制其中的内容（`renderDropIndicator`，它会得到 `group` 和要分出的 `side`）。沿标签栏拖动时（紧凑布局的标签条也一样），区域改为在面板将落入的两个标签之间画一条插入线：2 点宽、与标签栏等高（竖向标签栏中为横线），颜色取主题的 `ring`，内容区不着色。放置指示以原生方式移到每个新位置：缓动过去，换到另一个组时淡入，上一个组的淡出（用户要求减少动态效果时直接到位）。跟随指针或手指的内容也属于应用（`renderDragPreview`）。一次放下是布局的一次改动，只报告一次；不会带来变化的放下什么也不改变。
 
-锁定的区域、放大的区域，以及旁边没有其他内容的组里的最后一个面板，都不能拖动。
+锁定的区域、放大的区域，以及中心区域里旁边没有其他内容的组的最后一个面板，都不能拖动。停靠区的最后一个面板可以拖出：之后停靠区保留 `open` 状态和尺寸，但不占空间，也不再接收拖放，直到用 `addPanel` 再加入面板。
+
+### 把标签页拖出窗口
+
+在桌面平台（macOS、Windows、Linux）上，标签页拖出区域所在的窗口并在窗口外松开时，布局不变，区域报告 `onPanelDropOutside`，带上 `panel` 和指针松开处的屏幕坐标 `screenPoint`（Linux 上为 `null`，GTK 不告诉窗口它在屏幕上的位置）。拆出面板由应用自己完成：用 [`Window.open`](../modules/nsh-desktop.md#windowopen) 打开一个窗口（有 `screenPoint` 时放在那里），在其中的区域显示这个面板，再从当前区域移除它（`removePanel`，和其他离开的面板一样会报告 `onPanelRemove`）。在窗口内松开但没落在任何组上、模态（`Dialog`）中的区域、锁定的区域，以及其他平台，都不报告；全屏窗口在它所在的显示器上没有窗口外的位置。不支持在两个窗口之间拖动，也不支持拖到其他应用。
+
+```tsx
+<DockArea
+  ref={area}
+  layout={layout()}
+  onLayoutChange={(e) => layout.set(e.layout)}
+  onPanelDropOutside={({ panel, screenPoint }) => {
+    Window.open(() => <PanelWindow panel={panel} />, {
+      id: `panel-${panel}`,
+      title: panel,
+      ...(screenPoint ? { defaultPosition: screenPoint } : {}),
+    });
+    area.removePanel(panel);
+  }}
+/>
+```
 
 <a id="docks"></a>
 
@@ -275,7 +297,7 @@ const terminalOpen = signal(true);
 窄于 600 点的区域（在手机上、侧拉（Slide Over）中的 iPad 上、窄的桌面或浏览器窗口中，或宽窗口里的一个窄栏中）以单屏的方式呈现同一份布局，就像 iPad 的分栏视图会收起它的列、Material Design 的辅助窗格会变成底部面板：
 
 - 中心区域一次显示一个组，占满全部空间。它的标签栏列出中心区域的每个可见面板，选中另一个组的面板时，那个组成为显示的组。
-- 左、右停靠区是从各自边缘覆盖在中心区域之上的抽屉，宽度与停靠区相同；底部停靠区是与停靠区同高的底部面板。同一时间只显示一个，由应用呈现（`toggleDock`、`setDockOpen`，同时收起另一个）；它滑入滑出，按下背景层、按 Escape 或返回时收起。进入紧凑方式时不显示任何一个。
+- 左、右停靠区是从各自边缘覆盖在中心区域之上的抽屉，宽度与停靠区相同；底部停靠区是与停靠区同高的底部面板。同一时间只显示一个，由应用呈现（`toggleDock`、`setDockOpen`，同时收起另一个）；它滑入滑出，按下背景层、按 Escape 或返回时收起。进入紧凑方式时不显示任何一个，但同一次改动中打开的停靠区除外（应用的 `compact` 随该停靠区打开而变为紧凑时，会立即呈现它）。
 - 拖动标签页（手指先长按，指针直接拖），可以在标签栏内调整它的顺序。
 
 两种呈现方式中每个面板都一直被放置，所以切换时保留它的内容。显示哪个抽屉或底部面板属于紧凑方式自己：布局的 `open` 属于完整方式，呈现或收起抽屉不会报告 `onLayoutChange`，所以区域重新变宽时，停靠区和之前完全一样。`onDockOpenChange` 两者都报告：完整方式中布局的 `open` 改变的停靠区，紧凑方式中显示或收起的抽屉或底部面板，以及切换呈现方式时显示状态改变的每个停靠区。在 `renderDock` 中，`open` 表示停靠区在当前呈现方式中是否显示。布局也是同一个值，所以跨过 600 点的区域（折叠屏展开、iPad 进入分屏、窗口或分栏调整大小）会让每个面板留在原处，应用只需保存一份布局。区域完成布局后由它的宽度决定（在此之前以窗口宽度代替），`compact` 代替宽度选择呈现方式。抽屉、底部面板和背景层是由应用设置样式的部件（`drawerClass`、`sheetClass`、`backdropClass`），和区域的其他部分一样。
@@ -306,7 +328,8 @@ const terminalOpen = signal(true);
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | 无 | 面板的内容，按它的键（`panel.id`）。 |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | 面板的键 | 标签页显示的内容。 |
 | `renderToolbar` | `.render_toolbar(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | 无 | 标签栏末尾的工具栏，对应组当前显示的标签页：这个面板自己的操作（新建标签页、放大按钮）。 |
-| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | 无 | 放置指示里的内容：`group`、`side`、`index`。 |
+| `renderTabBarPrefix` | `.render_tab_bar_prefix(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | 无 | 标签栏开头、标签页之前的内容，对应组当前显示的标签页。 |
+| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | 无 | 组内容上方放置指示里的内容：`group`、`side`（标签栏上显示插入线，不调用它）。 |
 | `renderDock` | `.render_dock(\|dock\| ..)` | `(dock: DockInfo) => JSX.Element` | 无 | 停靠区自己的装饰，位于它的布局之前：`placement`、`open`（在当前呈现方式中是否显示）、`size`、`collapsible`。 |
 | `renderEmpty` | `.render_empty(\|placement\| ..)` | `(placement: DockPlacement) => JSX.Element` | 无 | 中心区域为空时显示的内容。 |
 | `renderDragPreview` | `.render_drag_preview(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | 无 | 拖动标签页时跟随指针或手指的内容。 |
@@ -337,6 +360,7 @@ const terminalOpen = signal(true);
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`：面板永久离开了区域：被关闭、被移除，或不在新的布局中。移动的面板不会收到它。 |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | 一个组放大或还原：`{ panel }`，它显示的面板，或 `null`。 |
 | `onDockOpenChange` | `.on_dock_open_change(\|e: &DockAreaEvent\| ..)`（`DockOpenChange(placement, open)`） | `{ placement, open }`：停靠区显示或隐藏了：完整方式中它布局的 `open` 改变，紧凑方式中它的抽屉或底部面板被显示或收起，或者呈现方式切换了。 |
+| `onPanelDropOutside` | `.on_panel_drop_outside(\|e: &DockAreaEvent\| ..)`（`PanelDropOutside(panel, screen_point)`） | 仅桌面平台：`{ panel, screenPoint }`：标签页在区域所在窗口外松开。布局不变；`screenPoint` 是指针松开处的屏幕坐标（Linux 上为 `null`）。 |
 
 <a id="parts"></a>
 
@@ -348,12 +372,13 @@ const terminalOpen = signal(true);
 | 标签组 | 区域里 | `groupClass`、`groupStyle` | |
 | 标签栏 | 组里 | `tabBarClass`、`tabBarStyle` | |
 | 标签页 | 标签栏里 | `tabClass`、`tabStyle`；`renderTab` | `selected:`、`active:`、`hover:` |
+| 标签栏前缀 | 标签栏开头 | `renderTabBarPrefix` | |
 | 工具栏 | 标签栏末尾 | `renderToolbar` | |
 | 组的内容 | 组里 | `contentClass`、`contentStyle`；`renderPanel` | |
 | 手柄的指示器 | 分栏的组之间、停靠区的边缘 | `handleClass`、`handleStyle` | `group-hover:`、`group-active:` |
 | 手柄的握把 | 居中在手柄的线上 | `handleThumbClass`、`handleThumbStyle` | `group-hover:`、`group-active:`（直到拖动结束都保持按下） |
 | 停靠区 | 边缘 | `dockClass`、`dockStyle`；`renderDock` | |
-| 放置指示 | 拖动时位于组上方 | `dropIndicatorClass`、`dropIndicatorStyle`；`renderDropIndicator` | |
+| 放置指示 | 拖动时位于组的内容上方（标签栏上为插入线） | `dropIndicatorClass`、`dropIndicatorStyle`；`renderDropIndicator` | |
 | 拖动预览 | 指针或手指下方 | `renderDragPreview` | |
 | 空的中心区域 | 中心区域 | `renderEmpty` | |
 | 抽屉、底部面板、背景层 | 中心区域之上，紧凑方式 | `drawerClass`、`sheetClass`、`backdropClass`（及对应的样式） | |

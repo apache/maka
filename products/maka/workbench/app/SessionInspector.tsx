@@ -18,17 +18,39 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import {
+  cleanup,
+  computed,
+  effect,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ScrollRef,
+  type ViewRef,
+} from 'nsh';
+import { Input, Popover } from 'nsh/base';
+
 import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
 import { useHost } from './host';
-import { Icon } from './Icon';
+import {
+  accessibleLinkNames,
+  filterSessionAssets,
+  inspectorAttachmentKinds,
+  type SessionAssetActor,
+  type SessionAssetFilter,
+  type SessionAssetKind,
+  type SessionLink,
+} from './sessionLinks';
+import { Icon, type IconName } from './Icon';
+import { copyLinkToClipboard, LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
+import { createText, errorText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -37,18 +59,46 @@ import {
   type GitWorktreeEntry,
 } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   controlStyle,
+  floatingElevation,
   floatingStyle,
+  fontSizes,
+  fontWeights,
+  IconButton,
+  ink,
+  isTouchIdiom,
+  layered,
+  lineWidth,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
+  radius,
+  sectionHeaderTextStyle,
+  sheetStyle,
   textTooltip,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
+
+type InspectorTab = 'assets' | 'workspace';
+
+const ASSET_PAGE_SIZE = 100;
+
+const ASSET_FILTERS: readonly {
+  id: SessionAssetFilter;
+  labelKey: 'All' | 'Files' | 'Media' | 'Links';
+}[] = [
+  { id: 'all', labelKey: 'All' },
+  { id: 'files', labelKey: 'Files' },
+  { id: 'media', labelKey: 'Media' },
+  { id: 'links', labelKey: 'Links' },
+];
 
 function countPatchLines(patch: string): { added: number; deleted: number } {
   let added = 0;
@@ -70,43 +120,109 @@ function countPatchLines(patch: string): { added: number; deleted: number } {
   return { added, deleted };
 }
 
+function assetIcon(kind: SessionAssetKind): IconName {
+  if (kind === 'Image') return 'image';
+  if (kind === 'Media') return 'video';
+  if (kind === 'Web page') return 'globe';
+  return 'file';
+}
+
+function actorLabel(actor: SessionAssetActor): string {
+  if (actor === 'user') return tr('User');
+  if (actor === 'assistant') return tr('Assistant');
+  return tr('Attachment');
+}
+
 export function SessionInspector(props: {
   sessionId: string;
   workspacePath?: string;
   floating: boolean;
+  assetsFocusTick?(): number;
   activeWorktree?(): string | null;
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
   answerSources(): readonly AnswerSource[];
+  links(): readonly SessionLink[];
+  scanError?(): string;
+  openSessionLink(
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId: string,
+  ): Promise<void>;
+  openHistoryAttachment?(link: SessionLink, restoreFocus: () => boolean): void;
+  jumpToAsset?(link: SessionLink): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
-  childSessions(): readonly AgentSession[];
   openChanges?(worktreePath?: string | null): void;
   openFiles?(): void;
   openLaunchpad?(): void;
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
-  openChildSession?(sessionId: string): void;
 }) {
   const host = useHost();
+  const attachmentKind = inspectorAttachmentKinds(props.links, (ref) =>
+    host.query('agent', 'attachmentIsImage', ref),
+  );
+  const accessibleNames = computed(() => accessibleLinkNames(props.links()));
   const revisions = signal<GitRevisions | null>(null);
   const diffStats = signal<{ files: number; added: number; deleted: number } | null>(null);
+  const changesError = createText();
+  const repositoryError = createText();
   const pulls = signal<GitHubPullSummary[]>([]);
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const repoMenuOpen = signal(false);
-  const subagentsExpanded = signal(false);
+  const query = signal('');
+  const searchFocused = signal(false);
+  const assetFilter = signal<SessionAssetFilter>('all');
+  const visibleLimit = signal(ASSET_PAGE_SIZE);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
+  let bodyScroll: ScrollRef | null = null;
   let alive = true;
   let loadSeq = 0;
+  let lastAssetsFocusTick = props.assetsFocusTick?.() ?? 0;
   cleanup(() => {
     alive = false;
     loadSeq += 1;
+    bodyScroll = null;
   });
 
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
+  const openSources = () => props.sources?.() ?? [];
+
+  // Lock the opening tab once so background asset scanning never hijacks an active Workspace view.
+  const activeTab = signal<InspectorTab>(
+    untracked(() => {
+      if (props.answerSources().length > 0 || props.links().length > 0) return 'assets';
+      if (Boolean(effectivePath()) || openSources().length > 0) return 'workspace';
+      return 'assets';
+    }),
+  );
+
+  const selectTab = (tab: InspectorTab) => {
+    activeTab.set(tab);
+    scrollY.set(0);
+    bodyScroll?.scrollTo({ y: 0, animated: false });
+  };
+
+  effect(() => {
+    const tick = props.assetsFocusTick?.() ?? 0;
+    if (tick > lastAssetsFocusTick) {
+      lastAssetsFocusTick = tick;
+      selectTab('assets');
+    }
+  });
+
+  effect(() => {
+    void query();
+    void assetFilter();
+    visibleLimit.set(ASSET_PAGE_SIZE);
+  });
 
   const refreshGit = async () => {
+    const seq = ++loadSeq;
+    changesError.set('');
+    repositoryError.set('');
     if (!props.workspacePath) {
       revisions.set(null);
       diffStats.set(null);
@@ -114,25 +230,16 @@ export function SessionInspector(props: {
       githubRepo.set(null);
       return;
     }
-    const seq = ++loadSeq;
     const wt = selectedWorktree();
-    try {
-      const [rev, st, wsDiff] = await Promise.all([
-        host.query('agent', 'gitRevisions', {
-          sessionId: props.sessionId,
-          ...(wt ? { worktreePath: wt } : {}),
-        }),
-        host.query('agent', 'gitStatus', {
-          sessionId: props.sessionId,
-          ...(wt ? { worktreePath: wt } : {}),
-        }),
-        host.query('agent', 'gitWorkspaceDiff', {
-          sessionId: props.sessionId,
-          ...(wt ? { worktreePath: wt } : {}),
-        }),
+    const input = { sessionId: props.sessionId, ...(wt ? { worktreePath: wt } : {}) };
+    const current = () => alive && seq === loadSeq;
+
+    const loadChanges = async () => {
+      const [st, wsDiff] = await Promise.all([
+        host.query('agent', 'gitStatus', input),
+        host.query('agent', 'gitWorkspaceDiff', input),
       ]);
-      if (!alive || seq !== loadSeq) return;
-      revisions.set(rev);
+      if (!current()) return;
       if (wsDiff || st) {
         const counts = wsDiff ? countPatchLines(wsDiff.patch) : { added: 0, deleted: 0 };
         diffStats.set({
@@ -143,6 +250,15 @@ export function SessionInspector(props: {
       } else {
         diffStats.set(null);
       }
+    };
+
+    const loadRepository = async () => {
+      const rev = await host.query('agent', 'gitRevisions', input).catch((reason) => {
+        if (current()) repositoryError.set(errorText(reason, 'Workspace is unavailable'));
+        return null;
+      });
+      if (!current()) return;
+      revisions.set(rev);
       const ghRemote =
         rev?.remotes.find((r) => r.host.toLowerCase() === 'github.com' && r.remote === 'origin') ??
         rev?.remotes.find((r) => r.host.toLowerCase() === 'github.com');
@@ -154,11 +270,11 @@ export function SessionInspector(props: {
         };
         githubRepo.set(repoRef);
         const prRes = await host.query('agent', 'githubPullRequests', {
-          sessionId: props.sessionId,
+          sessionId: input.sessionId,
           repo: repoRef,
           state: 'open',
         });
-        if (!alive || seq !== loadSeq) return;
+        if (!current()) return;
         if (prRes.kind === 'ready') {
           const headBranch = rev?.headBranch ?? null;
           const sorted = [...prRes.pulls].sort((a, b) => {
@@ -174,9 +290,20 @@ export function SessionInspector(props: {
         githubRepo.set(null);
         pulls.set([]);
       }
-    } catch {
-      if (!alive || seq !== loadSeq) return;
-    }
+    };
+
+    await Promise.all([
+      loadRepository().catch((reason) => {
+        if (!current()) return;
+        pulls.set([]);
+        repositoryError.set(errorText(reason, 'Could not load GitHub pull requests.'));
+      }),
+      loadChanges().catch((reason) => {
+        if (!current()) return;
+        diffStats.set(null);
+        changesError.set(errorText(reason, 'Could not read file changes.'));
+      }),
+    ]);
   };
 
   effect(() => {
@@ -201,17 +328,17 @@ export function SessionInspector(props: {
     if (mainWt) return mainWt.name;
     return basenameLabel(effectivePath()) || tr('Files');
   };
-  const children = () => {
-    const raw = props.childSessions();
-    return [...raw].sort((a, b) => {
-      const aRun = a.activity !== 'idle' ? 0 : 1;
-      const bRun = b.activity !== 'idle' ? 0 : 1;
-      return aRun - bRun;
-    });
-  };
-  const visibleChildren = () => (subagentsExpanded() ? children() : children().slice(0, 6));
-  const runningChildren = () => children().filter((item) => item.activity !== 'idle').length;
-  const openSources = () => props.sources?.() ?? [];
+  const filteredLinks = computed(() =>
+    filterSessionAssets(props.links(), {
+      filter: assetFilter(),
+      query: query(),
+      resolveKind: attachmentKind.resolve,
+    }),
+  );
+
+  const visibleLinks = computed(() => filteredLinks().slice(0, visibleLimit()));
+
+  const hasActiveFilter = () => query().trim().length > 0 || assetFilter() !== 'all';
 
   const showScrollbar = () => viewportHeight() > 48 && contentHeight() > viewportHeight() + 2;
   const thumbMetrics = () => {
@@ -225,67 +352,498 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const sectionTitleStyle = {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '500' as const,
-    color: C.muted,
-  };
+  const panelColor = () => (props.floating ? C.floating : C.sheet);
+  const sectionTitleStyle = sectionHeaderTextStyle;
   const divider = () => (
-    <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
+    <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: 12 }} />
   );
 
-  return (
-    <View
-      accessibilityLabel={tr('Session details')}
-      onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
-      style={{
-        position: 'relative',
-        width: 272,
-        maxHeight: '100%',
-        flexShrink: 1,
-        minHeight: 0,
-        marginTop: props.floating ? 4 : 8,
-        marginBottom: 12,
-        marginRight: 12,
-        borderRadius: 12,
-        backgroundColor: props.floating ? C.floating : C.card,
-        ...(props.floating
-          ? {
-              borderWidth: 1,
-              borderColor: C.line,
-              boxShadow: `0 8px 24px ${C.shadow}`,
-            }
-          : {}),
-        overflow: 'hidden',
-      }}
-    >
-      <Scroll
-        onScroll={({ offset }) => scrollY.set(offset.y)}
-        style={{ flexShrink: 1, minHeight: 0 }}
+  const openAsset = (link: SessionLink, restoreFocus: () => boolean) => {
+    if (link.historyAttachment && props.openHistoryAttachment) {
+      props.openHistoryAttachment(link, restoreFocus);
+      return;
+    }
+    void props.openSessionLink(link.openTarget, restoreFocus, link.targetSessionId);
+  };
+
+  function InspectorTabButton(tabProps: { id: InspectorTab; label: string; count?: () => number }) {
+    const selected = () => activeTab() === tabProps.id;
+    return (
+      <Button
+        role="tab"
+        accessibilityLabel={tabProps.label}
+        selected={selected()}
+        onPress={() => selectTab(tabProps.id)}
+        surface={selected() ? 'bare' : 'quiet'}
+        focusStyle={quietFocusStyle()}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: 26,
+          paddingHorizontal: 8,
+          borderRadius: radius(6),
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 4,
+          ...(selected()
+            ? {
+                backgroundColor: C.raised,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+              }
+            : { backgroundColor: 'transparent' }),
+        }}
       >
-        <View
-          onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}
-          style={{ paddingVertical: 4 }}
+        <Text
+          style={[
+            {
+              fontSize: fontSizes.secondary,
+              lineHeight: 16,
+              color: selected() ? C.text : C.secondary,
+              fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
         >
-          <If when={props.answerSources().length > 0}>
-            <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle}>{tr('Answer sources')}</Text>
-              <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
+          {tabProps.label}
+        </Text>
+        <If when={(tabProps.count?.() ?? 0) > 0}>
+          <Text
+            style={{
+              fontSize: fontSizes.small,
+              lineHeight: 14,
+              color: C.muted,
+              flexShrink: 0,
+            }}
+          >
+            {formatCount(tabProps.count!())}
+          </Text>
+        </If>
+      </Button>
+    );
+  }
+
+  function AssetsTabContent() {
+    let searchInput: { focus(): void } | null = null;
+    cleanup(() => {
+      searchFocused.set(false);
+    });
+    return (
+      <View style={{ paddingBottom: 8 }}>
+        <If when={props.answerSources().length > 0}>
+          <View style={{ paddingHorizontal: 12, paddingVertical: 10, gap: 4 }}>
+            <Text style={sectionTitleStyle()}>{tr('Answer sources')}</Text>
+            <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
+          </View>
+          {divider()}
+        </If>
+
+        <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6, gap: 8 }}>
+          <View
+            style={{
+              height: 28,
+              borderRadius: radius(8),
+              backgroundColor: ink(0.04),
+              borderWidth: lineWidth(),
+              borderColor: searchFocused() ? C.accent : C.lineSoft,
+              paddingHorizontal: 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="search" size={13} color={C.muted} />
+            <Input
+              ref={(node) => {
+                searchInput = node;
+              }}
+              value={query()}
+              onFocus={() => searchFocused.set(true)}
+              onBlur={() => searchFocused.set(false)}
+              onChange={({ value }) => query.set(value)}
+              placeholder={tr('Filter assets…')}
+              accessibilityLabel={tr('Filter assets…')}
+              style={{
+                ...captionTextStyle,
+                flex: 1,
+                minWidth: 0,
+                color: C.text,
+                placeholderColor: C.muted,
+              }}
+            />
+            <If when={query().length > 0}>
+              <IconButton
+                compact
+                icon="close"
+                label={tr('Clear search')}
+                tooltip={tr('Clear search')}
+                onPress={() => {
+                  query.set('');
+                  searchInput?.focus();
+                }}
+              />
+            </If>
+          </View>
+
+          <View
+            role="tablist"
+            accessibilityLabel={tr('Filter assets by type')}
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <Each of={ASSET_FILTERS} key={(item) => item.id}>
+              {(item) => {
+                const selected = () => assetFilter() === item().id;
+                const label = () => tr(item().labelKey);
+                return (
+                  <Button
+                    role="tab"
+                    accessibilityLabel={label()}
+                    selected={selected()}
+                    onPress={() => assetFilter.set(item().id)}
+                    surface={selected() ? 'bare' : 'quiet'}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                    style={{
+                      height: 22,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      borderWidth: lineWidth(),
+                      borderColor: selected() ? C.line : C.lineSoft,
+                      backgroundColor: selected() ? C.raised : 'transparent',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizes.small,
+                        lineHeight: 14,
+                        color: selected() ? C.text : C.secondary,
+                        fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                      }}
+                    >
+                      {label()}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+
+        <If when={Boolean(props.scanError?.())}>
+          <View style={{ paddingHorizontal: 12 }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.danger }}>{props.scanError!()}</Text>
+          </View>
+        </If>
+
+        <If
+          when={props.links().length > 0}
+          else={
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 20,
+                gap: 4,
+                alignItems: 'center',
+              }}
+            >
+              <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+                {tr('No assets in this session yet.')}
+              </Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted, textAlign: 'center' }}>
+                {tr('Links, files, and attachments shared in messages appear here.')}
+              </Text>
             </View>
-            {divider()}
+          }
+        >
+          <If
+            when={filteredLinks().length > 0}
+            else={
+              <View
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 20,
+                  gap: 8,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+                  {tr('No matching assets.')}
+                </Text>
+                <If when={hasActiveFilter()}>
+                  <Button
+                    accessibilityLabel={tr('Clear filters')}
+                    onPress={() => {
+                      query.set('');
+                      assetFilter.set('all');
+                    }}
+                    style={{
+                      ...controlStyle(),
+                      minHeight: 26,
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: radius(6),
+                    }}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Text style={{ ...menuDetailTextStyle, color: C.text }}>
+                      {tr('Clear filters')}
+                    </Text>
+                  </Button>
+                </If>
+              </View>
+            }
+          >
+            <View style={{ paddingHorizontal: 8, gap: 2 }}>
+              <Each of={visibleLinks()} key={(link) => link.key}>
+                {(link) => {
+                  let ref: ViewRef | undefined;
+                  cleanup(() => {
+                    ref = undefined;
+                  });
+                  const hovered = signal(false);
+                  const focused = signal(false);
+                  const kind = attachmentKind(link);
+                  const name = () => link().label || link().target;
+                  const accessibleName = () => accessibleNames().get(link().key) || name();
+                  const actorSummary = () => link().actors.map(actorLabel).join(' · ');
+                  const canCopyLink = () => !link().historyAttachment;
+                  const rowHighlighted = () => !isTouchIdiom() && (hovered() || focused());
+                  const actionsVisible = () => hovered() || focused() || isTouchIdiom();
+                  const rowSurfaceColor = () =>
+                    rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
+                  const restoreFocus = () => {
+                    if (!ref) return false;
+                    ref.focus();
+                    return true;
+                  };
+                  const copy = () => {
+                    if (!canCopyLink()) return;
+                    void copyLinkToClipboard(link().copyTarget);
+                  };
+                  const jump = () => {
+                    props.jumpToAsset?.(link());
+                  };
+                  return (
+                    <View
+                      onMouseEnter={() => hovered.set(true)}
+                      onMouseLeave={() => hovered.set(false)}
+                      onFocusIn={() => focused.set(true)}
+                      onFocusOut={() => focused.set(false)}
+                      style={{
+                        position: 'relative',
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        minHeight: 40,
+                        borderRadius: radius(8),
+                        backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
+                      }}
+                    >
+                      <LinkContextMenu
+                        style={{ flex: 1, minWidth: 0 }}
+                        url={() => (canCopyLink() ? link().copyTarget : undefined)}
+                        openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
+                        sessionId={canCopyLink() ? link().targetSessionId : undefined}
+                        onOpen={() => openAsset(link(), restoreFocus)}
+                        onJump={props.jumpToAsset ? jump : undefined}
+                        trigger={
+                          <Button
+                            ref={(node) => {
+                              ref = node;
+                            }}
+                            role="link"
+                            accessibilityLabel={
+                              accessibleName() +
+                              ', ' +
+                              tr(kind()) +
+                              (actorSummary() ? ', ' + actorSummary() : '')
+                            }
+                            tooltip={textTooltip(() => link().copyTarget)}
+                            onPress={() => openAsset(link(), restoreFocus)}
+                            style={{
+                              width: '100%',
+                              minWidth: 0,
+                              minHeight: 40,
+                              paddingLeft: 8,
+                              paddingRight: isTouchIdiom() ? 56 : 8,
+                              paddingVertical: 5,
+                              borderRadius: radius(8),
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 8,
+                            }}
+                            hoverStyle={isTouchIdiom() ? quietHoverStyle() : undefined}
+                            activeStyle={quietActiveStyle()}
+                            focusStyle={quietFocusStyle()}
+                          >
+                            <Icon name={assetIcon(kind())} size={14} color={C.secondary} />
+                            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      ...captionTextStyle,
+                                      flex: 1,
+                                      minWidth: 0,
+                                      color: kind() === 'Web page' ? C.accentText : C.text,
+                                      fontWeight: fontWeights.medium,
+                                    },
+                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                  ]}
+                                >
+                                  {name()}
+                                </Text>
+                                <If when={link().occurrenceCount > 1}>
+                                  <View
+                                    style={{
+                                      paddingHorizontal: 5,
+                                      height: 16,
+                                      borderRadius: radius(PILL),
+                                      backgroundColor: ink(0.06),
+                                      justifyContent: 'center',
+                                      alignItems: 'center',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 14,
+                                        color: C.secondary,
+                                      }}
+                                    >
+                                      {`×${formatCount(link().occurrenceCount)}`}
+                                    </Text>
+                                  </View>
+                                </If>
+                              </View>
+                              <Text
+                                style={[
+                                  {
+                                    ...menuDetailTextStyle,
+                                    color: C.muted,
+                                    minWidth: 0,
+                                  },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {actorSummary() ? `${tr(kind())} · ${actorSummary()}` : tr(kind())}
+                              </Text>
+                            </View>
+                          </Button>
+                        }
+                      />
+                      <View
+                        style={[
+                          {
+                            position: 'absolute',
+                            right: 4,
+                            top: 0,
+                            bottom: 0,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 2,
+                            paddingLeft: 8,
+                            borderRadius: radius(6),
+                            backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
+                            opacity: actionsVisible() ? 1 : 0,
+                          },
+                          { pointerEvents: actionsVisible() ? 'auto' : 'none' },
+                        ]}
+                      >
+                        <If when={canCopyLink()}>
+                          <IconButton
+                            compact
+                            label={tr('Copy link') + ' · ' + accessibleName()}
+                            tooltip={tr('Copy link')}
+                            icon="copy"
+                            onPress={copy}
+                          />
+                        </If>
+                        <If when={props.jumpToAsset !== undefined}>
+                          <IconButton
+                            compact
+                            label={tr('Jump to message') + ' · ' + accessibleName()}
+                            tooltip={tr('Jump to message')}
+                            icon="arrow"
+                            onPress={jump}
+                          />
+                        </If>
+                      </View>
+                    </View>
+                  );
+                }}
+              </Each>
+              <If when={filteredLinks().length > visibleLimit()}>
+                <Button
+                  onPress={() => visibleLimit.set(visibleLimit() + ASSET_PAGE_SIZE)}
+                  style={{
+                    marginTop: 6,
+                    height: 28,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    paddingHorizontal: 10,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                    {`${tr('Show more')} (${formatCount(filteredLinks().length - visibleLimit())})`}
+                  </Text>
+                </Button>
+              </If>
+            </View>
           </If>
-          {/* 1. Worktree reference & switcher */}
+        </If>
+      </View>
+    );
+  }
+
+  function WorkspaceTabContent() {
+    const hasWorkspaceContent = () => Boolean(effectivePath()) || openSources().length > 0;
+    return (
+      <If
+        when={hasWorkspaceContent() || props.openFiles !== undefined}
+        else={
+          <View style={{ paddingHorizontal: 16, paddingVertical: 20, alignItems: 'center' }}>
+            <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+              {tr('No workspace connected to this session.')}
+            </Text>
+          </View>
+        }
+      >
+        <View style={{ paddingVertical: 4 }}>
           <If when={Boolean(effectivePath())}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Worktree reference')}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Worktree reference')}</Text>
                 <Button
                   accessibilityLabel={tr('Refresh')}
                   tooltip={textTooltip(() => tr('Refresh'))}
                   onPress={() => void refreshGit()}
                   style={{
-                    ...controlStyle,
+                    ...controlStyle(),
                     width: 24,
                     minHeight: 24,
                     height: 24,
@@ -293,12 +851,14 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="refresh" size={12} color={C.muted} />
                 </Button>
               </View>
+              <If when={Boolean(repositoryError())}>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{repositoryError()}</Text>
+              </If>
               <If
                 when={worktrees().length > 1 && props.selectWorktree !== undefined}
                 else={
@@ -306,7 +866,7 @@ export function SessionInspector(props: {
                     <Text
                       tooltip={textTooltip(() => effectivePath())}
                       style={[
-                        { fontSize: 12, lineHeight: 16, color: C.text, minWidth: 0 },
+                        { ...menuDetailTextStyle, color: C.text, minWidth: 0 },
                         { numberOfLines: 1, userSelect: 'text' },
                       ]}
                     >
@@ -314,7 +874,7 @@ export function SessionInspector(props: {
                     </Text>
                     <Text
                       style={[
-                        { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                        { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -337,7 +897,7 @@ export function SessionInspector(props: {
                 <Text
                   tooltip={textTooltip(() => effectivePath())}
                   style={[
-                    { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                    { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                     { numberOfLines: 1, userSelect: 'text' },
                   ]}
                 >
@@ -348,7 +908,6 @@ export function SessionInspector(props: {
             {divider()}
           </If>
 
-          {/* 2. Repository & Changes */}
           <If when={Boolean(effectivePath()) && props.openChanges !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
               <View
@@ -359,7 +918,7 @@ export function SessionInspector(props: {
                   marginBottom: 4,
                 }}
               >
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{repoLabel()}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{repoLabel()}</Text>
                 <Popover
                   open={repoMenuOpen()}
                   onOpenChange={({ open }) => repoMenuOpen.set(open)}
@@ -372,7 +931,7 @@ export function SessionInspector(props: {
                     <Button
                       accessibilityLabel={tr('More')}
                       style={{
-                        ...controlStyle,
+                        ...controlStyle(),
                         width: 24,
                         minHeight: 24,
                         height: 24,
@@ -380,7 +939,6 @@ export function SessionInspector(props: {
                         paddingVertical: 0,
                         alignItems: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="more" size={14} color={C.muted} />
@@ -396,10 +954,9 @@ export function SessionInspector(props: {
                           props.openFiles?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="folder" size={14} color={C.muted} />
+                        <Icon name="folder" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Files')}</Text>
                       </Button>
                     </If>
@@ -411,10 +968,9 @@ export function SessionInspector(props: {
                           props.openLaunchpad?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="globe" size={14} color={C.muted} />
+                        <Icon name="globe" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('New tab')}</Text>
                       </Button>
                     </If>
@@ -430,16 +986,16 @@ export function SessionInspector(props: {
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   marginHorizontal: -8,
-                  borderRadius: 8,
+                  borderRadius: radius(8),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
+                hoverStyle={quietHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="diff" size={14} color={C.muted} />
+                <Icon name="diff" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Changes')}</Text>
                 <If
                   when={
@@ -448,12 +1004,20 @@ export function SessionInspector(props: {
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <Text
-                      style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}
+                      style={{
+                        ...menuDetailTextStyle,
+                        color: C.success,
+                        fontWeight: fontWeights.medium,
+                      }}
                     >
                       {`+${formatCount(diffStats()!.added)}`}
                     </Text>
                     <Text
-                      style={{ fontSize: 12, lineHeight: 16, color: C.danger, fontWeight: '500' }}
+                      style={{
+                        ...menuDetailTextStyle,
+                        color: C.danger,
+                        fontWeight: fontWeights.medium,
+                      }}
                     >
                       {`-${formatCount(diffStats()!.deleted)}`}
                     </Text>
@@ -467,23 +1031,25 @@ export function SessionInspector(props: {
                     diffStats()!.files > 0
                   }
                 >
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                     {tr('{count} files', { count: diffStats()!.files })}
                   </Text>
                 </If>
               </Button>
+              <If when={Boolean(changesError())}>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{changesError()}</Text>
+              </If>
             </View>
             {divider()}
           </If>
 
-          {/* 3. Pull requests */}
           <If when={githubRepo() !== null && props.openPullRequest !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={{ ...sectionTitleStyle, marginBottom: 4 }}>{tr('Pull requests')}</Text>
+              <Text style={{ ...sectionTitleStyle(), marginBottom: 4 }}>{tr('Pull requests')}</Text>
               <If
                 when={pulls().length > 0}
                 else={
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                     {tr('No open pull requests.')}
                   </Text>
                 }
@@ -505,12 +1071,12 @@ export function SessionInspector(props: {
                         paddingHorizontal: 8,
                         paddingVertical: 4,
                         marginHorizontal: -8,
-                        borderRadius: 8,
+                        borderRadius: radius(8),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      hoverStyle={quietHoverStyle()}
                       activeStyle={quietActiveStyle()}
                       focusStyle={quietFocusStyle()}
                     >
@@ -518,7 +1084,7 @@ export function SessionInspector(props: {
                         name="pullRequest"
                         size={14}
                         color={
-                          pr().draft ? C.muted : pr().state === 'closed' ? C.accent : C.success
+                          pr().draft ? C.muted : pr().state === 'closed' ? C.accentText : C.success
                         }
                       />
                       <Text
@@ -529,7 +1095,7 @@ export function SessionInspector(props: {
                       >
                         {pr().title}
                       </Text>
-                      <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                         {`#${pr().number}`}
                       </Text>
                     </Button>
@@ -540,7 +1106,6 @@ export function SessionInspector(props: {
             {divider()}
           </If>
 
-          {/* 4. Subagents */}
           <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
             <View
               style={{
@@ -550,134 +1115,14 @@ export function SessionInspector(props: {
                 marginBottom: 4,
               }}
             >
-              <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Subagents')}</Text>
-              <If when={children().length > 6 && subagentsExpanded()}>
-                <Button
-                  accessibilityLabel={tr('Show fewer project conversations')}
-                  onPress={() => subagentsExpanded.set(false)}
-                  style={{
-                    minHeight: 20,
-                    height: 20,
-                    paddingHorizontal: 6,
-                    borderRadius: 4,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 2,
-                  }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted }}>
-                    {tr('Show fewer project conversations')}
-                  </Text>
-                  <Icon name="up" size={11} color={C.muted} />
-                </Button>
-              </If>
-              <If when={children().length > 0}>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    lineHeight: 16,
-                    color: runningChildren() > 0 ? C.accent : C.muted,
-                  }}
-                >
-                  {runningChildren() > 0
-                    ? tr('{count} running', { count: runningChildren() })
-                    : tr('{count} completed', { count: children().length })}
-                </Text>
-              </If>
-            </View>
-            <If
-              when={children().length > 0}
-              else={
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
-                  {tr('No subagents')}
-                </Text>
-              }
-            >
-              <Each of={visibleChildren()} key={(child) => child.id}>
-                {(child) => (
-                  <Button
-                    accessibilityLabel={child().title || tr('Untitled conversation')}
-                    onPress={() => props.openChildSession?.(child().id)}
-                    style={{
-                      minHeight: 32,
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      marginHorizontal: -8,
-                      borderRadius: 8,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <Icon
-                      name={child().activity !== 'idle' ? 'statusRecorded' : 'statusSuccess'}
-                      size={14}
-                      color={child().activity !== 'idle' ? C.accent : C.success}
-                    />
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {child().title || tr('Untitled conversation')}
-                    </Text>
-                  </Button>
-                )}
-              </Each>
-              <If when={children().length > 6 && !subagentsExpanded()}>
-                <Button
-                  accessibilityLabel={tr('Show all ({count})', { count: children().length })}
-                  onPress={() => subagentsExpanded.set(true)}
-                  style={{
-                    minHeight: 28,
-                    paddingHorizontal: 8,
-                    paddingVertical: 4,
-                    marginHorizontal: -8,
-                    borderRadius: 8,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
-                    {subagentsExpanded()
-                      ? tr('Show fewer project conversations')
-                      : tr('Show all ({count})', { count: children().length })}
-                  </Text>
-                  <Icon name={subagentsExpanded() ? 'up' : 'down'} size={12} color={C.muted} />
-                </Button>
-              </If>
-            </If>
-          </View>
-
-          {divider()}
-
-          {/* Open workspace tabs */}
-          <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                marginBottom: 4,
-              }}
-            >
-              <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Open tabs')}</Text>
+              <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Open tabs')}</Text>
               <If when={props.openFiles !== undefined}>
                 <Button
                   accessibilityLabel={tr('Browse files')}
                   tooltip={textTooltip(() => tr('Browse files'))}
                   onPress={() => props.openFiles?.()}
                   style={{
-                    ...controlStyle,
+                    ...controlStyle(),
                     width: 24,
                     minHeight: 24,
                     height: 24,
@@ -685,7 +1130,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
@@ -695,7 +1139,7 @@ export function SessionInspector(props: {
             <If
               when={openSources().length > 0}
               else={
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {tr('No open files')}
                 </Text>
               }
@@ -711,12 +1155,12 @@ export function SessionInspector(props: {
                       paddingHorizontal: 8,
                       paddingVertical: 4,
                       marginHorizontal: -8,
-                      borderRadius: 8,
+                      borderRadius: radius(8),
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={quietHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={quietFocusStyle()}
                   >
@@ -731,7 +1175,7 @@ export function SessionInspector(props: {
                               : 'file'
                       }
                       size={14}
-                      color={C.muted}
+                      color={C.secondary}
                     />
                     <Text
                       style={[
@@ -754,37 +1198,98 @@ export function SessionInspector(props: {
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   marginHorizontal: -8,
-                  borderRadius: 8,
+                  borderRadius: radius(8),
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
-                  {tr('View all')}
-                </Text>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>
               </Button>
             </If>
           </View>
         </View>
-      </Scroll>
-      <If when={showScrollbar()}>
-        <View
-          style={[
-            {
-              position: 'absolute',
-              right: 2,
-              top: thumbMetrics().top,
-              width: 3,
-              height: thumbMetrics().height,
-              borderRadius: 2,
-              backgroundColor: `${C.muted}75`,
-            },
-            { pointerEvents: 'none' },
-          ]}
-        />
       </If>
+    );
+  }
+
+  return (
+    <View
+      accessibilityLabel={tr('Session details')}
+      style={{
+        position: 'relative',
+        width: 272,
+        maxHeight: '100%',
+        flexShrink: 1,
+        minHeight: 0,
+        marginTop: props.floating ? 4 : 8,
+        marginBottom: 12,
+        marginRight: 12,
+        borderRadius: radius(12),
+        backgroundColor: panelColor(),
+        ...(props.floating
+          ? {
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              boxShadow: floatingElevation(),
+            }
+          : sheetStyle(12)),
+        overflow: 'hidden',
+      }}
+    >
+      <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
+        <View
+          role="tablist"
+          accessibilityLabel={tr('Inspector sections')}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 2,
+            padding: 2,
+            borderRadius: radius(8),
+            backgroundColor: ink(0.055),
+          }}
+        >
+          <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
+          <InspectorTabButton id="workspace" label={tr('Workspace')} />
+        </View>
+      </View>
+      <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
+
+      <View
+        onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
+        style={{ position: 'relative', flexShrink: 1, minHeight: 0 }}
+      >
+        <Scroll
+          ref={(node) => {
+            bodyScroll = node;
+          }}
+          onScroll={({ offset }) => scrollY.set(offset.y)}
+          style={{ flexShrink: 1, minHeight: 0 }}
+        >
+          <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
+            <If when={activeTab() === 'assets'} else={<WorkspaceTabContent />}>
+              <AssetsTabContent />
+            </If>
+          </View>
+        </Scroll>
+        <If when={showScrollbar()}>
+          <View
+            style={[
+              {
+                position: 'absolute',
+                right: 2,
+                top: thumbMetrics().top,
+                width: 3,
+                height: thumbMetrics().height,
+                borderRadius: 2,
+                backgroundColor: `${C.muted}75`,
+              },
+              { pointerEvents: 'none' },
+            ]}
+          />
+        </If>
+      </View>
     </View>
   );
 }

@@ -378,6 +378,16 @@ fn system_button(
         };
         found.or_else(|| view.subviews().iter().find_map(|v| walk(&v, name)))
     }
+    // UIKit hosts the focused editor's accessory outside the app window.
+    // Search that subtree only while attached, not unrelated system windows.
+    if let Some(responder) = synth::first_responder(window)
+        && let Some(editor) = responder.downcast_ref::<objc2_ui_kit::UIResponder>()
+        && let Some(accessory) = editor.inputAccessoryView()
+        && accessory.window().is_some()
+        && let Some(button) = walk(&accessory, name)
+    {
+        return Some(button);
+    }
     walk(window, name)
 }
 
@@ -638,6 +648,12 @@ impl Native for IosNative {
             .flatten()
     }
 
+    fn compose(&self, text: &str) -> Result<(), String> {
+        let text = text.to_owned();
+        self.on_main(move |_, window| crate::input::test_compose(window, &text))
+            .unwrap_or_else(|| Err("the window is gone".into()))
+    }
+
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
         let content = content.clone();
         self.on_main(move |_, window| crate::input::test_paste(window, &content))
@@ -804,6 +820,10 @@ impl Native for IosNative {
             Gesture::Escaped => {}
         }
         Ok(())
+    }
+
+    fn native_header(&self) -> bool {
+        true
     }
 
     fn system_control(&self, name: SystemName<'_>) -> Option<Bounds<Points>> {

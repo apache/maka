@@ -27,6 +27,12 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentFork")]
 pub struct Fork {
+    /// Optional narrowing within the source session's authority. Omit to inherit the source session's host capabilities.
+    #[serde(
+        default = "super::HostCapabilities::all",
+        skip_serializing_if = "super::HostCapabilities::is_all"
+    )]
+    pub host_capabilities: super::HostCapabilities,
     #[schemars(length(min = 1))]
     pub session_id: String,
     #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
@@ -36,7 +42,8 @@ pub struct Fork {
     pub title: String,
     pub labels: Vec<String>,
     /// Makes the fork a side question of the source conversation: lists leave
-    /// it out unless they ask for that conversation's side questions.
+    /// it out unless they ask for that conversation's side questions, or it
+    /// waits for the user.
     #[serde(default)]
     pub side: bool,
 }

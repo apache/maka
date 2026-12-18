@@ -17,39 +17,125 @@
  * under the License.
  */
 
-import { mount, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
+import {
+  Canvas,
+  colorScheme,
+  computed,
+  effect,
+  signal,
+  mount,
+  platform,
+  reduceMotion,
+  Text,
+  View,
+} from 'nsh';
 import { Window } from 'nsh/desktop';
-import { TITLE_BAR_HEIGHT, WINDOW_MIN_SIZE } from './chrome';
+import { WINDOW_CONTROLS_OFFSET, WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
+import { resolveBootPhase } from './plugins/bootTargets';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances, renderContribution } from './plugins/RuntimeView';
 import { errorText, renderText } from './text';
 import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
+import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
-import { C, controlFocusStyle, controlHoverStyle, controlStyle } from './ui';
+import { initializeTrayMenuPreferences } from './trayMenuPreferences';
+import { Button, C, controlStyle, lineWidth, quietFocusStyle, fontSizes } from './ui';
+import { DesktopLeaseDialog } from './DesktopLeaseDialog';
+import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LoadingState } from './Loading';
+import { appUpdater } from './appUpdater';
 import { nativeDesktop } from './nativeDesktop';
+
+function BrandBootState() {
+  if (platform.idiom === 'terminal') return <LoadingState />;
+  const size = 40;
+  return (
+    <View
+      role="progressbar"
+      accessibilityLabel={tr('Loading…')}
+      style={{
+        alignItems: 'center',
+        justifyContent: 'center',
+        animationName: reduceMotion() ? 'none' : 'pulse',
+        animationDuration: 2000,
+        animationTimingFunction: 'ease-in-out',
+        animationIterationCount: 'infinite',
+        animationFrameRate: 24,
+      }}
+    >
+      <Canvas
+        accessibilityElementsHidden
+        style={[{ width: size, height: size }, { pointerEvents: 'none' }]}
+        draw={(cx) => {
+          cx.scale(size / 18, size / 18);
+          cx.strokeStyle = C.secondary;
+          cx.lineWidth = 1.75;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.beginPath();
+          cx.moveTo(2.7, 15.6);
+          cx.lineTo(9, 6);
+          cx.lineTo(15.3, 15.6);
+          cx.moveTo(6.165, 10.32);
+          cx.lineTo(9, 14.765);
+          cx.lineTo(11.835, 10.32);
+          cx.moveTo(6.25, 2.4);
+          cx.lineTo(11.75, 2.4);
+          cx.stroke();
+        }}
+      />
+    </View>
+  );
+}
 
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
+  appUpdater.init();
   nativeDesktop();
-  initializeAppearance();
-  initializeComposerToolbar();
-  initializeSidebarPreferences();
-  const plugins = createPlugins();
+  const appearanceRestored = signal(false);
+  const preferencesReady = signal(false);
+  const appearanceInit = initializeAppearance().then(() => appearanceRestored.set(true));
+  if (supportsAppIcon)
+    effect(() => {
+      if (appearanceRestored()) void appIcons.follow(colorScheme());
+    });
+  void Promise.all([
+    appearanceInit,
+    initializeComposerToolbar(),
+    initializeSidebarPreferences(),
+    initializeTrayMenuPreferences(),
+  ]).then(() => preferencesReady.set(true));
+  const plugins = createPlugins(undefined, undefined, { preloadStartup: true });
+  const bootstrapUpdateError = () => {
+    const reason = plugins.runtime.updateError();
+    return reason !== null && !appUpdater.isInstalling() ? reason : null;
+  };
+  const bootPhase = computed(() =>
+    resolveBootPhase({
+      hasRoot: plugins.rootContribution() !== null,
+      catalogReady: plugins.runtime.ready(),
+      hasUpdateError: bootstrapUpdateError() !== null,
+      preferencesReady: preferencesReady(),
+      startupStatuses: plugins.startupEntries().map((entry) => entry.state().kind),
+    }),
+  );
+  const bootSettled = signal(false);
+  effect(() => {
+    if (!bootSettled() && bootPhase() === 'ready') bootSettled.set(true);
+  });
+  const showRoot = computed(
+    () => plugins.rootContribution() !== null && (bootSettled() || bootPhase() === 'ready'),
+  );
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
       <PluginInstances plugins={plugins} />
-      <Each
-        of={plugins.rootContribution() ? [plugins.rootContribution()!] : []}
-        key={(item) => item.key}
-      >
+      <Each of={showRoot() ? [plugins.rootContribution()!] : []} key={(item) => item.key}>
         {(item) => renderContribution(plugins, item(), { sessionId: null })}
       </Each>
-      <If when={!plugins.rootContribution()}>
+      <If when={!showRoot()}>
         <View
           style={{
             flex: 1,
@@ -60,34 +146,34 @@ function Bootstrap() {
             backgroundColor: C.background,
           }}
         >
-          <If when={plugins.runtime.updateError() === null && !plugins.runtime.ready()}>
-            <LoadingState />
+          <If when={bootPhase() === 'booting'}>
+            <BrandBootState />
           </If>
-          <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.secondary }}>
-              {plugins.runtime.updateError() !== null
+          <If when={bootPhase() === 'error'}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
+              {bootstrapUpdateError() !== null
                 ? renderText(
                     errorText(
-                      plugins.runtime.updateError(),
+                      bootstrapUpdateError(),
                       'Could not load the workbench. Retry the connection.',
                     ),
                   )
                 : tr('This deployment has no root UI selected.')}
             </Text>
           </If>
-          <If when={plugins.runtime.updateError() !== null}>
+          <If when={bootPhase() === 'error' && bootstrapUpdateError() !== null}>
             <Button
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}
-              style={{ ...controlStyle, borderWidth: 1, borderColor: C.line }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
+              focusStyle={quietFocusStyle()}
             >
-              <Text style={{ color: C.accent }}>{tr('Retry')}</Text>
+              <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
             </Button>
           </If>
         </View>
       </If>
+      <DesktopLeaseDialog openSystemPermissions={openDesktopLeaseSystemPermissions} />
     </View>
   );
 }
@@ -95,7 +181,11 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{ style: 'hidden', height: TITLE_BAR_HEIGHT }}
+    titleBar={{
+      style: 'hidden',
+      height: windowTitleBarHeight,
+      controlsOffset: WINDOW_CONTROLS_OFFSET,
+    }}
     minSize={WINDOW_MIN_SIZE}
     restoreBounds
     closeOnPress={false}

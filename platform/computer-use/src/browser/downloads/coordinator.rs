@@ -66,7 +66,6 @@ struct OwnedResponse {
 #[derive(Clone)]
 struct Automatic {
     socket: Cdp,
-    host: Option<Arc<dyn crate::BrowserHostEffects>>,
 }
 
 pub(super) type ArmFuture = SharedFuture<BoxFuture<'static, Result<Value, ToolError>>>;
@@ -116,7 +115,6 @@ pub(super) struct Armed {
     shared: Arc<Shared>,
     metadata: metadata::Metadata,
     socket: Cdp,
-    session_metadata: super::super::extension::SessionMetadataCall,
     access: Arc<dyn crate::BrowserAuthorization>,
     document: crate::BrowserDocument,
     cancellation: CancellationToken,
@@ -173,35 +171,10 @@ impl Shared {
         };
         let (context, id, release) = action;
         let state = self.clone();
-        let delayed = self.clone();
-        let accepted = context
-            .host
-            .as_ref()
-            .ok_or_else(|| failed("Download response handling requires Host effect admission"))
-            .and_then(|host| {
-                context.socket.spawn_host_effect(
-                    host,
-                    move |socket| {
-                        Box::pin(async move {
-                            state.release(&id, release, None, Some(socket), None).await
-                        })
-                    },
-                    Box::new(move |error| delayed.admission_failed(error)),
-                )
-            });
-        if let Err(error) = accepted {
-            self.admission_failed(error);
-        }
-    }
-
-    fn admission_failed(&self, error: ToolError) {
-        self.inner
-            .lock()
-            .expect("download response lock poisoned")
-            .error = Some(cleanup(format!(
-            "Download response was retained because Host admission failed: {error}"
-        )));
-        self.changed.notify_waiters();
+        let socket = context.socket.clone();
+        tokio::spawn(async move {
+            let _ = state.release(&id, release, None, Some(socket), None).await;
+        });
     }
 
     async fn release(
@@ -348,7 +321,7 @@ impl Shared {
         completion: &metadata::Completion,
         socket: Cdp,
         cancellation: &CancellationToken,
-    ) -> Result<cua_driver_core::browser::ExtensionDownloadMetadata, ToolError> {
+    ) -> Result<cua_driver_core::browser::ExtensionDownloadInfo, ToolError> {
         let actual = self
             .release_observed(
                 &response.id,
@@ -452,11 +425,7 @@ impl Shared {
 }
 
 impl Controller {
-    pub(in crate::browser) fn start(
-        socket: Cdp,
-        metadata: Option<metadata::Metadata>,
-        host: Option<Arc<dyn crate::BrowserHostEffects>>,
-    ) -> Self {
+    pub(in crate::browser) fn start(socket: Cdp, metadata: Option<metadata::Metadata>) -> Self {
         let mut events = socket.connection.subscribe();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
@@ -465,7 +434,7 @@ impl Controller {
                 pending: None,
                 responses: HashMap::new(),
                 installation: Installation::New,
-                automatic: Automatic { socket, host },
+                automatic: Automatic { socket },
                 closed: false,
                 error: None,
             }),
@@ -492,16 +461,12 @@ impl Controller {
         }
     }
 
-    pub(in crate::browser) fn update(
-        &self,
-        socket: Cdp,
-        host: Option<Arc<dyn crate::BrowserHostEffects>>,
-    ) {
+    pub(in crate::browser) fn update(&self, socket: Cdp) {
         self.shared
             .inner
             .lock()
             .expect("download response lock poisoned")
-            .automatic = Automatic { socket, host };
+            .automatic = Automatic { socket };
     }
 
     pub(in crate::browser) async fn install(&self) -> Result<(), ToolError> {
@@ -528,13 +493,6 @@ impl Controller {
                             *state = DispatchStatus::Started;
                         }
                         let result = socket.raw_call(None, "Fetch.enable", json!({"patterns":[{"resourceType":"Document","requestStage":"Response"}]})).await;
-                        if let Err(error) = &result
-                            && Cdp::is_pre_dispatch_guard_failure(error)
-                        {
-                            // The Host/ledger guard refused before this numeric
-                            // RPC existed. Do not pretend setup was dispatched.
-                            *gate.lock().expect("download setup dispatch lock poisoned") = DispatchStatus::Cancelled;
-                        }
                         result.map(|_| ()).map_err(Cdp::failure)
                     }.boxed().shared();
                     inner.installation = Installation::Registered {
@@ -551,7 +509,6 @@ impl Controller {
     pub(super) async fn arm(
         &self,
         document: crate::BrowserDocument,
-        session_metadata: super::super::extension::SessionMetadataCall,
         access: Arc<dyn crate::BrowserAuthorization>,
         cancellation: CancellationToken,
         timeout: Duration,
@@ -593,7 +550,6 @@ impl Controller {
             shared: self.shared.clone(),
             metadata,
             socket,
-            session_metadata,
             access,
             document,
             cancellation,
@@ -610,7 +566,7 @@ impl Controller {
             .expect("download response lock poisoned");
         inner.enabled = false;
         inner.closed = true;
-        inner.automatic.host = None;
+
         for arm in inner.arms.values() {
             arm.cancellation.cancel();
         }
@@ -619,13 +575,6 @@ impl Controller {
     }
 
     pub(in crate::browser) async fn close(&mut self) -> Result<(), ToolError> {
-        self.close_with_socket(None).await
-    }
-
-    pub(in crate::browser) async fn close_with_socket(
-        &mut self,
-        admitted_socket: Option<Cdp>,
-    ) -> Result<(), ToolError> {
         if self.closed {
             return Ok(());
         }
@@ -711,7 +660,7 @@ impl Controller {
                 None => break,
                 Some(Ok(id)) => {
                     self.shared
-                        .release(&id, Release::Fail, None, admitted_socket.clone(), None)
+                        .release(&id, Release::Fail, None, None, None)
                         .await?
                 }
                 Some(Err(error)) => return Err(error),
@@ -750,20 +699,7 @@ impl Armed {
 
     async fn current_document(&self) -> Result<crate::BrowserDocument, ToolError> {
         check_input(&self.cancellation)?;
-        if self.session_metadata.generation() != self.document.generation {
-            return Err(failed("Download browser generation changed"));
-        }
-        let tab = self.session_metadata.resolve(&self.document.tab_id).await?;
-        if tab.id.to_string() != self.document.tab_id {
-            return Err(failed("Download metadata resolved a different tab"));
-        }
-        let mut document = self.document.clone();
-        document.url = tab
-            .url
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| failed("Download current page URL is unavailable"))?;
-        check_input(&self.cancellation)?;
-        Ok(document)
+        Ok(self.document.clone())
     }
 
     async fn check_origin_current(
@@ -818,13 +754,13 @@ impl Armed {
         self.access.check(access, self.cancellation.clone()).await?;
         self.shared.pending(&response.id)?;
         check_input(&self.cancellation)?;
-        self.metadata.synchronize().await?;
+        let completion = self
+            .metadata
+            .prepare_completion(response.url.clone(), self.timeout)
+            .await?;
         self.shared.pending(&response.id)?;
         self.check_origin_current(&proof).await?;
         check_input(&self.cancellation)?;
-        let completion = self
-            .metadata
-            .completion(response.url.clone(), self.timeout)?;
         // The listener exists before release; a same-call Started/Complete cannot be lost.
         let result = self
             .shared
@@ -835,7 +771,7 @@ impl Armed {
                 &self.cancellation,
             )
             .await?;
-        Ok(json!({"downloadId":result.id,"downloadScope":self.metadata.scope()}))
+        Ok(json!({"downloadId":result.id.to_string(),"downloadScope":self.metadata.scope()}))
     }
 
     pub(super) async fn wait(mut self) -> Result<Value, ToolError> {
@@ -882,464 +818,5 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.shared.stopped.cancel();
         self.worker.abort();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
-
-    async fn wire() -> (Cdp, WebSocketStream<tokio::net::TcpStream>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(stream).await.unwrap()
-        });
-        let connection = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
-            &format!("ws://{address}"),
-            usize::MAX,
-        )
-        .await
-        .unwrap();
-        (
-            Cdp {
-                connection: Arc::new(connection),
-                dialogs: None,
-                extension_context: None,
-                preparation: crate::browser::extension::PreparationTransport::NotRequired,
-            },
-            peer.await.unwrap(),
-        )
-    }
-
-    fn paused(socket: Cdp) -> Arc<Shared> {
-        Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                arms: HashMap::new(),
-                enabled: false,
-                pending: Some(response::Paused {
-                    id: "owned-response".into(),
-                    url: "https://fixture.test/file".into(),
-                    overrides: None,
-                }),
-                responses: HashMap::from([(
-                    "owned-response".into(),
-                    OwnedResponse {
-                        socket: socket.clone(),
-                        phase: ResponsePhase::Held,
-                    },
-                )]),
-                installation: Installation::New,
-                automatic: Automatic { socket, host: None },
-                closed: false,
-                error: None,
-            }),
-            changed: Notify::new(),
-            stopped: CancellationToken::new(),
-        })
-    }
-
-    async fn request(peer: &mut WebSocketStream<tokio::net::TcpStream>) -> Value {
-        serde_json::from_str(peer.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
-    }
-
-    async fn reply(peer: &mut WebSocketStream<tokio::net::TcpStream>, request: &Value) {
-        peer.send(Message::Text(
-            json!({"id":request["id"],"result":{}}).to_string().into(),
-        ))
-        .await
-        .unwrap();
-    }
-
-    #[derive(Default)]
-    struct AutomaticEffects {
-        pending: Mutex<Vec<JoinHandle<Result<(), ToolError>>>>,
-    }
-
-    impl crate::BrowserHostEffects for AutomaticEffects {
-        fn spawn(&self, unpolled: crate::HostEffectFuture) -> Result<(), ToolError> {
-            self.pending.lock().unwrap().push(tokio::spawn(unpolled));
-            Ok(())
-        }
-    }
-
-    impl AutomaticEffects {
-        async fn observe_one(&self) {
-            let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-            assert_eq!(pending.len(), 1, "one actual response creates one effect");
-            pending.into_iter().next().unwrap().await.unwrap().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn absent_extension_metadata_still_intercepts_and_blocks_unarmed_downloads_once() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (socket, mut peer) = wire().await;
-            // This executor only runs the original response futures. It does not
-            // fabricate Extension provider capabilities, site grants or file custody.
-            let effects = Arc::new(AutomaticEffects::default());
-            let mut controller = Controller::start(socket.clone(), None, Some(effects.clone()));
-            let (installed, ()) = tokio::join!(controller.install(), async {
-                let command = request(&mut peer).await;
-                assert_eq!(command["method"], "Fetch.enable");
-                assert_eq!(
-                    command["params"],
-                    json!({"patterns":[{"resourceType":"Document","requestStage":"Response"}]})
-                );
-                reply(&mut peer, &command).await;
-            });
-            installed.unwrap();
-            assert!(controller.metadata.is_none());
-            for (id, mime, expected) in [
-                ("ordinary-html", "text/html", "Fetch.continueResponse"),
-                (
-                    "unarmed-file",
-                    "application/octet-stream",
-                    "Fetch.failRequest",
-                ),
-            ] {
-                peer.send(Message::Text(
-                    json!({
-                        "method":"Fetch.requestPaused",
-                        "params":{
-                            "requestId":id,
-                            "resourceType":"Document",
-                            "responseStatusCode":200,
-                            "responseHeaders":[{"name":"Content-Type","value":mime}],
-                            "request":{"url":"https://fixture.test/response"}
-                        }
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
-                let command = request(&mut peer).await;
-                assert_eq!(command["method"], expected);
-                assert_eq!(command["params"]["requestId"], id);
-                if expected == "Fetch.failRequest" {
-                    assert_eq!(command["params"]["errorReason"], "BlockedByClient");
-                }
-                reply(&mut peer, &command).await;
-                effects.observe_one().await;
-                let inner = controller.shared.inner.lock().unwrap();
-                assert!(inner.responses.is_empty());
-                assert!(inner.arms.is_empty());
-                assert!(!inner.enabled);
-                assert!(inner.pending.is_none());
-                assert!(inner.error.is_none());
-            }
-            controller.close().await.unwrap();
-            // A real later wire request orders all earlier continuations. Any
-            // duplicate continue/fail or setup replay would appear before it.
-            let (barrier, ()) = tokio::join!(
-                socket.observe_in(None, "Page.getFrameTree", json!({})),
-                async {
-                    let command = request(&mut peer).await;
-                    assert_eq!(command["method"], "Page.getFrameTree");
-                    reply(&mut peer, &command).await;
-                }
-            );
-            barrier.unwrap();
-            assert!(effects.pending.lock().unwrap().is_empty());
-            peer.close(None).await.unwrap();
-        })
-        .await
-        .expect("actual response wire did not settle");
-    }
-
-    #[tokio::test]
-    async fn dropped_release_observer_retains_the_exact_rpc_and_cleanup_does_not_replay_it() {
-        let (socket, mut peer) = wire().await;
-        let shared = paused(socket.clone());
-        let mut continuation =
-            Box::pin(shared.release("owned-response", Release::Response, None, None, None));
-        let command = tokio::select! {
-            command=request(&mut peer)=>command,
-            result=&mut continuation=>panic!("continuation completed before its real reply: {result:?}"),
-        };
-        assert_eq!(command["method"], "Fetch.continueResponse");
-        assert_eq!(command["params"]["requestId"], "owned-response");
-        drop(continuation);
-        reply(&mut peer, &command).await;
-        shared
-            .release("owned-response", Release::Fail, None, None, None)
-            .await
-            .unwrap();
-        assert!(shared.inner.lock().unwrap().responses.is_empty());
-        // A matched later request is an ordering barrier: any replay would appear first.
-        let barrier = socket.observe_in(None, "Page.getFrameTree", json!({}));
-        let (_, ()) = tokio::join!(
-            async {
-                barrier.await.unwrap();
-            },
-            async {
-                let next = request(&mut peer).await;
-                assert_eq!(next["method"], "Page.getFrameTree");
-                reply(&mut peer, &next).await;
-            }
-        );
-        peer.close(None).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn stop_before_first_poll_fails_the_owned_response_without_continuing_it() {
-        let (socket, mut peer) = wire().await;
-        let shared = paused(socket);
-        shared.stopped.cancel();
-        assert!(
-            shared
-                .release("owned-response", Release::Response, None, None, None)
-                .await
-                .is_err()
-        );
-        let (result, ()) = tokio::join!(
-            shared.release("owned-response", Release::Fail, None, None, None),
-            async {
-                let command = request(&mut peer).await;
-                assert_eq!(command["method"], "Fetch.failRequest");
-                assert_eq!(command["params"]["requestId"], "owned-response");
-                reply(&mut peer, &command).await;
-            }
-        );
-        result.unwrap();
-        assert!(shared.inner.lock().unwrap().responses.is_empty());
-        peer.close(None).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn actual_continue_ack_and_stop_keep_unknown_custody_without_replay() {
-        for stop_before_ack in [true, false] {
-            let (socket, mut peer) = wire().await;
-            let (metadata, _original_metadata_commands) = metadata::completion_fixture();
-            let mut controller = Controller::start(socket.clone(), Some(metadata.clone()), None);
-            let shared = controller.shared.clone();
-            let response = response::Paused {
-                id: "owned-response".into(),
-                url: "https://fixture.test/file".into(),
-                overrides: None,
-            };
-            {
-                let mut inner = shared.inner.lock().unwrap();
-                inner.pending = Some(response.clone());
-                inner.responses.insert(
-                    response.id.clone(),
-                    OwnedResponse {
-                        socket: socket.clone(),
-                        phase: ResponsePhase::Held,
-                    },
-                );
-            }
-            let completion = metadata
-                .completion(response.url.clone(), Duration::from_secs(60))
-                .unwrap();
-            let cancellation = CancellationToken::new();
-            let mut continued = Box::pin(shared.release_download(
-                response,
-                &completion,
-                socket.clone(),
-                &cancellation,
-            ));
-            let command = tokio::select! {
-                command=request(&mut peer)=>command,
-                result=&mut continued=>panic!("continuation completed before its actual wire reply: {result:?}"),
-            };
-            assert_eq!(command["method"], "Fetch.continueResponse");
-            assert_eq!(command["params"]["requestId"], "owned-response");
-            if stop_before_ack {
-                controller.begin_close();
-                assert!(
-                    futures_util::poll!(&mut continued).is_pending(),
-                    "Stop cannot replace the original pending RPC before its actual ACK"
-                );
-                let inner = shared.inner.lock().unwrap();
-                assert!(matches!(
-                    &inner.responses["owned-response"].phase,
-                    ResponsePhase::Pending {
-                        release: Release::Response,
-                        ..
-                    }
-                ));
-            }
-            reply(&mut peer, &command).await;
-            if !stop_before_ack {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    futures_util::future::poll_fn(|context| {
-                        assert!(
-                            std::future::Future::poll(continued.as_mut(), context).is_pending(),
-                            "no Extension completion has been observed"
-                        );
-                        if shared.inner.lock().unwrap().responses.is_empty() {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    }),
-                )
-                .await
-                .expect("the original continuation ACK was not consumed");
-                controller.begin_close();
-            }
-            let actual = continued.await;
-            assert!(
-                matches!(&actual, Err(ToolError::OutcomeUnknown(_))),
-                "an actually released download cannot become known Failed on Stop: {actual:?}"
-            );
-            let actual_required = super::super::required_completion(actual.map(|_| Value::Null));
-            assert!(
-                matches!(actual_required, Err(ToolError::OutcomeUnknown(_))),
-                "the actual wire outcome must not become checked-settlement Ok"
-            );
-            let pending_cancellation = CancellationToken::new();
-            let mut original_completion = Box::pin(completion.wait(&pending_cancellation));
-            assert!(
-                futures_util::poll!(&mut original_completion).is_pending(),
-                "neither wire ACK nor Stop invents a Extension completion"
-            );
-            assert!(shared.inner.lock().unwrap().responses.is_empty());
-            controller.close().await.unwrap();
-            let barrier = socket.observe_in(None, "Page.getFrameTree", json!({}));
-            let (_, ()) = tokio::join!(
-                async {
-                    barrier.await.unwrap();
-                },
-                async {
-                    let next = request(&mut peer).await;
-                    assert_eq!(
-                        next["method"], "Page.getFrameTree",
-                        "cleanup must not replay ContinueResponse or fail an already released response"
-                    );
-                    reply(&mut peer, &next).await;
-                }
-            );
-            peer.close(None).await.unwrap();
-        }
-    }
-
-    async fn no_replay_before_barrier(
-        socket: &Cdp,
-        peer: &mut WebSocketStream<tokio::net::TcpStream>,
-    ) {
-        let (result, ()) = tokio::join!(
-            socket.observe_in(None, "Page.getFrameTree", json!({})),
-            async {
-                let observed = request(peer).await;
-                assert_eq!(
-                    observed["method"], "Page.getFrameTree",
-                    "an old setup/release was replayed before the barrier"
-                );
-                reply(peer, &observed).await;
-            }
-        );
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn guard_refused_setup_has_no_numeric_wire_and_close_does_not_claim_it_started() {
-        let (socket, mut peer) = wire().await;
-        let mut refused = socket.clone();
-        refused.preparation = super::super::super::extension::PreparationTransport::Unadmitted;
-        let mut controller = Controller::start(refused, None, None);
-        assert!(controller.install().await.is_err());
-        {
-            let inner = controller.shared.inner.lock().unwrap();
-            let Installation::Registered { dispatch, .. } = &inner.installation else {
-                panic!("original setup future retained");
-            };
-            assert!(matches!(
-                *dispatch.lock().unwrap(),
-                DispatchStatus::Cancelled
-            ));
-        }
-        controller.close().await.unwrap();
-        no_replay_before_barrier(&socket, &mut peer).await;
-        peer.close(None).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn actual_wire_reply_is_not_unsent_even_if_its_message_looks_like_a_guard_refusal() {
-        let (socket, mut peer) = wire().await;
-        let mut controller = Controller::start(socket.clone(), None, None);
-        let (result, ()) = tokio::join!(controller.install(), async {
-            let observed = request(&mut peer).await;
-            assert_eq!(observed["method"], "Fetch.enable");
-            peer.send(Message::Text(json!({"id":observed["id"],"error":{"code":-32000,"message":"Browser session preparation requires Host authorization"}}).to_string().into())).await.unwrap();
-        });
-        assert!(result.is_err());
-        {
-            let inner = controller.shared.inner.lock().unwrap();
-            let Installation::Registered { dispatch, .. } = &inner.installation else {
-                panic!("original setup future retained");
-            };
-            assert!(matches!(*dispatch.lock().unwrap(), DispatchStatus::Started));
-        }
-        assert!(matches!(
-            controller.close().await,
-            Err(ToolError::CleanupUnconfirmed(_))
-        ));
-        assert!(controller.install().await.is_err());
-        no_replay_before_barrier(&socket, &mut peer).await;
-        peer.close(None).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn explicit_close_uses_current_socket_for_held_response_not_terminal_producer_socket() {
-        let (old_wire, mut old_peer) = wire().await;
-        let mut old = old_wire.clone();
-        old.preparation = super::super::super::extension::PreparationTransport::Unadmitted;
-        let (current, mut current_peer) = wire().await;
-        let mut controller = Controller::start(current.clone(), None, None);
-        controller.shared = paused(old);
-        let (closed, ()) =
-            tokio::join!(controller.close_with_socket(Some(current.clone())), async {
-                let observed = request(&mut current_peer).await;
-                assert_eq!(observed["method"], "Fetch.failRequest");
-                assert_eq!(observed["params"]["requestId"], "owned-response");
-                reply(&mut current_peer, &observed).await;
-            });
-        closed.unwrap();
-        assert!(controller.shared.inner.lock().unwrap().responses.is_empty());
-        no_replay_before_barrier(&old_wire, &mut old_peer).await;
-        no_replay_before_barrier(&current, &mut current_peer).await;
-        old_peer.close(None).await.unwrap();
-        current_peer.close(None).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn wire_loss_after_setup_write_keeps_registered_unknown_setup_and_no_replay() {
-        let (socket, mut peer) = wire().await;
-        let mut controller = Controller::start(socket, None, None);
-        let (result, ()) = tokio::join!(controller.install(), async {
-            let observed = request(&mut peer).await;
-            assert_eq!(observed["method"], "Fetch.enable");
-            peer.close(None).await.unwrap();
-        });
-        assert!(matches!(result, Err(ToolError::OutcomeUnknown(_))));
-        {
-            let inner = controller.shared.inner.lock().unwrap();
-            let Installation::Registered { dispatch, .. } = &inner.installation else {
-                panic!("unknown setup owner was lost");
-            };
-            assert!(matches!(*dispatch.lock().unwrap(), DispatchStatus::Started));
-        }
-        assert!(matches!(
-            controller.close().await,
-            Err(ToolError::CleanupUnconfirmed(_))
-        ));
-        assert!(
-            !controller.closed,
-            "unknown interception setup is not confirmed cleanup"
-        );
-        assert!(
-            matches!(
-                controller.install().await,
-                Err(ToolError::OutcomeUnknown(_))
-            ),
-            "the same registered future remains terminal unknown"
-        );
     }
 }

@@ -48,7 +48,6 @@ pub enum InteractionKind {
     Permissions,
     Form,
     ClientCapability,
-    ComputerApp,
     SystemPermission,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -141,4 +140,29 @@ pub struct RequestSystemPermission {
     #[schemars(length(min = 1))]
     pub request_id: String,
     pub grant: maka_agent_facts::interaction::SystemPermissionGrant,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostPermissionsRead {
+    /// Omit for all grants. An empty selection returns only the Host identity.
+    pub grants: Option<Vec<maka_agent_facts::interaction::SystemPermissionGrant>>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostPermissions {
+    pub state_domain: String,
+    pub supported: bool,
+    pub application: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub bundle_path: Option<String>,
+    pub grants: Vec<HostGrantState>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostGrantState {
+    pub grant: maka_agent_facts::interaction::SystemPermissionGrant,
+    pub state: maka_agent_facts::interaction::HostPermissionState,
 }

@@ -23,6 +23,8 @@ mod http;
 mod owned;
 mod result;
 mod validation;
+#[cfg(windows)]
+mod windows;
 pub use maka_agent_facts::configuration::mcp::{
     ServerConfiguration, Transport as TransportConfiguration,
 };
@@ -44,8 +46,10 @@ use rmcp::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fmt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -398,6 +402,25 @@ fn failed(message: impl Into<String>) -> ToolError {
     ToolError::Failed(message.into())
 }
 
+pub(crate) fn resolve_executable(
+    command: &str,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let configured_path = env
+        .iter()
+        .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value);
+    #[cfg(not(windows))]
+    let configured_path = env.get("PATH");
+    let search_path = configured_path
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    which::which_in(command, search_path, cwd)
+        .map_err(|_| "MCP executable is unavailable".to_owned())
+}
+
 async fn own(
     config: ServerConfiguration,
     network: maka_network::Policy,
@@ -415,10 +438,23 @@ async fn own(
                 env,
                 pass_env,
             } => {
-                let setup = (|| {
-                    let executable = which::which(command)
-                        .map_err(|_| "MCP executable is unavailable".to_owned())?;
-                    let mut plan = maka_process::Command::new(executable, cwd);
+                let command = command.clone();
+                let args = args.clone();
+                let cwd = cwd.clone();
+                let env = env.clone();
+                let pass_env = pass_env.clone();
+                let setup = tokio::task::spawn_blocking(move || {
+                    #[cfg(windows)]
+                    let mut plan = windows::build_stdio_command(&command, &args, &cwd, &env)?;
+                    #[cfg(not(windows))]
+                    let mut plan = {
+                        let executable = resolve_executable(&command, &cwd, &env)?;
+                        let mut plan = maka_process::Command::new(executable, &cwd);
+                        for arg in &args {
+                            plan.arg(arg);
+                        }
+                        plan
+                    };
                     plan.env_clear();
                     // Basic executable lookup, home/cache and temporary paths only.
                     // Secrets and proxy URLs require explicit env/passEnv entries.
@@ -433,18 +469,27 @@ async fn own(
                         "TMPDIR",
                         "LANG",
                         "LC_ALL",
+                        #[cfg(windows)]
+                        "PATHEXT",
+                        #[cfg(windows)]
+                        "COMSPEC",
+                        #[cfg(windows)]
+                        "APPDATA",
+                        #[cfg(windows)]
+                        "LOCALAPPDATA",
+                        #[cfg(windows)]
+                        "SystemDrive",
+                        #[cfg(windows)]
+                        "ProgramData",
                     ] {
                         if let Some(value) = std::env::var_os(key) {
                             plan.env(key, value);
                         }
                     }
-                    for arg in args {
-                        plan.arg(arg);
-                    }
-                    for (key, value) in env {
+                    for (key, value) in &env {
                         plan.env(key, value);
                     }
-                    for key in pass_env {
+                    for key in &pass_env {
                         plan.env(
                             key,
                             std::env::var_os(key).ok_or_else(|| {
@@ -453,7 +498,10 @@ async fn own(
                         );
                     }
                     Ok::<_, String>(plan)
-                })();
+                })
+                .await
+                .map_err(|_| "MCP startup preparation failed".to_owned())
+                .and_then(|result| result);
                 match setup {
                     Err(error) => {
                         startup_failed(&mut ready, error);

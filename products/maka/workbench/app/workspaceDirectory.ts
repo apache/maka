@@ -183,7 +183,15 @@ export function watchDirectory(host: Host, sessionId: string, path: WorkspacePat
           for (;;) {
             const change = await opened.next();
             if (!owns(read)) return;
-            if (change === null) throw new UiError('File updates ended. Refresh to reconnect.');
+            if (change === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('File updates ended. Refresh to reconnect.');
+            }
             reconnects = 0;
             if (change.kind === 'unavailable')
               throw new UiError('The directory changed or is unavailable. Refresh to reopen it.');
@@ -192,7 +200,7 @@ export function watchDirectory(host: Host, sessionId: string, path: WorkspacePat
           }
         } catch (reason) {
           if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
             if (reconnects > 1)
               await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

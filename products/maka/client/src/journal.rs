@@ -38,7 +38,7 @@ use uuid::Uuid;
 // Keep admission and pending observations on the same immutable Settings owner.
 macro_rules! settings_owner_sql {
     () => {
-        "draft_owner IS NULL AND json_type(context,'$.draft')='null' AND json_type(context,'$.sessionId')='null' AND json_type(context,'$.correlation')='object' AND json_extract(context,'$.correlation') IN (SELECT value FROM json_each(?)) AND ((json_extract(context,'$.endpoint')='settings' AND json_extract(context,'$.method') IN (SELECT value FROM json_each(?))) OR (json_extract(context,'$.endpoint')='agent' AND json_extract(context,'$.method') IN ('updateGlobalInstructions','selectWorkspace','manageMcpServer','createPreset','updatePreset','deletePreset','changeMemory','reconcileMemories','saveGitHubToken','deleteGitHubToken')) OR (json_extract(context,'$.endpoint')='skills' AND json_extract(context,'$.method') IN ('install','update','delete')) OR (json_extract(context,'$.endpoint')='setup' AND json_extract(context,'$.method')='discoverModels') OR (json_extract(context,'$.endpoint')='management' AND json_extract(context,'$.method') IN ('setEnabled','configure','configureBatch','installUrl','editComposition')) OR (json_extract(context,'$.endpoint')='authentication' AND json_extract(context,'$.method')='loginCredential') OR (json_extract(context,'$.endpoint')='web' AND json_extract(context,'$.method') IN ('save','saveKey','deleteKey','checkKey')))"
+        "draft_owner IS NULL AND json_type(context,'$.draft')='null' AND json_type(context,'$.sessionId')='null' AND json_type(context,'$.correlation')='object' AND json_extract(context,'$.correlation') IN (SELECT value FROM json_each(?)) AND ((json_extract(context,'$.endpoint')='settings' AND json_extract(context,'$.method') IN (SELECT value FROM json_each(?))) OR (json_extract(context,'$.endpoint')='agent' AND json_extract(context,'$.method') IN ('updateGlobalInstructions','selectWorkspace','manageMcpServer','setProjectMcpDecision','saveRole','deleteRole','changeMemory','reconcileMemories','extractMemories','setAutomaticMemory','saveGitHubToken','deleteGitHubToken')) OR (json_extract(context,'$.endpoint')='skills' AND json_extract(context,'$.method') IN ('install','update','delete')) OR (json_extract(context,'$.endpoint')='setup' AND json_extract(context,'$.method')='discoverModels') OR (json_extract(context,'$.endpoint')='management' AND json_extract(context,'$.method') IN ('setEnabled','configure','configureBatch','installUrl','editComposition')) OR (json_extract(context,'$.endpoint')='authentication' AND json_extract(context,'$.method')='loginCredential') OR (json_extract(context,'$.endpoint')='web' AND json_extract(context,'$.method') IN ('save','saveKey','deleteKey','checkKey')))"
     };
 }
 
@@ -196,17 +196,38 @@ pub struct DraftReference {
 }
 
 mod model;
-#[cfg(test)]
-mod quote_tests;
 mod recovery;
-#[cfg(test)]
-mod room_tests;
 mod workspaces;
 mod write;
 pub use model::RecentModel;
 pub use workspaces::RecentWorkspace;
 
+async fn enable_stable_query_plans(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<()> {
+    use libsqlite3_sys::{Error, SQLITE_DBCONFIG_ENABLE_QPSG, SQLITE_OK, sqlite3_db_config};
+    use std::ffi::c_int;
+
+    let mut handle = conn.lock_handle().await?;
+    // SAFETY: the guard excludes SQLx's worker. ENABLE_QPSG takes an int
+    // flag and an optional int output pointer.
+    let rc = unsafe {
+        sqlite3_db_config(
+            handle.as_raw_handle().as_ptr(),
+            SQLITE_DBCONFIG_ENABLE_QPSG,
+            c_int::from(true),
+            std::ptr::null_mut::<c_int>(),
+        )
+    };
+    if rc != SQLITE_OK {
+        return Err(sqlx::Error::Configuration(Box::new(Error::new(rc))));
+    }
+    Ok(())
+}
+
 impl Journal {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     async fn write(&self, command: write::Command) -> Result<write::Output> {
         let (reply, received) = tokio::sync::oneshot::channel();
         self.writes
@@ -378,9 +399,10 @@ impl Journal {
             .filename(path)
             .create_if_missing(true)
             .command_buffer_size(write::COMMAND_BUFFER_SIZE)
-            .query_planner_stability(true)
             .synchronous(SqliteSynchronous::Full);
-        let pool_options = SqlitePoolOptions::new().max_connections(1);
+        let pool_options = SqlitePoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| Box::pin(enable_stable_query_plans(conn)));
         // WAL admission shares the pool's existing startup budget. In-flight
         // SQLite calls and acknowledged cleanup may finish after that budget.
         let deadline = tokio::time::Instant::now() + pool_options.get_acquire_timeout();
@@ -456,6 +478,9 @@ impl Journal {
             sqlx::query("CREATE TABLE IF NOT EXISTS recent_workspaces (owner TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 .execute(&mut *transaction).await.map_err(error)?;
             sqlx::query("CREATE TABLE IF NOT EXISTS recent_model (owner TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                .execute(&mut *transaction).await.map_err(error)?;
+            // Retire unsettled legacy subagent preset RPCs removed in the Agent Roles upgrade.
+            sqlx::query("UPDATE operations SET abandoned = 1 WHERE abandoned = 0 AND (receipt IS NULL OR json_extract(receipt,'$.outcome.kind') IN ('unresolved','unknown') OR json_extract(receipt,'$.cleanup.kind') != 'confirmed') AND json_extract(context,'$.endpoint')='agent' AND json_extract(context,'$.method') IN ('createPreset','updatePreset','deletePreset')")
                 .execute(&mut *transaction).await.map_err(error)?;
             transaction
                 .commit()
@@ -558,15 +583,6 @@ impl Journal {
             .bind(&host.state_domain)
             .bind(host.deployment.to_string())
             .bind(serde_json::to_string(&CONTROL_METHODS).map_err(error)?)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
             .bind(&correlation)
             .fetch_all(&self.pool)
             .await
@@ -768,7 +784,7 @@ pub(crate) fn retryable_send(operation: &Operation) -> bool {
         || matches!(&operation.receipt,
             Some(Receipt::Recorded {
                 outcome: OperationOutcome::Returned { result: OperationResult::Success { value } }, ..
-            }) if matches!(value.get("kind").and_then(Value::as_str), Some("rejected" | "not_your_worker")))
+            }) if matches!(value.get("kind").and_then(Value::as_str), Some("rejected")))
 }
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()

@@ -1,0 +1,73 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { TreeEntry } from 'nsh/base';
+import type { Host } from './host';
+import type { FileReadPath } from './workspaceFileState';
+
+export type FileActions = {
+  reveal?: () => Promise<void>;
+  openInDefaultApp?: () => Promise<void>;
+};
+
+export function externalBasename(absolute: string): string {
+  const trimmed = absolute.replace(/[\\/]+$/, '');
+  if (!trimmed) return absolute;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+export function localDesktop(host: Host, idiom: string) {
+  return idiom === 'desktop' && host.localFolderPicker;
+}
+
+export function diskFileActions(
+  host: Host,
+  idiom: string,
+  sessionId: string,
+  path: FileReadPath,
+  directory = false,
+): FileActions {
+  if (!sessionId || !localDesktop(host, idiom) || 'attachment' in path) return {};
+  const open = host.openWorkspaceFile;
+  return {
+    reveal: () => host.revealWorkspaceFile(sessionId, path),
+    openInDefaultApp: !directory && open ? () => open(sessionId, path) : undefined,
+  };
+}
+
+export function treeFileActions(
+  host: Host,
+  idiom: string,
+  activeSession: () => string | null,
+  entry: TreeEntry,
+): FileActions {
+  const sessionId = activeSession();
+  if (!sessionId || entry.disabled || entry.id.startsWith('more:')) return {};
+  const bytesBase64 = entry.folder ? entry.id.replace(/^dir:/, '') : entry.id;
+  const actions = diskFileActions(host, idiom, sessionId, { bytesBase64 }, entry.folder);
+  for (const key of ['reveal', 'openInDefaultApp'] as const) {
+    const action = actions[key];
+    if (action)
+      actions[key] = async () => {
+        if (activeSession() === sessionId) await action();
+      };
+  }
+  return actions;
+}

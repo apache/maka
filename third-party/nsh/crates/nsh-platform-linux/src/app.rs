@@ -2,7 +2,7 @@
 //! standalone app ([`run_app`]: one `AppView` filling a window).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, RwLock},
@@ -106,6 +106,21 @@ pub enum AppSource {
     /// rebuild.
     #[cfg(feature = "dev")]
     DevServer(String),
+}
+
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
 }
 
 /// Options of an [`AppView`] and [`run_app`].
@@ -264,9 +279,6 @@ pub struct AppView {
     /// ([`crate::chrome`]).
     outer: gtk::Box,
     options: RefCell<AppOptions>,
-    /// The view is [`run_app`]'s: the standalone app's, not one embedded in
-    /// another app.
-    standalone: Cell<bool>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -274,6 +286,15 @@ pub struct AppView {
 impl AppView {
     /// A view with no app yet.
     pub fn new(options: AppOptions) -> Rc<AppView> {
+        Self::new_inner(options, false)
+    }
+
+    /// Creates a view; when `defer_install` is true, initializes the
+    /// synchronous environment fields now and lets the caller invoke
+    /// [`crate::system::finish_watch_environment`] after starting the engine so
+    /// GTK style-sheet installation runs in parallel with the engine's first
+    /// commit.
+    fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
@@ -295,11 +316,14 @@ impl AppView {
             overlay,
             outer,
             options: RefCell::new(options),
-            standalone: Cell::new(false),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
-        crate::system::watch_environment(&view.surface);
+        if defer_install {
+            crate::system::init_environment(&view.surface);
+        } else {
+            crate::system::watch_environment(&view.surface);
+        }
         if view.options.borrow().fps || nsh_engine::perf::enabled_by_env() {
             view.surface.enable_fps();
         }
@@ -378,7 +402,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -389,7 +413,7 @@ impl AppView {
             login_item: self.login_item(&options),
         };
         crate::image::set_asset_base(&self.surface, options.asset_base.clone());
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         self.surface
@@ -401,7 +425,7 @@ impl AppView {
     /// Loads the host's engine configuration unchanged except for the native
     /// viewport and environment. Its asset reader also serves image views.
     pub fn load_with_config(&self, mut config: EngineConfig) {
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         let access = match &config.app {
@@ -412,10 +436,9 @@ impl AppView {
         self.options.borrow_mut().host = config.host.clone();
         self.surface.asset_base.borrow_mut().take();
         self.surface.native.set_asset_base(None);
-        *self.surface.image_assets.borrow_mut() = config
-            .assets
-            .clone()
-            .map(|assets| nsh_core::image::loader::ReadAsset::new(move |uri| assets.read(uri)));
+        *self.surface.image_assets.borrow_mut() = config.assets.clone().map(|assets| {
+            Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
+        });
         self.surface.start(config);
         self.resume_input();
     }
@@ -454,6 +477,19 @@ impl AppView {
         }
     }
 
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app and as on macOS, rather than in an implicit
+    /// `main` window of its own (#4143). The app's `<Window>`s still open
+    /// windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
+    }
+
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -461,7 +497,7 @@ impl AppView {
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.standalone.get()).then(|| {
+        (options.login_item && self.surface.standalone.get()).then(|| {
             Arc::new(crate::login_item::LoginItem::new(
                 &options.app_id,
                 &options.title,
@@ -502,6 +538,17 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -554,13 +601,12 @@ fn initial_environment() -> Environment {
         idiom: Idiom::Desktop,
         canvas_render: true,
         file_requests: true,
-        native_focus_scopes: true,
-        fallback_key_bindings: true,
         notifications: true,
         audio: true,
         // WebKitGTK, in builds with it.
         web_views: cfg!(feature = "webview"),
         webview_requests: cfg!(feature = "webview"),
+        web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
         ..Environment::default()
@@ -588,14 +634,18 @@ pub(crate) fn restart() {
     }
 }
 
+/// The standalone app's application ([`run_app`]), if one runs.
+pub(crate) fn standalone() -> Option<gtk::Application> {
+    STANDALONE.with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()))
+}
+
 /// Quits the standalone app ([`run_app`]), as its `quit` role and Ctrl+Q:
 /// its windows close as the user closing them would, then its run ends,
 /// also while something else holds the application (a tray icon). A view
 /// embedded in another app leaves the app's lifecycle to that app: false
 /// there, with nothing done.
 pub(crate) fn quit() -> bool {
-    let app = STANDALONE.with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()));
-    let Some(app) = app else {
+    let Some(app) = standalone() else {
         return false;
     };
     // Not while a surface applies its batch: closing its window stops it.
@@ -632,9 +682,11 @@ fn quit_application(app: &gtk::Application) {
 
 /// Runs `source` in a window until it is closed.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+    let dev_host = source.is_dev_server();
     options.notifications = true;
     prefer_gl_on_nvidia();
     fill_data_dirs();
+    skip_idle_portal();
     // X11's WM_CLASS comes from the program name: the app's id, as the
     // `StartupWMClass` of the `.desktop` file `nsh package` writes (Wayland's
     // app id is the application id).
@@ -662,7 +714,17 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     // the session manager asks, and stops when it ends the run; systemd
     // sends SIGTERM to what remains of the session, which quits the app
     // (`crate::session`).
-    app.connect_query_end(|_| crate::session::leave());
+    // An app that asked to hear the session's end holds it and decides
+    // (`crate::quit_request`); the others leave.
+    app.connect_query_end(|_| {
+        let mut held = false;
+        for surface in crate::system::surfaces() {
+            held |= crate::quit_request::ask(&surface, true);
+        }
+        if !held {
+            crate::session::leave();
+        }
+    });
     app.connect_startup(|app| {
         let app = app.downgrade();
         crate::session::on_terminate(move || {
@@ -672,7 +734,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             }
         });
     });
-    app.connect_shutdown(|_| crate::session::end());
+    app.connect_shutdown(|_| {
+        release_prepared_renderer();
+        crate::session::end();
+    });
     if links {
         let mut mime_types: Vec<String> = Vec::new();
         for mime in options.file_types.iter().flat_map(|t| &t.mime_types) {
@@ -688,7 +753,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         );
     }
     let args: Vec<String> = if single {
-        std::env::args().collect()
+        // As `links::launch_args`: `args` panics on an argument that is not UTF-8.
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     } else if links {
         crate::links::launch_args(&options.schemes, &options.file_types)
     } else {
@@ -815,8 +883,14 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             .default_height(size.1.max(1))
             .build();
         window.add_css_class("nsh-window");
-        let view = AppView::new(options.clone());
-        view.standalone.set(true);
+        window.connect_realize(|window| {
+            if window.renderer().is_some() {
+                release_prepared_renderer();
+            }
+        });
+        let view = AppView::new_inner(options.clone(), true);
+        // Before the launch attributes apply: the main window is the app's.
+        view.surface.standalone.set(true);
         window.set_child(Some(&view.widget()));
         crate::window::launch_main(
             &view.surface,
@@ -849,6 +923,13 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             #[cfg(not(feature = "dev"))]
             Err(_) => {}
         }
+        // The engine builds the first frame on its thread now: finish
+        // installing GTK style sheets, environment watchers, and the GPU
+        // renderer in parallel with the engine's first commit.
+        crate::system::finish_watch_environment(&view.surface);
+        if !held {
+            prepare_renderer();
+        }
         install_shortcuts(app, &window, &view.surface);
         *shown.borrow_mut() = Some((window.clone(), view.clone()));
         let surface = view.surface.clone();
@@ -866,7 +947,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -875,6 +956,69 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         }
     }
     code
+}
+
+thread_local! {
+    /// The renderer [`prepare_renderer`] realized, kept so the display's GPU
+    /// device it opened stays open for the windows.
+    static PREPARED: RefCell<Option<gtk::gsk::Renderer>> = const { RefCell::new(None) };
+}
+
+/// Realizes, for the display, the renderer GTK will draw the windows with,
+/// while the main thread waits for the engine's first frame: opening the
+/// GPU device (Vulkan's instance and device, or EGL's display) is the
+/// costliest part of realizing a window, ~15 ms of a cold start, and GDK
+/// keeps it per display, so the first window then realizes in ~2 ms. The
+/// renderer follows GTK's choice: `GSK_RENDERER`'s, else Vulkan (GTK's
+/// default since 4.16, unless `GDK_DISABLE` turns it off), else GL; any
+/// other (`cairo`) needs nothing. A guess GTK does not take costs only the
+/// time it took.
+fn prepare_renderer() {
+    unsafe extern "C" {
+        fn gsk_vulkan_renderer_get_type() -> glib::ffi::GType;
+        fn gsk_gl_renderer_get_type() -> glib::ffi::GType;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let vulkan_off = gtk::minor_version() < 16
+        || std::env::var("GDK_DISABLE")
+            .is_ok_and(|v| v.split([',', ' ', ':']).any(|f| f == "vulkan"));
+    let candidates: &[bool] = match std::env::var("GSK_RENDERER").as_deref() {
+        Ok("gl" | "ngl" | "opengl") => &[false],
+        Ok("vulkan") => &[true],
+        Err(_) | Ok("") if !vulkan_off => &[true, false],
+        Err(_) | Ok("") => &[false],
+        _ => &[],
+    };
+    for &vulkan in candidates {
+        // SAFETY: GSK's type functions, which register the types on their
+        // first call.
+        let ty: glib::Type = unsafe {
+            glib::translate::from_glib(if vulkan {
+                gsk_vulkan_renderer_get_type()
+            } else {
+                gsk_gl_renderer_get_type()
+            })
+        };
+        let Ok(renderer) = glib::Object::with_type(ty).downcast::<gtk::gsk::Renderer>() else {
+            continue;
+        };
+        if renderer.realize_for_display(&display).is_ok() {
+            PREPARED.with(|p| *p.borrow_mut() = Some(renderer));
+            return;
+        }
+    }
+}
+
+/// Lets go of [`prepare_renderer`]'s surfaceless renderer once the first real
+/// window has realized its own renderer (which holds a reference to the
+/// display's shared GPU device), or on shutdown if no window realized.
+pub(crate) fn release_prepared_renderer() {
+    use gtk::prelude::*;
+    if let Some(renderer) = PREPARED.take() {
+        renderer.unrealize();
+    }
 }
 
 /// Draws with GSK's GL renderer instead of its Vulkan one (GTK's default
@@ -892,6 +1036,73 @@ fn prefer_gl_on_nvidia() {
     // only one reading the environment (the engine and the dev client start
     // with the window).
     unsafe { std::env::set_var("GSK_RENDERER", "ngl") };
+}
+
+/// Keeps GTK off the desktop portal for the run when none runs at start.
+/// GTK asks the portal synchronously while it starts (its settings, the
+/// version of the interfaces it registers the app id with and watches the
+/// session through), and when the portal is only activatable each ask
+/// waits for the bus to start it: ~70 ms of `gtk_init` where its start
+/// fails, and the portal's start time right after login, against ~4 ms
+/// with one running. Turning off single interfaces is not enough: the app
+/// id registration asks whatever portal GTK uses first.
+///
+/// Without it GTK uses its own file chooser, opens URIs through GIO and
+/// keeps its default font and cursor settings for the run. The color
+/// scheme still follows the portal: `crate::system` reads it, starting the
+/// portal, and follows its changes off the start's critical path; so do
+/// global shortcuts (`crate::global_shortcut`). `gtk_disable_portals` is
+/// GTK 4.18's: before it GTK waits as it did.
+fn skip_idle_portal() {
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    // A sandboxed app always reaches the portal through the sandbox's bus;
+    // `GDK_DEBUG` decides for GTK when it names the portals.
+    if std::path::Path::new("/.flatpak-info").exists()
+        || std::env::var("GDK_DEBUG").is_ok_and(|d| d.contains("portals"))
+    {
+        return;
+    }
+    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE)
+    else {
+        return;
+    };
+    // `NameHasOwner` answers from the bus itself, without starting anything.
+    let owned = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(PORTAL,).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gtk::gio::DBusCallFlags::NONE,
+            1000,
+            gtk::gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|reply| reply.get::<(bool,)>())
+        .is_none_or(|(owned,)| owned);
+    if owned {
+        return;
+    }
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: a null handle is glibc's `RTLD_DEFAULT` (the process' loaded
+    // libraries, GTK's among them).
+    let disable = unsafe { dlsym(std::ptr::null_mut(), c"gtk_disable_portals".as_ptr()) };
+    if disable.is_null() {
+        return;
+    }
+    // SAFETY: `void gtk_disable_portals (void)`, called before GTK starts.
+    unsafe {
+        let disable: unsafe extern "C" fn() = std::mem::transmute(disable);
+        disable();
+    }
 }
 
 /// Gives the app the `XDG_DATA_DIRS` a desktop session would when whatever
@@ -1132,6 +1343,46 @@ mod desktop_entry_tests {
         );
     }
 
+    /// A plain JS root (`mount`, no `<Window>`) loaded into an embedded
+    /// view renders in that view and opens no window of its own, as on
+    /// macOS (#4143).
+    #[cfg(feature = "js")]
+    #[test]
+    fn an_embedded_view_mounts_a_plain_js_root_inline() {
+        const BUNDLE: &str = r##"
+import { element, prop } from "nsh:rt";
+import { mount } from "nsh";
+mount(() => {
+    const root = element("view");
+    prop(root, "style", { flex: 1, backgroundColor: "#ff0000" });
+    return root;
+});
+"##;
+        crate::gtk_test::run(|| {
+            let toplevels = || gtk::Window::list_toplevels().len();
+            let host = gtk::Window::new();
+            let view = AppView::new(AppOptions::default());
+            host.set_child(Some(&view.widget()));
+            host.present();
+            let before = toplevels();
+            view.load(Bundle::source(BUNDLE.to_owned()).into());
+            let surface = view.surface.clone();
+            assert!(
+                crate::gtk_test::wait_until(|| surface.root.first_child().is_some()),
+                "the root mounts in the embedded view"
+            );
+            // Let a detached window, were one opened, show up.
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            crate::gtk_test::wait_until(|| std::time::Instant::now() >= until);
+            assert!(
+                surface.windows.borrow().is_empty(),
+                "no window of the app's"
+            );
+            assert_eq!(toplevels(), before, "no new toplevel window");
+            host.destroy();
+        });
+    }
+
     #[test]
     fn only_the_standalone_apps_view_has_a_login_item() {
         crate::gtk_test::run(|| {
@@ -1150,10 +1401,17 @@ mod desktop_entry_tests {
             assert!(embedded.login_item(&options).is_none());
             // `run_app`'s own view, when its runner turns it on.
             let standalone = AppView::new(options.clone());
-            standalone.standalone.set(true);
+            standalone.surface.standalone.set(true);
             assert!(standalone.login_item(&options).is_some());
             assert!(standalone.login_item(&AppOptions::default()).is_none());
             STANDALONE.with(|s| s.borrow_mut().take());
         });
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

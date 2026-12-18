@@ -20,18 +20,23 @@
 //! The Host the window's client reaches: the one `maka desktop` admitted,
 //! then, after that one stops, whichever Host serves the Root next.
 
-use maka_host_runtime::application::host::Client as HostClient;
-use maka_workbench::bindings::Bindings;
+use maka_event_log::root::RootLocation;
+use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
+use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::runtime::Handle;
-#[cfg(not(windows))]
 use uuid::Uuid;
 
-/// How long a check waits for the Host to answer.
+/// How long a check waits for the Host to answer. On Windows this must strictly
+/// exceed `maka_host_runtime::ipc::windows`'s 2s `PIPE_BUSY_TIMEOUT` so a
+/// retiring Host draining active pipe handles resolves to `ConnectionRefused`
+/// (`false`) instead of expiring the outer timeout (`true`).
+#[cfg(windows)]
+const STATUS_LIMIT: Duration = Duration::from_secs(3);
 #[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
@@ -42,9 +47,7 @@ pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 pub struct Connection {
     pub bindings: Bindings,
     pub config: EngineConfig,
-    #[cfg(not(windows))]
     pub endpoint: PathBuf,
-    #[cfg(not(windows))]
     pub epoch: Uuid,
 }
 
@@ -52,74 +55,107 @@ impl Connection {
     /// Admits the Host client and sets the workbench up on it.
     pub async fn admit(
         host: HostClient,
-        #[cfg(not(windows))] endpoint: PathBuf,
-        root: &Path,
+        endpoint: PathBuf,
+        root: &RootLocation,
         runtime: Handle,
     ) -> Result<Self, String> {
-        #[cfg(not(windows))]
         let epoch = host.epoch();
-        let (client, directory) = maka_workbench::host::admit(host, root, "desktop").await?;
-        Ok(Self::mount(
-            client,
-            directory,
-            #[cfg(not(windows))]
-            endpoint,
-            #[cfg(not(windows))]
-            epoch,
+        let (client, directory) = maka_workbench::host::admit_in(
+            host,
+            root.root_id(),
+            root.canonical_path().join("clients"),
+            "desktop",
+        )
+        .await?;
+        let mut media_roots = vec![root.canonical_path().join("plugin-data")];
+        if let Some(cache) = maka_workbench::note_asset_cache_dir() {
+            media_roots.push(cache);
+        }
+        let bindings =
+            Bindings::with_host_filesystem(client, runtime.clone(), HostFilesystem::Native);
+        bindings.attach_ssh_onboarding(std::sync::Arc::new(
+            crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
+        ));
+        let mut config = maka_workbench::configuration_with_media_roots(
+            bindings.registry(None),
             runtime,
-        ))
-    }
-
-    #[cfg(windows)]
-    pub async fn admit_wsl(
-        host: HostClient,
-        root: &str,
-        directory: PathBuf,
-        runtime: Handle,
-    ) -> Result<Self, String> {
-        let (client, directory) =
-            maka_workbench::host::admit_in(host, root, directory, "desktop").await?;
-        let mut connection = Self::mount(client, directory, runtime);
-        connection.config.context = connection
-            .config
-            .context
-            .with(maka_workbench::RemoteHostFilesystem);
-        Ok(connection)
-    }
-
-    fn mount(
-        client: maka_app_client::Client,
-        directory: PathBuf,
-        #[cfg(not(windows))] endpoint: PathBuf,
-        #[cfg(not(windows))] epoch: Uuid,
-        runtime: Handle,
-    ) -> Self {
-        let bindings = Bindings::new(client, runtime.clone());
-        let mut config = maka_workbench::configuration(bindings.registry(None), runtime);
+            media_roots,
+        );
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
         config.chunk_loader = Some(bindings.chunk_loader());
-        Self {
+        Ok(Self {
             bindings,
             config,
-            #[cfg(not(windows))]
             endpoint,
-            #[cfg(not(windows))]
             epoch,
-        }
+        })
     }
 }
 
 /// Whether the Host at `endpoint` with `epoch` runs and is not closing. A
 /// Host that does not answer within [`STATUS_LIMIT`] counts as running: only
 /// one that is gone, replaced or closing has stopped.
-#[cfg(not(windows))]
 pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     match tokio::time::timeout(STATUS_LIMIT, HostClient::status(endpoint, Some(epoch))).await {
         Ok(status) => status.is_ok_and(|status| !status.closing && !status.closed),
         Err(_) => true,
     }
+}
+
+/// Connects to the initial Host named by `target`, using the finite startup
+/// helper when the caller handed off only a Root and launcher.
+#[cfg(not(windows))]
+pub async fn connect_initial(
+    target: crate::Target,
+    runtime: Handle,
+) -> Result<(Connection, Root), String> {
+    let (host, root, endpoint, _) = connect_resolved(&target).await?;
+    let connection = Connection::admit(host, endpoint, &root, runtime).await?;
+    let root = Root::new(target.root, root.root_id().to_owned(), target.launcher);
+    Ok((connection, root))
+}
+
+pub(crate) async fn connect_resolved(
+    target: &crate::Target,
+) -> Result<(HostClient, RootLocation, PathBuf, uuid::Uuid), String> {
+    let (host, endpoint, epoch) = match &target.host {
+        crate::TargetHost::Connected { endpoint, epoch } => {
+            let host = HostClient::connect(endpoint, Some(*epoch)).await?;
+            (host, endpoint.clone(), *epoch)
+        }
+        crate::TargetHost::Ensure => {
+            let mut host = startup::connect_root(&target.launcher, &target.root).await?;
+            let epoch = host.epoch();
+            let endpoint = match discovery::read(&target.root) {
+                Ok(registered) if registered.host_epoch == epoch => registered.endpoint,
+                other => {
+                    let error = match other {
+                        Ok(_) => "the Host changed while the desktop connected".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    return Err(match host.close().await {
+                        Ok(()) => error,
+                        Err(cleanup) => format!("{error}; desktop Host cleanup: {cleanup}"),
+                    });
+                }
+            };
+            (host, endpoint, epoch)
+        }
+    };
+    let root = match maka_event_log::root::resolve(&target.root) {
+        Ok(root) => root,
+        Err(error) => {
+            let mut host = host;
+            let error = format!("{}: {error}", target.root.display());
+            return Err(match host.close().await {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; desktop Host cleanup: {cleanup}"),
+            });
+        }
+    };
+    Ok((host, root, endpoint, epoch))
 }
 
 /// The explicit desktop quit reaches the exact Host even after a desktop reconnect.
@@ -129,7 +165,7 @@ pub async fn quit(bindings: Bindings) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// Closes `bindings` for good, within [`DETACH_LIMIT`]. A failure is reported
 /// only while their Host runs: one that stopped has no client left to detach.
 pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
@@ -143,7 +179,5 @@ pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
     }
 }
 
-#[cfg(not(windows))]
 mod reconnect;
-#[cfg(not(windows))]
 pub use reconnect::{Root, stopped};

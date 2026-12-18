@@ -29,7 +29,7 @@
 | 存储与状态折叠 | [`state/`](state/src/lib.rs) | `RootStore` 上的 SQLite 迁移、原子事实写入、历史快照、FTS/Recall 索引与同事务确定性状态投影 |
 | 执行循环与沙箱单元 | [`engine/`](engine/src/lib.rs)、[`tools/`](tools/src/lib.rs)、[`tool-catalog/`](tool-catalog/src/lib.rs) | 基于义务前沿（Obligation Frontier）的调谐驱动、上下文压缩，以及 V8/Python Code Mode 执行单元 |
 | 模型协议与 MCP | [`provider-protocol/`](provider-protocol/src/lib.rs)、[`model/`](model/src/lib.rs)、[`providers/`](providers/src/lib.rs)、[`mcp/`](mcp/src/lib.rs) | 纯 Rust 实现的 OpenAI Responses / Chat Completions / Anthropic Messages 协议栈、OAuth/API Key 提供商，以及基于 `rmcp` 的 stdio / Streamable HTTP 客户端 |
-| 扩展能力模块 | [`assistant/`](assistant/src/lib.rs)、[`goal/`](goal/src/lib.rs)、[`scheduler/`](scheduler/engine/src/lib.rs)、[`session-title/`](session-title/src/lib.rs)、[`session-recap/`](session-recap/src/lib.rs)、[`session-import/`](session-import/src/lib.rs)、[`insights/`](insights/src/lib.rs)、[`acp-executor/`](acp-executor/native/src/lib.rs) | 系统提示词与 Recall 检索、持久 Goal 循环、定时任务、自动标题、会话回顾/导入、统计分析与独立 ACP 执行器 |
+| 扩展能力模块 | [`assistant/`](assistant/src/lib.rs)、[`goal/`](goal/src/lib.rs)、[`scheduler/`](scheduler/engine/src/lib.rs)、[`session-title/`](session-title/src/lib.rs)、[`session-import/`](session-import/src/lib.rs)、[`insights/`](insights/src/lib.rs)、[`acp-executor/`](acp-executor/native/src/lib.rs) | 系统提示词与 Recall 检索、持久 Goal 循环、定时任务、自动标题、会话导入、统计分析与独立 ACP 执行器 |
 | 原生运行时宿主 | [`authority/`](authority/src/lib.rs)、[`native/`](native/src/lib.rs) | 活跃实例租约、工作区权限求交、RPC 服务路由、`Session*` 工具实现以及内置外部 CLI 驱动 |
 
 ## 会话、Room 与协同工具
@@ -38,13 +38,25 @@
 
 - **`Read("maka://session/<id>")`** — 直接把任意可读会话或 Room 渲染为精炼的 Markdown 对话摘要（跨页翻阅自动锚定同一 `through` 水位线），工具大输出按需通过 `maka://session/<id>/tool-results/<event-id>` 无损调阅。
 - **`SessionList` / `SessionRead`** — 检索会话，或单次读取会话元数据、当前/最近一次 `RunId` 状态、阻塞原因、待处理审批、排队消息与分页历史。
-- **`SessionCreate`** — 创建 Agent 会话或共享 Room（`kind: "room"`），支持 `forkFrom` 分支、托管 Git `worktree` 隔离或直接套用子 Agent 预设 `presetId`。
+- **`SessionCreate`** — 创建 Agent 会话或共享 Room（`kind: "room"`），支持 `forkFrom` 分支、托管 Git `worktree` 隔离或通过 `role` 直接套用 Agent Role。
 - **`SessionSend`** — 向 Room 发言（原子提交 `@mentions` 与 `replyTo`）或向 Agent 会话发消息/插话引导（Steer）。Agent 派发给子会话的消息默认开启 `onComplete: "notify_caller"`，完工后自动携带 `<worker_result>` 结论摘要唤醒调用方。
 - **`SessionRespond` / `SessionStop` / `SessionManage`** — 回复子会话提问与权限请求、终止运行、编辑待发队列、续跑已结束的原生模型轮次，以及改名/归档/恢复/删除会话。
+
+### 断线后重试提交消息
+
+用 `agent.submitMessage` 把消息排入队列，不会改变当前轮次的执行。`queued` 表示 Host 已受理，不代表消息已送达或 Agent 已回复。省略 `idempotencyKey` 或传 `null` 时，每次调用都独立提交。
+
+断线后，在同一会话重试时使用原键。如果原消息还在排队或已经送达，Host 返回 `duplicate` 和原消息 ID，不会重复入队。如果原消息在送达前被取消，用原键重试会重新入队，拿到新的消息 ID。`agent.lookupSubmission` 必须传键，只返回排队中或已送达的消息 ID；没有则返回 `null`。
+
+要撤回排队的消息，用 `sessionId` 和 `messageId` 调用 `agent.withdrawSubmission`。返回 `cancelled` 表示消息在送达前已取消，返回 `delivered` 表示已经送达、无法撤回。会话内找不到该消息 ID 会报错，不算取消成功。
+
+这些方法是公开的 Agent service 接口，不是 ACP 专属权限。幂等键在目标会话内共享，不是密钥，也不能证明调用方身份。Host 独立检查方法 grant 和目标会话的控制、执行权限。自定义 Host 如果显式列举允许的方法，需要按需授权。
 
 ## 记忆记录（Memory）
 
 用户可控的记忆接口（[`api/src/contract/memory.rs`](api/src/contract/memory.rs) 中的 `memories`、`memory`、`memoryHistory`、`changeMemory`、`memorySource` 与 `memoryEvidence`）在个人或项目作用域内管理持久化记忆。更新采用版本 CAS；抑制（Suppress）记录会将其从常规读取与历史展示中隐藏，同时保留底层审计记录。模型侧读取需同时具备有效执行权限并开启偏好设置中的 `memory.enabled` 与 `memory.agentReadEnabled`（关闭模型读取不影响用户管理）。客户端可通过 `changeMemory.add_evidence` 为断言绑定经校验的会话原文片段；会话创建参数 `create.incognito` 则声明由派生会话继承的不可变记忆隐私边界。
+
+自动压缩和模型标记的 Run 共用后台提取队列。
 
 ## 主动发现
 
@@ -54,9 +66,9 @@
 
 参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 测试](native/src/owner/driver/tests/model_recovery/discovery.rs)。
 
-## 子 Agent 预设（Subagent Presets）
+## Agent 角色（Agent Roles）
 
-可复用的子 Agent 角色定义在 [`api/src/preset.rs`](api/src/preset.rs)（对模型暴露为 `SubagentPresetList/Read/Create/Update/Delete`），持久化角色名、用途描述、专属指令、目标模型与思考强度。修改与删除通过 `expectedRevision` 做并发保护并走 Host 操作日志原子提交；在 `SessionCreate` 传入 `presetId` 即可按预设拉起子会话。
+文件驱动的统一 Agent 角色定义在 [`api/src/role.rs`](api/src/role.rs)（提供 `roles`、`watchRoles`、`role`、`saveRole`、`deleteRole` 接口，Bot 通过精简的 `AgentRole` 工具管理，普通会话直接读写 Markdown 文件）。角色以带 YAML frontmatter 的 Markdown 文件存放，按项目优先于个人的 4 级顺序发现：`<workspace>/.maka/agents/<slug>.md`、`<workspace>/.agents/agents/<slug>.md`、`~/.maka/agents/<slug>.md`、`~/.agents/agents/<slug>.md`。角色可声明原生模型或外部执行器（缺省继承当前/父会话或全局默认）、单调受限于调用方上限的权限（`inherit` / `read_only` / `workspace_write`）、工作区模式（`same` / `worktree`）、关联 `skills` 以及指令正文；在单聊、Room 或委派子会话创建时冻结为不可变的 `AppliedRole` 快照，并在 fork 与 checkpoint handoff 中完整保留。
 
 ## MCP 服务接入
 

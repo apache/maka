@@ -24,23 +24,26 @@ publish.workspace = true
 
 [dependencies]
 maka-plugin-core.workspace = true
-bytes = "1.12.1"
+bytes = "1.12.2"
 maka-agent-facts.workspace = true
 maka-agent-ports.workspace = true
 maka-capabilities.workspace = true
 maka-providers.workspace = true
 uuid.workspace = true
-hyper = { version = "1.12.0", default-features = false }
+h2 = "0.4.20"
+hyper = { version = "1.13.0", default-features = false }
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 maka-provider-protocol.workspace = true
 sha2.workspace = true
 jiff.workspace = true
-regex = "1.13.1"
+regex = "1.13.2"
 base64 = "0.23.1"
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest = { workspace = true, features = ["form", "stream"] }
+imagesize.workspace = true
+reqwest = { workspace = true, features = ["form", "multipart", "stream"] }
 maka-network.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -48,5 +51,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+zstd.workspace = true
 maka-mock-ai.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }

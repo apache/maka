@@ -31,6 +31,19 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
     cache::FrameGuard::begin()
 }
 
+/// Drops cached decoration bitmaps and pooled offscreen device contexts.
+pub(crate) fn clear_caches() {
+    cache::clear();
+    layer::clear();
+}
+
+/// Drops every thread-local Direct2D resource cached by decoration drawing.
+pub(crate) fn clear_thread_cache() {
+    clear_caches();
+    gradient::clear_thread_cache();
+    let _ = STROKES.try_with(|s| s.borrow_mut().take());
+}
+
 use std::{cell::RefCell, hash::Hasher};
 
 use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};
@@ -46,10 +59,11 @@ use windows::{
             },
             D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_TARGET,
             D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-            D2D1_DASH_STYLE_CUSTOM, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER,
-            D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext,
-            ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink, ID2D1Image, ID2D1StrokeStyle,
+            D2D1_DASH_STYLE_CUSTOM, D2D1_EXTEND_MODE_CLAMP, D2D1_IMAGE_BRUSH_PROPERTIES,
+            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
+            D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
+            ID2D1GeometrySink, ID2D1Image, ID2D1StrokeStyle,
         },
         Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     },
@@ -134,6 +148,44 @@ pub(crate) fn outset(state: &ViewState) -> f32 {
     o.ceil()
 }
 
+/// True if the view has a `maskImage`.
+pub(crate) fn masked(state: &ViewState) -> bool {
+    state
+        .style
+        .effects
+        .as_ref()
+        .is_some_and(|e| !e.mask_images.is_empty())
+}
+
+/// The brush whose alpha masks the view (in its coordinates): the topmost
+/// gradient of its `maskImage`, as the other backends draw it. `None` when
+/// the mask lets nothing through (an empty box) or could not be made; the
+/// view then draws nothing, as an all-transparent mask hides it.
+pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
+    let g = state.style.effects.as_ref()?.mask_images.first()?;
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    match gradient::paint(cx, g, w, h)? {
+        Paint::Brush(brush) => Some(brush),
+        // A conic gradient's bitmap covers the box in its points.
+        Paint::Bitmap(baked) => {
+            let props = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: rect_f(0.0, 0.0, baked.width, baked.height),
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let image: ID2D1Image = baked.bitmap.cast().ok()?;
+            // SAFETY: a COM call on the live context with a live image.
+            let brush = unsafe { cx.dc.CreateImageBrush(&image, &props, None) }
+                .map_err(|err| log::debug!("decor: mask brush not made: {err}"))
+                .ok()?;
+            // SAFETY: a COM call on a live brush.
+            unsafe { brush.SetTransform(&Matrix3x2::translation(baked.x, baked.y)) };
+            brush.cast().ok()
+        }
+    }
+}
+
 /// True if the view is drawn offscreen and composited as one image
 /// ([`draw_layered`]): it has filters or a blend mode.
 pub(crate) fn layered(state: &ViewState) -> bool {
@@ -207,9 +259,24 @@ pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     cx.set_transform(world);
 }
 
+/// Window-space rectangle read behind a view of size `(w, h)` with a
+/// `backdropFilter` whose blur/outset is `outset` DIPs under `world`, shared
+/// between backdrop capture and partial-damage expansion.
+pub(crate) fn backdrop_filter_bounds(
+    world: &crate::geom::Mat4,
+    w: f32,
+    h: f32,
+    outset: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let lin = layer::linear(world);
+    let o = outset * layer::length_scale(&lin);
+    let (x, y, bw, bh) = world.bounds(0.0, 0.0, w, h)?;
+    Some((x - o, y - o, bw + 2.0 * o, bh + 2.0 * o))
+}
+
 /// Draws the view's backdrop filter: what the window drew behind it,
 /// filtered, inside its rounded bounds.
-pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
+pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, state: &ViewState) {
     #[cfg(test)]
     probe::count(state.id, |counts| counts.backdrops += 1);
     if !cx.backdrop {
@@ -225,14 +292,17 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    if cx.records && !cx.filter_readers.iter().any(|v| v == view) {
+        cx.filter_readers.push(view.clone());
+    }
     let world = cx.transform;
     let lin = layer::linear(&world);
-    // What lies around the bounds blurs into them.
-    let o = layer::filters_outset(&e.backdrop_filters) * layer::length_scale(&lin);
-    let Some((x, y, bw, bh)) = world.bounds(0.0, 0.0, w, h) else {
+    let Some((rx, ry, rw, rh)) =
+        backdrop_filter_bounds(&world, w, h, layer::filters_outset(&e.backdrop_filters))
+    else {
         return;
     };
-    let Some((back, bx, by)) = layer::backdrop(cx, x - o, y - o, bw + 2.0 * o, bh + 2.0 * o) else {
+    let Some((back, bx, by)) = layer::backdrop(cx, rx, ry, rw, rh) else {
         return;
     };
     let image = match layer::apply_filters(cx.dc, back, &e.backdrop_filters, &lin, true) {
@@ -259,9 +329,53 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     cx.pop();
 }
 
+/// True when `state` has at least one visible outer `boxShadow`.
+pub(crate) fn has_outer_shadows(state: &ViewState) -> bool {
+    state
+        .style
+        .effects
+        .as_deref()
+        .is_some_and(|e| e.box_shadows.iter().any(|b| !b.inset && b.is_visible()))
+}
+
+/// Draws only the view's outer `boxShadow` layers (outside its box bounds).
+pub(crate) fn draw_outer_shadows(cx: &mut DrawCx<'_>, state: &ViewState) {
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(e) = state.style.effects.as_deref() else {
+        return;
+    };
+    let radii = state.radii();
+    // CSS lists the top layer first.
+    for b in e.box_shadows.iter().rev() {
+        if !b.inset && b.is_visible() {
+            #[cfg(test)]
+            probe::count(state.id, |counts| counts.shadows += 1);
+            let spec = ShadowSpec {
+                dx: b.offset_x.0,
+                dy: b.offset_y.0,
+                spread: b.spread.0,
+                blur: b.blur.0.max(0.0),
+                color: b.color,
+                cut: true,
+            };
+            outer_shadow(cx, w, h, radii, &spec);
+        }
+    }
+}
+
 /// Draws the view's shadows, background color, gradients and inset
 /// shadows, under its content.
 pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
+    draw_outer_shadows(cx, state);
+    draw_background_interior(cx, state);
+}
+
+/// Draws the view's interior background color, gradients, and inset shadows
+/// (without outer `boxShadow` layers).
+pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     #[cfg(test)]
     probe::count(state.id, |counts| counts.backgrounds += 1);
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -270,25 +384,6 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
-
-    if let Some(e) = effects {
-        // CSS lists the top layer first.
-        for b in e.box_shadows.iter().rev() {
-            if !b.inset && b.is_visible() {
-                #[cfg(test)]
-                probe::count(state.id, |counts| counts.shadows += 1);
-                let spec = ShadowSpec {
-                    dx: b.offset_x.0,
-                    dy: b.offset_y.0,
-                    spread: b.spread.0,
-                    blur: b.blur.0.max(0.0),
-                    color: b.color,
-                    cut: true,
-                };
-                outer_shadow(cx, w, h, radii, &spec);
-            }
-        }
-    }
 
     let bg = state.background();
     let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
@@ -355,7 +450,7 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
 /// edge, and the two partial coverages stacked let the background show
 /// outside the border at the corners. Anything else is filled to the
 /// border box, as CSS's `background-clip: border-box`.
-fn under_border(state: &ViewState) -> f32 {
+pub(crate) fn under_border(state: &ViewState) -> f32 {
     if !state.radii().iter().any(|&r| r > 0.0) {
         return 0.0;
     }
@@ -548,8 +643,70 @@ fn bake_scale(r: Bounds<Points>, scale: f32) -> f32 {
         .min(MAX_BAKE / r.size.height.0.max(1.0))
 }
 
+/// The side, at most `side`, of a box an outer shadow is baked for: past
+/// `reach` points from both of its edges (corner radii, blur, offset and
+/// spread) a shadow of a rounded box is the same along that axis, so a box
+/// a little wider than `2 * reach` holds every distinct column (row) and
+/// the bitmap is stretched in between when drawn ([`draw_sliced`]). The
+/// difference to `side` is whole pixels at `scale`, so both boxes snap the
+/// same way.
+fn compact_side(side: f32, reach: f32, scale: f32) -> f32 {
+    let want = 2.0 * reach + 4.0;
+    if side <= want + 8.0 {
+        return side;
+    }
+    side - ((side - want) * scale).floor() / scale
+}
+
+/// Draws `b`, baked for a box `cw` x `ch` points, as the shadow of a box
+/// `w` x `h`: its corners as they are, its middle column and row
+/// stretched over the difference.
+fn draw_sliced(cx: &DrawCx<'_>, b: &Baked, cw: f32, ch: f32, w: f32, h: f32, scale: f32) {
+    // Source and destination spans along one axis, in points from the
+    // bitmap's origin; the split points are whole pixels.
+    fn spans(len: f32, compact: f32, full: f32, scale: f32) -> Vec<(f32, f32, f32, f32)> {
+        let grow = full - compact;
+        if grow <= 0.0 {
+            return vec![(0.0, len, 0.0, len)];
+        }
+        let mid = ((len / 2.0) * scale).floor() / scale;
+        let one = 1.0 / scale;
+        vec![
+            (0.0, mid, 0.0, mid),
+            (mid, mid + one, mid, mid + one + grow),
+            (mid + one, len, mid + one + grow, len + grow),
+        ]
+    }
+    let xs = spans(b.width, cw, w, scale);
+    let ys = spans(b.height, ch, h, scale);
+    for &(sy0, sy1, dy0, dy1) in &ys {
+        for &(sx0, sx1, dx0, dx1) in &xs {
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &b.bitmap,
+                    Some(&rect_f(b.x + dx0, b.y + dy0, dx1 - dx0, dy1 - dy0)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&rect_f(sx0, sy0, sx1 - sx0, sy1 - sy0)),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// Draws an outer shadow of the `w` x `h` box with `radii`.
 fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowSpec) {
+    let (fw, fh) = (w, h);
+    let corner = radii
+        .into_iter()
+        .map(|r| r.max(grown(r, spec.spread)))
+        .fold(0.0_f32, f32::max);
+    let extra = (3.0 * spec.blur / 2.0).ceil() + spec.spread.abs() + 2.0 + corner;
+    let full_scale = cx.scale;
+    let w = compact_side(fw, extra + spec.dx.abs(), full_scale);
+    let h = compact_side(fh, extra + spec.dy.abs(), full_scale);
     let s = spec.spread;
     let shape = rect(spec.dx - s, spec.dy - s, w + 2.0 * s, h + 2.0 * s);
     if shape.size.width.0 <= 0.0 || shape.size.height.0 <= 0.0 {
@@ -591,7 +748,11 @@ fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowS
         )
     });
     if let Some(b) = baked {
-        draw_baked(cx, &b);
+        if (w, h) == (fw, fh) {
+            draw_baked(cx, &b);
+        } else {
+            draw_sliced(cx, &b, w, h, fw, fh, scale);
+        }
     }
 }
 
@@ -1137,13 +1298,6 @@ struct StrokeStyles {
 
 thread_local! {
     static STROKES: RefCell<Option<StrokeStyles>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn clear_thread_cache() {
-    cache::clear_thread_cache();
-    gradient::clear_thread_cache();
-    layer::clear_thread_cache();
-    let _ = STROKES.try_with(|s| s.borrow_mut().take());
 }
 
 /// The stroke style of a dashed or dotted line (`None` for solid lines,

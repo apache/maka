@@ -5,7 +5,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
   const questions = ["onStartShouldSetResponder","onMoveShouldSetResponder"];
   const responderNames = ["onResponderGrant","onResponderReject","onResponderStart","onResponderMove","onResponderEnd","onResponderRelease","onResponderTerminate","onResponderTerminationRequest"];
   const names = new Set([...raw,...raw.map(n=>n+"Capture"),...questions,...questions.map(n=>n+"Capture"),...responderNames]);
-  const handlers=new WeakMap(),gated=new WeakSet(),paths=new Map();
+  const handlers=new WeakMap(),owners=new WeakMap(),gated=new WeakSet(),paths=new Map();
   let responder=null,blocks=false,nextState=0;
   const call=(op,args)=>{if(!live())throw new Error("the app was disposed");const result=invoke(op,args);wake();return result;};
   const finalizer=new FinalizationRegistry(id=>{if(live())call(702,[id]);});
@@ -14,7 +14,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
   const update=(holder,event,reset=false)=>call(701,[holder.id,event,reset]);
   const node=id=>values.nodes.get(id)?.deref();
   const handler=(id,name)=>handlers.get(node(id))?.get(name);
-  const run=(id,name,...args)=>{const fn=handler(id,name);return fn?.(...args);};
+  const run=(id,name,...args)=>{const fn=handler(id,name);if(fn)return reactive.runWithOwner(owners.get(node(id)),()=>reactive.protect(()=>fn(...args)));};
   const command=(id,name,value)=>call(314,[id,name,value]);
   const release=()=>{responder=null;if(blocks){blocks=false;command(1,"clearJsResponder");}};
   const takeOver=(id,event)=>{
@@ -33,7 +33,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
       for(const id of ids){if(gated.has(node(id)))continue;if(run(id,name,event,negotiation)===true){if(id!==responder)takeOver(id,event);return;}}
     }
   };
-  const point=p=>{const {identifier,target,pageX,pageY,locationX,locationY,timestamp,pointerType,pressure,tiltX,tiltY}=p;return {identifier,target,pageX,pageY,locationX,locationY,timestamp,pointerType,pressure,tiltX,tiltY};};
+  const point=p=>{const {identifier,target,pageX,pageY,locationX,locationY,timestamp,pointerType,pressure,tiltX,tiltY,eraser,barrel,coalesced}=p;return {identifier,target,pageX,pageY,locationX,locationY,timestamp,pointerType,pressure,tiltX,tiltY,eraser,barrel,coalesced};};
   const dispatch=touch=>reactive.batch(()=>reactive.untracked(()=>{
     const lifted=touch.phase==="end"||touch.phase==="cancel";
     for(const p of touch.points)if(touch.phase==="start"&&p.changed)paths.set(p.identifier,p.path.filter(id=>handlers.get(node(id))?.size));
@@ -74,7 +74,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
     }};
   }};
   return {PanResponder,isProp:name=>names.has(name),gate(node,value){if(value==null)gated.delete(node);else gated.add(node);},
-    set(node,name,value){let map=handlers.get(node);if(!map)handlers.set(node,map=new Map());if(typeof value==="function")map.set(name,value);else map.delete(name);dom.listen(node,"onTouch",map.size?()=>{}:undefined);},
+    set(node,name,value,owner){let map=handlers.get(node);if(!map)handlers.set(node,map=new Map());if(typeof value==="function"){map.set(name,value);owners.set(node,owner);}else map.delete(name);dom.listen(node,"onTouch",map.size?()=>{}:undefined);},
     dispatch,
   };
 }

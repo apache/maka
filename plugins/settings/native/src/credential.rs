@@ -291,6 +291,7 @@ async fn enroll(
         let network = ticket.network_configuration();
         let policy =
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
                 .map_err(|_| "settings_network_unavailable")?;
         maka_model::provider_transport(&policy).map_err(|_| "settings_network_unavailable")?
     } else {
@@ -364,7 +365,9 @@ async fn authenticate(
                     provider::Error::AuthenticationRequired => {
                         (LoginFailure::Expired, String::new())
                     }
-                    provider::Error::Transport(_) | provider::Error::Http(_) => {
+                    provider::Error::Transport(_)
+                    | provider::Error::Http(_)
+                    | provider::Error::RateLimited { .. } => {
                         (LoginFailure::Transport, String::new())
                     }
                     provider::Error::Rejected(message) => (LoginFailure::Authentication, message),

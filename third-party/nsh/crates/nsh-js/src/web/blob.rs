@@ -59,8 +59,7 @@ impl Blob {
         self.end - self.start
     }
 
-    /// The blob's bytes for an image source: shared with the blob, not
-    /// copied, so revoking its URL or collecting it leaves the image whole.
+    /// The shared blob bytes outlive the URL and JS object.
     pub(crate) fn image_data(&self) -> nsh_core::ImageData {
         if self.start == 0 && self.end == self.bytes.len() {
             return self.bytes.clone();
@@ -292,7 +291,11 @@ native!(
     fn blob_text(cx, this, args) {
         js::promise_of(cx, || {
             let b = blob(cx, this)?.clone();
-            js::string(cx, &String::from_utf8_lossy(b.bytes()))
+            // File API §4.3.2 runs WHATWG UTF-8 decode, which strips at most one
+            // leading UTF-8 BOM (0xEF 0xBB 0xBF).
+            let bytes = b.bytes();
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            js::string(cx, &String::from_utf8_lossy(bytes))
         })
     }
 );
@@ -369,6 +372,10 @@ fn blob_urls<'a>(cx: Ctx) -> &'a mut BlobUrls {
 /// The blob `url` names (`blob:…`), if registered.
 pub(crate) fn resolve_blob_url(cx: Ctx, url: &str) -> Option<Blob> {
     find_blob_url(cx, url).map(|e| e.blob.clone())
+}
+
+pub(crate) fn resolve_blob_bytes(cx: Ctx, url: &str) -> Option<nsh_core::ImageData> {
+    Some(find_blob_url(cx, url)?.blob.image_data())
 }
 
 /// Gives the image source of `prop` its blob's bytes when it is a `blob:`
@@ -737,18 +744,37 @@ fn normalize_newlines(s: &str) -> String {
 }
 
 /// A parameter of a header value (`boundary=…`, `name="…"`).
+///
+/// Parses `;`-separated `key=value` parameters after the leading header value,
+/// preserving `;` inside double-quoted values and skipping empty or malformed
+/// segments. Double-quoted values are read verbatim up to the closing `"` (no
+/// backslash unescaping), matching `escape_header`'s HTML multipart encoding.
 pub(crate) fn header_param(value: &str, key: &str) -> Option<String> {
-    for part in value.split(';').skip(1) {
-        let (k, v) = part.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case(key) {
-            let v = v.trim();
-            return Some(
-                v.strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(v)
-                    .to_owned(),
-            );
+    let (_, mut rest) = value.split_once(';')?;
+    while let Some(idx) = rest.find(['=', ';']) {
+        if rest.as_bytes()[idx] == b';' {
+            rest = &rest[idx + 1..];
+            continue;
         }
+        let name = rest[..idx].trim();
+        let after_eq = rest[idx + 1..].trim_start();
+        let (val, next) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            match quoted.split_once('"') {
+                Some((val, trailing)) => {
+                    (val, trailing.split_once(';').map_or("", |(_, next)| next))
+                }
+                None => (quoted, ""),
+            }
+        } else {
+            match after_eq.split_once(';') {
+                Some((val, next)) => (val.trim_end(), next),
+                None => (after_eq.trim_end(), ""),
+            }
+        };
+        if !name.is_empty() && name.eq_ignore_ascii_case(key) {
+            return Some(val.to_owned());
+        }
+        rest = next;
     }
     None
 }
@@ -796,9 +822,8 @@ pub(crate) fn parse_multipart(
                 continue;
             };
             if k.trim().eq_ignore_ascii_case("content-disposition") {
-                let v = format!("x;{}", v.split_once(';').map_or("", |(_, rest)| rest));
-                name = header_param(&v, "name");
-                filename = header_param(&v, "filename");
+                name = header_param(v, "name");
+                filename = header_param(v, "filename");
             } else if k.trim().eq_ignore_ascii_case("content-type") {
                 mime = Some(v.trim().to_owned());
             }
@@ -925,3 +950,264 @@ interface BlobPropertyBag {
 
 type FormDataEntryValue = File | string;
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use nsh_core::Op;
+
+    fn run_async(host: &Host, body: &str) -> String {
+        host.eval_source(&format!(
+            "globalThis.done = (async () => {{ {body} }})().then((v) => {{ globalThis.result = JSON.stringify(v); }}, (e) => {{ globalThis.result = `ERR ${{e}} ${{e && e.stack}}`; }});"
+        ))
+        .unwrap();
+        for _ in 0..4 {
+            host.run_jobs();
+        }
+        host.eval_source(
+            "import { text as __text } from \"nsh:rt\";\n__text(String(globalThis.result));",
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        ops.into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::CreateText { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .expect("no output")
+    }
+
+    #[test]
+    fn header_param_handles_quoted_semicolons() {
+        let cd = r#"form-data; name="a;b"; filename="x;y.txt""#;
+        assert_eq!(header_param(cd, "name").as_deref(), Some("a;b"));
+        assert_eq!(header_param(cd, "filename").as_deref(), Some("x;y.txt"));
+
+        let multi = r#"form-data; name="a;b;c"; filename="x;y;z.txt""#;
+        assert_eq!(header_param(multi, "name").as_deref(), Some("a;b;c"));
+        assert_eq!(
+            header_param(multi, "filename").as_deref(),
+            Some("x;y;z.txt")
+        );
+
+        let embedded_key = r#"form-data; name="filename=fake"; filename="real.txt""#;
+        assert_eq!(
+            header_param(embedded_key, "name").as_deref(),
+            Some("filename=fake")
+        );
+        assert_eq!(
+            header_param(embedded_key, "filename").as_deref(),
+            Some("real.txt")
+        );
+
+        let embedded_semi_key = r#"form-data; name="a; filename=fake"; filename="real.txt""#;
+        assert_eq!(
+            header_param(embedded_semi_key, "name").as_deref(),
+            Some("a; filename=fake")
+        );
+        assert_eq!(
+            header_param(embedded_semi_key, "filename").as_deref(),
+            Some("real.txt")
+        );
+
+        let embedded_pct_quote = r#"form-data; name="a; filename=%22fake%22"; filename="real.txt""#;
+        assert_eq!(
+            header_param(embedded_pct_quote, "name").as_deref(),
+            Some("a; filename=%22fake%22")
+        );
+        assert_eq!(
+            header_param(embedded_pct_quote, "filename").as_deref(),
+            Some("real.txt")
+        );
+
+        assert_eq!(
+            header_param(r#"multipart/form-data; boundary="a;b;c""#, "boundary").as_deref(),
+            Some("a;b;c")
+        );
+    }
+
+    #[test]
+    fn header_param_skips_empty_and_malformed_segments() {
+        assert_eq!(
+            header_param("multipart/form-data; ; boundary=abc", "boundary").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            header_param("multipart/form-data;;;boundary=abc;;;", "boundary").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            header_param("multipart/form-data; bare; boundary=abc", "boundary").as_deref(),
+            Some("abc")
+        );
+        let cd = r#"form-data; name="a"; ; bare; filename="b.txt";"#;
+        assert_eq!(header_param(cd, "name").as_deref(), Some("a"));
+        assert_eq!(header_param(cd, "filename").as_deref(), Some("b.txt"));
+        assert_eq!(header_param(cd, "missing"), None);
+
+        assert_eq!(header_param("multipart/form-data; ; ;", "boundary"), None);
+        assert_eq!(
+            header_param("multipart/form-data; trailing;", "boundary"),
+            None
+        );
+        assert_eq!(header_param("multipart/form-data", "boundary"), None);
+        assert_eq!(header_param("", "boundary"), None);
+    }
+
+    #[test]
+    fn header_param_edge_cases() {
+        // Case-insensitive keys and unquoted values.
+        assert_eq!(
+            header_param("MULTIPART/FORM-DATA; BOUNDARY=abc", "boundary").as_deref(),
+            Some("abc")
+        );
+        let mixed = r#"form-data; NAME="a;b"; FileName="x;y.txt""#;
+        assert_eq!(header_param(mixed, "name").as_deref(), Some("a;b"));
+        assert_eq!(header_param(mixed, "filename").as_deref(), Some("x;y.txt"));
+
+        // Spaces around `=` and preservation of spaces inside quotes.
+        let spaced = r#"form-data; name = " a;b " ; filename = "x;y.txt" "#;
+        assert_eq!(header_param(spaced, "name").as_deref(), Some(" a;b "));
+        assert_eq!(header_param(spaced, "filename").as_deref(), Some("x;y.txt"));
+        assert_eq!(
+            header_param("multipart/form-data; boundary = abc ", "boundary").as_deref(),
+            Some("abc")
+        );
+
+        // Quoted and unquoted empty values.
+        let empty = r#"form-data; name=""; filename="""#;
+        assert_eq!(header_param(empty, "name").as_deref(), Some(""));
+        assert_eq!(header_param(empty, "filename").as_deref(), Some(""));
+        assert_eq!(
+            header_param("multipart/form-data; boundary=", "boundary").as_deref(),
+            Some("")
+        );
+
+        // Unclosed quotes are handled deterministically without panicking.
+        assert_eq!(
+            header_param(r#"form-data; name="unclosed"#, "name").as_deref(),
+            Some("unclosed")
+        );
+        assert_eq!(
+            header_param(r#"form-data; name="a;b"#, "name").as_deref(),
+            Some("a;b")
+        );
+        assert_eq!(header_param(r#"form-data; name="a;b"#, "filename"), None);
+        assert_eq!(
+            header_param(r#"form-data; name=""#, "name").as_deref(),
+            Some("")
+        );
+
+        // Backslashes and `%22` are kept verbatim (matching `escape_header`).
+        let slashes = r#"form-data; name="dir\"; filename="c:\a;b\file%22.txt""#;
+        assert_eq!(header_param(slashes, "name").as_deref(), Some(r"dir\"));
+        assert_eq!(
+            header_param(slashes, "filename").as_deref(),
+            Some(r"c:\a;b\file%22.txt")
+        );
+
+        // Stray quote in an unquoted value does not swallow later parameters.
+        assert_eq!(
+            header_param(
+                r#"multipart/form-data; x=foo"bar; boundary=abc"#,
+                "boundary"
+            )
+            .as_deref(),
+            Some("abc")
+        );
+
+        // Empty parameter names are ignored; UTF-8 values and duplicate keys work.
+        let utf8 = r#"form-data; =ignored; name="字段;一"; filename="文件;📄.txt""#;
+        assert_eq!(header_param(utf8, ""), None);
+        assert_eq!(header_param(utf8, "name").as_deref(), Some("字段;一"));
+        assert_eq!(
+            header_param(utf8, "filename").as_deref(),
+            Some("文件;📄.txt")
+        );
+        assert_eq!(
+            header_param(r#"form-data; name="first;1"; name="second;2""#, "name").as_deref(),
+            Some("first;1")
+        );
+    }
+
+    #[test]
+    fn multipart_form_data_roundtrip_with_semicolons_and_empty_segments() {
+        let host = Host::new().unwrap();
+        let out = run_async(
+            &host,
+            r#"
+            const fd = new FormData();
+            fd.append("a;b", "val1");
+            fd.append("field;1", new Blob(["hello"], { type: "text/plain" }), "x;y;z.txt");
+            fd.append("dir\\", new Blob(["win"], { type: "text/plain" }), "c:\\a;b\\end\\");
+            fd.append("name;filename=fake", new Blob(["ok"], { type: "text/plain" }), "real.txt");
+            const req = new Request("https://e.com/", { method: "POST", body: fd });
+            const back = await req.formData();
+
+            const body = [
+                "--test-boundary",
+                'Content-Disposition: form-data; ; name="p;1"; ; filename="f;1.txt";',
+                "Content-Type: text/plain",
+                "",
+                "payload",
+                "--test-boundary--",
+                "",
+            ].join("\r\n");
+            const resp = new Response(body, {
+                headers: { "content-type": "multipart/form-data; ; boundary=test-boundary;" },
+            });
+            const parsed = await resp.formData();
+
+            return [
+                back.get("a;b"),
+                back.get("field;1").name,
+                await back.get("field;1").text(),
+                back.get("dir\\").name,
+                await back.get("dir\\").text(),
+                back.get("name;filename=fake").name,
+                parsed.get("p;1").name,
+                await parsed.get("p;1").text(),
+            ];
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"["val1","x;y;z.txt","hello","c:\\a;b\\end\\","win","real.txt","f;1.txt","payload"]"#
+        );
+    }
+
+    #[test]
+    fn file_blob_bytes_share_storage_without_deriving_an_image_key() {
+        let host = crate::Host::new().unwrap();
+        let other = crate::Host::new().unwrap();
+        for size in [2, 16 * 1024 * 1024] {
+            host.eval_source(&format!(
+                "const bytes = new Uint8Array({size});
+                 bytes[bytes.length - 1] = 255;
+                 globalThis.fileUrl = URL.createObjectURL(new File([bytes], 'raw.bin',
+                   {{ type: 'application/octet-stream' }}));"
+            ))
+            .unwrap();
+            let (url, bytes) = host.with_raw(|cx| {
+                let url = blob_urls(cx).map.last().unwrap().url.clone();
+                let bytes = resolve_blob_bytes(cx, &url).unwrap();
+                let entry = find_blob_url(cx, &url).unwrap();
+                assert!(
+                    entry.image.is_none(),
+                    "file reads must not derive image cache keys"
+                );
+                assert_eq!(bytes.bytes().as_ptr(), entry.blob.bytes().as_ptr());
+                (url, bytes)
+            });
+            other.with_raw(|cx| assert!(resolve_blob_bytes(cx, &url).is_none()));
+            host.eval_source("URL.revokeObjectURL(fileUrl);").unwrap();
+            host.with_raw(|cx| assert!(resolve_blob_bytes(cx, &url).is_none()));
+            assert_eq!(bytes.bytes().len(), size);
+            assert_eq!(bytes.bytes()[0], 0);
+            assert_eq!(bytes.bytes()[size - 1], 255);
+        }
+    }
+}

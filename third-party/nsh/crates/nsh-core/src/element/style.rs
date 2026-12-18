@@ -795,6 +795,14 @@ impl Entries {
         Rc::make_mut(self.0.get_or_insert_default())
     }
 
+    /// Gives back the room a builder reserved past its declarations, when
+    /// this is the only copy.
+    fn shrink_to_fit(&mut self) {
+        if let Some(v) = self.0.as_mut().and_then(Rc::get_mut) {
+            v.shrink_to_fit();
+        }
+    }
+
     fn into_vec(self) -> Vec<(Variant, Declaration)> {
         self.0.map(Rc::unwrap_or_clone).unwrap_or_default()
     }
@@ -1000,10 +1008,26 @@ impl StyleRefinement {
         out
     }
 
+    /// Whether it holds the same declarations as `other`, not a copy.
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        matches!((&self.entries.0, &other.entries.0), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+    }
+
+    /// Itself with no room kept past its declarations: what a view keeps of
+    /// an element for as long as the element lives.
+    pub(crate) fn shrunk(mut self) -> Self {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self
+    }
+
     pub(crate) fn push(&mut self, decl: Declaration) {
-        // Elements take several declarations: no regrowth for the first.
+        // Room for a few declarations, what most elements take. A style lives as
+        // long as its element, so a larger first reserve is kept unused by
+        // every short one (a text label in a long list).
         if self.entries.capacity() == 0 {
-            self.entries.reserve(8);
+            self.entries.reserve(4);
         }
         self.entries.push((Variant::default(), decl));
     }
@@ -1075,11 +1099,18 @@ impl StyleRefinement {
             }
             self.entries.push((v.within(variant), d));
         }
-        // Bound parts apply in the variant too.
+        // Bound parts apply in the variant too. They run into whatever
+        // refinement resolves them, so the variant's group goes by name:
+        // its index is only valid in `self.names`.
+        let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
             self.bound.push(Rc::new(move |s| {
                 let mut inner = StyleRefinement::default();
                 part(&mut inner);
+                let mut variant = variant;
+                if let Some(name) = group {
+                    variant.group = s.name(name);
+                }
                 s.extend_as(variant, inner);
             }));
         }
@@ -1287,6 +1318,12 @@ pub trait Styled: Sized {
         bottom => [Bottom],
         /// Distance from the parent's left edge
         left => [Left],
+        /// Distance from the parent's leading edge (left left to right,
+        /// right right to left)
+        start => [Start],
+        /// Distance from the parent's trailing edge (right left to right,
+        /// left right to left)
+        end => [End],
         /// Distance from every edge of the parent
         inset => [Top, Right, Bottom, Left],
         /// The flex basis
@@ -2942,7 +2979,7 @@ pub trait Styled: Sized {
     /// values create no binding.
     /// `.mask_linear(deg(90.0), [transparent_black(), black(), transparent_black()])`.
     /// An empty stop vector clears the mask reactively. Includes backdrop filters.
-    /// Not drawn on Windows and GPUI.
+    /// Not drawn on GPUI.
     fn mask_linear(
         mut self,
         angle: impl IntoReactive<Radians>,
@@ -3170,10 +3207,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 
@@ -3192,9 +3233,10 @@ pub trait Styled: Sized {
 
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
-    fn cursor(mut self, cursor: Cursor) -> Self {
-        self.style()
-            .value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+    fn cursor(mut self, cursor: impl IntoReactive<Cursor>) -> Self {
+        self.style().bind_value(cursor, |s, cursor: Cursor| {
+            s.value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+        });
         self
     }
 
@@ -3204,7 +3246,7 @@ pub trait Styled: Sized {
         self.cursor(Cursor::Pointer)
     }
 
-    /// Changes of colors, opacity, shadows and transforms animate
+    /// Changes of colors, opacity, shadows, transforms and filters animate
     /// (Tailwind's `transition`: 150ms, ease-in-out by default).
     fn transition(self) -> Self {
         transition(
@@ -3212,7 +3254,8 @@ pub trait Styled: Sized {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )
     }
 
@@ -3245,6 +3288,19 @@ pub trait Styled: Sized {
     /// clip-path`).
     fn transition_clip_path(self) -> Self {
         transition(self, TransitionProps::CLIP_PATH)
+    }
+
+    /// Changes of the mask animate (CSS's `transition-property:
+    /// mask-image`): gradients of the same shape and stop count move stop
+    /// by stop; any other change applies at once.
+    fn transition_mask(self) -> Self {
+        transition(self, TransitionProps::MASK)
+    }
+
+    /// Changes of a lone `blur()` filter animate (CSS's `transition-property:
+    /// filter`), including to or from `none`; other filter lists apply at once.
+    fn transition_filter(self) -> Self {
+        transition(self, TransitionProps::FILTER)
     }
 
     /// Changes jump.
@@ -3585,6 +3641,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How an image's pixels are scaled (CSS's `image-rendering`):
+    /// [`crate::ImageRendering::Pixelated`] keeps them sharp squares when
+    /// enlarged (pixel art, sprite sheets).
+    fn image_rendering(mut self, rendering: crate::ImageRendering) -> Self {
+        self.style().value(
+            StyleKey::ImageRendering,
+            PropertyValue::Bool(rendering.is_pixelated()),
+        );
+        self
+    }
+
     /// Where an image sits in its box once its resize mode has sized it
     /// (CSS's `object-position`; the center by default): a covering image
     /// is cropped around it.
@@ -3742,9 +3809,9 @@ pub trait Styled: Sized {
     }
 
     /// The color a system control shows its state in (`accentColor`, CSS's
-    /// `accent-color`, Tailwind's `accent-*`): the track of
-    /// a system switch when on. Set on the control itself; it is
-    /// not inherited.
+    /// `accent-color`, Tailwind's `accent-*`), which a native component gets
+    /// as its `accentColor` prop, such as the track of a system switch when
+    /// on. Set on the control itself; it is not inherited.
     fn accent_color(mut self, color: impl IntoReactive<AdaptiveColor>) -> Self {
         self.style().bind_value(color, |s, color: AdaptiveColor| {
             s.color(&[StyleKey::AccentColor], color);
@@ -3926,6 +3993,15 @@ pub trait Styled: Sized {
                 PropertyValue::FontFamily(Some(crate::FontFamily::new(family.trim()))),
             );
         });
+        self
+    }
+
+    /// Explicit OpenType feature settings (an empty list resets inheritance).
+    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
+        self.style().value(
+            StyleKey::FontFeatureSettings,
+            PropertyValue::FontFeatureSettings(Some(settings)),
+        );
         self
     }
 
@@ -4170,6 +4246,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
+        self
+    }
+
     /// The text's base direction (by default its content's).
     fn writing_direction(mut self, direction: WritingDirection) -> Self {
         self.style().value(
@@ -4273,6 +4360,40 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Text aligned to the leading edge (left left to right, right right
+    /// to left).
+    fn text_start(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Left), false),
+        );
+        self
+    }
+
+    /// Text aligned to the trailing edge (right left to right, left right
+    /// to left).
+    fn text_end(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Right), false),
+        );
+        self
+    }
+
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
+        self
+    }
+
     /// Inside a text, its bottom on the baseline (the default:
     /// `align-baseline`).
     fn align_baseline(mut self) -> Self {
@@ -4309,6 +4430,26 @@ pub trait Styled: Sized {
         self.style().value(
             StyleKey::VerticalAlign,
             PropertyValue::VerticalAlign(crate::VerticalAlign::Middle),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline lowered to a subscript's (`align-sub`):
+    /// on a nested text, its characters (`<sub>`).
+    fn align_sub(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Sub),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline raised to a superscript's
+    /// (`align-super`): on a nested text, its characters (`<sup>`).
+    fn align_super(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Super),
         );
         self
     }
@@ -5212,6 +5353,8 @@ mod tests {
         same(s().align_text_top(), "align-text-top");
         same(s().align_text_bottom(), "align-text-bottom");
         same(s().align_middle(), "align-middle");
+        same(s().align_sub(), "align-sub");
+        same(s().align_super(), "align-super");
         same(s().text_pretty(), "text-pretty");
         same(s().whitespace_nowrap(), "whitespace-nowrap");
         same(s().whitespace_normal(), "whitespace-normal");
@@ -5280,5 +5423,56 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// A bound value in a named group variant nested in another variant
+    /// keeps its group: its part runs into a fresh refinement, whose
+    /// group names start empty.
+    #[test]
+    fn bound_values_keep_their_named_group_when_nested() {
+        let opacity = 0.5_f32;
+        let mut hovered = s();
+        hovered.extend_as(
+            Variant::HOVER,
+            s().group_active_named("card", |s| s.opacity(move || opacity)),
+        );
+        same(hovered.resolved(), "hover:group-active/card:opacity-50");
+    }
+
+    /// Styles that differ only in a value, as the widths of a list's rows
+    /// do, hash apart: the core caches their lowered rules by them, and
+    /// styles hashing alike leave its table one long probe.
+    #[test]
+    fn styles_that_differ_in_a_value_hash_apart() {
+        use std::hash::BuildHasher;
+        let hash = |s: &StyleRefinement| rustc_hash::FxBuildHasher.hash_one(s);
+        let styles: [fn(f32) -> StyleRefinement; 9] = [
+            |v| s().w(px(v)),
+            |v| s().h(relative(v / 100.0)),
+            |v| s().p(px(v)),
+            |v| s().ml(px(v)),
+            |v| s().top(px(v)),
+            |v| s().basis(px(v)),
+            |v| s().gap(px(v)),
+            |v| s().text_size(px(v)),
+            |v| s().line_height(LineHeight::Multiple(v / 10.0)),
+        ];
+        for style in styles {
+            let hashes = (1..=64)
+                .map(|v| hash(&style(v as f32)))
+                .collect::<rustc_hash::FxHashSet<_>>();
+            assert_eq!(hashes.len(), 64, "{:?}", style(1.0));
+            assert_eq!(hash(&style(8.0)), hash(&style(8.0)));
+        }
+        // Keywords as well.
+        let pairs = [
+            (s().flex_row(), s().flex_col()),
+            (s().items_start(), s().items_center()),
+            (s().relative(), s().absolute()),
+            (s().cursor(Cursor::Pointer), s().cursor(Cursor::Text)),
+        ];
+        for (a, b) in pairs {
+            assert_ne!(hash(&a), hash(&b), "{a:?}");
+        }
     }
 }

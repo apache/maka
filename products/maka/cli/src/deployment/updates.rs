@@ -31,7 +31,6 @@ use std::{path::Path, sync::Arc};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Pending {
     pub deployment: Deployment,
-    pub roots: Option<Vec<maka_host_runtime::DirectoryRootSpec>>,
 }
 
 /// Pending intent never authorizes startup. The unchanged Active row does.
@@ -63,8 +62,17 @@ pub(super) async fn prepare(
     lease: Arc<FileLease>,
     expected: Deployment,
     target: Pending,
+    intent_revision: Option<u64>,
 ) -> Result<(), HostError> {
-    prepare_with(directory, lease, expected, target, store::MIGRATIONS).await
+    prepare_with(
+        directory,
+        lease,
+        expected,
+        target,
+        intent_revision,
+        store::MIGRATIONS,
+    )
+    .await
 }
 
 async fn prepare_with(
@@ -72,6 +80,7 @@ async fn prepare_with(
     lease: Arc<FileLease>,
     expected: Deployment,
     target: Pending,
+    intent_revision: Option<u64>,
     migrations: &'static [Migration],
 ) -> Result<(), HostError> {
     validate_target(&expected, &target)?;
@@ -85,6 +94,14 @@ async fn prepare_with(
         let (active, pending) = load(&transaction)?;
         if active != expected || pending.as_ref().is_some_and(|pending| pending != &target) {
             return Err(conflict());
+        }
+        let requested: Option<u64> = transaction.query_row(
+            "SELECT (SELECT json_extract(configuration, '$.revision') FROM deployment_update_policy
+                     WHERE singleton = 1 AND json_type(configuration, '$.intent') IS NOT NULL)",
+            [], |row| row.get(0),
+        )?;
+        if requested != intent_revision {
+            return Err(StoreError::InvalidTransition("another Host update is requested; cancel it first".into()));
         }
         transaction.execute("INSERT INTO deployment_update(singleton, target) VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING", params![serde_json::to_string(&target)?])?;
         transaction.commit().map_err(StoreError::CommitUnknown)?;
@@ -109,10 +126,14 @@ pub(super) async fn commit(
     }
     // Keep both authorities in the worker through actual database close, including
     // a dropped caller, a failed COMMIT or a queued transaction rollback.
-    let connection = store::open_writer(directory, lease, Some(owner)).await?;
+    let connection =
+        store::open_deferred_writer(directory, lease, Some(owner), store::MIGRATIONS).await?;
     let result = connection
         .run(move |connection| {
             let transaction = connection.transaction()?;
+            // Migrate inside the commit transaction so a conflict never leaves
+            // the prior deployment on a newer schema it cannot open.
+            store::migrate_with(&transaction, store::MIGRATIONS)?;
             let (active, pending) = load(&transaction)?;
             if active != expected || pending.as_ref() != Some(&target) {
                 return Err(conflict());
@@ -122,6 +143,7 @@ pub(super) async fn commit(
                 params![serde_json::to_string(&target.deployment)?],
             )?;
             transaction.execute("DELETE FROM deployment_update WHERE singleton = 1", [])?;
+            transaction.execute("UPDATE deployment_update_policy SET configuration = json_remove(configuration, '$.intent') WHERE singleton = 1 AND json_type(configuration, '$.intent') IS NOT NULL", [])?;
             transaction.commit().map_err(StoreError::CommitUnknown)?;
             Ok(())
         })
@@ -139,16 +161,13 @@ pub(super) fn validate_target(current: &Deployment, pending: &Pending) -> Result
     expected.sha256 = current.sha256.clone();
     expected.mode = current.mode;
     expected.websocket = current.websocket;
-    expected.project_directory_roots = current.project_directory_roots.clone();
     expected.config_revision = current.config_revision;
     if &expected != current
         || current.config_revision >= 9_007_199_254_740_991
         || target.config_revision != current.config_revision + 1
         || (target.sha256 == current.sha256
             && target.mode == current.mode
-            && target.websocket == current.websocket
-            && target.project_directory_roots == current.project_directory_roots
-            && pending.roots.is_none())
+            && target.websocket == current.websocket)
         || serde_json::to_vec(pending)?.len() > 65_536
     {
         return Err(conflict());
@@ -183,6 +202,134 @@ mod tests {
     use maka_event_log::root::{self, RootNamespaces};
 
     #[tokio::test]
+    async fn busy_update_keeps_old_scheduler_until_cut_then_new_executor_records_start_failure() {
+        let old = &store::MIGRATIONS[..1];
+        for mode in [policy::Policy::Manual, policy::Policy::SignedNightly] {
+            let temp = tempfile::tempdir().unwrap();
+            let namespaces = RootNamespaces {
+                ownership: temp.path().join("ownership"),
+                control: temp.path().join("control"),
+            };
+            let root = temp.path().join("root");
+            let owner = RootOwner::create(&root, &namespaces).unwrap();
+            let directory = temp.path().join("deployment");
+            root::private_directory(&directory).unwrap();
+            let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+            let current = Deployment {
+                deployment_id: uuid::Uuid::new_v4(),
+                config_revision: 1,
+                root_id: owner.root_id().into(),
+                root_path: owner.canonical_path().into(),
+                executable: package::path(&directory, &"a".repeat(64)),
+                sha256: "a".repeat(64),
+                mode: Mode::Supervised,
+                websocket: "127.0.0.1:0".parse().unwrap(),
+                admission: super::super::Admission::Active,
+            };
+            store::install_with(
+                &directory,
+                lease.clone(),
+                Arc::new(owner),
+                current.clone(),
+                old,
+            )
+            .await
+            .unwrap();
+            let target = Pending {
+                deployment: Deployment {
+                    config_revision: 2,
+                    executable: package::path(&directory, &"b".repeat(64)),
+                    sha256: "b".repeat(64),
+                    ..current.clone()
+                },
+            };
+            let initial = policy::read(&directory).await.unwrap();
+            let waiting = initial
+                .change(
+                    mode,
+                    Some(policy::Intent::Waiting {
+                        version: "1.0.0-nightly.1".into(),
+                        sha256: target.deployment.sha256.clone(),
+                    }),
+                )
+                .unwrap();
+            policy::write(&directory, lease.clone(), &current, &initial, &waiting)
+                .await
+                .unwrap();
+            assert_eq!(
+                policy::worker::resolve_dispatch_with(
+                    &directory,
+                    &current.root_id,
+                    &current.executable,
+                    old
+                )
+                .await
+                .unwrap(),
+                policy::worker::Dispatch::Local {
+                    current: current.clone(),
+                    pending: None
+                },
+            );
+            let reopened = policy::read(&directory).await.unwrap();
+            assert_eq!(reopened, waiting);
+            let canceled = reopened.change(mode, None).unwrap();
+            policy::write(&directory, lease.clone(), &current, &reopened, &canceled)
+                .await
+                .unwrap();
+            let retry = canceled.change(mode, waiting.intent).unwrap();
+            policy::write(&directory, lease.clone(), &current, &canceled, &retry)
+                .await
+                .unwrap();
+            prepare(
+                &directory,
+                lease.clone(),
+                current.clone(),
+                target.clone(),
+                Some(retry.revision),
+            )
+            .await
+            .unwrap();
+            let owner = Arc::new(RootOwner::open(&root, &namespaces).unwrap());
+            commit(
+                &directory,
+                lease.clone(),
+                owner,
+                current.clone(),
+                target.clone(),
+            )
+            .await
+            .unwrap();
+            let result = super::super::update::activation_result(
+                &directory,
+                lease,
+                &target.deployment,
+                Some(retry.revision),
+                Err("Host startup failed".into()),
+            )
+            .await;
+            assert_eq!(result.err().unwrap().to_string(), "Host startup failed");
+            assert_eq!(
+                policy::worker::resolve_dispatch_with(
+                    &directory,
+                    &current.root_id,
+                    &current.executable,
+                    old
+                )
+                .await
+                .unwrap(),
+                policy::worker::Dispatch::Handoff {
+                    executable: target.deployment.executable,
+                    root_id: current.root_id
+                },
+            );
+            let failed = policy::read(&directory).await.unwrap();
+            assert_eq!(failed.policy, mode);
+            assert_eq!(failed.intent, None);
+            assert_eq!(failed.last_error.as_deref(), Some("Host startup failed"));
+        }
+    }
+
+    #[tokio::test]
     async fn pending_intent_survives_reopen_and_cut_is_atomic_under_the_real_root_owner() {
         let temporary = tempfile::tempdir().unwrap();
         let namespaces = RootNamespaces {
@@ -203,7 +350,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install(&directory, lease.clone(), Arc::new(owner), current.clone())
@@ -211,10 +357,8 @@ mod tests {
             .unwrap();
         let mut target = current.clone();
         target.config_revision += 1;
-        let target = Pending {
-            deployment: target,
-            roots: Some(vec![]),
-        };
+        target.mode = Mode::Supervised;
+        let target = Pending { deployment: target };
         let writer = store::open_writer(&directory, lease.clone(), None)
             .await
             .unwrap();
@@ -224,9 +368,15 @@ mod tests {
         }).await.unwrap();
         writer.close().await.unwrap();
         assert!(
-            prepare(&directory, lease.clone(), current.clone(), target.clone())
-                .await
-                .is_err()
+            prepare(
+                &directory,
+                lease.clone(),
+                current.clone(),
+                target.clone(),
+                None
+            )
+            .await
+            .is_err()
         );
         let writer = store::open_update_writer(&directory, lease.clone(), store::MIGRATIONS)
             .await
@@ -243,13 +393,10 @@ mod tests {
             read(&directory, lease.clone()).await.unwrap(),
             (current.clone(), None)
         );
-        prepare(&directory, lease.clone(), current.clone(), target.clone())
-            .await
-            .unwrap();
         let manual = policy::read(&directory).await.unwrap();
         assert_eq!(manual.policy, policy::Policy::Manual);
         let automatic = policy::Record {
-            policy: policy::Policy::RustPreview,
+            policy: policy::Policy::Nightly,
             revision: 1,
             ..manual.clone()
         };
@@ -264,11 +411,33 @@ mod tests {
         );
         assert!(policy::require_revision(&directory, 0).await.is_err());
         policy::require_revision(&directory, 1).await.unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            current.clone(),
+            target.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let disabled = automatic.change(policy::Policy::Manual, None).unwrap();
+        assert!(
+            policy::write(&directory, lease.clone(), &current, &automatic, &disabled)
+                .await
+                .is_err()
+        );
+        assert_eq!(policy::read(&directory).await.unwrap(), automatic);
         // A configuration-only target has the same executable, but still
         // requires the exact pending receipt and writer-held atomic cut.
-        prepare(&directory, lease.clone(), current.clone(), target.clone())
-            .await
-            .unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            current.clone(),
+            target.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         // Startup readers still see the sole authorized version while an
         // updater is absent. A different target cannot overwrite its intent.
         let store::Installation::Installed(active) = store::read(&directory).await.unwrap() else {
@@ -279,7 +448,7 @@ mod tests {
         other.deployment.sha256 = "c".repeat(64);
         other.deployment.executable = package::path(&directory, &other.deployment.sha256);
         assert!(
-            prepare(&directory, lease.clone(), current.clone(), other)
+            prepare(&directory, lease.clone(), current.clone(), other, None)
                 .await
                 .is_err()
         );
@@ -339,14 +508,93 @@ mod tests {
         let target = target.deployment;
         let mut pending = Pending {
             deployment: target.clone(),
-            roots: None,
         };
         pending.deployment.config_revision += 1;
         pending.deployment.sha256 = "d".repeat(64);
         pending.deployment.executable = package::path(&directory, &pending.deployment.sha256);
-        prepare(&directory, lease.clone(), target.clone(), pending)
+        let requested = automatic
+            .change(
+                policy::Policy::Manual,
+                Some(policy::Intent::Requested {
+                    update: maka_updater::AvailableUpdate {
+                        version: "1.0.0-nightly.1".into(),
+                        url: "https://example.org/maka.zip".into(),
+                        sha256: Some("a".repeat(64)),
+                        size: None,
+                        notes: None,
+                        highlights: None,
+                        highlights_localized: None,
+                        release_url: None,
+                    },
+                    when_idle: true,
+                }),
+            )
+            .unwrap();
+        policy::write(&directory, lease.clone(), &target, &automatic, &requested)
             .await
             .unwrap();
+        let mut waiting = requested.clone();
+        waiting.intent = Some(policy::Intent::Waiting {
+            version: "1.0.0-nightly.1".into(),
+            sha256: pending.deployment.sha256.clone(),
+        });
+        policy::write(&directory, lease.clone(), &target, &requested, &waiting)
+            .await
+            .unwrap();
+        let reopened = policy::require_revision(&directory, requested.revision)
+            .await
+            .unwrap();
+        assert_eq!(reopened, waiting);
+        assert!(
+            prepare(
+                &directory,
+                lease.clone(),
+                target.clone(),
+                pending.clone(),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let canceled = reopened.change(policy::Policy::Manual, None).unwrap();
+        policy::write(&directory, lease.clone(), &target, &reopened, &canceled)
+            .await
+            .unwrap();
+        assert!(
+            policy::require_revision(&directory, requested.revision)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (target.clone(), None)
+        );
+        assert_eq!(policy::read(&directory).await.unwrap(), canceled);
+        let reissued = canceled
+            .change(policy::Policy::Nightly, requested.intent)
+            .unwrap();
+        policy::write(&directory, lease.clone(), &target, &canceled, &reissued)
+            .await
+            .unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            target.clone(),
+            pending.clone(),
+            Some(reissued.revision),
+        )
+        .await
+        .unwrap();
+        let too_late = reissued.change(policy::Policy::Manual, None).unwrap();
+        assert!(
+            policy::write(&directory, lease.clone(), &target, &reissued, &too_late)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (target.clone(), Some(pending))
+        );
         let owner = Arc::new(RootOwner::open(&root_path, &namespaces).unwrap());
         let revoked = store::change(
             &directory,
@@ -359,6 +607,7 @@ mod tests {
         .unwrap();
         assert_eq!(revoked.config_revision, 3);
         assert!(revoked.require_active().is_err());
+        assert!(policy::read(&directory).await.unwrap().intent.is_none());
         assert_eq!(
             policy::read(&directory).await.unwrap().policy,
             policy::Policy::Manual
@@ -462,7 +711,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install_with(
@@ -479,10 +727,7 @@ mod tests {
         next.config_revision += 1;
         next.sha256 = "b".repeat(64);
         next.executable = package::path(&directory, &next.sha256);
-        let target = Pending {
-            deployment: next,
-            roots: None,
-        };
+        let target = Pending { deployment: next };
 
         // Strict v2 reader rejects unmigrated v1; lease-held update readers accept it.
         assert!(store::read_with(&directory, UPGRADED, false).await.is_err());
@@ -522,6 +767,7 @@ mod tests {
                 lease.clone(),
                 current.clone(),
                 target.clone(),
+                None,
                 UPGRADED,
             )
             .await
@@ -552,6 +798,7 @@ mod tests {
             lease.clone(),
             current.clone(),
             target.clone(),
+            None,
             UPGRADED,
         )
         .await
@@ -599,7 +846,7 @@ mod tests {
             .unwrap(),
             policy::worker::Dispatch::Local {
                 current: current.clone(),
-                pending: Some(target.clone()),
+                pending: Some(Box::new(target.clone())),
             }
         );
 
@@ -657,5 +904,401 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn v2_migration_resets_retired_rust_preview_policy_to_manual() {
+        let v1: &'static [Migration] = &store::MIGRATIONS[..1];
+
+        let temporary = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temporary.path().join("ownership"),
+            control: temporary.path().join("control"),
+        };
+        let root_path = temporary.path().join("root");
+        let owner = RootOwner::create(&root_path, &namespaces).unwrap();
+        let directory = temporary.path().join("deployment");
+        root::private_directory(&directory).unwrap();
+        let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+        let current = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 1,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"a".repeat(64)),
+            sha256: "a".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Active,
+        };
+        store::install_with(
+            &directory,
+            lease.clone(),
+            Arc::new(owner),
+            current.clone(),
+            v1,
+        )
+        .await
+        .unwrap();
+
+        // Seed a persisted v1 row carrying the retired rust_preview policy.
+        let writer = store::open_writer_with(&directory, lease.clone(), None, v1)
+            .await
+            .unwrap();
+        writer
+            .run(|connection| {
+                connection.execute(
+                    "INSERT INTO deployment_update_policy(singleton, configuration) VALUES (1, ?)",
+                    [r#"{"revision":3,"policy":"rust_preview","nextCheckMs":999999,"lastError":"stale"}"#],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        // Read-only compatible inspection sees v1 deployment without mutating schema version.
+        assert!(store::read(&directory).await.is_err());
+        let store::Installation::Installed(observed) =
+            store::read_compatible(&directory).await.unwrap()
+        else {
+            panic!("expected v1 deployment via read_compatible");
+        };
+        assert_eq!(observed, current);
+        let version_before: i64 = store::read_database(directory.join("deployment.sqlite"), |c| {
+            Ok(c.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(version_before, 1);
+
+        // Real update preparation upgrades v1 -> v2 atomically and resets retired policy.
+        let mut next = current.clone();
+        next.config_revision = 2;
+        next.sha256 = "b".repeat(64);
+        next.executable = package::path(&directory, &next.sha256);
+        prepare(
+            &directory,
+            lease.clone(),
+            current,
+            Pending { deployment: next },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let migrated = policy::read(&directory).await.unwrap();
+        assert_eq!(
+            migrated,
+            policy::Record {
+                revision: 3,
+                policy: policy::Policy::Manual,
+                next_check_ms: 0,
+                last_error: None,
+                intent: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_revoked_reinstall_migrates_atomically_and_rolls_back_on_conflict() {
+        let v1: &'static [Migration] = &store::MIGRATIONS[..1];
+
+        let temporary = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temporary.path().join("ownership"),
+            control: temporary.path().join("control"),
+        };
+        let root_path = temporary.path().join("root");
+        let owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let directory = temporary.path().join("deployment");
+        root::private_directory(&directory).unwrap();
+        let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+        let revoked = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 2,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"a".repeat(64)),
+            sha256: "a".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Revoked,
+        };
+        store::install_with(
+            &directory,
+            lease.clone(),
+            owner.clone(),
+            revoked.clone(),
+            v1,
+        )
+        .await
+        .unwrap();
+
+        let writer = store::open_writer_with(&directory, lease.clone(), None, v1)
+            .await
+            .unwrap();
+        writer
+            .run(|connection| {
+                connection.execute(
+                    "INSERT INTO deployment_update_policy(singleton, configuration) VALUES (1, ?)",
+                    [r#"{"revision":4,"policy":"rust_preview","nextCheckMs":999999,"lastError":"stale"}"#],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        // Lease-held install read sees the v1 Revoked tombstone without mutating schema version.
+        let store::Installation::Installed(observed) =
+            store::read_for_update(&directory, &lease).await.unwrap()
+        else {
+            panic!("expected v1 revoked deployment");
+        };
+        assert_eq!(observed, revoked);
+
+        let requested = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 1,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"b".repeat(64)),
+            sha256: "b".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Active,
+        };
+
+        // A stale expected revision rolls back both the change and the v1 -> v2 migration.
+        let mut stale_expected = revoked.clone();
+        stale_expected.config_revision = 99;
+        assert!(
+            store::change(
+                &directory,
+                lease.clone(),
+                owner.clone(),
+                stale_expected,
+                store::Change::Reinstall(requested.clone()),
+            )
+            .await
+            .is_err()
+        );
+        let version_after_conflict: i64 =
+            store::read_database(directory.join("deployment.sqlite"), |c| {
+                Ok(c.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version_after_conflict, 1);
+
+        // Matching expected revision atomically migrates v1 -> v2 and installs the active deployment.
+        let installed = store::change(
+            &directory,
+            lease.clone(),
+            owner,
+            revoked,
+            store::Change::Reinstall(requested.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed, requested);
+        let store::Installation::Installed(active) = store::read(&directory).await.unwrap() else {
+            panic!("expected strict v2 store::read to succeed after reinstall");
+        };
+        assert_eq!(active, requested);
+        assert_eq!(
+            policy::read(&directory).await.unwrap(),
+            policy::Record {
+                revision: 4,
+                policy: policy::Policy::Manual,
+                next_check_ms: 0,
+                last_error: None,
+                intent: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_rolls_back_migration_on_conflict() {
+        let v1: &'static [Migration] = &store::MIGRATIONS[..1];
+
+        let temporary = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temporary.path().join("ownership"),
+            control: temporary.path().join("control"),
+        };
+        let root_path = temporary.path().join("root");
+        let owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let directory = temporary.path().join("deployment");
+        root::private_directory(&directory).unwrap();
+        let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+        let current = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 1,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"a".repeat(64)),
+            sha256: "a".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Active,
+        };
+        store::install_with(
+            &directory,
+            lease.clone(),
+            owner.clone(),
+            current.clone(),
+            v1,
+        )
+        .await
+        .unwrap();
+
+        let mut target = current.clone();
+        target.config_revision = 2;
+        target.sha256 = "b".repeat(64);
+        target.executable = package::path(&directory, &target.sha256);
+
+        // No pending row exists in deployment_update, so commit conflicts and must
+        // roll back the v1 -> v2 schema migration atomically.
+        assert!(
+            commit(
+                &directory,
+                lease,
+                owner,
+                current,
+                Pending { deployment: target },
+            )
+            .await
+            .is_err()
+        );
+        let version: i64 = store::read_database(directory.join("deployment.sqlite"), |c| {
+            Ok(c.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[tokio::test]
+    async fn v2_deployment_with_project_directory_roots_and_roots_only_pending_reads_and_migrates_to_v3()
+     {
+        let v2: &'static [Migration] = &store::MIGRATIONS[..2];
+
+        let temporary = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temporary.path().join("ownership"),
+            control: temporary.path().join("control"),
+        };
+        let root_path = temporary.path().join("root");
+        let owner = RootOwner::create(&root_path, &namespaces).unwrap();
+        let directory = temporary.path().join("deployment");
+        root::private_directory(&directory).unwrap();
+        let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+        let current = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 1,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"a".repeat(64)),
+            sha256: "a".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Active,
+        };
+        store::install_with(
+            &directory,
+            lease.clone(),
+            Arc::new(owner),
+            current.clone(),
+            v2,
+        )
+        .await
+        .unwrap();
+
+        let mut pending_deployment = serde_json::to_value(&current).unwrap();
+        pending_deployment["configRevision"] = serde_json::json!(2);
+        pending_deployment["projectDirectoryRoots"] = serde_json::json!(["/tmp", "/var"]);
+        let pending_json = serde_json::json!({
+            "deployment": pending_deployment,
+            "roots": ["/tmp", "/var"],
+        })
+        .to_string();
+
+        let writer = store::open_writer_with(&directory, lease.clone(), None, v2)
+            .await
+            .unwrap();
+        writer
+            .run(move |connection| {
+                connection.execute(
+                    r#"UPDATE deployment SET configuration = json_set(configuration, '$.projectDirectoryRoots', json('["/tmp"]')) WHERE singleton = 1"#,
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO deployment_update(singleton, target) VALUES (1, ?)",
+                    [pending_json],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        // Pre-migration compatible reads accept v2 JSON without mutating schema version,
+        // and filter out retired roots-only pending updates.
+        assert!(store::read(&directory).await.is_err());
+        let store::Installation::Installed(observed) =
+            store::read_compatible(&directory).await.unwrap()
+        else {
+            panic!("expected v2 deployment via read_compatible");
+        };
+        assert_eq!(observed, current);
+        assert_eq!(
+            super::super::query::pending(&directory, &current)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (current.clone(), None)
+        );
+        let version_before: i64 = store::read_database(directory.join("deployment.sqlite"), |c| {
+            Ok(c.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(version_before, 2);
+
+        // Opening a migrating writer upgrades v2 -> v3, strips projectDirectoryRoots,
+        // and drops retired roots-only pending rows.
+        let writer = store::open_writer(&directory, lease.clone(), None)
+            .await
+            .unwrap();
+        writer
+            .run(|connection| {
+                let pending_count: i64 =
+                    connection
+                        .query_row("SELECT COUNT(*) FROM deployment_update", [], |r| r.get(0))?;
+                assert_eq!(pending_count, 0);
+                let raw: String = connection.query_row(
+                    "SELECT configuration FROM deployment WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert!(parsed.get("projectDirectoryRoots").is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        let store::Installation::Installed(migrated) = store::read(&directory).await.unwrap()
+        else {
+            panic!("expected strict v3 store::read to succeed after migration");
+        };
+        assert_eq!(migrated, current);
+        assert_eq!(read(&directory, lease).await.unwrap(), (current, None));
     }
 }

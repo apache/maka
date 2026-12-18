@@ -36,6 +36,15 @@ pub struct PreparedModel {
     pub options: Value,
     pub context: Option<ModelRequestContext>,
     pub main_output_limit: Option<u64>,
-    pub supports_vision: bool,
     pub revision: SourceRevision,
+}
+
+impl PreparedModel {
+    pub fn input_modalities(&self) -> maka_agent_facts::configuration::InputModalities {
+        self.provider.input_modalities
+    }
+
+    pub fn allows_image_input(&self) -> bool {
+        self.provider.input_modalities.image
+    }
 }

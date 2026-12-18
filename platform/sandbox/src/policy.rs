@@ -123,6 +123,11 @@ impl Approval {
 }
 
 impl Sandbox {
+    /// Only a managed destination allowlist uses the Host's upstream proxy route.
+    pub fn uses_network_route(&self) -> bool {
+        matches!(self, Self::Managed { network, .. } if network.is_restricted())
+    }
+
     pub fn network(&self) -> &Network {
         match self {
             Self::Managed { network, .. } | Self::External { network } => network,

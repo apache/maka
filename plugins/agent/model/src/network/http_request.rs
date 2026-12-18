@@ -32,12 +32,13 @@ impl Network {
         &self,
         request: http::Request,
         cancellation: CancellationToken,
-        source: Option<&maka_agent_ports::model::RequestSource>,
+        call: Option<&Call>,
     ) -> Result<http::Response, Error> {
         let cleanup = request.body.cleanup();
-        let result = self.request_http_inner(request, cancellation, source).await;
+        let result = self.request_http_inner(request, cancellation, call).await;
         let result = match result {
-            Err(error) if !error.cleanup_unconfirmed() => Err(source
+            Err(error) if !error.cleanup_unconfirmed() => Err(call
+                .and_then(|call| call.source.as_ref())
                 .and_then(|source| source.frozen.authorization_failure())
                 .unwrap_or(error)),
             result => result,
@@ -59,7 +60,7 @@ impl Network {
         &self,
         request: http::Request,
         cancellation: CancellationToken,
-        source: Option<&maka_agent_ports::model::RequestSource>,
+        call: Option<&Call>,
     ) -> Result<http::Response, Error> {
         let mut method = match request.method {
             maka_plugin_core::http::Method::Get => Method::GET,
@@ -91,7 +92,7 @@ impl Network {
                     headers.clone(),
                     input,
                     &cancellation,
-                    source,
+                    call,
                 )
                 .await?;
             let status = response.status().as_u16();
@@ -187,11 +188,11 @@ impl Network {
         headers: HeaderMap,
         input: http::RequestBody,
         cancellation: &CancellationToken,
-        source: Option<&maka_agent_ports::model::RequestSource>,
+        call: Option<&Call>,
     ) -> Result<(reqwest::Response, UploadLease), Error> {
         let cleanup = input.cleanup();
         let result = self
-            .send_http_inner(method, url, headers, input, cancellation, source)
+            .send_http_inner(method, url, headers, input, cancellation, call)
             .await;
         if result
             .as_ref()
@@ -213,7 +214,7 @@ impl Network {
         headers: HeaderMap,
         input: http::RequestBody,
         cancellation: &CancellationToken,
-        source: Option<&maka_agent_ports::model::RequestSource>,
+        call: Option<&Call>,
     ) -> Result<(reqwest::Response, UploadLease), Error> {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -254,7 +255,7 @@ impl Network {
             pending = pending.header(CONTENT_LENGTH, length);
         }
         let response = async {
-            if let Some(source)=source{source.frozen.authorize(cancellation.clone()).await?;}
+            if let Some(call) = call { call.authorize_send(cancellation).await?; }
             if cancellation.is_cancelled(){return Err(Error::Cancelled);}
             let sending = pending.send();
             tokio::pin!(sending);

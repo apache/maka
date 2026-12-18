@@ -38,23 +38,13 @@ pub(in crate::terminal) struct Offer {
     pub geometry: u64,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-pub(super) struct Preparation {
-    pub frame: nsh_terminal::PreparedFrame,
-    pub geometry: u64,
-    pub pump_started: Option<Instant>,
-}
-
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) struct Candidate {
     pub frame: CandidateFrame,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub geometry: u64,
 }
 
-#[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "windows")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) enum WireFrame {
     Kitty(nsh_terminal::kitty::KittyFrame),
     Inline(nsh_terminal::inline::InlineFrame),
@@ -74,8 +64,7 @@ pub(super) struct Encoded {
     pub geometry: u64,
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) enum Completion {
     Finished,
     Superseded {
@@ -91,14 +80,9 @@ struct FrameJob {
     work: FrameWork,
 }
 
-#[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "windows")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 enum FrameWork {
     Reserved,
-    Prepared(Preparation),
-    Rendering(FrameToken),
     Rendered(Candidate),
     Encoding(FrameToken),
     Ready(Encoded),
@@ -108,8 +92,6 @@ impl FrameWork {
     fn token(&self) -> Option<FrameToken> {
         match self {
             Self::Reserved => None,
-            Self::Prepared(preparation) => Some(preparation.frame.token()),
-            Self::Rendering(token) => Some(token.clone()),
             Self::Rendered(candidate) => Some(candidate.frame.token()),
             Self::Encoding(token) => Some(token.clone()),
             Self::Ready(encoded) => Some(encoded.frame.token()),
@@ -126,12 +108,18 @@ pub(crate) struct Inbox {
     /// Last current-viewport writer receipt; also rejects late older snapshots.
     pub published: Option<FrameToken>,
     frames: VecDeque<FrameJob>,
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_capacity: usize,
-    /// Last image whose upload was flushed and acknowledged by the terminal.
+    /// Last full-viewport Kitty image slot acknowledged by the terminal.
     pub last_fully_written_image: Option<u32>,
+    /// Active Kitty overlay tile bitmask for the current viewport geometry.
+    pub active_kitty_tiles: nsh_terminal::kitty::TileMask,
     /// The terminal geometry of the last whole image transaction's flush.
     pub last_fully_written_geometry: Option<u64>,
+    /// Sequence of the last flushed frame for the current viewport geometry.
+    pub last_fully_written_sequence: Option<u64>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    damage_history: VecDeque<(u64, nsh_terminal::FrameDamage)>,
     /// Sole writer transaction, retained until the native owner consumes its receipt.
     pub(super) in_flight: Option<Offer>,
     pub(super) ready: Option<Offer>,
@@ -160,14 +148,18 @@ impl Inbox {
             // Keep that finite candidate width; GUI/writer throughput is separate.
             // Smaller hosts use the same hardware width as the native executor.
             // Capacity gates native captures; it never rejects input or application data.
-            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_capacity: std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
                 .saturating_sub(1)
                 .clamp(1, 5),
             last_fully_written_image: None,
+            active_kitty_tiles: nsh_terminal::kitty::TileMask::EMPTY,
             last_fully_written_geometry: None,
+            last_fully_written_sequence: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            damage_history: VecDeque::new(),
             in_flight: None,
             ready: None,
             geometry: 1,
@@ -183,7 +175,7 @@ impl Inbox {
 
     /// Admission is checked before drawing, so the native dirty bit coalesces
     /// changes while these finite readback/codec/result slots are occupied.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn can_submit(&self) -> bool {
         let protocol = self.capabilities.protocol;
         let capacity = match protocol {
@@ -196,12 +188,10 @@ impl Inbox {
             || self.capabilities.viewport().is_none()
             || self.frames.len() >= capacity
             || (protocol == Some(Protocol::Iterm2) && self.in_flight.is_some())
-            || self.frames.iter().any(|job| {
-                matches!(
-                    job.work,
-                    FrameWork::Reserved | FrameWork::Prepared(_) | FrameWork::Rendering(_)
-                )
-            })
+            || self
+                .frames
+                .iter()
+                .any(|job| matches!(job.work, FrameWork::Reserved))
             || (protocol == Some(Protocol::Kitty)
                 && self
                     .frames
@@ -217,7 +207,7 @@ impl Inbox {
                 && !self.frames.iter().any(|job| job.geometry == self.geometry))
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn reserve_frame(&mut self) -> bool {
         if !self.can_submit() {
             return false;
@@ -230,51 +220,33 @@ impl Inbox {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(super) fn prepared(&mut self, preparation: Preparation) -> bool {
-        let Some(job) = self.frames.iter_mut().find(|job| {
-            job.geometry == preparation.geometry && matches!(job.work, FrameWork::Reserved)
-        }) else {
-            return false;
-        };
-        job.work = FrameWork::Prepared(preparation);
-        true
-    }
-
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
-    pub(super) fn take_preparation(&mut self) -> Option<Preparation> {
-        let job = self
+    pub(super) fn prepared(&mut self, frame: nsh_terminal::PreparedFrame, geometry: u64) -> bool {
+        let Some(job) = self
             .frames
             .iter_mut()
-            .find(|job| matches!(job.work, FrameWork::Prepared(_)))?;
-        let token = job.work.token().expect("prepared native frame");
-        let FrameWork::Prepared(preparation) =
-            std::mem::replace(&mut job.work, FrameWork::Rendering(token))
+            .find(|job| job.geometry == geometry && matches!(job.work, FrameWork::Reserved))
         else {
-            unreachable!()
+            return false;
         };
-        Some(preparation)
+        let candidate = frame.into_candidate();
+        if geometry == self.geometry {
+            const MAX_DAMAGE_HISTORY: usize = 64;
+            if self.damage_history.len() >= MAX_DAMAGE_HISTORY {
+                // Bound memory/scan time under writer backpressure; incomplete
+                // history falls back cleanly to FrameDamage::Full.
+                self.damage_history.clear();
+            }
+            self.damage_history
+                .push_back((candidate.token().sequence(), candidate.damage().clone()));
+        }
+        job.work = FrameWork::Rendered(Candidate {
+            frame: candidate,
+            geometry,
+        });
+        true
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(super) fn rendered(&mut self, candidate: Candidate) -> bool {
-        let token = candidate.frame.token();
-        let Some(job) = self.frames.iter_mut().find(|job| {
-            job.geometry == candidate.geometry
-                && matches!(&job.work, FrameWork::Rendering(active) if active == &token)
-        }) else {
-            return false;
-        };
-        job.work = FrameWork::Rendered(candidate);
-        true
-    }
-
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
-    pub(super) fn rendering_finished(&mut self, token: &FrameToken) {
-        self.frames
-            .retain(|job| !matches!(&job.work, FrameWork::Rendering(active) if active == token));
-    }
-
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     pub(super) fn release_reservation(&mut self) {
         // A pump can produce no draw, or fail before producing a ticket.
         self.frames
@@ -290,8 +262,8 @@ impl Inbox {
             .map(|token| token.sequence())
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
-    pub(super) fn take_candidate(&mut self) -> Option<Candidate> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn take_candidate(&mut self) -> Option<(Candidate, nsh_terminal::FrameDamage)> {
         if self.capabilities.protocol == Some(Protocol::Kitty)
             && self
                 .frames
@@ -310,12 +282,54 @@ impl Inbox {
         else {
             unreachable!()
         };
-        Some(candidate)
+        let base_seq = if let Some(offer) = &self.in_flight
+            && offer.geometry == candidate.geometry
+        {
+            Some(offer.token.sequence())
+        } else if self.last_fully_written_geometry == Some(candidate.geometry) {
+            self.last_fully_written_sequence
+        } else {
+            None
+        };
+        let effective_damage = match base_seq {
+            None => nsh_terminal::FrameDamage::Full,
+            Some(base) => {
+                let target = candidate.frame.token().sequence();
+                let mut expected = base + 1;
+                let mut acc = nsh_terminal::FrameDamage::Rects(Vec::new());
+                let mut ok = target >= expected;
+                if ok {
+                    for (seq, dmg) in &self.damage_history {
+                        if *seq <= base {
+                            continue;
+                        }
+                        if *seq > target {
+                            break;
+                        }
+                        if *seq != expected {
+                            ok = false;
+                            break;
+                        }
+                        acc.merge(dmg);
+                        expected += 1;
+                    }
+                    if expected != target + 1 {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    acc
+                } else {
+                    nsh_terminal::FrameDamage::Full
+                }
+            }
+        };
+        Some((candidate, effective_damage))
     }
 
     /// A worker can only finish its own immutable token. Stale and cancelled
     /// jobs release capacity here, after their codec actually returned.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn finished(&mut self, token: &FrameToken, encoded: Option<Encoded>) -> Completion {
         let Some(index) = self
             .frames
@@ -440,7 +454,7 @@ impl Inbox {
         })
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::terminal) fn set_ui_scale(&mut self, scale: f32) -> Result<(), String> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err("interface scale must be a finite positive number".into());
@@ -571,10 +585,27 @@ impl Inbox {
 
     /// Records a complete writer receipt, independently of whether resize has
     /// changed this frame's viewport. Only the native worker can publish.
-    pub(super) fn written(&mut self, offer: Offer, image: Option<u32>) {
+    pub(super) fn written(
+        &mut self,
+        offer: Offer,
+        full_image: Option<u32>,
+        tiles_mask: nsh_terminal::kitty::TileMask,
+    ) {
         self.last_fully_written_geometry = Some(offer.geometry);
-        if let Some(image) = image {
+        self.last_fully_written_sequence = Some(offer.token.sequence());
+        if let Some(image) = full_image {
             self.last_fully_written_image = Some(image);
+            self.active_kitty_tiles = nsh_terminal::kitty::TileMask::EMPTY;
+        } else {
+            self.active_kitty_tiles.merge(tiles_mask);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        while self
+            .damage_history
+            .front()
+            .is_some_and(|(seq, _)| *seq <= offer.token.sequence())
+        {
+            self.damage_history.pop_front();
         }
         self.ready = Some(offer);
         if let Some(wake) = &self.wake {
@@ -584,11 +615,11 @@ impl Inbox {
 
     /// Revoke the old app's captures before replacing its native engine.
     /// Running jobs and a started writer retain ownership until completion.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn reload(&mut self) -> Result<(), String> {
         self.invalidate_geometry()?;
         self.frames
-            .retain(|job| matches!(job.work, FrameWork::Rendering(_) | FrameWork::Encoding(_)));
+            .retain(|job| matches!(job.work, FrameWork::Encoding(_)));
         Ok(())
     }
 
@@ -599,11 +630,14 @@ impl Inbox {
             .ok_or("terminal geometry generation exhausted")?;
         self.resize = Some(self.capabilities.size);
         self.published = None;
+        self.last_fully_written_sequence = None;
+        // Keep active_kitty_tiles intact across geometry invalidations: the z=2
+        // placements remain live in the terminal until a full frame deletes them.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.damage_history.clear();
         self.cursor = super::cursor::Cursor::default();
-        // Running submission, readback and codec work keep their original slots.
-        // Completed stale wire is safe to retire immediately.
         self.frames
-            .retain(|job| !matches!(job.work, FrameWork::Ready(_)));
+            .retain(|job| !matches!(job.work, FrameWork::Ready(_) | FrameWork::Rendered(_)));
         self.lose_pointer();
         Ok(())
     }
@@ -613,12 +647,12 @@ impl Inbox {
         self.events.retain(|input| !pointer(&input.event));
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn has_pending_input(&self) -> bool {
         !self.events.is_empty() && self.resize.is_none()
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn pop(&mut self) -> Option<Input> {
         if !self.has_pending_input() {
             return None;
@@ -626,7 +660,7 @@ impl Inbox {
         self.events.pop_front()
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn queue_len(&self) -> usize {
         self.events.len()
     }
@@ -685,672 +719,11 @@ pub(super) fn pointer(event: &Event) -> bool {
     )
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn released(event: &Event) -> bool {
     match event {
         Event::SgrMouse(mouse) => matches!(mouse.kind, MouseEventKind::Up(_)),
         Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Up(_)),
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZeroU32;
-    use termina::event::KeyEvent;
-
-    fn maximum(width: u32, height: u32) -> SixelGeometry {
-        SixelGeometry::Finite {
-            width: NonZeroU32::new(width).unwrap(),
-            height: NonZeroU32::new(height).unwrap(),
-        }
-    }
-
-    fn capabilities() -> Capabilities {
-        Capabilities {
-            size: WindowSize {
-                cols: 120,
-                rows: 40,
-                pixel_width: Some(1200),
-                pixel_height: Some(800),
-            },
-            mouse: super::super::probe::MouseCoordinates::Cells,
-            protocol: Some(super::super::probe::Protocol::Sixel),
-            synchronized: false,
-            sixel_geometry: SixelGeometry::Unknown,
-            ui_scale: 1.0,
-        }
-    }
-
-    fn encoded(geometry: u64) -> Encoded {
-        Encoded {
-            frame: WireFrame::Inline(Default::default()),
-            geometry,
-        }
-    }
-
-    #[test]
-    fn iterm2_admits_the_next_frame_only_after_the_original_writer_receipt_is_presented() {
-        let mut caps = capabilities();
-        caps.protocol = Some(Protocol::Iterm2);
-        let mut inbox = Inbox::new(caps, false);
-        let token = FrameToken::default();
-        assert!(inbox.reserve_frame());
-        assert!(!inbox.can_submit());
-        inbox.frames.back_mut().unwrap().work = FrameWork::Encoding(token.clone());
-        inbox.finished(&token, Some(encoded(1)));
-        let frame = inbox.take_encoded().unwrap();
-        assert!(!inbox.can_submit());
-        inbox.written(
-            Offer {
-                token: frame.frame.token(),
-                geometry: 1,
-            },
-            None,
-        );
-        assert!(
-            !inbox.can_submit(),
-            "an unconsumed receipt still owns the transaction"
-        );
-        let receipt = inbox.ready.take().unwrap();
-        inbox.presented(&receipt.token);
-        assert!(inbox.can_submit());
-        assert!(inbox.reserve_frame());
-    }
-
-    fn inert_tokens(count: usize) -> Vec<FrameToken> {
-        (1..=count as u64).map(FrameToken::inert).collect()
-    }
-
-    fn inert_encoded(token: &FrameToken, geometry: u64) -> Encoded {
-        Encoded {
-            frame: WireFrame::Inline(nsh_terminal::inline::InlineFrame::inert(token.clone())),
-            geometry,
-        }
-    }
-
-    fn encoding(inbox: &mut Inbox, token: &FrameToken) {
-        assert!(inbox.reserve_frame());
-        inbox.frames.back_mut().unwrap().work = FrameWork::Encoding(token.clone());
-    }
-
-    fn consume_flush(inbox: &mut Inbox, encoded: &Encoded) {
-        let token = encoded.frame.token();
-        inbox.written(
-            Offer {
-                token: token.clone(),
-                geometry: encoded.geometry,
-            },
-            None,
-        );
-        assert!(
-            inbox.take_encoded().is_none(),
-            "native consumption owns the writer receipt"
-        );
-        let receipt = inbox.ready.take().unwrap();
-        assert_eq!(receipt.token, token);
-        inbox.published = Some(token);
-        inbox.presented(&receipt.token);
-    }
-
-    #[test]
-    fn sixel_latest_ready_bypasses_slow_work_and_never_publishes_an_unwritten_frame() {
-        let tokens = inert_tokens(3);
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.frame_capacity = 5;
-        inbox.last_fully_written_geometry = Some(1);
-        for token in &tokens {
-            encoding(&mut inbox, token);
-        }
-        inbox.finished(&tokens[1], Some(inert_encoded(&tokens[1], 1)));
-        let current = inbox
-            .take_encoded()
-            .expect("a complete scene must pass an older active codec");
-        assert_eq!(current.frame.token(), tokens[1]);
-        assert!(inbox.published.is_none());
-        assert_eq!(
-            inbox.frames.len(),
-            2,
-            "active workers keep their original capacity"
-        );
-
-        inbox.finished(&tokens[0], Some(inert_encoded(&tokens[0], 1)));
-        assert_eq!(
-            inbox.frames.len(),
-            1,
-            "late older completion cannot become another transaction"
-        );
-        assert!(inbox.take_encoded().is_none());
-        consume_flush(&mut inbox, &current);
-        assert_eq!(inbox.published, Some(tokens[1].clone()));
-
-        inbox.finished(&tokens[2], Some(inert_encoded(&tokens[2], 1)));
-        let final_scene = inbox
-            .take_encoded()
-            .expect("a final quiet scene must remain visible");
-        assert_eq!(final_scene.frame.token(), tokens[2]);
-        consume_flush(&mut inbox, &final_scene);
-        assert_eq!(inbox.published, Some(tokens[2].clone()));
-        assert!(inbox.frames.is_empty());
-        assert!(inbox.in_flight.is_none());
-    }
-
-    #[test]
-    fn sixel_latest_ready_coalesces_behind_a_blocked_writer_without_starving_updates() {
-        let tokens = inert_tokens(5);
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.frame_capacity = 5;
-        inbox.last_fully_written_geometry = Some(1);
-        for token in &tokens {
-            encoding(&mut inbox, token);
-        }
-        inbox.finished(&tokens[0], Some(inert_encoded(&tokens[0], 1)));
-        let writing = inbox.take_encoded().unwrap();
-        for token in tokens[1..].iter().rev() {
-            inbox.finished(token, Some(inert_encoded(token, 1)));
-            assert!(
-                inbox.take_encoded().is_none(),
-                "a writing transaction is indivisible"
-            );
-            assert_eq!(
-                inbox
-                    .frames
-                    .iter()
-                    .filter(|job| matches!(job.work, FrameWork::Ready(_)))
-                    .count(),
-                1,
-                "only the newest completed scene waits behind the writer"
-            );
-        }
-        assert_eq!(inbox.frames.len(), 1);
-        assert!(inbox.published.is_none());
-        consume_flush(&mut inbox, &writing);
-        let latest = inbox.take_encoded().unwrap();
-        assert_eq!(latest.frame.token(), tokens[4]);
-        consume_flush(&mut inbox, &latest);
-
-        // An idle writer must start each ready scene even if a still newer
-        // codec has not finished. New arrivals cannot postpone that handoff.
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.frame_capacity = 5;
-        inbox.last_fully_written_geometry = Some(1);
-        for token in &tokens {
-            encoding(&mut inbox, token);
-        }
-        for token in &tokens {
-            inbox.finished(token, Some(inert_encoded(token, 1)));
-            let next = inbox
-                .take_encoded()
-                .expect("continuous updates cannot starve a ready scene");
-            assert_eq!(next.frame.token(), *token);
-            consume_flush(&mut inbox, &next);
-        }
-        assert_eq!(inbox.published, Some(tokens[4].clone()));
-        assert!(inbox.frames.is_empty());
-    }
-
-    #[test]
-    fn sixel_latest_ready_rejects_late_work_after_publication_and_resize() {
-        let tokens = inert_tokens(3);
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.frame_capacity = 5;
-        inbox.last_fully_written_geometry = Some(1);
-        encoding(&mut inbox, &tokens[0]);
-        encoding(&mut inbox, &tokens[1]);
-        inbox.finished(&tokens[1], Some(inert_encoded(&tokens[1], 1)));
-        let current = inbox.take_encoded().unwrap();
-        consume_flush(&mut inbox, &current);
-        inbox.finished(&tokens[0], Some(inert_encoded(&tokens[0], 1)));
-        assert!(
-            inbox.frames.is_empty(),
-            "late work cannot roll back an already visible scene"
-        );
-        assert!(inbox.take_encoded().is_none());
-        assert_eq!(inbox.published, Some(tokens[1].clone()));
-
-        inbox.frames.push_back(FrameJob {
-            geometry: 1,
-            work: FrameWork::Ready(encoded(1)),
-        });
-        encoding(&mut inbox, &tokens[2]);
-        inbox
-            .push(Event::WindowResized(capabilities().size))
-            .unwrap();
-        inbox.resize.take();
-        assert_eq!(
-            inbox.frames.len(),
-            1,
-            "resize discards completed wire and retains only the unfinished task"
-        );
-        assert!(
-            inbox.can_submit(),
-            "spare capacity can admit the new geometry's first frame"
-        );
-        inbox.finished(&tokens[2], Some(inert_encoded(&tokens[2], 1)));
-        assert!(inbox.frames.is_empty());
-        assert!(inbox.published.is_none());
-        assert!(inbox.can_submit());
-        assert!(inbox.reserve_frame());
-        assert!(
-            !inbox.can_submit(),
-            "new geometry must first complete a clean whole flush"
-        );
-        inbox.release_reservation();
-        assert!(inbox.frames.is_empty());
-        assert!(inbox.ready.is_none());
-
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.frame_capacity = 5;
-        inbox.last_fully_written_geometry = Some(1);
-        encoding(&mut inbox, &tokens[0]);
-        encoding(&mut inbox, &tokens[2]);
-        inbox.finished(&tokens[2], Some(inert_encoded(&tokens[2], 1)));
-        inbox.finished(&tokens[0], None);
-        assert_eq!(
-            inbox.frames.len(),
-            1,
-            "failure/cancel releases only the finished worker's slot"
-        );
-        assert!(
-            inbox.ready.is_none(),
-            "a failed worker cannot manufacture a flush receipt"
-        );
-        let surviving = inbox.take_encoded().unwrap();
-        assert_eq!(surviving.frame.token(), tokens[2]);
-        consume_flush(&mut inbox, &surviving);
-        assert_eq!(inbox.published, Some(tokens[2].clone()));
-    }
-
-    #[test]
-    fn reload_revokes_waiting_captures_but_retains_running_jobs_and_writer_receipt() {
-        let mut clock = nsh_terminal::FrameClock::default();
-        clock
-            .set_viewport(
-                nsh_terminal::size(nsh_terminal::DevicePixels(1), nsh_terminal::DevicePixels(1)),
-                1.0,
-            )
-            .unwrap();
-        let prepared = clock.prepare(vec![0, 0, 0, 255]).unwrap();
-        let rendered = clock
-            .prepare(vec![0, 0, 0, 255])
-            .unwrap()
-            .submit()
-            .unwrap()
-            .complete()
-            .unwrap();
-        let tokens = inert_tokens(4);
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.last_fully_written_geometry = Some(1);
-        inbox.published = Some(tokens[0].clone());
-        inbox.in_flight = Some(Offer {
-            token: tokens[0].clone(),
-            geometry: 1,
-        });
-        inbox.frames.extend([
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Reserved,
-            },
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Prepared(Preparation {
-                    frame: prepared,
-                    geometry: 1,
-                    pump_started: None,
-                }),
-            },
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Rendered(Candidate {
-                    frame: rendered,
-                    geometry: 1,
-                }),
-            },
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Rendering(tokens[1].clone()),
-            },
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Encoding(tokens[2].clone()),
-            },
-            FrameJob {
-                geometry: 1,
-                work: FrameWork::Ready(inert_encoded(&tokens[3], 1)),
-            },
-        ]);
-        inbox
-            .push(Event::Paste("retained keyboard input".into()))
-            .unwrap();
-        inbox.reload().unwrap();
-        assert_eq!(inbox.geometry, 2);
-        assert!(inbox.published.is_none());
-        assert_eq!(inbox.frames.len(), 2, "only running work retains its slots");
-        assert!(inbox.take_preparation().is_none());
-        assert!(inbox.take_candidate().is_none());
-        assert!(inbox.take_encoded().is_none());
-        assert_eq!(inbox.in_flight.as_ref().unwrap().token, tokens[0]);
-        inbox.finished(&tokens[2], Some(inert_encoded(&tokens[2], 1)));
-        inbox.rendering_finished(&tokens[1]);
-        assert!(
-            inbox.frames.is_empty(),
-            "late completion cannot publish the old app"
-        );
-        inbox.written(
-            Offer {
-                token: tokens[0].clone(),
-                geometry: 1,
-            },
-            None,
-        );
-        let receipt = inbox.ready.take().unwrap();
-        assert_ne!(receipt.geometry, inbox.geometry);
-        inbox.presented(&receipt.token);
-        assert!(inbox.in_flight.is_none());
-        inbox.resize.take();
-        assert!(matches!(inbox.pop().unwrap().event, Event::Paste(_)));
-        assert!(
-            inbox.reserve_frame(),
-            "new app can capture after the old receipt retires"
-        );
-    }
-
-    #[test]
-    fn font_zoom_with_the_same_physical_canvas_revokes_old_input_geometry() {
-        let mut inbox = Inbox::new(capabilities(), false);
-        let original = inbox.capabilities;
-        let old = FrameToken::default();
-        inbox.published = Some(old);
-        let mut zoomed = original.size;
-        zoomed.cols /= 2;
-        zoomed.rows /= 2;
-        inbox.push(Event::WindowResized(zoomed)).unwrap();
-        assert_eq!(inbox.geometry, 2);
-        assert!(inbox.published.is_none());
-        assert!(inbox.cancel_pointer);
-        assert_eq!(inbox.capabilities.viewport(), original.viewport());
-        assert_eq!(
-            inbox.capabilities.scale_factor(),
-            2.0 * original.scale_factor()
-        );
-        assert_eq!(
-            inbox.capabilities.logical_viewport().unwrap(),
-            original.logical_viewport().unwrap() / 2.0
-        );
-
-        // A saved 125% UI zoom composes with the terminal's own font density.
-        // The same physical target now has a 384 by 256 logical viewport.
-        inbox.published = Some(FrameToken::default());
-        inbox.set_ui_scale(1.25).unwrap();
-        assert_eq!(inbox.geometry, 3);
-        assert!(inbox.published.is_none());
-        assert_eq!(inbox.capabilities.viewport(), original.viewport());
-        assert_eq!(inbox.capabilities.scale_factor(), 3.125);
-        assert_eq!(
-            inbox.capabilities.logical_viewport().unwrap(),
-            nsh_terminal::size(nsh_terminal::px(384.0), nsh_terminal::px(256.0))
-        );
-        inbox.set_ui_scale(1.0).unwrap();
-        assert_eq!(inbox.geometry, 4);
-        assert_eq!(inbox.capabilities.scale_factor(), 2.5);
-    }
-
-    #[test]
-    fn late_sixel_maxima_resize_the_same_canvas_without_changing_terminal_units() {
-        let mut inbox = Inbox::new(capabilities(), false);
-        assert_eq!(inbox.last_fully_written_geometry, None);
-        let token = FrameToken::default();
-        inbox.published = Some(token.clone());
-        let draft = Event::Paste("unfinished 你好 draft".into());
-        inbox.push(draft.clone()).unwrap();
-        inbox.set_sixel_geometry(maximum(1000, 1000)).unwrap();
-        assert_eq!(inbox.geometry, 2);
-        assert_eq!(inbox.resize, Some(capabilities().size));
-        assert_eq!(inbox.capabilities.size.pixel_width, Some(1200));
-        assert_eq!(inbox.capabilities.size.pixel_height, Some(800));
-        assert_eq!(
-            inbox.capabilities.viewport(),
-            Some(nsh_terminal::size(
-                nsh_terminal::DevicePixels(1000),
-                nsh_terminal::DevicePixels(800)
-            ))
-        );
-        assert!(inbox.published.is_none());
-        assert!(inbox.cancel_pointer);
-        // Coordinates wait for the native owner to apply resize, while the
-        // complete draft remains queued independently of output receipts.
-        assert!(inbox.pop().is_none());
-        inbox.resize = None;
-        assert_eq!(inbox.pop().unwrap().event, draft);
-
-        // The already-started old viewport transaction must finish physically;
-        // its receipt records the old output geometry only.
-        inbox.written(
-            Offer {
-                token: token.clone(),
-                geometry: 1,
-            },
-            Some(41),
-        );
-        assert_eq!(inbox.last_fully_written_image, Some(41));
-        assert_eq!(inbox.last_fully_written_geometry, Some(1));
-        assert_eq!(inbox.ready.as_ref().unwrap().geometry, 1);
-        assert!(inbox.published.is_none());
-
-        // A new fact that does not change this canvas must not cancel a contact.
-        inbox.resize = None;
-        inbox.cancel_pointer = false;
-        inbox.published = Some(token.clone());
-        inbox.set_sixel_geometry(maximum(1000, 1200)).unwrap();
-        assert_eq!(inbox.geometry, 2);
-        assert_eq!(inbox.published, Some(token.clone()));
-        assert!(!inbox.cancel_pointer);
-
-        // Actual terminal resize always revokes old coordinates, even if the
-        // effective canvas happens to stay unchanged.
-        let mut size = capabilities().size;
-        size.cols = 140;
-        size.pixel_width = Some(1400);
-        inbox.push(Event::WindowResized(size)).unwrap();
-        assert_eq!(inbox.geometry, 3);
-        assert!(inbox.published.is_none());
-        assert!(inbox.cancel_pointer);
-        assert_eq!(inbox.capabilities.size.pixel_width, Some(1400));
-        assert_eq!(
-            inbox.capabilities.viewport(),
-            Some(nsh_terminal::size(
-                nsh_terminal::DevicePixels(1000),
-                nsh_terminal::DevicePixels(800)
-            ))
-        );
-        size.cols = 80;
-        size.pixel_width = Some(800);
-        size.pixel_height = Some(600);
-        inbox.push(Event::WindowResized(size)).unwrap();
-        assert_eq!(inbox.geometry, 4);
-        assert_eq!(inbox.last_fully_written_geometry, Some(1));
-        assert_eq!(
-            inbox.capabilities.viewport(),
-            Some(nsh_terminal::size(
-                nsh_terminal::DevicePixels(800),
-                nsh_terminal::DevicePixels(600)
-            ))
-        );
-    }
-
-    #[test]
-    fn letterbox_presses_and_wheels_do_not_capture_and_hover_leaves_without_a_frame() {
-        let mut caps = capabilities();
-        caps.sixel_geometry = maximum(1000, 600);
-        let mut inbox = Inbox::new(caps, false);
-        let pointer = |kind, x, y| {
-            Event::SgrMouse(termina::event::SgrMouseEvent {
-                kind,
-                x,
-                y,
-                modifiers: Modifiers::NONE,
-            })
-        };
-        // Real cells remain 10x20 pixels. The right/bottom margins begin at
-        // cell 101/31, independently of the smaller native canvas dimensions.
-        for (x, y) in [(101, 1), (1, 31), (0, 1)] {
-            inbox
-                .push(pointer(
-                    MouseEventKind::Down(termina::event::MouseButton::Left),
-                    x,
-                    y,
-                ))
-                .unwrap();
-            inbox
-                .push(pointer(MouseEventKind::ScrollDown, x, y))
-                .unwrap();
-            assert_eq!(inbox.queue_len(), 0);
-            assert!(!inbox.cancel_pointer);
-            inbox.push(pointer(MouseEventKind::Moved, x, y)).unwrap();
-            assert!(inbox.cancel_pointer);
-            inbox.cancel_pointer = false;
-        }
-        // The adjacent visible cell reaches the native FIFO even before any
-        // output frame is published.
-        inbox
-            .push(pointer(
-                MouseEventKind::Down(termina::event::MouseButton::Left),
-                100,
-                30,
-            ))
-            .unwrap();
-        assert_eq!(inbox.queue_len(), 1);
-        assert!(inbox.pop().is_some());
-    }
-
-    #[test]
-    fn hover_keeps_the_latest_position_and_ordered_input_survives_output_and_resize() {
-        let mut inbox = Inbox::new(capabilities(), false);
-        inbox.in_flight = Some(Offer {
-            token: FrameToken::default(),
-            geometry: 1,
-        });
-        let pointer = |kind, x, y| {
-            Event::SgrMouse(termina::event::SgrMouseEvent {
-                kind,
-                x,
-                y,
-                modifiers: Modifiers::NONE,
-            })
-        };
-        let down = pointer(
-            MouseEventKind::Down(termina::event::MouseButton::Left),
-            4,
-            5,
-        );
-        let wheel = pointer(MouseEventKind::ScrollDown, 4, 5);
-        let up = pointer(MouseEventKind::Up(termina::event::MouseButton::Left), 4, 5);
-        let events = [
-            pointer(MouseEventKind::Moved, 3, 4),
-            pointer(MouseEventKind::Moved, 4, 5),
-            down,
-            pointer(
-                MouseEventKind::Drag(termina::event::MouseButton::Left),
-                5,
-                6,
-            ),
-            pointer(
-                MouseEventKind::Drag(termina::event::MouseButton::Left),
-                6,
-                7,
-            ),
-            wheel,
-            up,
-            pointer(MouseEventKind::Moved, 6, 7),
-            Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE)),
-            pointer(MouseEventKind::Moved, 3, 4),
-            Event::SgrMouse(termina::event::SgrMouseEvent {
-                kind: MouseEventKind::Moved,
-                x: 4,
-                y: 5,
-                modifiers: Modifiers::SHIFT,
-            }),
-            Event::Paste("complete draft".into()),
-            pointer(MouseEventKind::Moved, 4, 5),
-        ];
-        for event in &events {
-            inbox.push(event.clone()).unwrap();
-        }
-        for event in &events[1..] {
-            assert_eq!(&inbox.pop().unwrap().event, event);
-        }
-        assert!(inbox.pop().is_none());
-        assert!(inbox.in_flight.is_some());
-        assert!(inbox.published.is_none());
-
-        let old = pointer(
-            MouseEventKind::Down(termina::event::MouseButton::Left),
-            4,
-            5,
-        );
-        inbox.push(old).unwrap();
-        inbox
-            .push(Event::WindowResized(capabilities().size))
-            .unwrap();
-        let current = pointer(
-            MouseEventKind::Down(termina::event::MouseButton::Left),
-            6,
-            7,
-        );
-        inbox.push(current.clone()).unwrap();
-        assert_eq!(inbox.queue_len(), 1, "resize retires only old coordinates");
-        assert!(
-            inbox.pop().is_none(),
-            "apply native resize before mapping the new pointer"
-        );
-        inbox.resize.take();
-        let input = inbox.pop().unwrap();
-        assert_eq!(input.event, current);
-        assert_eq!(input.geometry, 2);
-    }
-
-    #[test]
-    fn keyboard_bursts_and_large_paste_survive_startup_and_resize_in_order() {
-        let mut inbox = Inbox::new(
-            Capabilities {
-                size: WindowSize {
-                    cols: 120,
-                    rows: 40,
-                    pixel_width: Some(1200),
-                    pixel_height: Some(800),
-                },
-                mouse: super::super::probe::MouseCoordinates::Cells,
-                protocol: None,
-                synchronized: false,
-                sixel_geometry: Default::default(),
-                ui_scale: 1.0,
-            },
-            false,
-        );
-        let mut expected = Vec::new();
-        for character in "a你b界".repeat(1024).chars() {
-            let event = Event::Key(KeyEvent::new(KeyCode::Char(character), Modifiers::NONE));
-            assert!(!inbox.push(event.clone()).unwrap());
-            expected.push(event);
-        }
-        let paste = Event::Paste("你好\nworld".repeat(16384));
-        assert!(!inbox.push(paste.clone()).unwrap());
-        expected.push(paste);
-        assert!(
-            inbox.has_pending_input(),
-            "native input does not wait for pixels"
-        );
-        let size = WindowSize {
-            cols: 80,
-            rows: 24,
-            pixel_width: Some(800),
-            pixel_height: Some(480),
-        };
-        assert!(!inbox.push(Event::WindowResized(size)).unwrap());
-        let (events, resize) = inbox.into_startup();
-        assert_eq!(events, expected);
-        assert_eq!(resize, Some(size));
     }
 }

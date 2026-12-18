@@ -144,7 +144,7 @@ async fn fitted_user(
                 source_ids: 0,
             };
             while let Some(part) = media.next().await? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 let bound = compiler.count_user_part_bound(part, budget.clone()).await?;
                 add(&mut shape.items, 2)?;
                 add(&mut shape.retained, base.retained)?;

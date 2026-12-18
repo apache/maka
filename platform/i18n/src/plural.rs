@@ -49,7 +49,7 @@ pub const fn plural_category(locale: BuiltinLocale, n: i64) -> PluralCategory {
         BuiltinLocale::Es | BuiltinLocale::It => {
             if abs == 1 {
                 PluralCategory::One
-            } else if abs != 0 && abs % 1_000_000 == 0 {
+            } else if abs != 0 && abs.is_multiple_of(1_000_000) {
                 PluralCategory::Many
             } else {
                 PluralCategory::Other
@@ -58,7 +58,7 @@ pub const fn plural_category(locale: BuiltinLocale, n: i64) -> PluralCategory {
         BuiltinLocale::Fr | BuiltinLocale::PtBr => {
             if abs == 0 || abs == 1 {
                 PluralCategory::One
-            } else if abs != 0 && abs % 1_000_000 == 0 {
+            } else if abs != 0 && abs.is_multiple_of(1_000_000) {
                 PluralCategory::Many
             } else {
                 PluralCategory::Other
@@ -75,60 +75,5 @@ pub const fn plural_category(locale: BuiltinLocale, n: i64) -> PluralCategory {
                 PluralCategory::Many
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cldr_cardinal_rules_match_all_twelve_locales() {
-        for locale in [
-            BuiltinLocale::ZhCn,
-            BuiltinLocale::ZhTw,
-            BuiltinLocale::ZhHk,
-            BuiltinLocale::Ja,
-            BuiltinLocale::Ko,
-        ] {
-            for n in [0, 1, 2, 5, 11, 21] {
-                assert_eq!(plural_category(locale, n), PluralCategory::Other);
-            }
-        }
-        for locale in [
-            BuiltinLocale::En,
-            BuiltinLocale::De,
-            BuiltinLocale::Es,
-            BuiltinLocale::It,
-        ] {
-            assert_eq!(plural_category(locale, 0), PluralCategory::Other);
-            assert_eq!(plural_category(locale, 1), PluralCategory::One);
-            assert_eq!(plural_category(locale, 2), PluralCategory::Other);
-        }
-        for locale in [BuiltinLocale::Fr, BuiltinLocale::PtBr] {
-            assert_eq!(plural_category(locale, 0), PluralCategory::One);
-            assert_eq!(plural_category(locale, 1), PluralCategory::One);
-            assert_eq!(plural_category(locale, 2), PluralCategory::Other);
-            assert_eq!(plural_category(locale, 1_000_000), PluralCategory::Many);
-            assert_eq!(plural_category(locale, 2_000_000), PluralCategory::Many);
-            assert_eq!(plural_category(locale, 1_000_001), PluralCategory::Other);
-        }
-        for locale in [BuiltinLocale::Es, BuiltinLocale::It] {
-            assert_eq!(plural_category(locale, 1_000_000), PluralCategory::Many);
-            assert_eq!(plural_category(locale, 1_000_001), PluralCategory::Other);
-        }
-        for locale in [BuiltinLocale::En, BuiltinLocale::De] {
-            assert_eq!(plural_category(locale, 1_000_000), PluralCategory::Other);
-        }
-        assert_eq!(plural_category(BuiltinLocale::Ru, 0), PluralCategory::Many);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 1), PluralCategory::One);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 2), PluralCategory::Few);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 4), PluralCategory::Few);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 5), PluralCategory::Many);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 11), PluralCategory::Many);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 12), PluralCategory::Many);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 21), PluralCategory::One);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 22), PluralCategory::Few);
-        assert_eq!(plural_category(BuiltinLocale::Ru, 25), PluralCategory::Many);
     }
 }

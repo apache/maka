@@ -21,7 +21,7 @@ use super::{
     http::{Decoder, failure},
     prompt,
 };
-use crate::{ModelError, ProviderKind, ToolChoiceMode};
+use crate::{ModelError, ProviderKind, RequestCompression, ToolChoiceMode};
 use maka_agent_ports::model::{Credentials, Request};
 use maka_provider_protocol::{anthropic, chat_completions};
 use serde_json::Value;
@@ -33,6 +33,7 @@ pub(super) struct Prepared {
     pub body: Value,
     pub decoder: Decoder,
     pub compatible: bool,
+    pub request_compression: RequestCompression,
     pub anthropic_source: Option<(
         crate::prompt::PreparedWire,
         std::sync::Arc<anthropic::prompt::streaming::Context>,
@@ -295,6 +296,7 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
         request.provider.headers,
         "Custom request header conflicts with a generated header",
     )?;
+    super::compress::apply_header(&mut headers, request.provider.request_compression)?;
     let mut url = reqwest::Url::parse(&request.provider.base_url)
         .map_err(|_| ModelError::Adapter("invalid provider endpoint".into()))?;
     url.set_path(&format!("{}/{suffix}", url.path().trim_end_matches('/')));
@@ -304,6 +306,7 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
         body,
         decoder,
         compatible,
+        request_compression: request.provider.request_compression,
         chat,
         anthropic_source,
     })

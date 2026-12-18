@@ -96,13 +96,16 @@ impl DevSession {
         let mtm = container.mtm();
         let ui = Rc::new(RefCell::new(DevUi::default()));
         show_status(&ui, &container, &format!("Connecting to {url}…"));
-        // A test session (`nsh test --target ios`): the view keeps the
-        // model the agent's steps see, from the first bundle on (the main
-        // queue is serial, so it comes before the bundle).
+        // A test session (`nsh test --target ios`), or a development session
+        // `nsh test --attach` may drive: the view keeps the model the agent's
+        // steps see, from the first bundle on (the main queue is serial, so
+        // it comes before the bundle). An attached development session leaves
+        // the app running as the user sees it (`Model::set_up_engine` applies
+        // test overrides only under a test setup).
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         crate::agent::register(key, view.clone());
         let tested = Arc::new(MainThreadBound::new(view.clone(), mtm));
-        let tester = nsh_testing::agent::Tester::new(move |model| {
+        let keep_model = move |model| {
             let tested = tested.clone();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
@@ -110,28 +113,29 @@ impl DevSession {
                     view.set_test_model(model);
                 }
             });
-            Box::new(crate::agent::IosNative::new(key))
-        });
+            Box::new(crate::agent::IosNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+        };
+        let attach_model = keep_model.clone();
+        let tester = nsh_testing::agent::Tester::with_attach(keep_model, attach_model);
         let tests = tester.clone();
         let target = MainThreadBound::new((view, ui.clone()), mtm);
         let target = Arc::new(target);
-        let host = HostInfo {
-            device: device_name(mtm),
-            platform: if cfg!(target_abi = "macabi") {
-                HostPlatform::MacCatalyst
-            } else if cfg!(target_abi = "sim") {
-                HostPlatform::IosSimulator
-            } else {
-                HostPlatform::Ios
-            },
-            bytecode_version: BYTECODE_VERSION.to_owned(),
-            ui_sets: crate::ui_sets()
-                .iter()
-                .flat_map(nsh_core::element::Registry::sets)
-                .filter_map(|set| set.specifier().map(str::to_owned))
-                .collect(),
-            tests: true,
-        };
+        let mut host = HostInfo::new(if cfg!(target_abi = "macabi") {
+            HostPlatform::MacCatalyst
+        } else if cfg!(target_abi = "sim") {
+            HostPlatform::IosSimulator
+        } else {
+            HostPlatform::Ios
+        });
+        host.device = device_name(mtm);
+        host.bytecode_version = BYTECODE_VERSION.to_owned();
+        host.ui_sets = crate::ui_sets()
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .filter_map(|set| set.specifier().map(str::to_owned))
+            .collect();
+        host.tests = true;
+        host.attach = true;
         let started = DevClient::start(url, host, move |event| {
             // Taken off the main queue: a step waits for what it does there.
             let Some(event) = tests.event(event) else {
@@ -253,6 +257,7 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
         }
         // The client's thread hands them to the test agent.
         DevEvent::Testing
+        | DevEvent::Attachable
         | DevEvent::Step { .. }
         | DevEvent::TestSetup { .. }
         | DevEvent::Fetch { .. } => {}
@@ -297,9 +302,11 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             source_map,
             capabilities,
             app_id,
+            url_schemes,
             window,
             application,
             limits,
+            extensions,
         } => {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
@@ -324,9 +331,11 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 bundle = bundle.with_source_map(map);
             }
             bundle = bundle
+                .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle.with_capabilities_json(capabilities.as_deref()) {
                 Ok(bundle) => bundle,
                 Err(err) => return show_error(ui, container, "Invalid capabilities", &err, true),
@@ -371,6 +380,8 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 hide_error(ui);
             }
         }
+        // Events added later for other hosts (`DevEvent` is non-exhaustive).
+        _ => {}
     }
 }
 
@@ -562,4 +573,29 @@ fn hide_error(ui: &RefCell<DevUi>) {
     if let Some(overlay) = ui.borrow_mut().overlay.take() {
         overlay.removeFromSuperview();
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }

@@ -67,6 +67,7 @@ use crate::{
 /// What a shader view shows.
 #[derive(Default)]
 pub(crate) struct ShaderState {
+    surface: u64,
     renderer: Option<Rc<Renderer>>,
     view: ShaderView,
     texture: Option<gdk::MemoryTexture>,
@@ -79,8 +80,6 @@ pub(crate) struct ShaderState {
     owner: Option<NodeId>,
     /// It mounts a screen effect or transition: its layer is the root's.
     screen: bool,
-    /// When the transition that runs ends.
-    until: Option<Instant>,
     /// The hash of the children's picture it was last given.
     children: Option<u64>,
     /// The children's render nodes that picture was rendered from: while
@@ -115,7 +114,7 @@ impl ShaderState {
         match self.role() {
             Some(ShaderRole::Effect | ShaderRole::Screen) => true,
             Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
-                self.until.is_some_and(|u| Instant::now() < u)
+                self.view.is_transitioning(Instant::now())
             }
             _ => false,
         }
@@ -156,6 +155,8 @@ thread_local! {
     /// Pictures of an effect's or a transition's children rendered and
     /// downloaded ([`render_children`]), counted for the tests.
     static RENDERED: Cell<usize> = const { Cell::new(0) };
+    /// Siblings [`draws_before`] walked past, counted for the tests.
+    static WALKED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn texture(width: u32, height: u32, pixels: &[u8], stride: usize) -> gdk::MemoryTexture {
@@ -228,12 +229,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
             return;
         }
         let shader = state.shader.get_or_insert_with(Default::default);
+        shader.surface = surface.key();
         if layer.is_some() && shader.renderer.is_none() {
             shader.renderer = surface.shader_renderer();
         }
         if layer.is_none() {
             shader.texture = None;
-            shader.until = None;
         }
         shader.owner = (screen && layer.is_some()).then(|| view.id());
         shader.children = None;
@@ -273,9 +274,36 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
     tick(&view);
 }
 
-/// Its size changed: a frame of the new size is rendered.
+/// Its size changed: a frame of the new size is rendered, or retired
+/// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
-    if view.state().shader.is_some() {
+    if view.state().shader.is_none() {
+        return;
+    }
+    let scale = scale_of(view);
+    let redraw = {
+        let mut state = view.state_mut();
+        let frame_size = state.frame.size;
+        let Some(shader) = state.shader.as_mut() else {
+            return;
+        };
+        match shader.view.update_size(
+            size(Points(frame_size.width.0), Points(frame_size.height.0)),
+            scale,
+        ) {
+            nsh_engine::shader::SizeChange::Collapsed => {
+                shader.texture = None;
+                shader.drawn = None;
+                true
+            }
+            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+                false
+            }
+        }
+    };
+    if redraw {
+        view.redraw();
+    } else {
         tick(view);
     }
 }
@@ -287,9 +315,12 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
     let Some(view) = target(view) else {
         return;
     };
-    let (running, overflow, frame) = {
-        let s = view.state();
-        let Some(shader) = s.shader.as_ref() else {
+    let scale = scale_of(&view);
+    let mut collapsed_redraw = false;
+    let Some((running, overflow, frame)) = ({
+        let mut s = view.state_mut();
+        let frame_size = s.frame.size;
+        let Some(shader) = s.shader.as_mut() else {
             return;
         };
         // Without a GPU device no run starts: the children change at once.
@@ -301,7 +332,27 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
         {
             return;
         }
-        (shader.replaces(), shader.view.overflow().0, s.frame.size)
+        if matches!(
+            shader.view.update_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
+        ) {
+            shader.texture = None;
+            shader.drawn = None;
+            collapsed_redraw = true;
+        }
+        if frame_size.width.0 <= 0.0 || frame_size.height.0 <= 0.0 || shader.view.is_collapsed() {
+            None
+        } else {
+            Some((shader.replaces(), shader.view.overflow().0, frame_size))
+        }
+    }) else {
+        if collapsed_redraw {
+            view.redraw();
+        }
+        return;
     };
     // A running transition goes on from what it shows; otherwise it starts
     // from the children as they are.
@@ -313,7 +364,7 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
             .filter(|f| f.width > 0 && f.height > 0)
             .map(Pixels::of_frame)
     } else {
-        children(&view, overflow, frame, scale_of(&view))
+        children(&view, overflow, frame, scale)
     };
     {
         let mut s = view.state_mut();
@@ -323,6 +374,11 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
         let Some(renderer) = shader.renderer.clone() else {
             return;
         };
+        let now = Instant::now();
+        shader.view.start_transition(duration, now);
+        if !shader.view.has_transition() {
+            return;
+        }
         if let Some(from) = &from {
             shader.view.set_input(
                 &renderer,
@@ -331,9 +387,6 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
             );
             shader.show(from);
         }
-        let now = Instant::now();
-        shader.view.start_transition(duration, now);
-        shader.until = Some(now + duration);
         shader.children = None;
         shader.drawn = None;
     }
@@ -372,7 +425,7 @@ fn tick(view: &NshView) {
 }
 
 /// The surface's own scale, fractional ones included.
-fn scale_of(view: &impl IsA<gtk::Widget>) -> f32 {
+pub(crate) fn scale_of(view: &impl IsA<gtk::Widget>) -> f32 {
     let view = view.as_ref();
     view.native()
         .and_then(|n| n.surface())
@@ -395,6 +448,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
     let scale = scale_of(view);
     let draw = {
         let mut state = view.state_mut();
+        let id = state.id;
         let frame_size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return false;
@@ -402,23 +456,38 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
         let Some(renderer) = shader.renderer.clone() else {
             return false;
         };
-        shader.view.set_size(
-            size(Points(frame_size.width.0), Points(frame_size.height.0)),
-            scale,
+        let had_transition = shader.view.has_transition();
+        let collapsed = matches!(
+            shader.view.update_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        // A transition that ended: the children show as they are again.
-        let ended = shader.until.is_some_and(|u| now >= u);
-        if ended {
-            shader.until = None;
+        let key = shader.surface;
+        let new = shader
+            .view
+            .render_with_refusal(&renderer, now, &mut |revision| {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.control(|control| control.shader_pipeline_refused(id, revision));
+                }
+            });
+        if let Some(revision) = shader.view.take_first_frame()
+            && let Some(surface) = Surface::by_key(key)
+        {
+            surface.control(|control| control.shader_first_frame(id, revision));
         }
-        let new = shader.view.render(&renderer, now);
-        if new {
+        let ended = had_transition && !shader.view.has_transition();
+        if collapsed {
+            shader.texture = None;
+            shader.drawn = None;
+        } else if new {
             let f = shader.view.frame();
             shader.texture = (f.width > 0 && f.height > 0)
                 .then(|| texture(f.width, f.height, &f.pixels, f.stride as usize));
         }
-        new || ended
+        collapsed || new || ended
     };
     // Its own frame: what is behind other views is not taken again for it.
     if draw {
@@ -427,7 +496,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
     view.state()
         .shader
         .as_ref()
-        .is_some_and(|s| s.view.wants_frame() || s.until.is_some())
+        .is_some_and(|s| s.view.wants_frame())
 }
 
 /// Starts the shader views that came into sight (every frame, after layout).
@@ -454,12 +523,63 @@ pub(crate) fn reveal() {
     }
 }
 
-/// Draws `texture` over the box and `overflow` points around it.
-fn append(snapshot: &gtk::Snapshot, texture: &gdk::MemoryTexture, frame: Size<Points>, o: f32) {
-    snapshot.append_texture(
-        texture,
-        &graphene::Rect::new(-o, -o, frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o),
+/// Where the box and `overflow` points around it fall on the device's
+/// pixels: `rect` is the aligned area in points, in the view's coordinates,
+/// and `viewport` the same area in device pixels of the children's node
+/// ([`children_node`]). `origin` is the view's own origin in its window's
+/// points and `frame` its size. The area keeps the size of the box in
+/// device pixels (what a shader renders at) but starts on a whole device
+/// pixel, so the texture drawn at `rect` maps pixel for pixel.
+fn align(
+    origin: (f32, f32),
+    frame: (f32, f32),
+    overflow: f32,
+    scale: f32,
+) -> (graphene::Rect, graphene::Rect) {
+    let (w, h) = (frame.0 + 2.0 * overflow, frame.1 + 2.0 * overflow);
+    // The aligned top-left, in device pixels of the window.
+    let left = ((origin.0 - overflow) * scale).round();
+    let top = ((origin.1 - overflow) * scale).round();
+    let (width, height) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
+    let rect = graphene::Rect::new(
+        left / scale - origin.0,
+        top / scale - origin.1,
+        width / scale,
+        height / scale,
     );
+    let viewport = graphene::Rect::new(
+        left - (origin.0 - overflow) * scale,
+        top - (origin.1 - overflow) * scale,
+        width,
+        height,
+    );
+    (rect, viewport)
+}
+
+/// [`align`] for `view`: its origin is read in its window.
+fn aligned(
+    view: &NshView,
+    frame: Size<Points>,
+    overflow: f32,
+    scale: f32,
+) -> Option<(graphene::Rect, graphene::Rect)> {
+    if frame.width.0 + 2.0 * overflow <= 0.0 || frame.height.0 + 2.0 * overflow <= 0.0 {
+        return None;
+    }
+    let origin = view
+        .native()
+        .and_then(|native| {
+            let p = view.compute_point(&native, &graphene::Point::new(0.0, 0.0))?;
+            let (tx, ty) = native.surface_transform();
+            Some((p.x() + tx as f32, p.y() + ty as f32))
+        })
+        .unwrap_or((0.0, 0.0));
+    Some(align(
+        origin,
+        (frame.width.0, frame.height.0),
+        overflow,
+        scale,
+    ))
 }
 
 /// Draws a fill's last frame over the view's box, inside its rounded
@@ -479,14 +599,16 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
         return;
     }
     crate::decor::push_clip(snapshot, state);
-    append(snapshot, texture, size, shader.view.overflow().0);
+    let o = shader.view.overflow().0;
+    let rect = graphene::Rect::new(-o, -o, size.width.0 + 2.0 * o, size.height.0 + 2.0 * o);
+    snapshot.append_texture(texture, &rect);
     snapshot.pop();
 }
 
 /// Whether `state` draws its children through its shader now
 /// ([`draw_effect`]).
 pub(crate) fn effect(state: &ViewState) -> bool {
-    state.shader.as_ref().is_some_and(ShaderState::replaces)
+    state.shader.as_deref().is_some_and(ShaderState::replaces)
 }
 
 /// Draws an effect: `view`'s children into its picture, then the shader's
@@ -495,6 +617,9 @@ pub(crate) fn effect(state: &ViewState) -> bool {
 pub(crate) fn draw_effect(snapshot: &gtk::Snapshot, view: &NshView) -> bool {
     let (input, reads, overflow, frame) = {
         let s = view.state();
+        if s.frame.size.width.0 <= 0.0 || s.frame.size.height.0 <= 0.0 {
+            return false;
+        }
         let Some(shader) = s.shader.as_ref() else {
             return false;
         };
@@ -551,7 +676,10 @@ pub(crate) fn draw_effect(snapshot: &gtk::Snapshot, view: &NshView) -> bool {
     let Some(texture) = s.shader.as_ref().and_then(|s| s.texture.as_ref()) else {
         return false;
     };
-    append(snapshot, texture, frame, overflow);
+    let Some((rect, _)) = aligned(view, frame, overflow, scale) else {
+        return false;
+    };
+    snapshot.append_texture(texture, &rect);
     true
 }
 
@@ -575,7 +703,8 @@ fn children_node(view: &NshView, overflow: f32, scale: f32) -> gsk::RenderNode {
 }
 
 /// `node` ([`children_node`]) rendered over `view`'s box and `overflow`
-/// points around it at `scale`.
+/// points around it at `scale`, from the device pixel its origin falls on
+/// ([`align`]).
 fn render_children(
     view: &NshView,
     node: gsk::RenderNode,
@@ -584,19 +713,7 @@ fn render_children(
     scale: f32,
 ) -> Option<Pixels> {
     let renderer = view.native()?.renderer()?;
-    let (w, h) = (
-        frame.width.0 + 2.0 * overflow,
-        frame.height.0 + 2.0 * overflow,
-    );
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let viewport = graphene::Rect::new(
-        0.0,
-        0.0,
-        (w * scale).round().max(1.0),
-        (h * scale).round().max(1.0),
-    );
+    let (_, viewport) = aligned(view, frame, overflow, scale)?;
     let pixels = Pixels::of(&renderer.render_texture(&node, Some(&viewport)));
     #[cfg(test)]
     RENDERED.set(RENDERED.get() + 1);
@@ -682,63 +799,101 @@ pub(crate) fn input_changed(view: &NshView) {
 /// `changed` changed on the UI thread (an animation, scrolling, an image):
 /// what is behind each view that reads it is taken again where `changed`
 /// draws behind that view ([`behind`]); what draws in it or above it does
-/// not show in that picture.
+/// not show in that picture. A reader whose picture is already to be taken
+/// once the frame is painted (marked, and scheduled: marking it again does
+/// nothing) is not looked at, nor one without a GPU device, which [`mark`]
+/// passes over: of a frame's changes behind a reader, only the first is
+/// ordered against it.
 pub(crate) fn ui_changed(changed: &NshView) {
     if tracing() {
         return;
     }
-    let views: Vec<NshView> = BACKDROPS.with(|b| {
-        let mut b = b.borrow_mut();
-        b.retain(|w| {
-            w.upgrade().is_some_and(|v| {
-                v.state()
-                    .shader
-                    .as_ref()
-                    .is_some_and(|s| s.reads(ShaderInput::Backdrop))
-            })
+    let unmarked: Vec<NshView> = BACKDROPS.with(|b| {
+        let mut unmarked = Vec::new();
+        b.borrow_mut().retain(|w| {
+            let Some(view) = w.upgrade() else {
+                return false;
+            };
+            let (reads, open) = {
+                let s = view.state();
+                match s.shader.as_ref().filter(|s| s.reads(ShaderInput::Backdrop)) {
+                    Some(shader) => (
+                        true,
+                        shader.renderer.is_some()
+                            && !(shader.marked.get() && shader.scheduled.get()),
+                    ),
+                    None => (false, false),
+                }
+            };
+            if open {
+                unmarked.push(view);
+            }
+            reads
         });
-        b.iter().filter_map(|w| w.upgrade()).collect()
+        unmarked
     });
-    if views.is_empty() {
-        return;
-    }
-    let at = draw_path(changed.upcast_ref());
-    for view in views {
-        if behind(&at, &draw_path(view.upcast_ref())) {
+    for view in unmarked {
+        if behind(changed.upcast_ref(), view.upcast_ref()) {
             mark(&view);
         }
     }
 }
 
-/// Where `widget` draws among its window's widgets: its place among its
-/// siblings at each level, from the top.
-fn draw_path(widget: &gtk::Widget) -> Vec<usize> {
-    let mut path = Vec::new();
-    let mut widget = widget.clone();
-    while let Some(parent) = widget.parent() {
-        let mut place = 0;
-        let mut sibling = widget.prev_sibling();
-        while let Some(s) = sibling {
-            place += 1;
-            sibling = s.prev_sibling();
-        }
-        path.push(place);
-        widget = parent;
+/// Whether what `changed` draws shows behind `view`: an ancestor's own
+/// drawing, or what draws before it (an earlier sibling of it or of an
+/// ancestor, and what that holds); not the view itself, what it holds, what
+/// draws after it or a widget of another tree. Both climb to where their
+/// branches meet, and the two children they come up through there tell
+/// ([`draws_before`]): their places among their siblings at the other levels
+/// are never counted.
+fn behind(changed: &gtk::Widget, view: &gtk::Widget) -> bool {
+    /// `widget` and its ancestors, up to the top of its tree.
+    fn ancestry(widget: &gtk::Widget) -> impl Iterator<Item = gtk::Widget> {
+        std::iter::successors(Some(widget.clone()), |w| w.parent())
     }
-    path.reverse();
-    path
+    let (changed_depth, view_depth) = (ancestry(changed).count(), ancestry(view).count());
+    // Each at the other's depth: met there, `changed` is the view or in it,
+    // or (from above) an ancestor of it.
+    let (Some(mut c), Some(mut v)) = (
+        ancestry(changed).nth(changed_depth.saturating_sub(view_depth)),
+        ancestry(view).nth(view_depth.saturating_sub(changed_depth)),
+    ) else {
+        return false;
+    };
+    if c == v {
+        return changed_depth < view_depth;
+    }
+    loop {
+        match (c.parent(), v.parent()) {
+            (Some(cp), Some(vp)) if cp == vp => return draws_before(&c, &v),
+            (Some(cp), Some(vp)) => (c, v) = (cp, vp),
+            // Two trees: nothing of one draws in the other's picture.
+            _ => return false,
+        }
+    }
 }
 
-/// Whether what draws at `changed` ([`draw_path`]) shows behind the view at
-/// `view`: an ancestor's own drawing, or what draws before it; not the view
-/// itself, what it holds or what draws after it.
-fn behind(changed: &[usize], view: &[usize]) -> bool {
-    for (c, v) in changed.iter().zip(view) {
-        if c != v {
-            return c < v;
+/// Whether `a` draws before `b`, a sibling of it: GTK draws a widget's
+/// children first to last. Both walk on toward the last child together,
+/// so the walk is as long as the shorter of the way from the earlier one to
+/// the later one and the way from the later one to the end, whatever their
+/// places among their siblings.
+fn draws_before(a: &gtk::Widget, b: &gtk::Widget) -> bool {
+    let (mut after_a, mut after_b) = (a.next_sibling(), b.next_sibling());
+    loop {
+        match (after_a, after_b) {
+            (Some(w), _) if w == *b => return true,
+            (_, Some(w)) if w == *a => return false,
+            // The one that runs out first is the later one.
+            (None, _) => return false,
+            (_, None) => return true,
+            (Some(x), Some(y)) => {
+                #[cfg(test)]
+                WALKED.set(WALKED.get() + 1);
+                (after_a, after_b) = (x.next_sibling(), y.next_sibling());
+            }
         }
     }
-    changed.len() < view.len()
 }
 
 /// What is behind `view` is to be taken again, once a frame is painted.
@@ -1093,6 +1248,76 @@ mod tests {
         )
     }
 
+    /// A tree of boxes, each holding `fanout[depth]` boxes (none past its
+    /// end): its widgets, the top first, each before what it holds.
+    fn boxes(fanout: &[usize]) -> Vec<gtk::Widget> {
+        fn grow(parent: &gtk::Box, fanout: &[usize], out: &mut Vec<gtk::Widget>) {
+            let Some((&n, rest)) = fanout.split_first() else {
+                return;
+            };
+            for _ in 0..n {
+                let child = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                parent.append(&child);
+                out.push(child.clone().upcast());
+                grow(&child, rest, out);
+            }
+        }
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let mut out: Vec<gtk::Widget> = vec![top.clone().upcast()];
+        grow(&top, fanout, &mut out);
+        out
+    }
+
+    /// A page holding a list of `rows` rows (each a row holding a cell
+    /// holding a leaf) and, after the list, a header drawn over it: the page
+    /// (which keeps the rest in its tree), the header and the leaves.
+    fn list_page(rows: usize) -> (gtk::Widget, gtk::Widget, Vec<gtk::Widget>) {
+        let column = || gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let (page, list, header) = (column(), column(), column());
+        page.append(&list);
+        page.append(&header);
+        let leaves: Vec<gtk::Widget> = (0..rows)
+            .map(|_| {
+                let (row, cell, leaf) = (column(), column(), column());
+                cell.append(&leaf);
+                row.append(&cell);
+                list.append(&row);
+                leaf.upcast()
+            })
+            .collect();
+        (page.upcast(), header.upcast(), leaves)
+    }
+
+    /// Each one's place among its siblings at every level, from the top: how
+    /// a change was ordered against a reader before [`behind`] climbed to
+    /// where their branches meet.
+    fn draw_path(widget: &gtk::Widget) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut widget = widget.clone();
+        while let Some(parent) = widget.parent() {
+            let mut place = 0;
+            let mut sibling = widget.prev_sibling();
+            while let Some(s) = sibling {
+                place += 1;
+                sibling = s.prev_sibling();
+            }
+            path.push(place);
+            widget = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// [`behind`] by [`draw_path`]s.
+    fn behind_by_paths(changed: &[usize], view: &[usize]) -> bool {
+        for (c, v) in changed.iter().zip(view) {
+            if c != v {
+                return c < v;
+            }
+        }
+        changed.len() < view.len()
+    }
+
     #[test]
     fn a_deleted_screen_effect_leaves_the_root() {
         gtk_test::run(|| {
@@ -1170,6 +1395,26 @@ mod tests {
             );
             assert_eq!(listed(), 0);
         });
+    }
+
+    /// The area an effect renders and draws starts on a whole device pixel
+    /// of the window and keeps its size in device pixels, at an origin that
+    /// falls inside one.
+    #[test]
+    fn an_effect_is_aligned_to_device_pixels() {
+        let scale = 1.5;
+        let origin = (10.3, 4.1);
+        let (rect, viewport) = align(origin, (20.0, 20.0), 2.0, scale);
+        let device = |v: f32| (v - v.round()).abs() < 1e-3;
+        assert!(device((origin.0 + rect.x()) * scale));
+        assert!(device((origin.1 + rect.y()) * scale));
+        assert_eq!((viewport.width(), viewport.height()), (36.0, 36.0));
+        assert!((rect.width() * scale - 36.0).abs() < 1e-3);
+        assert!((rect.height() * scale - 36.0).abs() < 1e-3);
+        // The children's node starts at the view's box minus its overflow,
+        // so the viewport is the sub-pixel step from it to the aligned pixel.
+        assert!((viewport.x() - rect.x() * scale - 2.0 * scale).abs() < 1e-3);
+        assert!(viewport.x().abs() <= 0.5 && viewport.y().abs() <= 0.5);
     }
 
     /// An effect that reads `nsh.time` draws itself on every frame (its
@@ -1271,7 +1516,9 @@ mod tests {
             assert!(!shader.replaces());
         }
         shader.view.set_layer(Some(layer(ShaderRole::Transition)));
-        shader.until = Some(Instant::now() + Duration::from_secs(60));
+        shader
+            .view
+            .start_transition(Duration::from_secs(60), Instant::now());
         assert!(!shader.replaces());
     }
 
@@ -1279,20 +1526,83 @@ mod tests {
     /// it only.
     #[test]
     fn a_backdrop_follows_what_draws_behind_it() {
-        let view = [0, 2, 1];
-        assert!(behind(&[0], &view), "an ancestor's own drawing");
-        assert!(
-            behind(&[0, 1, 5], &view),
-            "a sibling of an ancestor before it"
-        );
-        assert!(
-            behind(&[0, 2, 0, 3], &view),
-            "a sibling before it, and what it holds"
-        );
-        assert!(!behind(&view, &view), "its own frame");
-        assert!(!behind(&[0, 2, 1, 0], &view), "what it holds");
-        assert!(!behind(&[0, 2, 2], &view), "a sibling after it");
-        assert!(!behind(&[1], &view), "what draws after an ancestor");
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let at = frame(0.0, 0.0, 10.0, 10.0);
+            // The root holds 2 (holding 3), 4 and 10; 4 holds 5 (holding 6),
+            // the view 7 (holding 8) and 9.
+            for (id, parent) in [
+                (2, ROOT_ID),
+                (3, 2),
+                (4, ROOT_ID),
+                (5, 4),
+                (6, 5),
+                (7, 4),
+                (8, 7),
+                (9, 4),
+                (10, ROOT_ID),
+            ] {
+                add(&surface, id, parent, at);
+            }
+            let v = |id| gtk_test::view(&surface, id).upcast::<gtk::Widget>();
+            let view = v(7);
+            assert!(
+                behind(surface.root.upcast_ref(), &view),
+                "the root's own drawing"
+            );
+            assert!(behind(&v(4), &view), "an ancestor's own drawing");
+            assert!(
+                behind(&v(3), &view),
+                "what a sibling of an ancestor before it holds"
+            );
+            assert!(
+                behind(&v(6), &view),
+                "a sibling before it, and what it holds"
+            );
+            assert!(!behind(&view, &view), "its own frame");
+            assert!(!behind(&v(8), &view), "what it holds");
+            assert!(!behind(&v(9), &view), "a sibling after it");
+            assert!(!behind(&v(10), &view), "what draws after an ancestor");
+            let elsewhere = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            assert!(
+                !behind(elsewhere.upcast_ref(), &view),
+                "a widget of another tree"
+            );
+        });
+    }
+
+    /// Ordering where the branches meet agrees with ordering by each one's
+    /// place among its siblings at every level, for every pair of a tree's
+    /// widgets.
+    #[test]
+    fn backdrop_order_agrees_with_draw_paths() {
+        gtk_test::run(|| {
+            let widgets = boxes(&[3, 2, 3]);
+            for changed in &widgets {
+                for view in &widgets {
+                    let (c, v) = (draw_path(changed), draw_path(view));
+                    assert_eq!(
+                        behind(changed, view),
+                        behind_by_paths(&c, &v),
+                        "{c:?} against {v:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A change in a list is ordered against a header drawn over the list
+    /// where their branches meet: no row's change walks past any row (by
+    /// draw paths, row `i`'s counted the `i` rows before it, every frame).
+    #[test]
+    fn ordering_a_change_walks_past_no_rows_before_it() {
+        gtk_test::run(|| {
+            let (_page, header, leaves) = list_page(200);
+            let before = WALKED.get();
+            assert!(leaves.iter().all(|leaf| behind(leaf, &header)));
+            assert!(leaves.iter().all(|leaf| !behind(&header, leaf)));
+            assert_eq!(WALKED.get() - before, 0);
+        });
     }
 
     /// The children are pictured again only when GTK drew one of them
@@ -1319,5 +1629,109 @@ mod tests {
             !same_nodes(&placed(&kept, 4.0), &placed(&kept, 8.0)),
             "moved"
         );
+    }
+
+    #[test]
+    fn collapsing_resize_synchronously_retires_transition_and_texture() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let view = mount(&surface, 20, layer(ShaderRole::Transition));
+            view.state_mut().frame = frame(0.0, 0.0, 80.0, 40.0);
+            resized(&view);
+            {
+                let mut s = view.state_mut();
+                let shader = s.shader.as_mut().expect("shader state");
+                shader
+                    .view
+                    .start_transition(Duration::from_secs(5), Instant::now());
+                shader.texture = Some(texture(1, 1, &[255, 0, 0, 255], 4));
+                assert!(shader.view.has_transition());
+                assert!(shader.texture.is_some());
+            }
+
+            view.state_mut().frame = frame(0.0, 0.0, 0.0, 40.0);
+            resized(&view);
+            let s = view.state();
+            let shader = s.shader.as_ref().expect("shader state");
+            assert!(!shader.view.has_transition());
+            assert!(!shader.replaces());
+            assert!(shader.texture.is_none());
+            assert!(shader.drawn.is_none());
+        });
+    }
+
+    #[test]
+    fn layout_animation_expanding_collapsed_shader_re_renders() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let view = mount(&surface, 22, layer(ShaderRole::Fill));
+            let collapsed = frame(0.0, 0.0, 0.0, 40.0);
+            let expanded = frame(0.0, 0.0, 80.0, 40.0);
+            view.state_mut().frame = expanded;
+            resized(&view);
+            view.state_mut().frame = collapsed;
+            resized(&view);
+            if cfg!(feature = "shader") {
+                let s = view.state();
+                let shader = s.shader.as_ref().expect("shader state");
+                assert!(shader.view.is_collapsed());
+                assert!(!shader.view.wants_frame());
+            }
+
+            let anim = nsh_core::LayoutAnimation {
+                update: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    200.0,
+                )),
+                ..Default::default()
+            };
+            view.state_mut().frame = expanded;
+            crate::transition::frame_changed(&surface, &view, collapsed, Some(&anim));
+            crate::transition::step_for_test(&view, 0.0);
+            crate::transition::step_for_test(&view, 100.0);
+
+            let s = view.state();
+            assert!(s.frame.size.width.0 > 0.0);
+            if cfg!(feature = "shader") {
+                let shader = s.shader.as_ref().expect("shader state");
+                assert!(!shader.view.is_collapsed());
+                assert!(shader.view.wants_frame());
+            }
+        });
+    }
+
+    /// Ordering the changes of 2,000 rows of a list against a header drawn
+    /// over the list and against a row of it, by draw paths (before) and
+    /// where branches meet (now), the fastest of five rounds each:
+    /// `cargo test -p nsh-platform-linux --release -- --ignored --nocapture backdrop_ordering_cost`.
+    #[test]
+    #[ignore = "a benchmark: run it in release with --nocapture"]
+    fn backdrop_ordering_cost() {
+        gtk_test::run(|| {
+            let (_page, header, leaves) = list_page(2000);
+            let row = leaves[1000].clone();
+            for (name, reader) in [
+                ("a header over the list", &header),
+                ("a row of the list", &row),
+            ] {
+                let (mut paths, mut meeting) = (Duration::MAX, Duration::MAX);
+                for _ in 0..5 {
+                    let start = Instant::now();
+                    let by_paths: Vec<bool> = leaves
+                        .iter()
+                        .map(|leaf| behind_by_paths(&draw_path(leaf), &draw_path(reader)))
+                        .collect();
+                    paths = paths.min(start.elapsed());
+                    let start = Instant::now();
+                    let met: Vec<bool> = leaves.iter().map(|leaf| behind(leaf, reader)).collect();
+                    meeting = meeting.min(start.elapsed());
+                    assert_eq!(by_paths, met);
+                }
+                println!(
+                    "{name}: {} rows changed, by draw paths {paths:?}, where branches meet {meeting:?}",
+                    leaves.len()
+                );
+            }
+        });
     }
 }

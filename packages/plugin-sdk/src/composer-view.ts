@@ -20,7 +20,6 @@
 import type {
   AgentAttachmentImageRead,
   AgentChecklist,
-  AgentComputerApps,
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
@@ -34,6 +33,7 @@ import type {
   AgentToolImageRead,
   AgentWorkspacePermissions,
   AgentWorkspaceAccess,
+  HostCapabilities,
   ClientDraftAttachment,
   AgentBackendPreference,
   AgentModelChoice,
@@ -43,9 +43,13 @@ import type {
 import type { ServiceMethods } from './generated/methods.js';
 import type { UiSubscription } from './workbench.js';
 
+export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected';
+
 export interface ComposerFocusHandle {
   focus(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
+  insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
+  insertText?(content: string): Promise<ComposerReferenceInsertResult>;
 }
 
 export interface ComposerCommand {
@@ -120,6 +124,7 @@ export interface ComposerAttachmentTarget {
 export interface ComposerPaste {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
+  tooLarge?: { name: string }[];
 }
 
 /**
@@ -169,7 +174,11 @@ export interface ComposerPermissions {
   snapshot(): AgentSession | null;
   pending(): boolean;
   error(): string;
-  select(input: { session: AgentSession; settings: AgentWorkspacePermissions }): Promise<void>;
+  select(input: {
+    session: AgentSession;
+    settings: AgentWorkspacePermissions;
+    capability?: { name: keyof HostCapabilities; value: boolean };
+  }): Promise<void>;
 }
 
 export interface PendingComposerPermissions {
@@ -177,6 +186,8 @@ export interface PendingComposerPermissions {
   access(): AgentWorkspaceAccess | null;
   requestPermissions(): boolean | null;
   pending(): boolean;
+  host(): Pick<AgentSession, 'hostCapabilities' | 'hostCapabilityCeiling'>;
+  selectHost(name: keyof HostCapabilities, value: boolean): void;
   selectAccess(access: AgentWorkspaceAccess): void;
   selectRequests(request: boolean): void;
 }
@@ -200,12 +211,8 @@ export interface ComposerProjectMcp {
   error(): string;
   notice(): string;
   trust(revision: string): Promise<void>;
+  decline(revision: string): Promise<void>;
   dismiss(): void;
-}
-
-export interface ComposerComputerAccess {
-  snapshot(): AgentComputerApps;
-  stop(operationId: string): Promise<void>;
 }
 
 /** A suggested draft is separate from the text the user is editing. */
@@ -219,6 +226,19 @@ export interface ComposerChecklistSource {
   watch(offset: number): Promise<UiSubscription<AgentChecklist>>;
 }
 
+export interface ComposerNoteCandidate {
+  readonly id: string;
+  readonly title: string;
+  readonly uri: string;
+}
+
+export type ComposerSessionCandidate = AgentSession & {
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly isBot?: boolean;
+  readonly resolveSessionId?: () => Promise<string | null>;
+};
+
 export interface ComposerCompletionSource {
   files:
     | ((
@@ -230,7 +250,9 @@ export interface ComposerCompletionSource {
     query: string;
     backend: AgentBackendPreference;
   }): Promise<ServiceMethods['agent']['skillCandidates']['output']>;
-  sessions(query: string): Promise<AgentSession[]>;
+  sessions(query: string): Promise<ComposerSessionCandidate[]>;
+  notes?(query: string): Promise<readonly ComposerNoteCandidate[]>;
+  roles?(query: string): Promise<ServiceMethods['agent']['roles']['output']['roles']>;
   pathLabel(path: WorkspacePath): string;
 }
 
@@ -244,10 +266,26 @@ export interface ComposerContinuation {
   };
 }
 
+export type ComposerSendBlockKind = 'transcript' | 'workspace' | 'attachments' | 'draft';
+
+/** Why sending is currently blocked, tagged with the surface that owns displaying it. */
+export interface ComposerSendBlock {
+  readonly kind: ComposerSendBlockKind;
+  readonly message: string;
+  /** Usually clears within a moment; surfaces show it only once it lasts. */
+  readonly transient?: boolean;
+}
+
 /** A stable projection of the resident session, without its lifecycle or subscriptions. */
 export interface ComposerSession<Element = unknown> {
   quotes(): QuoteRef[];
   removeQuote(index: number): void;
+  /** Attach or clear a user comment on a draft quote by index. Returns false if rejected. */
+  setQuoteNote(index: number, note: string | null): boolean;
+  /** Draft quote index whose inline comment editor should be focused, if any. */
+  focusedQuote?(): number | null;
+  /** Focus or clear inline comment editing for a draft quote. */
+  focusQuote?(index: number | null): void;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;
@@ -256,13 +294,18 @@ export interface ComposerSession<Element = unknown> {
   readonly projectMcp: ComposerProjectMcp;
   readonly checklist: ComposerChecklistSource;
   readonly goal?: ComposerGoal;
-  readonly computerAccess: ComposerComputerAccess;
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;
+  openAttachment?(attachment: {
+    readonly sessionId: string;
+    readonly source: AgentAttachmentImageRead['source'];
+    readonly name: string;
+    restoreFocus?(): boolean;
+  }): void;
   editable(): boolean;
   loading(): boolean;
-  blockedReason(): string;
+  sendBlock(): ComposerSendBlock | null;
   backend(): ComposerBackend;
   modelDetails(): ComposerModelDetails;
   refreshModel(): Promise<void>;
@@ -287,6 +330,8 @@ export interface ComposerSession<Element = unknown> {
   metrics(): string;
   /** How much of its model's context the conversation uses, when the model reports a window. */
   contextUsage?(): ComposerContextUsage | null;
+  /** Sent user prompts in chronological order for empty-composer history recall. */
+  promptHistory?(): readonly string[];
   changeDraft(text: string): void;
   submit(event: { text: string }): void;
   sendRendered(action: ComposerSendAction): void;
@@ -322,6 +367,7 @@ export interface ComposerViewInput<Element = unknown> {
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;
+    readonly prediction?: ComposerPrediction;
     readonly completion: ComposerCompletionSource;
     draft(): string;
     workspace(): string;
@@ -355,12 +401,32 @@ export interface ComposerViewInput<Element = unknown> {
   readonly workspacePicker?: Element;
   /** Optional product-owned usage limits indicator rendered in the composer toolbar. */
   readonly usageLimits?: Element;
+  /** Optional product-owned Agent Role selector rendered in the composer toolbar. */
+  readonly role?: Element;
   settings(): void;
   /** The Host has no model connection: a desktop start pane asks for one first. */
   needsConnection?(): boolean;
   dropFiles?(drop: (event: { uris: string[] }) => void): void;
   /** Files dragged from another application are over the conversation. */
   fileDragging?(): boolean;
+  /** Optional product-owned content rendered directly above the composer tray. */
+  readonly aboveTray?: Element;
+  /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
+  measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
+  /** External drag-and-drop highlight state for the composer card. */
+  dropHighlight?(): ComposerDropHighlight | null;
+}
+
+export interface ComposerDropBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ComposerDropHighlight {
+  readonly active: boolean;
+  readonly label?: string;
 }
 
 export type ComposerContextUsage = {

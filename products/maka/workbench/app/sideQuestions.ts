@@ -18,8 +18,7 @@
  */
 
 import type { AgentSession, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { signal } from 'nsh';
-import { sameHistoryRow, type Row } from './history';
+import { sameHistoryRow } from './history';
 import { tr } from './locale';
 
 /** A side question to underline in the reply it was asked beside. */
@@ -70,88 +69,3 @@ export function sideQuestionsAt<T extends Pick<AgentSession, 'branch'>>(
     })
     .reverse();
 }
-
-// The passage selected in a reply, by conversation and turn. Pressing a button
-// clears the selection just before the press arrives, so a cleared selection
-// still counts for a moment, and no longer: an old or accidental selection
-// must not become the question's quote.
-const clearedGrace = 1500;
-const passage = signal<{
-  sessionId: string;
-  turnId: string;
-  source: string;
-  text: string;
-  clearedAt: number | null;
-} | null>(null);
-
-/** `source` is the reporting text's own id: only its own clearing counts. */
-export function notePassage(
-  sessionId: string,
-  turnId: string | null | undefined,
-  source: string,
-  text: string,
-) {
-  const current = passage();
-  if (turnId && text.trim())
-    passage.set({ sessionId, turnId, source, text: text.trim(), clearedAt: null });
-  else if (
-    current &&
-    current.clearedAt === null &&
-    current.sessionId === sessionId &&
-    current.source === source
-  )
-    passage.set({ ...current, clearedAt: Date.now() });
-}
-
-/** The passage selected in that turn's reply, if one is. */
-export function selectedPassage(
-  sessionId: string,
-  turnId: string | null | undefined,
-): string | null {
-  const current = passage();
-  return current !== null &&
-    current.sessionId === sessionId &&
-    current.turnId === turnId &&
-    (current.clearedAt === null || Date.now() - current.clearedAt < clearedGrace)
-    ? current.text
-    : null;
-}
-
-export const forgetPassage = () => passage.set(null);
-
-/** A passage of a reply, kept to ask about together with others. */
-export type GatheredPassage = { position: HistoryRowAddress; turnId?: string; text: string };
-
-const maxGathered = 8;
-const gathered = signal<ReadonlyMap<string, readonly GatheredPassage[]>>(new Map());
-
-export const gatheredPassages = (sessionId: string) => gathered().get(sessionId) ?? [];
-
-function setGathered(sessionId: string, passages: readonly GatheredPassage[]) {
-  const next = new Map(gathered());
-  if (passages.length > 0) next.set(sessionId, passages);
-  else next.delete(sessionId);
-  gathered.set(next);
-}
-
-/** False when the passage is already gathered or eight are. */
-export function gatherPassage(sessionId: string, passage: GatheredPassage) {
-  const current = gatheredPassages(sessionId);
-  if (
-    current.length >= maxGathered ||
-    current.some(
-      (old) => sameHistoryRow(old.position, passage.position) && old.text === passage.text,
-    )
-  )
-    return false;
-  setGathered(sessionId, [...current, passage]);
-  return true;
-}
-
-export const dropGathered = (sessionId: string, index: number) =>
-  setGathered(
-    sessionId,
-    gatheredPassages(sessionId).filter((_, at) => at !== index),
-  );
-
-export const clearGathered = (sessionId: string) => setGathered(sessionId, []);

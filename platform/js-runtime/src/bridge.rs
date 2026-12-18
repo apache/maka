@@ -93,8 +93,25 @@ fn op_maka_load(state: &mut OpState, #[string] key: String) -> Result<Json, JsEr
 }
 
 #[op2]
-async fn op_maka_sleep(#[number] millis: u64) {
+async fn op_maka_sleep(
+    state: Rc<RefCell<OpState>>,
+    #[number] millis: u64,
+) -> Result<(), JsErrorBox> {
+    let remaining = state
+        .borrow()
+        .try_borrow::<maka_code_runtime::CellTimeoutBudget>()
+        .map(|budget| budget.remaining_budget());
+    if let Some(remaining) = remaining {
+        let requested = std::time::Duration::from_millis(millis);
+        if requested >= remaining {
+            return Err(JsErrorBox::generic(format!(
+                "sleep({millis}) exceeds remaining execution timeout ({} ms); shorten the wait or pass a larger timeout_ms",
+                remaining.as_millis()
+            )));
+        }
+    }
     tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+    Ok(())
 }
 
 #[derive(Default)]

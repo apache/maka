@@ -8,7 +8,7 @@ demo: guide-lists
 
 # 列表
 
-列表（Rust 中的 `virtual_list(..)`，TSX 中 `nsh` 的 `List`）在原生滚动视图上渲染长数据，但只创建屏幕附近的行。哪些行存在、放在哪里、多列布局、吸顶标题以及哪些条目可见，全部由原生计算；只有当原生端要一个单元格时，你的代码才去填充内容。一百万条的列表，开销和三十条的差不多。
+列表（Rust 中的 `list(..)`，TSX 中 `nsh` 的 `List`）在原生滚动视图上渲染长数据，但只创建屏幕附近的行。哪些行存在、放在哪里、多列布局、吸顶标题以及哪些条目可见，全部由原生计算；只有当原生端要一个单元格时，你的代码才去填充内容。一百万条的列表，开销和三十条的差不多。
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -43,7 +43,7 @@ use nsh_core::prelude::*;
 #[component]
 pub fn App() -> impl IntoElement {
     let titles: Rc<Vec<String>> = Rc::new((1..=10_000).map(|i| format!("Item {i}")).collect());
-    virtual_list(titles.len(), move |at| {
+    list(titles.len(), move |at| {
         let titles = titles.clone();
         view()
             .p_4()
@@ -57,7 +57,7 @@ pub fn App() -> impl IntoElement {
 }
 ```
 
-在 Rust 中，`virtual_list(count, row)` 接收行数（一个值、一个 signal 或一个闭包）和一个根据位置（`at.index()`）构建行的函数；行按这个索引读取你的数据。在 TSX 中，`each` 接收条目，行函数拿到条目。和[滚动视图](./scrolling.md)一样，列表本身是视口，需要父元素给出尺寸（`.flex_1()`、`flex: 1` 或一个高度）。
+在 Rust 中，`list(count, row)` 接收行数（一个值、一个 signal 或一个闭包）和一个根据位置（`at.index()`）构建行的函数；行按这个索引读取你的数据。在 TSX 中，`each` 接收条目，行函数拿到条目。和[滚动视图](./scrolling.md)一样，列表本身是视口，需要父元素给出尺寸（`.flex_1()`、`flex: 1` 或一个高度）。
 
 ## 复用是如何工作的
 
@@ -80,13 +80,13 @@ pub fn App() -> impl IntoElement {
 
 ```rust tabs
 // 错误：单元格被复用后，`title` 仍是第一行的标题。
-virtual_list(count, move |at| {
+list(count, move |at| {
     let title = titles[at.index()].clone();
     text(title)
 })
 
 // 正确：文本跟随单元格当前的行。
-virtual_list(count, move |at| {
+list(count, move |at| {
     let titles = titles.clone();
     text(move || titles[at.index()].clone())
 })
@@ -123,7 +123,7 @@ let toggle = move |id: u32| {
     })
 };
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()
@@ -138,6 +138,30 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
+**在行内按行的类型分支。** 行有多种类型时（聊天里的消息、备注和卡片），被复用给另一种类型条目的单元格必须换掉它的视图。在 TSX 中对类型的 `computed` 分支，在 Rust 中用 `when`：只有类型变了才重新创建分支；同类型的新条目原地更新，因为分支在用到的地方读取条目。
+
+```tsx tabs
+// 错误：视图只选一次；滚动后，卡片可能显示成消息。
+{(line) => (line().kind === "card" ? <CardLine line={line} /> : <MessageLine line={line} />)}
+// （在行函数开头写 `const kind = line().kind` 也是同一个问题）
+
+// 正确：类型变了才重新创建，同类型的条目保留原视图。
+{(line) => {
+  const kind = computed(() => line().kind);
+  return <View>{kind() === "card" ? <CardLine line={line} /> : <MessageLine line={line} />}</View>;
+}}
+```
+
+```rust tabs
+// `when` 只在条件翻转时重新创建分支：类型变了才重新创建，同类型的条目保留原视图。
+list(move || lines.with(Vec::len), move |at| {
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
+})
+```
+
+在 TSX 中，不用 `computed`、在三元表达式里直接读 `line().kind` 也能显示正确的视图，但每来一个新条目都会重新创建分支，即使类型相同，滚动时有额外开销。无论哪种写法，首屏都是对的；错误只在单元格被复用后、也就是滚动之后才出现。
+
 各行可以高度不同。在测量之前，列表假定行高为预估尺寸（默认 50 点）；传入接近典型行高的值，滚动条和跳转到远处条目从一开始就会比较准确。
 
 ## 修改数据
@@ -146,7 +170,9 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 
 在 TSX 中，传入新数组即可改变条目：`posts.set([...posts(), ...more])`。列表会**按条目标识**（`===`）比较新旧数组，或者按 `keyExtractor` 返回的键比较。
 
-两种方式下，留下的行无论挪到哪里，都保留自己的单元格、内容和测量结果（例如条目更新后排到最前），它经过的那些行也一样：其中获得焦点的输入框、打开的菜单都保持原样。只有新条目才会新建行。在屏幕上可见的行之上插入行时，可见行保持原位，不会跳动。顶部只露出一部分的行算作在它们之上，所以紧接在它后面插入行时，正在阅读的行同样保持原位。
+两种方式下，留下的行无论挪到哪里，都保留自己的单元格、内容和测量结果（例如条目更新后排到最前），它经过的那些行也一样：其中获得焦点的输入框、打开的菜单都保持原样。只有新条目才会新建行。在屏幕上可见的行之上插入行时，可见行保持原位，不会跳动。顶部只露出一部分的行算作在它们之上，所以紧接在它后面插入行时，即使这些行随后量出的高度与估计不同，正在阅读的行同样保持原位。
+
+用 `display: none` 隐藏的列表（例如在另一个标签页下保活的页面）会保留它的行；再次显示时直接放回这些行，不重新渲染任何一行。`DataTable` 也是如此。
 
 - 在 TSX 中用不可变的方式更新：新数组，未改变的条目对象原样复用。原地修改数组（`push`）不会被察觉。
 - 改动过的条目应是一个新对象（`{ ...post, title }`），这样它的行才会显示变化。
@@ -160,14 +186,14 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | 条目；在 Rust 中是行数。 |
-| `children` | `virtual_list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一个单元格；每个单元格调用一次，见[复用](#复用是如何工作的)。 |
+| `each` | `list(count, ..)` | `readonly T[]` | | 条目；在 Rust 中是行数。 |
+| `children` | `list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一个单元格；每个单元格调用一次，见[复用](#复用是如何工作的)。 |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | 尚未测量的行的尺寸，单位为点。 |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`：列表在自己的滚动视图中滚动。`"parent"`：列表以完整长度排在外层滚动视图中，随页面其他内容一起滚动（见[页面中的列表](#页面中的列表viewportparent)）。在列表创建时确定。 |
 | `numColumns` | `.columns(n)` | `number` | `1` | 每行的条目数（纵向列表）。 |
 | `inverted` | `.inverted()` | `boolean` | `false` | 第 0 项在底部（聊天）；初始滚动到末尾，并保持与末尾的距离。 |
-| `maintainVisibleContentPosition` | `.follow_end(px(..))` | `{ autoscrollToBottomThreshold?: number }` | | 非倒置列表在距离末尾不超过该点数时，随内容增长停留在末尾（见下文）。 |
+| `maintainVisibleContentPosition` | `.follow_end(px(..))`、`.follow_end_animated(..)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | 非倒置列表在距离末尾不超过该点数时，随内容增长停留在末尾；设置 `animated` 后，末尾一次大幅后移时平滑滚动过去（见下文）。 |
 | `alignment` | `.alignment(ListAlignment::..)` | `"top" \| "bottom"` | `"top"` | 列表停靠的位置。`"bottom"`：打开时位于末尾，内容增长时保持在末尾，行按阅读顺序排列（见下文）。 |
 | `stickyHeaderIndices` | `.sticky_header_indices(..)` | `number[]` | | 滚过时吸附在顶部的条目（单列且非倒置）。 |
 | `stickyHeaderOffset` | `.sticky_header_offset(px(..))`、`.bind_sticky_header_offset(&node)` | `number \| AnimatedNode` | `0` | 吸顶条目吸附在距顶部多远的位置，同 CSS `position: sticky` 的 `top`；内容继续在其上方的空间下滚动。动画值让它们逐帧移动。 |
@@ -180,6 +206,7 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | 第一帧之前滚动到该条目。 |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | 首帧前滚动到末尾并在行高测量时保持末尾位置。短内容从顶部排列；TSX 中优先于 `initialScrollIndex`；Rust 中最后调用的初始滚动方法生效。 |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | 接近末尾（见下文）。 |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | 排版后的内容尺寸变化（点坐标，在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | 距离末尾多少个视口时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 滚动后接近开头（见下文）。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | 距离开头多少个视口时触发 `onLoadMoreAtStart`。 |
@@ -211,7 +238,7 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 
 ```rust tabs
 let count = photos.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let photos = photos.clone();
     image(move || photos[at.index()].thumb.clone()).aspect_square().rounded(px(8.0))
 })
@@ -267,7 +294,7 @@ for (letter, names) in groups {
 let count = rows.len();
 let rows = Rc::new(rows);
 
-virtual_list(count, move |at| {
+list(count, move |at| {
     let rows = rows.clone();
     let row = computed(move || rows[at.index()].clone());
     let is_header = computed(move || matches!(row.get(), Row::Header(_)));
@@ -307,7 +334,7 @@ let hidden = offset.diff_clamp(0.0, 56.0);
 let shown = hidden.mul(-1.0).add(56.0);
 
 view().flex_1().overflow_hidden().child(
-    virtual_list(rows.len(), row)
+    list(rows.len(), row)
         .scroll_value(&offset)
         .sticky_header_indices(headers)
         .bind_sticky_header_offset(&shown),
@@ -316,7 +343,7 @@ view().flex_1().overflow_hidden().child(
 
 ## 聊天：倒置列表
 
-`inverted` 让列表从末尾开始排版：第 0 项在底部，列表初始滚动到末尾，并在条目变化时保持与末尾的距离。把最新的消息放在最前面；添加消息时插到前面，用 `onLoadMore` 加载更早的消息时追加到后面（倒置列表的"末尾"是顶部）。从一条旧消息打开的聊天用 [`onLoadMoreAtStart`](#在开头加载onloadmoreatstart) 加载更新的消息；设置它后，列表在底部时保持与底部的距离，向上滚动后条目变化时屏幕上的消息保持原位。
+`inverted` 让列表从末尾开始排版：第 0 项在底部，列表初始滚动到末尾，并在条目变化时保持与末尾的距离。把最新的消息放在最前面；添加消息时插到前面，用 `onLoadMore` 加载更早的消息时追加到后面（倒置列表的"末尾"是顶部）。从一条旧消息打开的聊天用 [`onLoadMoreAtStart`](#在开头加载onloadmoreatstart) 加载更新的消息；设置它后，列表在底部时保持与底部的距离，向上滚动后条目变化时屏幕上的消息保持原位，它们下方的消息变高时（回答流式写入最新一条消息）也是如此。
 
 ```tsx tabs
 import { List, mount, signal, Text, View } from "nsh";
@@ -424,7 +451,7 @@ pub fn chat() -> impl IntoElement {
         let older: Vec<_> = (0..20).map(|i| message(format!("Older {i}"), false)).collect();
         messages.update(|m| m.extend(older));
     };
-    let list = virtual_list(
+    let list = list(
         move || messages.with(Vec::len),
         move |at| {
             let mine = computed(move || messages.with(|m| m[at.index()].mine));
@@ -491,7 +518,7 @@ pub fn chat() -> impl IntoElement {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .alignment(ListAlignment::Bottom)
     .flex_1()
@@ -501,6 +528,8 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 按阅读顺序排列（最早的在前）的列表也可以跟随末尾：在 Rust 中用 `.follow_end(px(40.0))`，在 TSX 中用 `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}`，当用户停在末尾（或距离末尾不超过 40 点）时，列表会随内容增长停留在末尾：流式写入最后一项的回复、追加的新消息、键盘让列表变矮。用户往上滚得更远时，可见内容保持不动，新内容在其下方增长。在可见条目之上插入的条目从不会移动它们，无论是否设置该选项。
 
+设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字），以及列表自身宽度或高度变化引起的后移（条目重新排版，例如旁边的侧边栏展开），仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
+
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
   {(m) => <Bubble message={m()} />}
@@ -508,7 +537,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .follow_end(px(40.0))
     .flex_1()
@@ -535,7 +564,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 ```rust tabs
 let count = cards.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let cards = cards.clone();
     view()
         .w(px(220.0))
@@ -574,7 +603,7 @@ scroll()
     .flex_1()
     .child(header())
     .child(
-        virtual_list(count, row)
+        list(count, row)
             .viewport(ListViewport::Parent)
             .estimated_item_size(px(56.0))
             .row_gap(px(6.0)),
@@ -646,7 +675,7 @@ let load_more = move || {
 };
 load_more();
 
-virtual_list(move || posts.with(Vec::len), move |at| post_row(posts, at))
+list(move || posts.with(Vec::len), move |at| post_row(posts, at))
     .estimated_item_size(px(72.0))
     .on_load_more(load_more)
     .load_more_threshold(0.5)
@@ -710,7 +739,7 @@ let load_newer = move |_: &()| {
     });
 };
 
-virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at))
+list(move || messages.with(Vec::len), move |at| message_row(messages, at))
     .inverted(true)
     .on_load_more(load_older)
     .on_load_more_at_start(load_newer)
@@ -726,6 +755,7 @@ virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at
 
 | `viewabilityConfig` | Rust | 说明 |
 |---|---|---|
+| `viewportInset` | `Viewability { viewport_inset, .. }` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `Viewability { item_visible_threshold, .. }` | 条目必须可见的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `Viewability { view_area_coverage_threshold, .. }` | 条目必须覆盖视口的比例，0 到 1。 |
 | `minimumViewTime` | `.minimum_view_time(Duration)` | 条目保持可见多少毫秒后才被报告。 |
@@ -748,7 +778,7 @@ virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at
 ```rust tabs
 let playing = signal(None::<usize>);
 
-virtual_list(count, move |at| video_card(videos.clone(), at))
+list(count, move |at| video_card(videos.clone(), at))
     .estimated_item_size(px(300.0))
     .viewability(Viewability {
         item_visible_threshold: Some(Percentage(0.6)),
@@ -785,7 +815,7 @@ list.scrollToIndex({ index: 120, viewPosition: 0.5 });
 ```rust tabs
 let list = element_ref();
 
-virtual_list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
+list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
 
 list.scroll_to_index(120, percentage(0.5), px(0.0), true);
 ```
@@ -820,7 +850,7 @@ if (reading) list.scrollToIndex({ index: reading.index, viewOffset: -reading.off
 let list = element_ref();
 let reading = signal(None::<ListScrollPosition>);
 
-virtual_list(count, row)
+list(count, row)
     .estimated_item_size(px(48.0))
     .on_scroll(move |_| {
         spawn(async move { reading.set(list.measure_scroll_position().await) });
@@ -889,7 +919,7 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
     let on_select = Rc::new(on_select);
     let count = settings.len();
     view().flex_1().bg(AdaptiveColor::new(NEUTRAL.shade(100), NEUTRAL.shade(950))).child(
-        virtual_list(count, move |at| {
+        list(count, move |at| {
             let (pressed, shown, on_select) = (settings.clone(), settings.clone(), on_select.clone());
             view()
                 .on_press(move || on_select(&pressed[at.index()]))

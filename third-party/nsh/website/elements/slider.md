@@ -145,10 +145,12 @@ const price = signal<[number, number]>([200, 800]);
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No pointer, keyboard or screen reader changes; `disabled:` classes apply to the slider and its parts. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the thumb (on a range, the end's). |
 | `startAccessibilityLabel` | `.start_accessibility_label(..)` | `string` | `accessibilityLabel` | What screen readers say for a range's start thumb. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes it (its error or help line), read on each thumb after its name. As a view's `accessibilityDescribedBy`. |
 | `trackClass`, `trackStyle` | `.track_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The track: the area that takes presses and drags. |
 | `indicatorClass`, `indicatorStyle` | `.indicator_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The indicator, the rail the values map onto. |
 | `rangeClass`, `rangeStyle` | `.range_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The range, from `min` to the thumb (between a range's thumbs), placed by the slider. |
 | `thumbClass`, `thumbStyle` | `.thumb_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Each thumb, centered on its value. |
+| `renderThumb` | `.render_thumb(\|thumb: &SliderThumbContext\| ..)` | `(thumb: SliderThumbContext) => JSX.Element` | none | Content in each thumb, from which thumb it is (`{ start }`): a value bubble. See [Content in a thumb](#content-in-a-thumb). |
 | `children` | `.child(..)` | `JSX.Element` | none | The content after the track: a label, the value as text. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The slider itself: the column (or row) around the track and the label. |
 
@@ -159,6 +161,21 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The user asked for a new value: a press on the track, a step of a drag, a key, a screen reader's increment or decrement. |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The change ended: the pointer lifted, a key or a screen reader's step was done. Once per change. |
 
+## Ref methods
+
+Use `SliderRef` from `nsh/base` to move the keyboard focus to a thumb. For example, a volume control can call
+`volume.focus()` when its popover opens so the arrow keys adjust the volume immediately. Focusing a thumb leaves
+the value unchanged. A disabled slider leaves the focus where it is.
+
+| TypeScript | Rust (`SliderApi`) | Target |
+|---|---|---|
+| `focus()` | `focus(None)` | The only thumb, or the first Tab stop of a range (its start). |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | The lower value. |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | The upper value. |
+
+For a single value, all three calls focus the same thumb. For the slider's host view, use `ref.node` in TypeScript
+and `ComponentRef::node()` in Rust.
+
 ## Parts
 
 | Part | Inside | Styled with |
@@ -168,6 +185,7 @@ const price = signal<[number, number]>([200, 800]);
 | The indicator | the track | `indicatorClass`, `indicatorStyle` |
 | The range | the indicator, placed by the values | `rangeClass`, `rangeStyle` |
 | A thumb (two on a range) | the indicator, centered on its value | `thumbClass`, `thumbStyle` |
+| A thumb's content | the thumb, over its box | its own elements (`renderThumb`) |
 | The label | the slider, after the track | its own elements (`children`) |
 
 The track takes presses and drags. The indicator's length is the range of values, from `min` at its leading edge (at
@@ -181,7 +199,10 @@ size. Two ways to lay them out:
 
 States the parts show:
 
-- A thumb: `hover:` under the pointer, `active:` while it is dragged, `focus-visible:` with the keyboard focus (`focus:` after a drag too), `disabled:`.
+- A thumb: `hover:` under the pointer, `active:` while it is dragged, `data-dragging:` while a press on it or on the
+  track moves it (from the press, before any move, to the release), `focus-visible:` with the keyboard focus (`focus:`
+  after a drag too), `disabled:`. Each thumb is a `group`, so its content takes `group-hover:`, `group-active:`,
+  `group-data-dragging:` and `group-focus-visible:` from it.
 - The track: `active:` while a press on it drags; it is a `group`, so the indicator, the range and the thumbs take
   `group-hover:` and `group-active:` from it.
 - Every part: `disabled:` while the slider is.
@@ -190,6 +211,51 @@ The thumbs move as the value changes, and follow a drag at once. Motion of the t
 (`transition` for a thumb that brightens on `hover:` and `active:`), and `motion-reduce:` keeps it still for
 people who ask for less motion. The keyboard focus is a thumb's: its `focus-visible:` classes ring it while the
 keyboard moved the focus there, and not after a press or a drag.
+
+## Content in a thumb
+
+`renderThumb` draws content in each thumb: a bubble with the value above it, a grip. It is told which thumb it draws in
+(`start` is `true` for a range's start thumb), never the thumb's state: the content shows the states of its own thumb
+through `group-*:` classes, so a range's bubble appears over the thumb the pointer is on, the one being dragged (a press
+on the track drags the nearer thumb) or the one the keyboard moves, and not over the other. The content moves with its
+thumb in the same frame as the pointer, and the states change natively, so hovering, pressing and dragging draw nothing
+again. It is laid out in the thumb's box, over the thumb (an `absolute` bubble places itself from the thumb), and takes
+no pointer: presses beside the thumb reach the track. Screen readers skip it: each thumb tells them its own label and
+value.
+
+```tsx
+const price = signal<[number, number]>([200, 800]);
+
+<Slider
+  value={price()}
+  onChange={({ value }) => price.set(value as [number, number])}
+  max={1000}
+  step={10}
+  accessibilityLabel="Maximum price"
+  startAccessibilityLabel="Minimum price"
+  trackClass="h-8 justify-center"
+  indicatorClass="h-1.5 rounded-full bg-muted"
+  rangeClass="rounded-full bg-primary"
+  thumbClass="size-4 rounded-full bg-background shadow"
+  renderThumb={({ start }) => (
+    <View class="absolute bottom-6 left-1/2 -translate-x-1/2 rounded-md bg-foreground px-1.5 py-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-data-dragging:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
+      <Text class="whitespace-nowrap text-xs text-background">{`$${price()[start ? 0 : 1]}`}</Text>
+    </View>
+  )}
+/>;
+```
+
+The text follows the app's value; in a terminal a thumb is its glyph alone. Some details of the example:
+
+- A range's end thumb draws over its start thumb, and so does its content. A bubble above its thumb clears the other
+  thumb; where the two values meet and both bubbles show (the pointer over one thumb, the keyboard focus on the
+  other), the end's covers the start's. To keep both in view there, place the start's bubble below the track:
+  ``class={`absolute ${start ? "top-6" : "bottom-6"} ...`}``.
+- `whitespace-nowrap` keeps the value on one line: the bubble is placed from the thumb's box, which is narrower than the
+  text.
+- The nearest `group` around the content is its thumb, so the content's `group-hover:` follows the thumb. Content that
+  follows a `group` of the app around the slider (a card that shows the values while the pointer is over it) names it:
+  `group/card` on the card, `group-hover/card:` in the content.
 
 ## Keyboard
 
@@ -203,8 +269,9 @@ keys:
 | Page Up, Page Down | A tenth of the range up or down (along the scale), by at least one step. |
 | Home, End | As far down or up as the thumb goes (a range's start up to its end). |
 
-In a right-to-left layout a horizontal slider runs from the right, its `min` at the right end: Left is a step up and
-Right a step down, and a drag to the left raises the value. A vertical slider keeps Right and Up as a step up.
+The horizontal slider follows its track's layout direction, including a `direction` set by an ancestor.
+In a right-to-left track its `min` is at the right end: Left is a step up, Right a step down, and a drag to the left
+raises the value. A vertical slider keeps Right and Up as a step up.
 
 Each key that changes the value reports `onChange` and then `onChangeEnd`. Arrows and pages repeat while held. The keys
 reach the slider only while no text input edits.
@@ -213,7 +280,8 @@ reach the slider only while no text input edits.
 
 - Each thumb is an adjustable element (`"adjustable"`, a slider in the browser) with its label, its value and the
   values it can take: a range's start from `min` up to the end, its end from the start up to `max`, so screen readers
-  read and set both. The value is spoken as the number with the step's decimals (`2.5`).
+  read and set both. The value is spoken with the decimals of `min`, `max`, and `step` (`2.5`). When `step` is `0`, 1%
+  of the range sets the step's decimals.
 - A screen reader's increment and decrement actions (VoiceOver's swipe up and down) step the thumb, as the arrow keys
   do.
 - The thumbs are the slider's elements for screen readers, named by `accessibilityLabel` (and a range's start by

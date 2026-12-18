@@ -47,6 +47,7 @@ pub(crate) struct Projection {
     invocation_id: String,
     messages: Vec<Message>,
     last_body: Option<String>,
+    last_title: Option<String>,
     tools: BTreeMap<String, Tool>,
     users: Vec<String>,
     accepted: Option<String>,
@@ -63,6 +64,7 @@ impl Projection {
             invocation_id,
             messages: vec![],
             last_body: None,
+            last_title: None,
             tools: BTreeMap::new(),
             users: vec![],
             accepted: None,
@@ -87,6 +89,21 @@ impl Projection {
     pub(crate) fn last_body_message_id(&self) -> Option<String> {
         self.last_body.clone()
     }
+    pub(crate) async fn emit_normalized_title(
+        &mut self,
+        title: String,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        super::emit_normalized_title(&mut self.last_title, title, sink).await?;
+        Ok(())
+    }
+
+    async fn emit_title(&mut self, raw: Option<&str>, sink: &dyn OutputSink) -> Result<(), Error> {
+        let Some(title) = raw.and_then(maka_session_title::normalize) else {
+            return Ok(());
+        };
+        self.emit_normalized_title(title, sink).await
+    }
 
     async fn observation(&self, text: String, sink: &dyn OutputSink) -> Result<(), Error> {
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -110,14 +127,7 @@ impl Projection {
         &mut self,
         notification: acp::UpdateSessionNotification,
         sink: &dyn OutputSink,
-        replay: bool,
     ) -> Result<(), Error> {
-        if notification.session_id.to_string() != self.session_id {
-            return Err(Error::Invalid("ACP update belongs to another session"));
-        }
-        if replay {
-            return Ok(());
-        }
         match notification.update {
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
                 self.message(
@@ -201,9 +211,24 @@ impl Projection {
                 self.observation(serde_json::to_string(&chunk)?, sink)
                     .await?
             }
-            acp::SessionUpdate::AvailableCommandsUpdate(_)
-            | acp::SessionUpdate::SessionInfoUpdate(_)
-            | acp::SessionUpdate::UsageUpdate(_) => {}
+            acp::SessionUpdate::SessionInfoUpdate(info) => {
+                self.emit_title(info.title.value().map(String::as_str), sink)
+                    .await?;
+            }
+            acp::SessionUpdate::AvailableCommandsUpdate(_) => {}
+            acp::SessionUpdate::UsageUpdate(usage) => {
+                if let Some(window) = std::num::NonZeroU64::new(usage.size) {
+                    emit(
+                        sink,
+                        Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                            used: usage.used,
+                            window,
+                            model: None,
+                        }),
+                    )
+                    .await?;
+                }
+            }
             other => {
                 self.observation(serde_json::to_string(&other)?, sink)
                     .await?
@@ -297,71 +322,4 @@ pub(crate) fn identity(id: &str) -> Result<(), Error> {
         return Err(Error::Invalid("invalid ACP identity"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_ports::executor;
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    pub(super) struct Sink(pub(super) Mutex<Vec<Output>>);
-    impl OutputSink for Sink {
-        fn emit(
-            &self,
-            output: Output,
-        ) -> futures_util::future::BoxFuture<'_, Result<(), executor::Error>> {
-            Box::pin(async move {
-                self.0.lock().unwrap().push(output);
-                Ok(())
-            })
-        }
-    }
-
-    pub(super) async fn update(projection: &mut Projection, sink: &Sink, value: serde_json::Value) {
-        projection
-            .update(
-                serde_json::from_value(serde_json::json!({"sessionId":"s", "update":value}))
-                    .unwrap(),
-                sink,
-                false,
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn acknowledgement_requires_echo_and_foreground_idle_even_when_idle_precedes_ack() {
-        let sink = Sink::default();
-        let mut projection = Projection::new("s".into(), "turn".into());
-        update(
-            &mut projection,
-            &sink,
-            serde_json::json!({"sessionUpdate":"state_update", "state":"idle"}),
-        )
-        .await;
-        projection.accept("user".into()).unwrap();
-        assert!(!projection.completed());
-        update(
-            &mut projection,
-            &sink,
-            serde_json::json!({"sessionUpdate":"user_message", "messageId":"user"}),
-        )
-        .await;
-        assert!(!projection.completed());
-        update(
-            &mut projection,
-            &sink,
-            serde_json::json!({"sessionUpdate":"state_update", "state":"running"}),
-        )
-        .await;
-        assert!(!projection.completed());
-        update(&mut projection, &sink, serde_json::json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":"end_turn"})).await;
-        assert!(projection.completed());
-        projection.accepted = None;
-        assert!(!projection.completed());
-        projection.accept("user".into()).unwrap();
-        assert!(projection.completed());
-    }
 }

@@ -15,7 +15,9 @@ use nsh_core::{
 };
 
 use super::{
-    compat, protocol,
+    compat,
+    handles::{Callbacks, Instances},
+    protocol,
     values::{Value, invoke},
 };
 
@@ -39,8 +41,8 @@ pub(super) struct Bindings {
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
-    instances: RefCell<Vec<Option<Rc<dyn ClassInstance>>>>,
-    callbacks: RefCell<HashMap<u32, Weak<BrowserCallback>>>,
+    instances: RefCell<Instances<dyn ClassInstance>>,
+    callbacks: RefCell<Callbacks<BrowserCallback>>,
     pending: RefCell<HashMap<u32, JsCall>>,
     primitive_callbacks: RefCell<Vec<Weak<BrowserCallback>>>,
     /// The Rust behind the functions `new_function` made, until their
@@ -52,6 +54,25 @@ pub(super) struct Bindings {
     pub(super) reactive: RefCell<Weak<super::reactive::Runtime>>,
 }
 impl Bindings {
+    /// A JS `File` of `bytes` (`new_file`), for bytes held other than as an
+    /// [`nsh_core::ImageData`] (a pasted file's), which are not copied into
+    /// one first.
+    pub(super) fn file(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        name: &str,
+        last_modified: Option<std::time::SystemTime>,
+    ) -> Result<JsRaw, PropError> {
+        let bytes = Value::bytes(bytes)?;
+        let name = Value::string(name)?;
+        let mime = Value::string(mime)?;
+        let millis = last_modified
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(f64::NAN, |d| d.as_millis() as f64);
+        Value::checked(invoke(41, bytes.0, name.0, mime.0, millis)).map(owned)
+    }
+
     pub(super) fn new() -> Rc<Self> {
         Rc::new_cyclic(|own| Self {
             own: own.clone(),
@@ -106,31 +127,19 @@ impl Bindings {
         }
     }
     fn keep_instance(&self, instance: Rc<dyn ClassInstance>) -> u32 {
-        let mut instances = self.instances.borrow_mut();
-        if let Some(id) = instances
-            .iter()
-            .position(|old| old.as_ref().is_some_and(|old| Rc::ptr_eq(old, &instance)))
-        {
-            return id as u32 + 1;
-        }
-        let id = instances.len() as u32 + 1;
-        instances.push(Some(instance));
-        id
+        self.instances.borrow_mut().keep(instance)
     }
     pub(super) fn release_instance(&self, id: u32) {
-        let instance = self
-            .instances
-            .borrow_mut()
-            .get_mut(id.wrapping_sub(1) as usize)
-            .and_then(Option::take);
+        // Dropped once the table is no longer borrowed: its drop may reach
+        // back into the bindings.
+        let instance = self.instances.borrow_mut().release(id);
         drop(instance);
     }
     /// Match the native collector's conservative Trace contract. A Rust
     /// task or another instance retaining this value is an external root.
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
         let instances = self.instances.borrow();
-        for (index, instance) in instances.iter().enumerate() {
-            let Some(instance) = instance else { continue };
+        for (id, instance) in instances.iter() {
             if Rc::strong_count(instance) != 1 {
                 continue;
             }
@@ -142,7 +151,7 @@ impl Bindings {
                     && let Ok(value) = callback.value.try_borrow()
                     && let Some(value) = &*value
                 {
-                    edges.push((0, index as u32 + 1, 0, value.0));
+                    edges.push((0, id, 0, value.0));
                 }
             }));
         }
@@ -164,7 +173,7 @@ impl Bindings {
         let callbacks = self.callbacks.take();
         let primitives = self.primitive_callbacks.take();
         for callback in callbacks
-            .into_values()
+            .into_weak()
             .chain(primitives)
             .filter_map(|c| c.upgrade())
         {
@@ -188,16 +197,14 @@ impl Bindings {
             return callback;
         }
         let id = invoke(33, id(raw), 0, 0, 0.0) as u32;
-        if let Some(callback) = self.callbacks.borrow().get(&id).and_then(Weak::upgrade) {
+        if let Some(callback) = self.callbacks.borrow().get(id) {
             return callback;
         }
         let callback = Rc::new(BrowserCallback {
             host: self.own.clone(),
             value: RefCell::new(Some(Value::borrowed(id_raw(raw)))),
         });
-        self.callbacks
-            .borrow_mut()
-            .insert(id, Rc::downgrade(&callback));
+        self.callbacks.borrow_mut().insert(id, &callback);
         callback
     }
     pub(super) fn run_call(&self, mut call: JsCall) {
@@ -414,12 +421,18 @@ impl JsHost for Bindings {
     fn node_value(&self, node: u32) -> JsRaw {
         raw(invoke(15, node, 0, 0, 0.0) as u32)
     }
+    fn animated_value(&self, value: JsRaw) -> Option<nsh_core::animation::NodeId> {
+        let v = Value::borrowed(id(value));
+        let node = v.get("__av").ok()?.as_number()?;
+        if !node.is_finite() || node <= 0.0 || node.fract() != 0.0 || node > u32::MAX as f64 {
+            return None;
+        }
+        let set = v.get("set").ok()?;
+        (invoke(0, set.0, 0, 0, 0.0) as u32 == 6).then_some(node as u32)
+    }
     fn instance(&self, value: JsRaw) -> Option<Rc<dyn ClassInstance>> {
-        let index = invoke(29, id(value), 0, 0, 0.0) as u32;
-        self.instances
-            .borrow()
-            .get(index.wrapping_sub(1) as usize)
-            .and_then(Clone::clone)
+        let id = invoke(29, id(value), 0, 0, 0.0) as u32;
+        self.instances.borrow().get(id).cloned()
     }
     fn callback(&self, value: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
         (self.kind(value) == JsKind::Function)
@@ -456,13 +469,7 @@ impl JsHost for Bindings {
         name: &str,
         last_modified: Option<std::time::SystemTime>,
     ) -> Result<JsRaw, PropError> {
-        let bytes = Value::bytes(data.bytes())?;
-        let name = Value::string(name)?;
-        let mime = Value::string(mime)?;
-        let millis = last_modified
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(f64::NAN, |d| d.as_millis() as f64);
-        Value::checked(invoke(41, bytes.0, name.0, mime.0, millis)).map(owned)
+        self.file(data.bytes(), mime, name, last_modified)
     }
     fn new_blob(&self, data: &nsh_core::ImageData, mime: &str) -> Result<JsRaw, PropError> {
         let bytes = Value::bytes(data.bytes())?;
@@ -517,6 +524,19 @@ impl JsHost for Bindings {
             self.release_function(id);
         }
         made
+    }
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let value = Value(id(value));
+        let runtime = self
+            .reactive
+            .borrow()
+            .upgrade()
+            .ok_or_else(|| PropError("the app was disposed".into()))?;
+        let handle = runtime.rust_signal(value)?;
+        // JS makes the accessor and a writer holding only the handle
+        // (`false` once JS let the accessor go), as nsh-js's.
+        let pair = Value::checked(invoke(52, handle.0, 0, 0, 0.0))?;
+        Ok((owned(pair.index(0)?), owned(pair.index(1)?)))
     }
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let class = self.class_id(instance.def());

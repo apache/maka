@@ -20,8 +20,14 @@
 //! Source addresses for the presentation produced by the existing Markdown AST.
 //! Literal ranges retain exact UTF-8 addresses; lexical replacements are atomic.
 
-use ::markdown::mdast::Node;
+use ::markdown::mdast::{self, Node};
 use nsh_core::{TextSourceKind, TextSourceSegment};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prefix {
+    Quote,
+    Item { indent: usize },
+}
 
 fn start(node: &Node) -> usize {
     node.position().map_or(0, |p| p.start.offset)
@@ -117,7 +123,7 @@ pub(super) fn text(
     source: &str,
     node: &Node,
     expected: &str,
-    quote: u32,
+    prefixes: &[Prefix],
 ) -> Result<Vec<TextSourceSegment>, String> {
     let input = raw(source, node);
     if input == expected {
@@ -131,12 +137,27 @@ pub(super) fn text(
         let base = start(node) + offset;
         let ch = rest.chars().next().unwrap();
         if line_start {
-            // Prose strips literal indentation after a soft line ending.
-            // A rendered leading space may instead come from an entity later
-            // on this line, so do not consume any parsed text for this gap.
-            let consumed = continuation_length(rest, quote);
+            // Prose strips container prefixes and literal indentation after a
+            // soft line ending. A rendered leading space may instead come from
+            // an entity later on this line, so do not consume spaces here;
+            // however `markdown-rs` retains a tab that was partially consumed
+            // by a list-item indent (e.g. `- a\n\ta`).
+            let (prefix_bytes, virtual_spaces) = strip_container_prefix(rest, prefixes);
+            let extra = rest[prefix_bytes..].len()
+                - rest[prefix_bytes..].trim_start_matches([' ', '\t']).len();
+            let consumed = prefix_bytes + extra;
             line_start = false;
             if consumed != 0 {
+                if virtual_spaces > 0 && result.remaining().starts_with('\t') {
+                    let tabs = result.remaining().len()
+                        - result.remaining().trim_start_matches('\t').len();
+                    result.push(
+                        &result.remaining()[..tabs],
+                        base,
+                        base + consumed,
+                        TextSourceKind::Replacement,
+                    )?;
+                }
                 offset += consumed;
                 continue;
             }
@@ -245,7 +266,7 @@ pub(super) fn inline_code(
     source: &str,
     node: &Node,
     expected: &str,
-    quote: u32,
+    prefixes: &[Prefix],
 ) -> Result<Vec<TextSourceSegment>, String> {
     let input = raw(source, node);
     let fence = input.bytes().take_while(|byte| *byte == b'`').count();
@@ -253,7 +274,18 @@ pub(super) fn inline_code(
     let mut last = input.len() - fence;
     let body = &input[first..last];
     // CommonMark removes one surrounding space, except for all-space code.
-    if body.starts_with(' ') && body.ends_with(' ') && body.chars().any(|ch| ch != ' ') {
+    // On a continuation line inside containers, strip the active blockquote
+    // markers and list-item indents before checking whether the code body
+    // itself ends with a space.
+    let trailing_space = match body.rsplit_once(['\r', '\n']) {
+        Some((_, tail)) => {
+            let (prefix_bytes, virtual_spaces) = strip_container_prefix(tail, prefixes);
+            let content = &tail[prefix_bytes..];
+            content.ends_with(' ') || (content.is_empty() && virtual_spaces > 0)
+        }
+        None => body.ends_with(' '),
+    };
+    if body.starts_with(' ') && trailing_space && body.chars().any(|ch| ch != ' ') {
         first += 1;
         last -= 1;
     }
@@ -268,7 +300,7 @@ pub(super) fn inline_code(
         let ch = rest.chars().next().unwrap();
         let base = start(node) + offset;
         if line_start {
-            let consumed = code_continuation(&mut result, rest, base, quote)?;
+            let consumed = code_continuation(&mut result, rest, base, prefixes)?;
             line_start = false;
             if consumed != 0 {
                 offset += consumed;
@@ -300,20 +332,165 @@ pub(super) fn inline_code(
     result.finish()
 }
 
-pub(super) fn continuation_length(input: &str, quote: u32) -> usize {
-    let mut quotes = 0;
-    let mut consumed = 0;
-    for ch in input.chars() {
-        if matches!(ch, ' ' | '\t') || (ch == '>' && quotes < quote) {
-            if ch == '>' {
-                quotes += 1;
+/// Strip active container prefixes (`>` markers and list-item indents) from
+/// the start of a continuation line, stopping on lazy continuation.
+/// Returns `(bytes_consumed, leftover_virtual_spaces)` when a tab spans past
+/// the last consumed container column.
+pub(super) fn strip_container_prefix(line: &str, prefixes: &[Prefix]) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut col = 0usize;
+    let mut virtual_spaces = 0usize;
+
+    let consume_cols = |i: &mut usize, col: &mut usize, vs: &mut usize, max_cols: usize| -> usize {
+        let mut taken = 0;
+        while taken < max_cols {
+            if *vs > 0 {
+                let take = (*vs).min(max_cols - taken);
+                *vs -= take;
+                *col += take;
+                taken += take;
+                continue;
             }
-            consumed += ch.len_utf8();
-        } else {
-            break;
+            match bytes.get(*i) {
+                Some(b' ') => {
+                    *i += 1;
+                    *col += 1;
+                    taken += 1;
+                }
+                Some(b'\t') => {
+                    let width = 4 - (*col % 4);
+                    *i += 1;
+                    if taken + width <= max_cols {
+                        *col += width;
+                        taken += width;
+                    } else {
+                        let used = max_cols - taken;
+                        *col += used;
+                        *vs = width - used;
+                        taken = max_cols;
+                    }
+                }
+                _ => break,
+            }
+        }
+        taken
+    };
+
+    for &prefix in prefixes {
+        let mut probe_i = i;
+        let mut probe_col = col;
+        let mut probe_vs = virtual_spaces;
+        match prefix {
+            Prefix::Quote => {
+                let _ = consume_cols(&mut probe_i, &mut probe_col, &mut probe_vs, 3);
+                if probe_vs == 0 && bytes.get(probe_i) == Some(&b'>') {
+                    probe_i += 1;
+                    probe_col += 1;
+                    let _ = consume_cols(&mut probe_i, &mut probe_col, &mut probe_vs, 1);
+                    (i, col, virtual_spaces) = (probe_i, probe_col, probe_vs);
+                } else {
+                    break;
+                }
+            }
+            Prefix::Item { indent } => {
+                let taken = consume_cols(&mut probe_i, &mut probe_col, &mut probe_vs, indent);
+                if taken == indent {
+                    (i, col, virtual_spaces) = (probe_i, probe_col, probe_vs);
+                } else {
+                    break;
+                }
+            }
         }
     }
-    consumed
+    (i, virtual_spaces)
+}
+
+/// Column indent required on continuation lines of `item`, relative to the
+/// outer container prefixes already open on `item`'s starting line (CommonMark §5.2).
+pub(super) fn list_item_indent(
+    source: &str,
+    outer_prefixes: &[Prefix],
+    item: &mdast::ListItem,
+) -> usize {
+    let Some(pos) = &item.position else {
+        return 2;
+    };
+    let line_start = source[..pos.start.offset].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |i| line_start + i);
+    let line = &source[line_start..line_end];
+    let (prefix_bytes, vs) = strip_container_prefix(line, outer_prefixes);
+    let mut col = line_columns(&line[..prefix_bytes]).saturating_sub(vs);
+    let after_outer = col;
+    let bytes = &line.as_bytes()[prefix_bytes..];
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                col += 4 - (col % 4);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if matches!(bytes.get(i), Some(b'-' | b'+' | b'*')) {
+        col += 1;
+        i += 1;
+    } else {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            col += 1;
+            i += 1;
+        }
+        if matches!(bytes.get(i), Some(b'.' | b')')) {
+            col += 1;
+            i += 1;
+        }
+    }
+    let marker_end_col = col;
+    let mut spaces_after = 0;
+    let mut j = i;
+    while let Some(&b) = bytes.get(j) {
+        match b {
+            b' ' => {
+                spaces_after += 1;
+                j += 1;
+            }
+            b'\t' => {
+                spaces_after += 4 - ((marker_end_col + spaces_after) % 4);
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    let has_content_on_first_line = j < bytes.len() && bytes[j] != b'\r';
+    let content_offset = if has_content_on_first_line && (1..=4).contains(&spaces_after) {
+        spaces_after
+    } else {
+        1
+    };
+    (marker_end_col - after_outer) + content_offset
+}
+
+fn line_columns(prefix: &str) -> usize {
+    prefix.chars().fold(0, |col, ch| {
+        if ch == '\t' {
+            col + 4 - (col % 4)
+        } else {
+            col + 1
+        }
+    })
+}
+
+pub(super) fn continuation_length(input: &str, prefixes: &[Prefix]) -> usize {
+    let (prefix_bytes, _) = strip_container_prefix(input, prefixes);
+    let rest = &input[prefix_bytes..];
+    prefix_bytes + (rest.len() - rest.trim_start_matches([' ', '\t']).len())
 }
 
 /// Inline code retains indentation left after its container prefix. Keep that
@@ -322,9 +499,9 @@ fn code_continuation(
     result: &mut Projection<'_>,
     input: &str,
     base: usize,
-    quote: u32,
+    prefixes: &[Prefix],
 ) -> Result<usize, String> {
-    let consumed = continuation_length(input, quote);
+    let consumed = continuation_length(input, prefixes);
     if consumed != 0 {
         let remaining = result.remaining();
         let end = remaining.len() - remaining.trim_start_matches([' ', '\t']).len();

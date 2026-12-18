@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Points, Size},
+    geometry::{Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -72,6 +72,10 @@ pub struct WebProps {
     /// backend checks its navigations with
     /// [`Access::allows_webview_with`](crate::access::Access::allows_webview_with).
     pub allow_origin: Option<crate::access::WebOrigin>,
+    /// The hosts this web view may show, narrower than the app's grant
+    /// (`allowNavigation`; none: not narrowed). Checked with
+    /// [`Access::allows_webview_in`](crate::access::Access::allows_webview_in).
+    pub allow_navigation: Option<crate::access::WebHosts>,
     /// Script run after each page loads.
     pub injected_js: Option<Arc<str>>,
     /// Script run before each page's own scripts.
@@ -110,6 +114,7 @@ impl Default for WebProps {
             src: None,
             base_url: None,
             allow_origin: None,
+            allow_navigation: None,
             injected_js: None,
             injected_js_before: None,
             user_agent: None,
@@ -150,6 +155,9 @@ pub enum AudioSession {
 pub struct VideoProps {
     /// The video's URL (or `asset:/` URI).
     pub source: Option<Arc<str>>,
+    /// An image (URL or `asset:/` URI) shown while the video loads, until
+    /// its first frame is ready.
+    pub poster: Option<Arc<str>>,
     /// What its sound does to the rest of the device's audio.
     pub audio_session: AudioSession,
     /// Paused.
@@ -174,6 +182,7 @@ impl Default for VideoProps {
     fn default() -> Self {
         Self {
             source: None,
+            poster: None,
             audio_session: AudioSession::default(),
             paused: false,
             muted: false,
@@ -389,20 +398,22 @@ fn nearest(points: &[f32], to: f32) -> Option<f32> {
         .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
 }
 
-/// A list cell that sticks to the start of the viewport (or the list's
-/// sticky offset from it): at scroll offset `offset` (along the main axis)
-/// it shows `clamp(offset - start, 0, end - start)` past where it is laid
-/// out.
+/// A sticky cell that sticks to the start of the viewport (or the list's
+/// sticky offset from it), or, when `end` is before `start`, to its end less
+/// the inset: at scroll offset `offset` (along the main axis) it shows
+/// `offset - start` past where it is laid out, clamped between 0 and
+/// `end - start`, or between `end - start` and 0.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StickyCell {
     /// The cell.
     pub cell: NodeId,
     /// The scroll offset from which it moves with the scroll: its position
-    /// in the content less the list's sticky offset.
+    /// in the content less the list's sticky offset, or its position plus
+    /// its size and inset less the viewport for an end inset.
     pub start: Points,
     /// The scroll offset at which the next sticky cell pushes it out (may be
-    /// infinite).
+    /// infinite), or where its containing block starts for an end inset.
     pub end: Points,
     /// An animated value added to the scroll offset: it sticks that much
     /// further from the viewport's start (below a header that moves), at
@@ -410,6 +421,28 @@ pub struct StickyCell {
     /// it from the animation graph whenever they pin, and pin again on the
     /// graph's frames.
     pub offset: Option<crate::animation::NodeId>,
+    /// Pinned to the scroll view's viewport on both axes rather than
+    /// sticky along its main axis: the whole content origin is cancelled,
+    /// at negative offsets and under insets too. Such a cell's `start` and
+    /// `end` are zero and it has no animated `offset`.
+    pub pinned: bool,
+}
+
+impl StickyCell {
+    /// Shift in content coordinates for a scroll container whose 2D content
+    /// origin is `origin` (`scroll - content_inset`), scrolling along `horizontal`.
+    pub fn shift(&self, origin: Point<Points>, horizontal: bool, extra: Points) -> Point<Points> {
+        if self.pinned {
+            return origin;
+        }
+        let along = if horizontal { origin.x.0 } else { origin.y.0 };
+        let t = crate::scroll::sticky_shift(Points(along + extra.0), self.start, self.end);
+        if horizontal {
+            crate::geometry::point(t, Points::ZERO)
+        } else {
+            crate::geometry::point(Points::ZERO, t)
+        }
+    }
 }
 
 /// The header heights a platform without a native header gives the core
@@ -441,10 +474,13 @@ pub struct ScreenConfig {
     /// ignores this).
     pub title_align: HeaderTitleAlign,
     /// A transparent header shows its background once the content scrolls
-    /// under it (iOS).
+    /// under it (iOS and Android).
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops and the web; on by default).
+    pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
     /// Header background.
@@ -466,6 +502,10 @@ pub struct ScreenConfig {
     pub prevent_back: bool,
     /// Push / pop transition.
     pub animation: ScreenAnimation,
+    /// The view the page zooms from and back into (`ios={{ zoomTransition
+    /// }}`, iOS 18+): the shared element of that key showing outside the
+    /// page, as the core found it when it sent the options.
+    pub zoom_source: Option<NodeId>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -484,6 +524,9 @@ pub struct ScreenConfig {
     /// non-empty list wins over `right_system_item` / `right_symbol` and
     /// leaves `right`'s view out of the iOS bar. Empty is unset.
     pub right_items: Vec<crate::HeaderItem>,
+    /// As `right_items`, the leading bar buttons (`ios={{ headerLeftItems
+    /// }}`), over `left_system_item` / `left_symbol` and `left`'s view.
+    pub left_items: Vec<crate::HeaderItem>,
     /// Custom title view.
     pub title_view: Option<NodeId>,
     /// The app's header (`header`): on a platform without a native header
@@ -508,6 +551,7 @@ impl Default for ScreenConfig {
             title_align: HeaderTitleAlign::Left,
             header_background_on_scroll: false,
             hides_bottom_bar_when_pushed: false,
+            content_background: true,
             tint_color: None,
             background_color: None,
             title_color: None,
@@ -516,6 +560,7 @@ impl Default for ScreenConfig {
             gesture_enabled: true,
             prevent_back: false,
             animation: ScreenAnimation::Default,
+            zoom_source: None,
             left: None,
             right: None,
             right_system_item: None,
@@ -523,6 +568,7 @@ impl Default for ScreenConfig {
             left_system_item: None,
             left_symbol: None,
             right_items: Vec::new(),
+            left_items: Vec::new(),
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,
@@ -538,6 +584,10 @@ impl Default for ScreenConfig {
 /// popup and backdrop, which the runtime renders inside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalConfig {
+    /// Current shared view for an iOS dialog zoom.
+    pub zoom_source: Option<NodeId>,
+    /// Matching shared view inside the dialog, for UIKit's alignment rect.
+    pub zoom_target: Option<NodeId>,
     /// How it appears.
     pub animation: ModalAnimation,
     /// How it covers the screen (iOS).
@@ -583,6 +633,8 @@ pub struct ModalConfig {
 impl Default for ModalConfig {
     fn default() -> Self {
         Self {
+            zoom_source: None,
+            zoom_target: None,
             animation: ModalAnimation::default(),
             presentation: ModalPresentation::default(),
             status_bar_translucent: false,
@@ -760,11 +812,13 @@ pub struct ImageOptions {
     /// `fadeDuration` in milliseconds; the platform's default when `None`
     /// (React Native: 300 on Android, none on iOS).
     pub fade_ms: Option<f32>,
-    /// Desktop: retain decoded pixels while replacing a nonempty source.
-    pub retain_previous: bool,
     /// `objectPosition`: where the image sits in its box once the resize
     /// mode has sized it ([`crate::ResizeMode::fit`]).
     pub position: crate::style::ObjectPosition,
+    /// `imageRendering`: how its pixels are scaled to the size it is drawn
+    /// at (smoothly, or as sharp squares).
+    #[doc(hidden)]
+    pub rendering: crate::style::ImageRendering,
     /// The color an SVG source's `currentColor` paints with: the element's
     /// text color, for an `svg()` the platform draws as an image (the web
     /// runtime); `None` for an image, whose `currentColor` stays the SVG's.
@@ -994,6 +1048,17 @@ pub enum MountItem {
         /// The program and its uniforms.
         layer: Option<Arc<crate::shader::ShaderLayer>>,
     },
+    /// The renderer of a GPU view (`None`: none, or a name no UI set
+    /// registered: it draws nothing), sent after its `Create` and when it
+    /// changes. Its own props come as [`MountItem::ComponentProps`] and
+    /// [`MountItem::ComponentPropSlots`], as a native component's
+    /// ([`crate::gpu`]).
+    GpuView {
+        /// The view.
+        id: NodeId,
+        /// What makes its renderer.
+        source: Option<crate::gpu::GpuSource>,
+    },
     /// A shader transition starts: its `value` changed. It comes first in
     /// its batch, so the platform takes the picture of what the view (the
     /// surface, for a screen transition) shows before the batch's other
@@ -1168,6 +1233,7 @@ impl MountItem {
             | M::ScrollContent { id, .. }
             | M::Canvas { id, .. }
             | M::Shader { id, .. }
+            | M::GpuView { id, .. }
             | M::ViewProps { id, .. }
             | M::Input { id, .. }
             | M::InputValue { id, .. }

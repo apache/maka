@@ -23,8 +23,9 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.file-search',
   displayName: 'File Search',
+  icon: 'file',
   description:
-    'Type "f" and a name in the quick launcher to find files in your selected folders on macOS.',
+    'Type "f" and a name in the quick launcher to find files in your selected folders on macOS and Windows.',
   application: {
     ui: {
       module: 'ui.js',

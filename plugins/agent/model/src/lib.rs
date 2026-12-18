@@ -30,18 +30,21 @@ pub use maka_agent_facts::model::error::ProviderFailure;
 pub use maka_agent_facts::model::error::ProviderFailureReason;
 pub use maka_agent_facts::model::prompt;
 pub use maka_agent_facts::model::request::ProviderKind;
+pub use maka_agent_facts::model::request::RequestCompression;
 pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
+pub mod image_generation;
 mod network;
 pub mod reasoning;
 pub use conversation::Conversation;
 pub use maka_agent_facts::model::ModelEvent;
+use maka_agent_facts::model::ModelUsage;
 pub use maka_agent_facts::model::assembly::StepBuilder;
 pub use maka_agent_facts::tools::ToolDefinition;
 pub use maka_agent_ports::model::Emission;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -52,14 +55,46 @@ use tokio_util::sync::CancellationToken;
 mod auth;
 pub use auth::{AuthResolver, ProviderAuth};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteProviderRoute {
+    pub host_root_id: String,
+    pub connection_id: String,
+    pub service_tier: Option<String>,
+    pub provider_tools: Option<maka_agent_facts::tools::ProviderToolProtocol>,
+    pub route_fingerprint: Option<String>,
+}
+
+pub struct RemoteModelDispatch {
+    pub route: RemoteProviderRoute,
+    pub request: ModelRequest,
+    pub conversation_id: Option<uuid::Uuid>,
+    pub events: Arc<dyn maka_agent_ports::model::Events>,
+    pub cancellation: CancellationToken,
+}
+
+pub trait RemoteModelDispatcher: Send + Sync {
+    fn execute(
+        &self,
+        dispatch: RemoteModelDispatch,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), ModelError>>;
+}
+
 /// Trusted configuration, never exposed to a Code Mode isolate or event log.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
+    #[serde(skip)]
+    pub remote: Option<RemoteProviderRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     #[serde(skip)]
+    pub connection_id: Option<String>,
+    #[serde(skip)]
     pub capabilities: maka_agent_facts::configuration::ModelCapabilities,
+    #[serde(skip)]
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
+    #[serde(skip)]
+    pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_input: Option<maka_agent_facts::configuration::ImageInput>,
     #[serde(skip)]
@@ -73,6 +108,8 @@ pub struct ProviderConfig {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_overlay: Option<serde_json::Map<String, Value>>,
+    #[serde(skip_serializing_if = "RequestCompression::is_none")]
+    pub request_compression: RequestCompression,
 }
 
 /// Provider input projected from canonical facts, never a history authority.
@@ -97,14 +134,20 @@ impl ProviderConfig {
         use maka_agent_facts::tools::ProviderToolProtocol;
         maka_agent_facts::tools::ModelToolContext {
             model: self.model.clone(),
+            connection_id: self.connection_id.clone(),
             capabilities: self.capabilities,
-            provider_tools: match self.kind {
-                ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
-                ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
-                    Some(ProviderToolProtocol::DeepseekResponses)
+            input_modalities: self.input_modalities,
+            provider_tools: if let Some(remote) = &self.remote {
+                remote.provider_tools
+            } else {
+                match self.kind {
+                    ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
+                    ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
+                        Some(ProviderToolProtocol::DeepseekResponses)
+                    }
+                    ProviderKind::Anthropic => Some(ProviderToolProtocol::AnthropicMessages),
+                    _ => None,
                 }
-                ProviderKind::Anthropic => Some(ProviderToolProtocol::AnthropicMessages),
-                _ => None,
             },
         }
     }
@@ -161,6 +204,8 @@ impl ModelRequest {
                 auth,
                 headers: self.provider.headers,
                 body_overlay: self.provider.body_overlay,
+                request_compression: self.provider.request_compression,
+                media_transport: self.provider.media_transport,
             },
             prompt: self.prompt,
             tools: self.tools,
@@ -177,6 +222,7 @@ pub struct ModelStream {
     cancellation: CancellationToken,
     worker: StreamWorker,
     cleanup: ModelCleanupObserver,
+    terminal_usage: TerminalUsage,
     output: StreamOutput,
     pending_delta: Option<delta::PendingDelta>,
 }
@@ -192,7 +238,24 @@ enum StreamOutput {
     Ended,
 }
 
+/// Re-run immediately before each transport send (including redirects and adapter retries).
+pub type SendAuthorization =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<(), ModelError>> + Send + Sync>;
+
+/// Remains readable after the original stream worker finishes cleanup.
+#[derive(Clone, Default)]
+pub struct TerminalUsage(Arc<OnceLock<ModelUsage>>);
+impl TerminalUsage {
+    pub fn get(&self) -> Option<&ModelUsage> {
+        self.0.get()
+    }
+}
+
 impl ModelStream {
+    pub fn terminal_usage(&self) -> TerminalUsage {
+        self.terminal_usage.clone()
+    }
+
     pub fn cleanup_observer(&self) -> ModelCleanupObserver {
         self.cleanup.clone()
     }
@@ -327,6 +390,7 @@ pub struct ModelExecutor {
     idle_timeout: Duration,
     adapters: std::collections::BTreeMap<String, maka_agent_ports::model::Binding>,
     networks: Arc<network::Pool>,
+    remote_dispatcher: Option<Arc<dyn RemoteModelDispatcher>>,
 }
 
 #[derive(Clone, Debug)]
@@ -404,6 +468,7 @@ impl ModelExecutor {
             idle_timeout,
             adapters: adapters::builtin(source),
             networks: Arc::default(),
+            remote_dispatcher: None,
         })
     }
 
@@ -413,6 +478,12 @@ impl ModelExecutor {
         adapters: std::collections::BTreeMap<String, maka_agent_ports::model::Binding>,
     ) -> Self {
         self.adapters = adapters;
+        self
+    }
+
+    /// Install a cross-Root dispatcher for requests targeting peer Host model connections.
+    pub fn with_remote_dispatcher(mut self, dispatcher: Arc<dyn RemoteModelDispatcher>) -> Self {
+        self.remote_dispatcher = Some(dispatcher);
         self
     }
 
@@ -466,13 +537,43 @@ impl ModelExecutor {
         }
     }
 
+    /// Opens an accounted request whose authorization check runs immediately before
+    /// each transport send, including redirects and adapter compatibility retries.
+    pub async fn stream_authorized(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        authorize: SendAuthorization,
+    ) -> Result<ModelStream, ModelError> {
+        let binding = self.binding(&request.provider)?;
+        self.open_stream(request, cancellation, None, binding, None, Some(authorize))
+            .await
+            .map_err(|error| match error {
+                StreamOpeningError::Preparation(error) => error,
+                StreamOpeningError::Cleanup(_) => unreachable!("no retained prompt source"),
+            })
+    }
+
     pub async fn stream_with_source(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        conversation: Option<Conversation>,
+        binding: maka_agent_ports::model::Binding,
+        source: Option<maka_agent_ports::model::RequestSource>,
+    ) -> Result<ModelStream, StreamOpeningError> {
+        self.open_stream(request, cancellation, conversation, binding, source, None)
+            .await
+    }
+
+    async fn open_stream(
         &self,
         mut request: ModelRequest,
         cancellation: CancellationToken,
         conversation: Option<Conversation>,
         binding: maka_agent_ports::model::Binding,
         source: Option<maka_agent_ports::model::RequestSource>,
+        authorize: Option<SendAuthorization>,
     ) -> Result<ModelStream, StreamOpeningError> {
         let cancellation = cancellation.child_token();
         let prepared = async {
@@ -507,6 +608,19 @@ impl ModelExecutor {
             if let Some(source) = &source {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
+            if let Some(route) = request.provider.remote.clone() {
+                let dispatcher = self.remote_dispatcher.clone().ok_or_else(|| {
+                    ModelError::Adapter("remote model execution is unavailable on this Host".into())
+                })?;
+                if let Some(check) = &authorize {
+                    check().await?;
+                }
+                return Ok(PreparedTarget::Remote {
+                    route,
+                    request,
+                    dispatcher,
+                });
+            }
             let authenticated = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(ModelError::Cancelled),
@@ -517,7 +631,9 @@ impl ModelExecutor {
             {
                 return Err(error.clone());
             }
-            if let Some(source) = &source {
+            if let Some(source) = &source
+                && (authenticated.is_err() || matches!(authenticated, Ok(true)))
+            {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
             authenticated?;
@@ -548,10 +664,21 @@ impl ModelExecutor {
             }
             let network = self.networks.get(&request.provider.network)?;
             let request = request.into_adapter()?;
-            Ok((request, network))
+            Ok(PreparedTarget::Local { request, network })
         }
         .await;
-        let (request, network) = match prepared {
+        enum PreparedTarget {
+            Local {
+                request: maka_agent_facts::model::request::Request,
+                network: Arc<network::Network>,
+            },
+            Remote {
+                route: RemoteProviderRoute,
+                request: ModelRequest,
+                dispatcher: Arc<dyn RemoteModelDispatcher>,
+            },
+        }
+        let target = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let error = if !error.cleanup_unconfirmed() {
@@ -593,50 +720,75 @@ impl ModelExecutor {
         let watchdog = !binding.enforces_idle_timeout();
         let (cleanup_sender, cleanup_observer) = ModelCleanupObserver::channel(source.clone());
         let original_cleanup = cleanup_observer.clone();
+        let terminal_usage = TerminalUsage::default();
+        let observed_usage = terminal_usage.clone();
         let worker = tokio::spawn(async move {
             let failure_sender = sender.clone();
             let adapter_cancel = worker_cancel.child_token();
             let _settlement = adapter_cancel.clone().drop_guard();
             let (activity, mut progress) = tokio::sync::watch::channel(tokio::time::Instant::now());
-            let events: Arc<dyn maka_agent_ports::model::Events> =
-                Arc::new(ChannelEvents { sender, activity });
-            let network = Arc::new(network::Call {
-                transport: network,
-                events: events.clone(),
-                cancellation: adapter_cancel.clone(),
-                source: source.clone(),
+            let events: Arc<dyn maka_agent_ports::model::Events> = Arc::new(ChannelEvents {
+                sender,
+                activity,
+                terminal_usage: observed_usage,
             });
             let operation = async {
-                if let Some(source) = &source {
-                    source.frozen.authorize(adapter_cancel.clone()).await?;
-                }
-                let session = match conversation {
-                    Some(conversation) => {
-                        conversation
-                            .session(&binding, adapter_cancel.clone())
-                            .await?
-                    }
-                    None => {
-                        binding
-                            .open(
-                                maka_agent_ports::model::Lifetime::Request,
-                                adapter_cancel.clone(),
-                            )
-                            .await?
-                    }
-                };
-                session
-                    .stream(
+                match target {
+                    PreparedTarget::Remote {
+                        route,
                         request,
-                        maka_agent_ports::model::Context {
-                            events,
-                            cancellation: adapter_cancel.clone(),
-                            idle_timeout,
+                        dispatcher,
+                    } => {
+                        dispatcher
+                            .execute(RemoteModelDispatch {
+                                route,
+                                request,
+                                conversation_id: conversation.as_ref().map(Conversation::remote_id),
+                                events,
+                                cancellation: adapter_cancel.clone(),
+                            })
+                            .await
+                    }
+                    PreparedTarget::Local { request, network } => {
+                        let network = Arc::new(network::Call {
                             transport: network,
+                            authorize,
+                            events: events.clone(),
+                            cancellation: adapter_cancel.clone(),
                             source: source.clone(),
-                        },
-                    )
-                    .await
+                        });
+                        if let Some(source) = &source {
+                            source.frozen.authorize(adapter_cancel.clone()).await?;
+                        }
+                        let session = match conversation {
+                            Some(conversation) => {
+                                conversation
+                                    .session(&binding, adapter_cancel.clone())
+                                    .await?
+                            }
+                            None => {
+                                binding
+                                    .open(
+                                        maka_agent_ports::model::Lifetime::Request,
+                                        adapter_cancel.clone(),
+                                    )
+                                    .await?
+                            }
+                        };
+                        session
+                            .stream(
+                                request,
+                                maka_agent_ports::model::Context {
+                                    events,
+                                    cancellation: adapter_cancel.clone(),
+                                    idle_timeout,
+                                    transport: network,
+                                    source: source.clone(),
+                                },
+                            )
+                            .await
+                    }
+                }
             };
             let mut operation = Box::pin(operation);
             let mut original_cause = None;
@@ -709,6 +861,7 @@ impl ModelExecutor {
             cancellation,
             worker: StreamWorker::Running(worker),
             cleanup: cleanup_observer,
+            terminal_usage,
             output: StreamOutput::Receiving,
             pending_delta: None,
         })
@@ -718,8 +871,15 @@ impl ModelExecutor {
 struct ChannelEvents {
     sender: mpsc::Sender<Result<Emission, ModelError>>,
     activity: tokio::sync::watch::Sender<tokio::time::Instant>,
+    terminal_usage: TerminalUsage,
 }
 impl maka_agent_ports::model::Events for ChannelEvents {
+    fn observe_terminal_usage(&self, usage: ModelUsage) {
+        if usage != ModelUsage::default() {
+            self.terminal_usage.0.get_or_init(|| usage);
+        }
+    }
+
     fn progress(&self) {
         self.activity.send_replace(tokio::time::Instant::now());
     }
@@ -735,5 +895,6 @@ impl maka_agent_ports::model::Events for ChannelEvents {
 }
 
 pub use adapters::wire::{
-    EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink, WireWrite,
+    ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink,
+    WireWrite,
 };

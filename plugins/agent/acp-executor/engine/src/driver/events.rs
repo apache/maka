@@ -27,12 +27,19 @@ impl Driver<'_> {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), Error> {
         if !event.is_callback() {
-            return self.observe(event).await;
+            return self.observe(connection, event).await;
         }
-        let Some(session) = self.session().map(str::to_owned) else {
+        let Some(root) = self.session() else {
             event.reject()?;
             return Ok(());
         };
+        let session = match &event {
+            Event::V2Permission(input, _) if connection.children.contains(&input.session_id) => {
+                input.session_id.0.as_ref()
+            }
+            _ => root,
+        }
+        .to_owned();
         // The callback borrows admitted capabilities, not Driver. Keep consuming
         // ordered observations while the Host form awaits the user's answer.
         let context = executor::Context {
@@ -54,7 +61,7 @@ impl Driver<'_> {
                 event = connection.events.recv() => {
                     let result = match event {
                         Some(event) if event.is_callback() => event.reject_busy().map_err(Error::from),
-                        Some(event) => self.observe(event).await,
+                        Some(event) => self.observe(connection, event).await,
                         None => Err(Error::Invalid("ACP event stream ended")),
                     };
                     if let Err(error) = result {
@@ -74,38 +81,74 @@ impl Driver<'_> {
         }
     }
 
-    async fn observe(&mut self, event: Event) -> Result<(), Error> {
+    async fn observe(&mut self, connection: &mut Connection, event: Event) -> Result<(), Error> {
         match event {
             Event::Stderr(_) => {}
             Event::Initialized(_) => return Err(Error::Invalid("duplicate ACP initialization")),
             Event::V1Update(update) => {
-                if self.replay {
-                    if Some(update.session_id.to_string()).as_deref() != self.session() {
-                        return Err(Error::Invalid("replayed update belongs to another session"));
+                let projection = self.projection.as_mut().ok_or(Error::Invalid(
+                    "session update before session establishment",
+                ))?;
+                match &mut self.phase {
+                    ObservationPhase::Setup { .. } => {
+                        if update.session_id.to_string() != projection.session_id() {
+                            return Err(Error::Invalid(
+                                "replayed update belongs to another session",
+                            ));
+                        }
+                        if let acp::SessionUpdate::SessionInfoUpdate(info) = &update.update {
+                            self.phase.capture_title(info.title.value());
+                        }
                     }
-                } else {
-                    self.projection
-                        .as_mut()
-                        .ok_or(Error::Invalid(
-                            "session update before session establishment",
-                        ))?
-                        .update(*update, self.context.output.as_ref())
-                        .await?;
+                    ObservationPhase::Live => {
+                        projection
+                            .update(*update, self.context.output.as_ref())
+                            .await?;
+                    }
                 }
             }
             Event::V2Update(update) => {
-                self.v2
-                    .as_mut()
-                    .ok_or(Error::Invalid(
-                        "session update before session establishment",
-                    ))?
-                    .update(*update, self.context.output.as_ref(), self.replay)
-                    .await?;
+                let projection = self.v2.as_mut().ok_or(Error::Invalid(
+                    "session update before session establishment",
+                ))?;
+                if root_update(&projection.session_id, &mut connection.children, &update)? {
+                    match &mut self.phase {
+                        ObservationPhase::Setup { .. } => {
+                            if let SessionUpdate::SessionInfoUpdate(info) = &update.update {
+                                self.phase.capture_title(info.title.value());
+                            }
+                        }
+                        ObservationPhase::Live => {
+                            projection
+                                .update(*update, self.context.output.as_ref())
+                                .await?;
+                        }
+                    }
+                }
             }
             _ => return Err(Error::Invalid("unexpected callback in ACP observation")),
         }
         Ok(())
     }
+}
+
+use sdk::v2::schema::{SessionId, SessionUpdate, UpdateSessionNotification};
+use std::collections::HashSet;
+
+// Child updates arrive on the same connection but do not drive the root turn.
+fn root_update(
+    root: &str,
+    children: &mut HashSet<SessionId>,
+    event: &UpdateSessionNotification,
+) -> Result<bool, Error> {
+    let is_root = event.session_id.0.as_ref() == root;
+    if !is_root && !children.contains(&event.session_id) {
+        return Err(Error::Invalid("ACP update belongs to another session"));
+    }
+    if let SessionUpdate::SubagentUpdate(child) = &event.update {
+        children.insert(child.session_id.clone());
+    }
+    Ok(is_root)
 }
 
 async fn callback(

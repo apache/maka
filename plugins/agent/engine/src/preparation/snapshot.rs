@@ -22,7 +22,7 @@ use super::PreparationIo;
 use crate::{
     RunError,
     history::{
-        canonical_prompt::{self, Builder, Layout},
+        canonical_prompt::{self, Builder, Layout, MediaCapture, RestoredMediaEntry},
         capture_arena::CaptureArena,
         preparation::RequestPreparation,
     },
@@ -37,8 +37,9 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     ContentBlob, ImmutableContentBody,
-    session_history::{HistoryCut, SessionHistory},
+    session_history::{CONTENT_READ_BATCH_SIZE, HistoryCut, SessionHistory},
 };
+use maka_event_log::StoreError;
 use maka_model::{DirectoryLease, ModelPreparationResources, prompt::Prompt};
 use sha2::{Digest, Sha256};
 use std::{
@@ -59,12 +60,27 @@ pub type FrozenPromptCleanup = Pin<Box<dyn Future<Output = Result<(), RunError>>
 pub struct FrozenPrompt {
     reference: ContentRef,
     chunks: Vec<ContentBlob>,
+    media: Vec<ContentBlob>,
     pub layout: Layout,
     cleanup: FrozenPromptCleanup,
 }
 impl FrozenPrompt {
-    pub fn into_parts(self) -> (ContentRef, Vec<ContentBlob>, Layout, FrozenPromptCleanup) {
-        (self.reference, self.chunks, self.layout, self.cleanup)
+    pub fn into_parts(
+        self,
+    ) -> (
+        ContentRef,
+        Vec<ContentBlob>,
+        Vec<ContentBlob>,
+        Layout,
+        FrozenPromptCleanup,
+    ) {
+        (
+            self.reference,
+            self.chunks,
+            self.media,
+            self.layout,
+            self.cleanup,
+        )
     }
 }
 
@@ -75,15 +91,17 @@ struct Staging {
 }
 async fn staging(
     resources: &ModelPreparationResources,
+    extra_directory_bytes: usize,
     cancellation: &CancellationToken,
 ) -> Result<Staging, RunError> {
-    let metadata = CaptureArena::metadata_bytes()
+    let metadata = 2 * CaptureArena::metadata_bytes()
         + RequestPreparation::metadata_bytes()
         + std::mem::size_of::<ArenaBody>()
         + std::mem::size_of::<ArenaReader<'static>>()
         + 4 * std::mem::size_of::<usize>();
     let resident_bytes = metadata
         .checked_add(Builder::resident_bytes())
+        .and_then(|bytes| bytes.checked_add(extra_directory_bytes))
         .ok_or_else(overflow)?;
     let staged = tokio::select! {
         biased;
@@ -108,129 +126,266 @@ pub async fn snapshot_prompt(
     let source = prompt.recipes().ok_or_else(|| {
         RunError::Internal("snapshot requires final source-backed prompt recipes".into())
     })?;
-    let staging = staging(&resources, cancellation).await?;
-    let arena = CaptureArena::new(io.clone(), None).await?;
+    let staging = staging(&resources, 0, cancellation).await?;
+    let resident = CaptureArena::reserve_prefix(&staging.preparation, &resources)?;
+    let arena = CaptureArena::new(io.clone(), resident).await?;
+    let media_capture =
+        MediaCapture::new(io.clone(), resources.clone(), staging.preparation.clone());
     let result = async {
-        let mut builder = Builder::new(
+        let mut builder = Builder::new_external_media(
             arena.clone(),
+            media_capture.clone(),
             resources.clone(),
             staging.preparation.clone(),
             cancellation.clone(),
-        )
-        .await?;
+        )?;
         let mut cursor = source.open(0);
         while let Some(message) = cursor.next().await? {
             check(cancellation)?;
-            builder.append_recipe(&message).await?;
+            builder
+                .append_recipe(&message, Some(source.as_ref()))
+                .await?;
         }
         let captured = builder.finish_captured().await?;
-        let work = tokio::select! {
-            biased;
-            _=cancellation.cancelled()=>return Err(RunError::Cancelled),
-            work=resources.acquire_work()=>work?,
-        };
-        let budget = work.budget();
-        let mut reader = captured.bytes.open(budget.clone());
-        let mut buffer = budget.allocate(32 * 1024).await?;
-        let mut hash = Sha256::new();
-        let mut bytes = 0u64;
-        let mut chunks = Vec::new();
-        let mut chunk_bytes = 0;
-        let mut chunk_hash = Sha256::new();
-        loop {
-            check(cancellation)?;
-            let read = reader.read_chunk(buffer).await?;
-            let mut input = &read.buffer.as_ref()[..read.bytes_read];
-            hash.update(input);
-            while !input.is_empty() {
-                let size = input.len().min(CHUNK_BYTES - chunk_bytes);
-                let (head, tail) = input.split_at(size);
-                chunk_hash.update(head);
-                chunk_bytes += size;
-                if chunk_bytes == CHUNK_BYTES {
-                    chunks.push(ContentRef {
-                        digest: format!(
-                            "sha256:{}",
-                            hex::encode(std::mem::take(&mut chunk_hash).finalize())
-                        ),
-                        bytes: chunk_bytes as u64,
-                    });
-                    chunk_bytes = 0;
-                }
-                input = tail;
-            }
-            bytes = bytes
-                .checked_add(read.bytes_read as u64)
-                .ok_or_else(overflow)?;
-            buffer = read.buffer;
-            if read.eof {
-                break;
-            }
-            if read.bytes_read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "frozen prompt source made no progress",
-                )
-                .into());
-            }
-        }
-        if bytes != captured.layout.byte_len {
-            return Err(invalid("frozen prompt length changed").into());
-        }
-        let reference = ContentRef {
-            digest: format!("sha256:{}", hex::encode(hash.finalize())),
-            bytes,
-        };
-        if chunk_bytes != 0 || chunks.is_empty() {
-            chunks.push(ContentRef {
-                digest: format!("sha256:{}", hex::encode(chunk_hash.finalize())),
-                bytes: chunk_bytes as u64,
-            });
-        }
         let (released, done) = tokio::sync::oneshot::channel();
         let cleanup_arena = arena.clone();
+        let cleanup_media_arena = captured.media_arena.clone();
         let cleanup_preparation = staging.preparation.clone();
         let cleanup: FrozenPromptCleanup = Box::pin(async move {
             let released = done.await;
-            let closed = cleanup_arena.close().await;
+            let closed_main = cleanup_arena.close().await;
+            let closed_media = match cleanup_media_arena {
+                Some(media) => media.close().await,
+                None => Ok(()),
+            };
             drop(cleanup_preparation);
-            closed.map_err(RunError::PreparationCleanup)?;
+            closed_main.map_err(RunError::PreparationCleanup)?;
+            closed_media.map_err(RunError::PreparationCleanup)?;
             released.map_err(|_| {
                 RunError::Internal("frozen prompt body release signal was lost".into())
             })
         });
         let body = Arc::new(ArenaBody {
             arena: arena.clone(),
+            media_arena: captured.media_arena,
             access: Mutex::new(()),
-            _io: io,
-            _preparation: staging.preparation,
             _directory: staging.directory,
             _source: captured.bytes,
             released: Some(released),
         });
-        let mut start = 0;
-        let chunks = chunks
-            .into_iter()
-            .map(|chunk| {
-                let end = start + chunk.bytes;
-                let data = ArenaChunk {
-                    body: body.clone(),
-                    start,
-                    end,
-                };
-                start = end;
-                ContentBlob::prepared(chunk, Arc::new(data))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(FrozenPrompt {
-            reference,
-            chunks,
-            layout: captured.layout,
+        freeze_arena(
+            body,
+            captured.layout,
+            captured.media_entries,
             cleanup,
-        })
+            &resources,
+            cancellation,
+        )
+        .await
     }
     .await;
-    close_failed(&arena, result).await
+    let media_arena = media_capture.current_arena();
+    close_failed_arenas(&arena, media_arena.as_ref(), result).await
+}
+
+/// A sealed canonical directory over the same arena(s) used by the live request.
+pub struct SharedSnapshot {
+    layout: Layout,
+    arena: CaptureArena,
+    media_arena: Option<CaptureArena>,
+    media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
+}
+
+impl SharedSnapshot {
+    pub(crate) fn new(
+        layout: Layout,
+        arena: CaptureArena,
+        media_arena: Option<CaptureArena>,
+        media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
+    ) -> Self {
+        Self {
+            layout,
+            arena,
+            media_arena,
+            media_entries,
+        }
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub async fn prefix_identity(&self, messages: usize) -> Result<Option<String>, RunError> {
+        Ok(self.layout.prefix_identity(&self.arena, messages).await?)
+    }
+
+    pub async fn prepare_chat_wire(
+        &self,
+        prompt: &mut PreparedPrompt,
+        settings: &super::PromptSettings<'_>,
+        tools: &[Arc<maka_model::ToolDefinition>],
+        prior: Option<maka_model::ChatWirePrefix>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<maka_model::ChatWirePrefix>, RunError> {
+        prompt
+            .prepare_chat_prefix(settings, tools, prior, cancellation)
+            .await
+    }
+
+    pub async fn freeze(
+        self,
+        resources: &ModelPreparationResources,
+        cancellation: &CancellationToken,
+    ) -> Result<FrozenPrompt, RunError> {
+        check(cancellation)?;
+        let chunk_bytes = std::mem::size_of::<ContentBlob>()
+            + std::mem::size_of::<ArenaChunk>()
+            + 2 * std::mem::size_of::<usize>()
+            + "sha256:".len()
+            + 64;
+        let metadata = chunk_count(&self.layout)?
+            .checked_add(self.media_entries.len())
+            .and_then(|blobs| blobs.checked_mul(chunk_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<ArenaBody>() + std::mem::size_of::<ArenaReader<'static>>(),
+                )
+            })
+            .ok_or_else(overflow)?;
+        // Wire compilation already promoted the live request. Publication has its
+        // own short-lived staging charge for the chunk directory.
+        let staged = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(RunError::Cancelled),
+            staged = resources.reserve_staging(metadata) => staged?,
+        };
+        let directory = staged.directory(metadata)?;
+        let source = self.arena.pending(0..self.layout.byte_len);
+        let body = Arc::new(ArenaBody {
+            arena: self.arena,
+            media_arena: self.media_arena,
+            access: Mutex::new(()),
+            _directory: directory,
+            _source: source,
+            released: None,
+        });
+        // Publication owns the chunk leases. The dispatch prompt owns explicit
+        // closure after publication, including its upload cleanup.
+        freeze_arena(
+            body,
+            self.layout,
+            self.media_entries,
+            Box::pin(async { Ok(()) }),
+            resources,
+            cancellation,
+        )
+        .await
+    }
+}
+
+async fn freeze_arena(
+    body: Arc<ArenaBody>,
+    layout: Layout,
+    media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
+    cleanup: FrozenPromptCleanup,
+    resources: &ModelPreparationResources,
+    cancellation: &CancellationToken,
+) -> Result<FrozenPrompt, RunError> {
+    let work = tokio::select! {
+        biased;
+        _=cancellation.cancelled()=>return Err(RunError::Cancelled),
+        work=resources.acquire_work()=>work?,
+    };
+    let budget = work.budget();
+    let mut reader = body._source.open(budget.clone());
+    let mut buffer = budget.allocate(32 * 1024).await?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut chunks = Vec::with_capacity(chunk_count(&layout)?);
+    let mut start = 0;
+    let mut push_chunk = |hash: Sha256, bytes: usize| -> Result<(), RunError> {
+        let bytes = bytes as u64;
+        let end = start + bytes;
+        let data = ArenaChunk {
+            body: body.clone(),
+            start,
+            end,
+            media: false,
+        };
+        start = end;
+        let reference = ContentRef {
+            digest: format!("sha256:{}", hex::encode(hash.finalize())),
+            bytes,
+        };
+        chunks.push(ContentBlob::prepared(reference, Arc::new(data))?);
+        Ok(())
+    };
+    let mut chunk_bytes = 0;
+    let mut chunk_hash = Sha256::new();
+    loop {
+        check(cancellation)?;
+        let read = reader.read_chunk(buffer).await?;
+        let mut input = &read.buffer.as_ref()[..read.bytes_read];
+        hash.update(input);
+        while !input.is_empty() {
+            let size = input.len().min(CHUNK_BYTES - chunk_bytes);
+            let (head, tail) = input.split_at(size);
+            chunk_hash.update(head);
+            chunk_bytes += size;
+            if chunk_bytes == CHUNK_BYTES {
+                push_chunk(std::mem::take(&mut chunk_hash), chunk_bytes)?;
+                chunk_bytes = 0;
+            }
+            input = tail;
+        }
+        bytes = bytes
+            .checked_add(read.bytes_read as u64)
+            .ok_or_else(overflow)?;
+        buffer = read.buffer;
+        if read.eof {
+            break;
+        }
+        if read.bytes_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "frozen prompt source made no progress",
+            )
+            .into());
+        }
+    }
+    if bytes != layout.byte_len {
+        return Err(invalid("frozen prompt length changed").into());
+    }
+    let reference = ContentRef {
+        digest: format!("sha256:{}", hex::encode(hash.finalize())),
+        bytes,
+    };
+    if chunk_bytes != 0 || bytes == 0 {
+        push_chunk(chunk_hash, chunk_bytes)?;
+    }
+    let media = media_entries
+        .into_iter()
+        .map(|entry| {
+            let data = ArenaChunk {
+                body: body.clone(),
+                start: entry.range.start,
+                end: entry.range.end,
+                media: true,
+            };
+            ContentBlob::prepared(entry.reference, Arc::new(data))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FrozenPrompt {
+        reference,
+        chunks,
+        media,
+        layout,
+        cleanup,
+    })
+}
+
+fn chunk_count(layout: &Layout) -> io::Result<usize> {
+    usize::try_from(layout.byte_len.div_ceil(CHUNK_BYTES as u64).max(1)).map_err(|_| overflow())
 }
 
 pub enum ContentSource<'a> {
@@ -241,9 +396,23 @@ pub enum ContentSource<'a> {
     Snapshot(&'a maka_agent_state::session_history::snapshot::Snapshot),
 }
 
+impl ContentSource<'_> {
+    async fn with_content<T: Send + 'static>(
+        &self,
+        run: RunId,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut dyn Read) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        match self {
+            Self::Live { history, cut } => history.with_content(cut, run, reference, consume).await,
+            Self::Snapshot(snapshot) => snapshot.with_content(run, reference, consume).await,
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Restoration requires the original history cut, content identity, layout, I/O owner and cancellation as independent inputs"
+    reason = "Restoration requires the original history cut, content identity, chunks, media refs, layout, I/O owner and cancellation as independent inputs"
 )]
 pub async fn restore_prompt(
     io: PreparationIo,
@@ -253,6 +422,7 @@ pub async fn restore_prompt(
     run: RunId,
     reference: &ContentRef,
     chunks: &[ContentRef],
+    media: &[ContentRef],
     layout: &Layout,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPrompt, RunError> {
@@ -263,6 +433,7 @@ pub async fn restore_prompt(
         run,
         reference,
         chunks,
+        media,
         layout,
         cancellation,
     )
@@ -280,6 +451,7 @@ pub async fn restore_prompt_from(
     run: RunId,
     reference: &ContentRef,
     chunks: &[ContentRef],
+    media: &[ContentRef],
     layout: &Layout,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPrompt, RunError> {
@@ -291,8 +463,33 @@ pub async fn restore_prompt_from(
             "frozen prompt manifest length differs from its content".into(),
         ));
     }
-    let staging = staging(&resources, cancellation).await?;
-    let arena = CaptureArena::new(io, None).await?;
+    match layout.version {
+        2 if !media.is_empty() => {
+            return Err(RunError::InvalidInput(
+                "legacy v2 frozen prompt cannot carry external media references".into(),
+            ));
+        }
+        2 | 3 => {}
+        _ => {
+            return Err(RunError::InvalidInput(
+                "unsupported frozen prompt layout version".into(),
+            ));
+        }
+    }
+    let media_directory_bytes = media
+        .len()
+        .checked_mul(std::mem::size_of::<RestoredMediaEntry>())
+        .ok_or_else(overflow)?;
+    let staging = staging(&resources, media_directory_bytes, cancellation).await?;
+    let media_directory = staging.preparation.plan_directory(media_directory_bytes)?;
+    let mut expected_media = Vec::with_capacity(media.len());
+    for part in media {
+        part.validate()
+            .map_err(|reason| RunError::InvalidInput(reason.into()))?;
+        expected_media.push((decode_sha256_ref(&part.digest)?, part.bytes));
+    }
+    let resident = CaptureArena::reserve_prefix(&staging.preparation, &resources)?;
+    let arena = CaptureArena::new(io, resident).await?;
     let result = async {
         let work = tokio::select! {
             biased;
@@ -300,23 +497,33 @@ pub async fn restore_prompt_from(
             work=resources.acquire_work()=>work?,
         };
         let budget = work.budget();
-        let mut buffer = budget.allocate(32 * 1024).await?;
-        let mut hash = Sha256::new();
-        let mut bytes = 0u64;
-        let parts = if chunks.is_empty() {
-            std::slice::from_ref(reference)
-        } else {
-            chunks
-        };
-        for part in parts {
+        let buffer = budget.allocate(32 * 1024).await?;
+        let mut buffer = transfer_prompt(
+            &source,
+            run,
+            reference,
+            chunks,
+            buffer,
+            &arena,
+            cancellation,
+        )
+        .await?;
+        // Validate every record's media slot, digest, length, and exact coverage BEFORE
+        // copying external media blobs into the arena or returning PreparedPrompt.
+        canonical_prompt::validate_external_media_directory(
+            &arena,
+            layout,
+            &expected_media,
+            cancellation,
+        )
+        .await?;
+        let mut restored_media = Vec::with_capacity(media.len());
+        for (part, &(expected_digest, expected)) in media.iter().zip(expected_media.iter()) {
             check(cancellation)?;
+            let start = arena.position().await?;
             let copy_arena = arena.clone();
-            let expected = part.bytes;
             let copy_cancellation = cancellation.clone();
-            bytes = bytes.checked_add(expected).ok_or_else(overflow)?;
-            if bytes > reference.bytes {
-                return Err(invalid("frozen prompt chunks exceed the original length").into());
-            }
+            let mut media_hash = Sha256::new();
             let consume = move |reader: &mut dyn Read| {
                 Ok(copy_arena
                     .with_writer_sync(|writer| {
@@ -325,29 +532,27 @@ pub async fn restore_prompt_from(
                             writer,
                             &mut buffer,
                             expected,
-                            &mut hash,
+                            &mut media_hash,
                             &copy_cancellation,
                         )
                     })
-                    .map(|()| (buffer, hash)))
+                    .map(|()| (buffer, media_hash)))
             };
-            let copied = match &source {
-                ContentSource::Live { history, cut } => {
-                    history.with_content(cut, run, part, consume).await?
-                }
-                ContentSource::Snapshot(snapshot) => {
-                    snapshot.with_content(run, part, consume).await?
-                }
-            };
-            (buffer, hash) = copied.map_err(RunError::preparation)?;
-        }
-        if bytes != reference.bytes
-            || format!("sha256:{}", hex::encode(hash.finalize())) != reference.digest
-        {
-            return Err(invalid(
-                "frozen prompt content digest or length differs from its reference",
-            )
-            .into());
+            let copied = source.with_content(run, part, consume).await?;
+            let (next_buffer, next_hash) = copied.map_err(RunError::preparation)?;
+            buffer = next_buffer;
+            let actual_digest: [u8; 32] = next_hash.finalize().into();
+            if actual_digest != expected_digest {
+                return Err(invalid(
+                    "frozen prompt media content digest differs from its reference",
+                )
+                .into());
+            }
+            let end = start.checked_add(expected).ok_or_else(overflow)?;
+            restored_media.push(RestoredMediaEntry {
+                digest: actual_digest,
+                range: start..end,
+            });
         }
         drop(buffer);
         drop((budget, work));
@@ -355,15 +560,20 @@ pub async fn restore_prompt_from(
         let source_directory = staging
             .preparation
             .plan_directory(Builder::resident_bytes())?;
-        let body =
-            canonical_prompt::restore(arena.clone(), resources.clone(), layout.clone()).await?;
+        let body = canonical_prompt::restore(
+            arena.clone(),
+            resources.clone(),
+            layout.clone(),
+            restored_media.into(),
+        )
+        .await?;
         let source = body
             .recipes()
             .cloned()
             .ok_or_else(|| RunError::Internal("restored prompt lacks source recipes".into()))?;
         let source = ChargedSource {
             source,
-            owner: Arc::new((staging.directory, source_directory)),
+            owner: Arc::new((staging.directory, source_directory, media_directory)),
         };
         let body = Prompt::from_recipes(
             Arc::new(source),
@@ -371,12 +581,17 @@ pub async fn restore_prompt_from(
             body.len(),
             body.breakdown().clone(),
         );
+        let resident_bytes = staging
+            .resident_bytes
+            .checked_add(arena.resident_capacity().await?)
+            .ok_or_else(overflow)?;
         let prompt = PreparedPrompt::from_canonical(
             body,
             arena.clone(),
+            None,
             resources,
             staging.preparation,
-            staging.resident_bytes,
+            resident_bytes,
         );
         Ok(prompt)
     }
@@ -384,9 +599,76 @@ pub async fn restore_prompt_from(
     close_failed(&arena, result).await
 }
 
+async fn transfer_prompt(
+    source: &ContentSource<'_>,
+    run: RunId,
+    reference: &ContentRef,
+    chunks: &[ContentRef],
+    buffer: ChargedBuffer,
+    arena: &CaptureArena,
+    cancellation: &CancellationToken,
+) -> Result<ChargedBuffer, RunError> {
+    let mut state = (buffer, Sha256::new());
+    let mut bytes = 0u64;
+    let parts = if chunks.is_empty() {
+        std::slice::from_ref(reference)
+    } else {
+        chunks
+    };
+    let batch_size = match source {
+        ContentSource::Live { .. } => CONTENT_READ_BATCH_SIZE,
+        ContentSource::Snapshot(_) => 1,
+    };
+    for batch in parts.chunks(batch_size) {
+        check(cancellation)?;
+        for part in batch {
+            bytes = bytes.checked_add(part.bytes).ok_or_else(overflow)?;
+            if bytes > reference.bytes {
+                return Err(invalid("frozen prompt chunks exceed the original length").into());
+            }
+        }
+        let arena = arena.clone();
+        let cancellation = cancellation.clone();
+        let consume =
+            move |(buffer, hash): &mut (ChargedBuffer, Sha256), expected, reader: &mut dyn Read| {
+                arena.with_writer_sync(|writer| {
+                    copy_content(reader, writer, buffer, expected, hash, &cancellation)
+                })
+            };
+        let copied = match source {
+            ContentSource::Live { history, cut } if batch.len() > 1 => {
+                history
+                    .with_content_batch(cut, run, batch, state, move |state, part, reader| {
+                        consume(state, part.bytes, reader)
+                    })
+                    .await?
+            }
+            _ => {
+                let part = &batch[0];
+                let expected = part.bytes;
+                source
+                    .with_content(run, part, move |reader| {
+                        Ok(consume(&mut state, expected, reader).map(|()| state))
+                    })
+                    .await?
+            }
+        };
+        state = copied.map_err(RunError::preparation)?;
+    }
+    let (buffer, hash) = state;
+    if bytes != reference.bytes
+        || format!("sha256:{}", hex::encode(hash.finalize())) != reference.digest
+    {
+        return Err(
+            invalid("frozen prompt content digest or length differs from its reference").into(),
+        );
+    }
+    Ok(buffer)
+}
+
 fn copy_content(
     reader: &mut dyn Read,
-    writer: &mut crate::history::request_backing::RequestBackingBuilder,
+    writer: &mut dyn Write,
     buffer: &mut ChargedBuffer,
     expected: u64,
     hash: &mut Sha256,
@@ -419,11 +701,20 @@ fn copy_content(
     Ok(())
 }
 
+fn decode_sha256_ref(digest: &str) -> io::Result<[u8; 32]> {
+    let hex_part = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| invalid("invalid sha256 content reference prefix"))?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hex_part, &mut bytes)
+        .map_err(|_| invalid("invalid sha256 content reference digest"))?;
+    Ok(bytes)
+}
+
 struct ArenaBody {
     arena: CaptureArena,
+    media_arena: Option<CaptureArena>,
     access: Mutex<()>,
-    _io: PreparationIo,
-    _preparation: Arc<RequestPreparation>,
     _directory: DirectoryLease,
     _source: SourceBytes,
     released: Option<tokio::sync::oneshot::Sender<()>>,
@@ -432,17 +723,16 @@ impl Drop for ArenaBody {
     fn drop(&mut self) {
         // Borrowed readers cannot outlive this final content owner. CAS hits,
         // which need no reader at all, follow this same release boundary.
-        let _ = self
-            .released
-            .take()
-            .expect("live frozen prompt body")
-            .send(());
+        if let Some(released) = self.released.take() {
+            let _ = released.send(());
+        }
     }
 }
 struct ArenaChunk {
     body: Arc<ArenaBody>,
     start: u64,
     end: u64,
+    media: bool,
 }
 impl ImmutableContentBody for ArenaChunk {
     fn reader(&self) -> io::Result<Box<dyn Read + Send + '_>> {
@@ -450,6 +740,7 @@ impl ImmutableContentBody for ArenaChunk {
             body: &self.body,
             position: self.start,
             end: self.end,
+            media: self.media,
         }))
     }
 }
@@ -457,6 +748,7 @@ struct ArenaReader<'a> {
     body: &'a ArenaBody,
     position: u64,
     end: u64,
+    media: bool,
 }
 impl Read for ArenaReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -469,8 +761,15 @@ impl Read for ArenaReader<'_> {
             .access
             .lock()
             .map_err(|_| io::Error::other("frozen prompt reader lock poisoned"))?;
-        self.body
-            .arena
+        let target = if self.media {
+            self.body
+                .media_arena
+                .as_ref()
+                .ok_or_else(|| invalid("missing frozen prompt media arena"))?
+        } else {
+            &self.body.arena
+        };
+        target
             .with_writer_sync(|writer| writer.read_exact_at(self.position, &mut buffer[..count]))?;
         self.position += count as u64;
         Ok(count)
@@ -491,17 +790,31 @@ fn overflow() -> io::Error {
     io::Error::other("frozen prompt size overflow")
 }
 async fn close_failed<T>(arena: &CaptureArena, result: Result<T, RunError>) -> Result<T, RunError> {
+    close_failed_arenas(arena, None, result).await
+}
+async fn close_failed_arenas<T>(
+    arena: &CaptureArena,
+    media_arena: Option<&CaptureArena>,
+    result: Result<T, RunError>,
+) -> Result<T, RunError> {
     match result {
         Ok(value) => Ok(value),
-        Err(preparation) => match arena.close().await {
-            Ok(()) => Err(preparation),
-            Err(cleanup) => Err(RunError::PreparationCleanup(io::Error::other(
-                CleanupError {
-                    preparation,
-                    cleanup,
-                },
-            ))),
-        },
+        Err(preparation) => {
+            let main_close = arena.close().await;
+            let media_close = match media_arena {
+                Some(media) => media.close().await,
+                None => Ok(()),
+            };
+            match main_close.and(media_close) {
+                Ok(()) => Err(preparation),
+                Err(cleanup) => Err(RunError::PreparationCleanup(io::Error::other(
+                    CleanupError {
+                        preparation,
+                        cleanup,
+                    },
+                ))),
+            }
+        }
     }
 }
 #[derive(Debug)]
@@ -526,7 +839,7 @@ impl std::error::Error for CleanupError {
 
 struct ChargedSource {
     source: Arc<dyn MessageSource>,
-    owner: Arc<(DirectoryLease, DirectoryLease)>,
+    owner: Arc<(DirectoryLease, DirectoryLease, DirectoryLease)>,
 }
 impl RecipeSource<MessageRecipe> for ChargedSource {
     fn len(&self) -> usize {
@@ -549,7 +862,7 @@ impl MessageSource for ChargedSource {
 }
 struct ChargedCursor<T> {
     cursor: Box<dyn RecipeCursor<T>>,
-    _owner: Arc<(DirectoryLease, DirectoryLease)>,
+    _owner: Arc<(DirectoryLease, DirectoryLease, DirectoryLease)>,
 }
 impl<T: Send + 'static> RecipeCursor<T> for ChargedCursor<T> {
     fn next(&mut self) -> NextRecipe<'_, T> {

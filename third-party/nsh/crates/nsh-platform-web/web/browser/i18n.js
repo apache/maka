@@ -32,7 +32,7 @@ export function createI18n(reactive, invoke, env) {
       const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
       const text = lookup(String(locale), key);
       if (text === undefined) return `${locale}.${key}`;
-      return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+      return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
     },
     setLocale(locale) {
       if (locale == null) { invoke(408, [null]); return; }

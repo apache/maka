@@ -44,7 +44,7 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
   const sendDisabled = () =>
     blocked() ||
     composing() ||
-    !!input.session()?.blockedReason() ||
+    !!input.session()?.sendBlock() ||
     (!input.session()?.draft().trim() &&
       !input.session()?.attachments.files().length &&
       !input.session()?.quotes().length);
@@ -96,6 +96,10 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
         {(readSession) => {
           const session = readSession();
           const Picker = session.attachments.renderPicker;
+          const draftWarning = () => {
+            const block = session.sendBlock();
+            return block?.kind === 'draft' ? block.message : '';
+          };
           return (
             <View style={{ gap: 8 }}>
               <Text>{session.workspace()}</Text>
@@ -110,8 +114,23 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
                   editor.set(node);
                   input.attach({
                     focus: () => node.focus(),
-                    bindKey: (key, action, options) =>
-                      keymap.bind(key, action, { when: 'always', within: node, ...options }),
+                    bindKey: (key, action, options) => {
+                      const { fallback: _, ...rest } = options ?? {};
+                      let active = true;
+                      let unbind: (() => void) | undefined;
+                      effect(() => {
+                        unbind?.();
+                        unbind = undefined;
+                        if (active && focused()) {
+                          unbind = keymap.bind(key, action, { when: 'always', ...rest });
+                        }
+                      });
+                      return () => {
+                        active = false;
+                        unbind?.();
+                        unbind = undefined;
+                      };
+                    },
                   });
                 }}
                 value={session.draft()}
@@ -173,6 +192,7 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
                   <View style={{ padding: 8, gap: 4 }}>
                     <Text>{quote().label ?? 'Quote'}</Text>
                     <Text style={{ numberOfLines: 3 }}>{quote().text}</Text>
+                    <If when={quote().note}>{(note) => <Text>{note()}</Text>}</If>
                     <Button
                       accessibilityLabel="Remove quote"
                       disabled={blocked()}
@@ -260,8 +280,8 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
                   </Button>
                 </If>
               </View>
-              <If when={session.blockedReason()}>
-                <Text>{session.blockedReason()}</Text>
+              <If when={draftWarning()}>
+                <Text>{draftWarning()}</Text>
               </If>
               <If when={session.attachments.error() || session.attachments.notice()}>
                 <Text>{session.attachments.error() || session.attachments.notice()}</Text>

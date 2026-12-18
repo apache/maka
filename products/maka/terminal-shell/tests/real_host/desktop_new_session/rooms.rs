@@ -45,9 +45,198 @@ async fn room_messages(desktop: &Desktop, room: &str, count: usize) -> Vec<Value
 }
 
 async fn focus_room(desktop: &Desktop) {
-    let mention = desktop.control("Mention a session").await;
-    desktop.press_at(point(mention.center().x, mention.top() - px(32.)));
-    desktop.target_after(None).await;
+    desktop.control("Mention a session").await;
+    desktop
+        .retry(
+            "the requested editor was not ready for text input",
+            || desktop.platform.text_input_target().is_some(),
+            || {
+                if let [mention] = desktop.controls("Mention a session").as_slice() {
+                    desktop.press_at(point(mention.center().x, mention.top() - px(32.)));
+                }
+            },
+        )
+        .await;
+}
+
+pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
+    let fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let mut candidates = Vec::new();
+    for title in [
+        "Focus candidate A",
+        "Focus candidate B",
+        "Focus candidate C",
+    ] {
+        let created = mutate(
+            &client,
+            "create",
+            json!({
+                "title": title, "labels": [],
+                "workspace": {"kind": "session", "sessionId": fixture.session},
+                "backend": {
+                    "kind": "model",
+                    "connectionId": fixture.selection["connectionId"],
+                    "modelId": fixture.selection["modelId"],
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created["kind"], "created", "{created}");
+        candidates.push((title, created["session"]["id"].as_str().unwrap().to_owned()));
+    }
+    let room = mutate(
+        &client,
+        "create",
+        json!({
+            "kind": "room", "title": "Mention focus room", "labels": [],
+            "workspace": {"kind": "session", "sessionId": fixture.session},
+        }),
+    )
+    .await;
+    assert_eq!(room["kind"], "created", "{room}");
+    let room_id = room["session"]["id"].as_str().unwrap();
+    client.close().await.unwrap();
+
+    let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
+    let desktop = Desktop::open(&fixture, &gate.address).await;
+    desktop.press("More features").await;
+    desktop.press("Rooms").await;
+    desktop.press("Mention focus room").await;
+    focus_room(&desktop).await;
+    let editor = desktop.platform.text_input_target().unwrap();
+    let editor_node = editor.node();
+
+    desktop.press("Mention a session").await;
+    desktop.target_after(Some(editor)).await;
+    desktop.key("escape", false);
+
+    for (keys, expected) in [
+        (&["up"][..], 0),
+        (&["down"][..], 1),
+        (&["down", "down", "down"][..], 2),
+    ] {
+        let mut editor = desktop
+            .until("focus did not return to the room editor", || {
+                desktop
+                    .platform
+                    .text_input_target()
+                    .filter(|target| target.node() == editor_node)
+            })
+            .await;
+        if expected == 0 {
+            desktop.replace_text("@").await;
+            desktop.control("NSH real Agent").await;
+            gate.arm();
+        }
+        desktop.key("a", true);
+        desktop.pump();
+        assert!(
+            desktop
+                .platform
+                .apply_composition(&editor, "@Focus", "", None, false)
+                .unwrap()
+        );
+        desktop
+            .wait(
+                "the typed mention query did not reach the room draft",
+                super::super::support::wait_draft(&desktop.client, room_id, "@Focus"),
+            )
+            .await;
+        if expected == 0 {
+            desktop.held(&gate).await;
+            desktop
+                .until("the previous query's mention remained selectable", || {
+                    desktop.controls("NSH real Agent").is_empty().then_some(())
+                })
+                .await;
+            desktop.key("enter", false);
+            // The history RPC can beat the editor's key handler. Drain Enter
+            // before the held results make the first candidate selectable.
+            let drained = Rc::new(std::cell::Cell::new(None));
+            let done = drained.clone();
+            desktop
+                .platform
+                .pause_input(Box::new(move |result| done.set(Some(result))));
+            desktop
+                .until("the editor did not process Enter during search", || {
+                    drained.take()
+                })
+                .await
+                .unwrap();
+            desktop.platform.resume_input();
+            // Pausing revokes the input admission, not the editor's focus.
+            editor = desktop.platform.text_input_target().unwrap();
+            assert_eq!(editor.node(), editor_node);
+            assert!(
+                room_messages(&desktop, room_id, 0).await.is_empty(),
+                "Enter sent the pending mention query"
+            );
+            gate.release();
+        }
+        let mut rows = Vec::new();
+        for (title, id) in &candidates {
+            rows.push((f32::from(desktop.control(title).await.top()), title, id));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        for key in keys {
+            desktop.key(key, false);
+            desktop.pump();
+            assert_eq!(desktop.platform.text_input_target().as_ref(), Some(&editor));
+        }
+        desktop.key("enter", false);
+        let (_, title, id) = rows[expected];
+        let mention = format!("[@{title}](maka://session/{id}) ");
+        desktop
+            .wait(
+                "the keyboard-selected mention did not reach the room draft",
+                super::super::support::wait_draft(&desktop.client, room_id, &mention),
+            )
+            .await;
+    }
+    let message = "Send after leaving mention search";
+    desktop.type_text(message).await;
+    desktop
+        .wait(
+            "the replacement text did not reach the room draft before search",
+            super::super::support::wait_draft(&desktop.client, room_id, message),
+        )
+        .await;
+    let button = desktop.control("Mention a session").await;
+    let editor = desktop.platform.text_input_target().unwrap();
+    desktop.press_at(button.center());
+    desktop.target_after(Some(editor)).await;
+    desktop.replace_text("Focus").await;
+    desktop.control(candidates[0].0).await;
+    desktop.press_at(point(button.center().x, button.top() - px(32.)));
+    desktop
+        .until(
+            "clicking back did not focus the room editor and close mention search",
+            || {
+                desktop
+                    .platform
+                    .text_input_target()
+                    .filter(|target| target.node() == editor_node)
+                    .filter(|_| desktop.controls(candidates[0].0).is_empty())
+            },
+        )
+        .await;
+    assert!(
+        room_messages(&desktop, room_id, 0).await.is_empty(),
+        "a mention was sent before the explicit submit"
+    );
+    desktop.key("enter", false);
+    let posts = room_messages(&desktop, room_id, 1).await;
+    assert_eq!(
+        posts.len(),
+        1,
+        "only the explicit send should post a message"
+    );
+    assert_eq!(posts[0]["content"]["text"], message);
+
+    desktop.close().await;
+    fixture.finish().await;
 }
 
 async fn reply_at(desktop: &Desktop, position: nsh_terminal::Point<nsh_terminal::Pixels>) {
@@ -126,13 +315,28 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .unwrap();
     let room = room["id"].as_str().unwrap();
     focus_room(&desktop).await;
-    desktop.type_text("The patch is ready.").await;
+    let reviewer = format!("\\u005b@Room reviewer](maka://session/{})", fixture.session);
+    let remote = format!(
+        "\\u005b@Remote](maka://root/{}/session/other)",
+        "a".repeat(64)
+    );
+    let report = format!(
+        "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"{reviewer}\"]\n\n\
+         > **Data rows 1 · Columns 1,2 · sales.csv**\n\
+         > sales.csv · Data rows 1 · Columns 1,2 · [\"{reviewer}\",\"{remote}\"] · Preview values\n\
+         > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]\n\n\
+         > **Agreement.docx**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)\n\n\
+         > **Terms.pdf · Page 2**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)"
+    );
+    desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();
     desktop.paste_image(&bytes).await;
     desktop.control("Remove attachment image.png").await;
     desktop.press("Send message").await;
     let first = room_messages(&desktop, room, 1).await.remove(0);
-    assert_eq!(first["content"]["text"], "The patch is ready.");
+    assert_eq!(first["content"]["text"], report);
+    assert_eq!(first["mentions"], json!([]));
+    assert_eq!(first["deliveries"], json!([]));
     assert_eq!(
         first["content"]["attachments"],
         json!([{
@@ -160,7 +364,7 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .unwrap();
     assert_eq!(preferences["displayName"], "Ada");
     assert_eq!(preferences["avatar"], "green");
-    desktop.press("Close settings").await;
+    desktop.press("Back to app").await;
 
     let reply = desktop.control("Reply to message").await;
     reply_at(
@@ -325,7 +529,9 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Close side pane").await;
     desktop.control("Mention a session").await;
     desktop.press("Conversations").await;
-    desktop.press("Open conversation Room reviewer").await;
+    desktop
+        .press("Open conversation Room reviewer · Working")
+        .await;
     desktop.press("Focus message composer").await;
     let summary = "Release review · You mentioned this session · Please review @Room reviewer";
     desktop.open_group(summary).await;

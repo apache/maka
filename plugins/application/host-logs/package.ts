@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.application.host-logs',
   displayName: 'Host logs',
+  icon: 'text',
   description: 'Read and follow captured logs from the connected Host.',
   application: { host: native(sdk.nativeImplementations.hostLogs) },
 });

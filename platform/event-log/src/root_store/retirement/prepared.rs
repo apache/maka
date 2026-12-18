@@ -23,6 +23,14 @@ use crate::{
 };
 use serde_json::Value;
 
+pub struct SessionArchive<'a> {
+    pub id: &'a str,
+    pub expected: u64,
+    pub additional: &'a [String],
+    pub archived: bool,
+    pub now: u64,
+}
+
 impl RootStore {
     /// Return a guarded response choice, not visible metadata or a receipt.
     /// The original provider commits it with the concrete domain statement.
@@ -39,19 +47,62 @@ impl RootStore {
         T: DeserializeOwned + Send + 'static,
         S: Statement,
     {
+        self.prepare_sessions_archived(
+            SessionArchive {
+                id,
+                expected,
+                additional: &[],
+                archived,
+                now,
+            },
+            writer,
+            statement,
+        )
+        .await
+    }
+
+    pub async fn prepare_sessions_archived<T, S>(
+        &self,
+        request: SessionArchive<'_>,
+        writer: &DataWriter,
+        statement: S,
+    ) -> Result<(SessionRecord<T>, DataChange), StoreError>
+    where
+        T: DeserializeOwned + Send + 'static,
+        S: Statement,
+    {
+        let SessionArchive {
+            id,
+            expected,
+            additional,
+            archived,
+            now,
+        } = request;
         if !self.data_writer()?.same_root(writer) {
             return Err(invalid("foreign Root data writer"));
         }
         crate::sessions::validate_time(now)?;
         validate_expected(expected)?;
-        let selected = self.session(id).await?;
-        let custody = Arc::new(selected.exclusive_metadata(false).await?);
+        let additional: Vec<String> = additional
+            .iter()
+            .filter(|extra| extra.as_str() != id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let custody = Arc::new(self.exclusive_metadata_many(id, &additional).await?);
         let session = id.to_owned();
+        let extras = additional.clone();
         let preview = custody
             .connection
             .read(move |db| {
                 if !catalog::session_visible(db, &session)? {
                     return Err(StoreError::SessionNotFound);
+                }
+                for extra in &extras {
+                    if catalog::session_visible(db, extra)? {
+                        metadata::preview_archived::<Value>(db, extra, None, archived, now)?;
+                    }
                 }
                 match metadata::preview_archived::<Value>(
                     db,
@@ -75,6 +126,7 @@ impl RootStore {
             choice: Choice::Archive {
                 preview,
                 expected,
+                additional,
                 archived,
                 now,
             },
@@ -137,6 +189,7 @@ enum Choice {
     Archive {
         preview: Box<SessionRecord>,
         expected: u64,
+        additional: Vec<String>,
         archived: bool,
         now: u64,
     },
@@ -156,6 +209,9 @@ impl<S: Statement> Statement for RetirementChange<S> {
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut inputs = self.statement.retain();
         inputs.push(self.custody.clone());
@@ -165,11 +221,12 @@ impl<S: Statement> Statement for RetirementChange<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (session, changed) = match self.choice {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed_sessions = match &self.choice {
             Choice::Archive {
                 preview,
                 expected,
+                additional,
                 archived,
                 now,
             } => {
@@ -179,12 +236,12 @@ impl<S: Statement> Statement for RetirementChange<S> {
                 let (outcome, changed) = metadata::apply_archived::<Value>(
                     connection,
                     &preview.id,
-                    Some(expected),
-                    archived,
-                    now,
+                    Some(*expected),
+                    *archived,
+                    *now,
                 )?;
                 match outcome {
-                    SessionMutation::Committed(record) if record == preview => {}
+                    SessionMutation::Committed(record) if &record == preview => {}
                     SessionMutation::Committed(_) => {
                         return Err(invalid("prepared Session metadata changed"));
                     }
@@ -192,16 +249,30 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         return Err(StoreError::SessionRevisionConflict { expected, actual });
                     }
                 }
-                (preview.id, changed)
+                let mut sessions = Vec::new();
+                if changed {
+                    sessions.push(preview.id.clone());
+                }
+                for extra in additional {
+                    if catalog::session_visible(connection, extra)? {
+                        let (_, extra_changed) = metadata::apply_archived::<Value>(
+                            connection, extra, None, *archived, *now,
+                        )?;
+                        if extra_changed {
+                            sessions.push(extra.clone());
+                        }
+                    }
+                }
+                sessions
             }
             Choice::Remove {
                 session,
                 expected,
                 preview,
             } => {
-                let (outcome, changed) = removal::apply_removal(connection, &session, expected)?;
+                let (outcome, changed) = removal::apply_removal(connection, session, *expected)?;
                 match outcome {
-                    SessionRemovalResult::Accepted(state) if state == preview => {}
+                    SessionRemovalResult::Accepted(state) if &state == preview => {}
                     SessionRemovalResult::Accepted(_) => {
                         return Err(invalid("prepared Session retirement changed"));
                     }
@@ -209,12 +280,17 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         return Err(StoreError::SessionRevisionConflict { expected, actual });
                     }
                 }
-                (session, changed)
+                if changed {
+                    vec![session.clone()]
+                } else {
+                    Vec::new()
+                }
             }
         };
         let domain = self.statement.execute(connection)?;
+        let changed = !changed_sessions.is_empty();
         let root = if changed {
-            Notification::METADATA.with_sessions([session])
+            Notification::METADATA.with_sessions(changed_sessions)
         } else {
             Notification::NONE
         };

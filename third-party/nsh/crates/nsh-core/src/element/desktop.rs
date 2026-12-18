@@ -68,8 +68,10 @@ use crate::{
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
 /// `right`), in points (TS: `titleBar()`). Reading subscribes to changes,
-/// including entering and leaving full screen. These are zero with a
-/// system title bar and on platforms without desktop windows.
+/// including entering and leaving full screen. In macOS full screen the
+/// height stays and `left` is the traffic lights' width only while the
+/// system shows them (pointer at the top of the screen). These are zero
+/// with a system title bar and on platforms without desktop windows.
 pub fn title_bar() -> Edges<Points> {
     if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         return Edges::default();
@@ -893,6 +895,8 @@ struct OpenedWindows(Vec<Opened>);
 #[derive(Clone)]
 struct Opened {
     id: Rc<str>,
+    /// One of NSH's own windows ([`open_builtin_window`]).
+    builtin: bool,
     window: Rc<RefCell<Option<Window>>>,
     owner: Owner,
 }
@@ -901,6 +905,23 @@ impl PartialEq for Opened {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.window, &other.window)
     }
+}
+
+thread_local!(static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Runs `f`, in which [`open_window`] opens NSH's own windows rather than
+/// the app's: the update prompt `nsh-base` shows for `promptForUpdate`.
+/// They need no `capabilities.windows` grant and do not count toward its
+/// `max`: the app did not ask for them, and most apps declare no windows.
+pub(crate) fn open_builtin_window<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILTIN.set(self.0);
+        }
+    }
+    let _reset = Reset(BUILTIN.replace(true));
+    f()
 }
 
 /// Opens `window` (made with [`window`]) from anywhere: an event handler, a
@@ -930,6 +951,7 @@ impl PartialEq for Opened {
 /// inspector.set_mode(WindowMode::Normal);
 /// ```
 pub fn open_window(mut window: Window) -> Option<WindowRef> {
+    window.options.builtin = BUILTIN.get();
     if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         log::warn!("open_window: windows of the app's own open on the desktops only");
         return None;
@@ -959,22 +981,31 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         open.focus();
         return Some(open);
     }
-    let access = super::global::<WindowAccess>().get_untracked().0;
+    let access = super::global::<WindowAccess>()
+        .get_untracked()
+        .0
+        .filter(|_| !window.options.builtin);
     if let Some(access) = access {
-        let pending = opened.with_untracked(|o| {
-            o.0.iter()
-                .filter(|w| LiveWindows::get(&w.id).is_none())
-                .count()
+        // Opened and not yet rendered count, NSH's own windows do not.
+        let (pending, builtin) = opened.with_untracked(|o| {
+            o.0.iter().fold((0, 0), |(pending, builtin), w| {
+                match (LiveWindows::get(&w.id).is_some(), w.builtin) {
+                    (false, false) => (pending + 1, builtin),
+                    (true, true) => (pending, builtin + 1),
+                    _ => (pending, builtin),
+                }
+            })
         });
         if let Err(message) = access.check_window(
             window.options.kind,
             &window.options.attributes,
-            LiveWindows::count() + pending,
+            (LiveWindows::count() + pending).saturating_sub(builtin),
         ) {
             log::warn!("open_window: {message}: the window does not open");
             return None;
         }
     }
+    let builtin = window.options.builtin;
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
@@ -1010,6 +1041,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
     opened.update(|o| {
         o.0.push(Opened {
             id,
+            builtin,
             window: Rc::new(RefCell::new(Some(window))),
             owner,
         })
@@ -1094,8 +1126,9 @@ pub fn set_quit_mode(mode: desktop::QuitMode) {
 }
 
 /// Sets which additional requests go to [`on_quit_request`] on standalone
-/// macOS apps (TS: `Application.setQuitRequestOptions`). Both options
-/// default to false; each call replaces them. Without a listener the app
+/// apps (TS: `Application.setQuitRequestOptions`): system requests on macOS
+/// and Windows, main-window closes on macOS. Both options default to false;
+/// each call replaces them. Without a listener the app
 /// still quits as before. Changing the options cancels a pending request.
 /// Replacing the app cancels its request and restores the default options.
 /// Other platforms and embedded views ignore it.
@@ -1103,15 +1136,79 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
     super::desktop_command(DesktopCommand::SetQuitRequestOptions(options));
 }
 
-/// Cancels the pending quit request on standalone macOS apps (TS:
-/// `Application.cancelQuitRequest`). For an intercepted system request,
-/// this cancels logout or shutdown too. Call [`quit`] to approve instead.
+/// Cancels the pending quit request on standalone macOS, Windows and Linux apps
+/// (TS: `Application.cancelQuitRequest`). For an intercepted system
+/// request, this cancels logout or shutdown too (on Windows, the user can
+/// still end the session anyway). Call [`quit`] to approve instead.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds, before
-/// AppKit's logout timeout. Removing the last listener also cancels them.
+/// System requests left unanswered are cancelled after 110 seconds (on
+/// macOS, before AppKit's logout timeout). Removing the last listener also
+/// cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
+}
+
+/// The application menu as a window's menu bar shows it on Windows and Linux
+/// (TS: `MenuBar` from `nsh/base` draws it): what
+/// [`set_application_menu`] set, completed with the standard menus (an Edit
+/// menu, Quit) and titled in the app's language. Empty while none is set
+/// and on macOS, whose menu bar is the system's. Reactive: a component
+/// reading it follows the menu. Choose an item with
+/// [`choose_application_menu_item`].
+pub fn application_menu() -> Vec<desktop::MenuItem> {
+    if !desktop_os() || super::os() == Os::MacOs {
+        return Vec::new();
+    }
+    let menu = super::menus::app_menu(&super::view_menus()).get();
+    let Some(items) = menu.items else {
+        return Vec::new();
+    };
+    let mut bar = desktop::menu_bar(&items, false);
+    menu.labels.title_menus(&mut bar);
+    // A role's item shows the label and shortcut the platform gives it.
+    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
+        for item in items {
+            match item {
+                desktop::MenuItem::Action(action) => {
+                    if let Some(role) = action.role {
+                        if action.label.is_empty() {
+                            action.label = labels.label(role).to_owned();
+                        }
+                        if action.shortcut.is_none() {
+                            action.shortcut = role.shortcut(false);
+                        }
+                    }
+                }
+                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
+                desktop::MenuItem::Separator => {}
+            }
+        }
+    }
+    roles(&mut bar, &menu.labels);
+    bar
+}
+
+/// Chooses `item` of [`application_menu`], as the platform's menu bar does:
+/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
+/// in Rust or JS).
+pub fn choose_application_menu_item(item: &desktop::MenuAction) {
+    match item.role {
+        Some(role) => perform_menu_role(role),
+        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
+        None => {}
+    }
+}
+
+/// Performs `role` as the application menu's item of that role does: copy,
+/// paste and the other edit roles act on the focused view, window roles on
+/// the focused window, `quit` asks as the Quit item does (TS:
+/// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
+/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+pub fn perform_menu_role(role: crate::desktop::MenuRole) {
+    if desktop_os() {
+        super::desktop_command(DesktopCommand::PerformMenuRole(role));
+    }
 }
 
 pub use super::quit::QUIT_TIMEOUT;
@@ -1156,9 +1253,9 @@ where
 /// the app decides: it asks the user, saves, or waits for work to finish,
 /// then calls [`quit`]. Without one they quit as before. The system ending
 /// the app (logging out, shutting down) runs [`on_app_quit`] without asking
-/// by default. On macOS, [`set_quit_request_options`] can include system
-/// requests and main-window closes; answer with [`quit`] or
-/// [`cancel_quit_request`]. Standalone apps on macOS, Windows and Linux;
+/// by default. On macOS, Windows and Linux (with a session manager), [`set_quit_request_options`] can
+/// include system requests (and main-window closes on macOS); answer with
+/// [`quit`] or [`cancel_quit_request`]. Standalone apps on macOS, Windows and Linux;
 /// a view embedded in another app leaves the app's lifecycle to that app. On the web, the
 /// user leaving the page (closing its tab, reloading) is the request: `f`
 /// runs then, and a [`quit`] it calls at once lets the page go without a
@@ -1308,6 +1405,8 @@ pub fn set_launch_at_login(
 pub struct MenuItem {
     kind: Kind,
     label: String,
+    /// A second line under an action's label; see [`Self::subtitle`].
+    subtitle: Option<String>,
     role: Option<MenuRole>,
     /// The keystroke as written, checked.
     shortcut: Option<Rc<str>>,
@@ -1336,6 +1435,7 @@ impl MenuItem {
         MenuItem {
             kind,
             label,
+            subtitle: None,
             role: None,
             shortcut: None,
             when: When::Always,
@@ -1380,6 +1480,16 @@ impl MenuItem {
         self
     }
 
+    /// A second line under an action's label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`): how `nsh/base`'s `MenuButtonItem.subtitle`
+    /// reaches the desktops' context menu. Not part of `nsh/desktop`'s
+    /// menus; other desktops show the label alone.
+    #[doc(hidden)]
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
     /// Its keyboard shortcut, as `nsh/keymap` writes keystrokes: `"mod+n"`,
     /// `"mod+shift+z"`, `"alt+f4"`, `"f11"` (`mod` is Command on macOS and
     /// Control elsewhere; [`Shortcut::parse`]).
@@ -1389,7 +1499,9 @@ impl MenuItem {
     /// On a keystroke that is not one, as TS's menus throw.
     #[track_caller]
     pub fn shortcut(mut self, keystroke: &str) -> Self {
-        if let Err(e) = Shortcut::parse(keystroke, false) {
+        // `mod` reads as the platform reads it (Command on macOS), as the
+        // menu and the keymap do: `ctrl+mod+s` is valid there (#5219).
+        if let Err(e) = Shortcut::parse(keystroke, cfg!(target_os = "macos")) {
             panic!("MenuItem::shortcut: {e}");
         }
         self.shortcut = Some(keystroke.into());
@@ -1538,6 +1650,7 @@ fn decode(
                     icon: item.icon.as_ref().and_then(ImageSrc::menu_icon),
                     symbol: item.symbol,
                     destructive: item.destructive,
+                    subtitle: item.subtitle,
                 })
             }
         })
@@ -1571,10 +1684,11 @@ fn desktop_os() -> bool {
 /// Sets the application menu, a submenu per top-level item (`File`,
 /// `Edit`, ...), or with `None` restores the platform's default (TS:
 /// `Menu.setApplicationMenu`). On macOS it is the menu bar, whose first
-/// menu is the app menu (titled with the app's name); on Windows and Linux
-/// the window's menu bar, not shown while the title bar is hidden (its
-/// shortcuts still work: a title bar of the app's own shows its menus with
-/// [`popup_menu`]). Call it again to change it; in an [`effect`] it follows
+/// menu is the app menu (titled with the app's name); on Windows the menu
+/// bar of each normal [`window`], not shown while its title bar is hidden
+/// (its shortcuts still work: a title bar of the app's own shows its menus
+/// with [`popup_menu`]), whose window roles act on that window. Linux does
+/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
@@ -1625,10 +1739,12 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 }
 
 /// Shows a context menu of `items` at the pointer (TS: `Menu.popup`). The
-/// chosen item's [`MenuItem::on_select`] runs under the current owner. The
-/// answer comes once the menu closes, chosen or dismissed (at once off
-/// desktops), so a button that opened it can look pressed until then; it
-/// need not be awaited.
+/// chosen item's [`MenuItem::on_select`] runs under the current owner; the
+/// menu closes, nothing chosen, if that owner goes while it is open (show
+/// it under a wider owner to keep it across a refresh of the view that
+/// opened it). The answer comes once the menu closes, chosen or dismissed
+/// (at once off desktops), so a button that opened it can look pressed
+/// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
     popup(items, None)
 }
@@ -1674,8 +1790,18 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
             let mut m = menus.borrow_mut();
             if m.popup_generation == generation {
                 let old = std::mem::take(&mut m.popup);
+                // Still open: its choices can no longer run, so it closes
+                // rather than stay on screen, inert (#4484).
+                let open = m.closed.is_some();
+                m.settle_popup();
                 drop(m);
                 drop(old);
+                if open {
+                    super::ambient::act_if_running(super::task::Action::Command(
+                        crate::ROOT_ID,
+                        Command::Desktop(Box::new(DesktopCommand::ClosePopupMenu)),
+                    ));
+                }
             }
         }
     });
@@ -1947,6 +2073,18 @@ fn unregister_where(remove: impl Fn(&super::menus::Global) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mod` is Command on macOS, so `ctrl+mod+s` is Control-Command-S
+    /// there; elsewhere it is Control twice (#5219).
+    #[test]
+    fn menu_shortcut_reads_mod_as_the_platform_does() {
+        let item = || MenuItem::new("Sidebar").shortcut("ctrl+mod+s");
+        if cfg!(target_os = "macos") {
+            assert_eq!(item().shortcut.as_deref(), Some("ctrl+mod+s"));
+        } else {
+            assert!(std::panic::catch_unwind(item).is_err());
+        }
+    }
 
     /// A keystroke that is not one answers `false` where the call was
     /// made, instead of ending the component that took it from user

@@ -4,7 +4,8 @@
 //! The host is built (for the device's ABI, as `nsh run`'s) and installed
 //! once; each `open` builds the entry, serves it in a dev server's test
 //! session of its own, forwards its port to the device and starts the host
-//! on it with a data directory of its own, empty when it starts. The host's
+//! on it with a data directory of its own, empty when it starts (and kept
+//! when Android restores the activity after killing its process). The host's
 //! test agent takes the test's steps with `MotionEvent`s and `KeyEvent`s its
 //! views get as a finger's and a keyboard's (`nsh-platform-android`'s
 //! `agent.rs`, `TestAgent.java`); the host is stopped when the test closes
@@ -131,7 +132,7 @@ fn start(
     options: &HostOptions,
     release: bool,
 ) -> Result<DeviceHost, String> {
-    let server = crate::test_host::serve(entry, options, release)?;
+    let server = crate::test_host::serve(entry, options, release, crate::run::Target::Android)?;
     let port = format!("tcp:{}", server.local_addr().port());
     let host = DeviceHost {
         server,

@@ -1,0 +1,1973 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use maka_agent_facts::{
+    accounting::{ModelEvidence, Outcome},
+    artifact::ToolReturn,
+    cells::{
+        CELL_NOTIFICATION_SCHEMA_VERSION, CellChild, CellEvent, CellInterruption, CellNotification,
+        CellNotificationBody, CellOwner, CellReturnedResult, StoredCellReturn,
+    },
+    composition::{CompositionSurface, RequestComposition},
+    configuration::policy::StorageLifecyclePolicy,
+    context::{ModelPurpose, PreparedContextBreakdown},
+    durable::{
+        AcceptedResult, AgentStepLink, BackendSpec, BlockerId, BlockerKind, Budget, ContentRef,
+        ExecutionIdentity, ExternalTaskId, Fact, FactId, ModelAttemptId, RequestSpec, RunId,
+        RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StepId, StopRequester, Terminal,
+        ToolDecision, ToolDisplay, ToolKey, Trigger, UnixMillis,
+    },
+    execution::{CollaborationMode, ModelBinding},
+    external_effects::{
+        ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+        StoredExternalEffectDescriptor,
+    },
+    history_snapshot::SnapshotId,
+    input::{DeliveredMessage, MessageInput, RunInput},
+    language::Language,
+    message::{MessageDisposition, Placement, RootSourceMessage},
+    model::{ModelPart, ModelToolCall, ModelUsage, TextKind, ToolInput},
+    session::{BranchOrigin, ForkPosition, Lineage},
+    tool_call::{ToolOrigin, ToolSettlement},
+    tool_output::{
+        AcceptedToolResult, DurableToolProjection, ReturnedToolResult, StoredToolResult, ToolOutput,
+    },
+    tools::ToolSemantics,
+};
+use maka_agent_state::{
+    Admission, Change, ContentBlob, DriverClaim, DriverDomain, Head, SessionObligation,
+    SessionQuiescence, Store,
+    cold_archive::{apply_storage_lifecycle, is_archived_sync},
+    session_catalog::{
+        ControlCommand, ControlEdit, Filter, Position, SessionCatalog, SideQuestions,
+    },
+    session_history::{
+        SessionHistory,
+        navigation::SourceFind,
+        snapshot::{CaptureRequest, ForkSnapshotSource, Snapshot},
+        source_tree::SourceTree,
+    },
+};
+use maka_event_log::{
+    RootStore, StoreError,
+    connection::Query,
+    root::{RootNamespaces, RootOwner},
+    root_store::SessionRevisionGuard,
+    sessions::{CatalogFilter, CatalogScope},
+    writeback::{Notification, Prepared, Statement},
+};
+use maka_plugin_core::operation::OperationCleanup;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::json;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const MS_PER_DAY: u64 = 86_400_000;
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: Arc<RootStore>,
+    store: Store,
+    owner: RunOwner,
+    empty: ContentBlob,
+}
+
+impl Fixture {
+    async fn open() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_owner = RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            store,
+            owner,
+            empty: ContentBlob::json(&json!({})).unwrap(),
+        }
+    }
+
+    async fn create_session(&self, id: &str, title: &str, at_ms: u64) -> u64 {
+        let cfg = json!({
+            "title": title,
+            "labels": [],
+            "pinned": false
+        });
+        self.root
+            .create_session(id, &format!("fp-{id}"), &cfg, at_ms)
+            .await
+            .unwrap();
+        1
+    }
+
+    async fn revision_guard(&self, session: &str, revision: u64) -> SessionRevisionGuard {
+        let writer = self.root.data_writer().unwrap();
+        self.root
+            .session(session)
+            .await
+            .unwrap()
+            .revision_guard(&writer, revision)
+            .unwrap()
+    }
+
+    fn history(&self, session: &str) -> SessionHistory {
+        SessionHistory::new(
+            self.root.data_writer().unwrap(),
+            self.owner.clone(),
+            session.into(),
+        )
+    }
+
+    fn catalog(&self) -> SessionCatalog {
+        SessionCatalog::new(
+            self.root.data_writer().unwrap(),
+            self.owner.clone(),
+            "s_".into(),
+        )
+        .unwrap()
+    }
+
+    fn run_spec(&self, session: &str, input: ContentRef) -> RunSpec {
+        let blob = self.empty.reference().clone();
+        RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session.into(),
+            owner: self.owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: format!("m-{}", Uuid::new_v4()),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: test_binding(),
+                descriptor: blob.clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: blob.clone(),
+            tool_selection: blob,
+            input,
+            budget: Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        }
+    }
+
+    fn adopt_spec(
+        &self,
+        target_session: &str,
+        source_run: RunId,
+        snapshot: &Snapshot,
+    ) -> (RunSpec, Vec<ContentBlob>) {
+        let input = ContentBlob::json(&RunInput::HistorySource {
+            source: snapshot.reference().clone(),
+        })
+        .unwrap();
+        let mut spec = self.run_spec(target_session, input.reference().clone());
+        spec.origin = RunOrigin::Forked {
+            source_run,
+            source: snapshot.reference().clone(),
+        };
+        spec.trigger = Trigger::HistorySource;
+        spec.backend = BackendSpec::Historical {};
+        spec.budget.retries = 0;
+        (spec, vec![self.empty.clone(), input])
+    }
+
+    async fn admit_message(
+        &self,
+        session: &str,
+        prompt: &str,
+        at_ms: u64,
+    ) -> (RunId, Head, DriverClaim) {
+        let input_text = MessageInput::from(prompt.to_string());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let spec = self.run_spec(session, input.reference().clone());
+        let run = RunId::new();
+        let head = self
+            .store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(at_ms as i64),
+                vec![input, self.empty.clone()],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = self.store.claim(run).await.unwrap();
+        (run, head, claim)
+    }
+
+    async fn append_completed_turn(
+        &self,
+        session: &str,
+        prompt: &str,
+        reply: &str,
+        at_ms: u64,
+    ) -> RunId {
+        let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let step = StepId::new();
+        let provenance = ContentBlob::json(&json!({
+            "estimatedInputTokens": 120,
+            "breakdown": PreparedContextBreakdown::default(),
+        }))
+        .unwrap();
+        let req = ContentBlob::json(&step_spec(
+            step,
+            surface.reference().clone(),
+            provenance.reference().clone(),
+            self.empty.reference().clone(),
+        ))
+        .unwrap();
+        let attempt = ModelAttemptId::new();
+        self.store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis((at_ms + 10) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis((at_ms + 20) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: json!({}),
+                        },
+                        UnixMillis((at_ms + 30) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelFirstTokenObserved { attempt },
+                        UnixMillis((at_ms + 40) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::Text {
+                                text_kind: TextKind::Text,
+                                text: reply.into(),
+                                provider_options: None,
+                            },
+                        },
+                        UnixMillis((at_ms + 50) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage {
+                                input_tokens: Some(120),
+                                output_tokens: Some(45),
+                                ..Default::default()
+                            },
+                            protocol: json!({}),
+                        },
+                        UnixMillis((at_ms + 60) as i64),
+                    ),
+                    Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis((at_ms + 65) as i64),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis((at_ms + 70) as i64),
+                    ),
+                ],
+                vec![surface, provenance, req],
+            )
+            .await
+            .unwrap();
+        run
+    }
+
+    async fn adopt_fork(
+        &self,
+        source_session: &str,
+        source_rev: u64,
+        target_session: &str,
+        captured: &maka_agent_state::session_history::snapshot::ForkSnapshot,
+        at_ms: u64,
+    ) {
+        let ForkSnapshotSource::Canonical { run: source_run } = captured.source() else {
+            panic!(
+                "expected canonical fork source, got {:?}",
+                captured.source()
+            );
+        };
+        let source_history = self.history(source_session);
+        let target_history = self.history(target_session);
+        let (spec, contents) = self.adopt_spec(target_session, source_run, captured.snapshot());
+        let adoption = captured
+            .snapshot()
+            .adopt(
+                &target_history,
+                Uuid::new_v4(),
+                spec,
+                UnixMillis(at_ms as i64),
+                contents,
+            )
+            .unwrap();
+        let guard = self.revision_guard(source_session, source_rev).await;
+        let guarded = captured.guard(&source_history, guard, adoption).unwrap();
+        self.root
+            .data_writer()
+            .unwrap()
+            .write(guarded)
+            .await
+            .unwrap();
+    }
+}
+
+fn test_binding() -> ModelBinding {
+    ModelBinding {
+        host_root_id: None,
+        connection_id: "conn-1".into(),
+        connection_slug: "fixture".into(),
+        model: "fixture".into(),
+    }
+}
+
+fn step_spec(
+    step: StepId,
+    surface: ContentRef,
+    provenance: ContentRef,
+    blob: ContentRef,
+) -> RequestSpec {
+    RequestSpec {
+        schema_version: SCHEMA_VERSION,
+        step,
+        composition: RequestComposition {
+            surface,
+            dynamic_context: Vec::new(),
+            tool_catalog_digest: blob.digest.clone(),
+            provider_options: None,
+            max_output_tokens: None,
+        },
+        summary_repair_of: None,
+        compaction_recovery: None,
+        source_capture: blob.clone(),
+        source_digest: blob.digest.clone(),
+        effective_source_digest: blob.digest.clone(),
+        provenance,
+        tool_contracts: None,
+        projection: None,
+        adjudications: Vec::new(),
+        steering: Vec::new(),
+        request: blob.clone(),
+        protocol: "maka.agent.native.model/v1".into(),
+        protocol_version: 1,
+        recovery_contract: blob.clone(),
+        request_contents: vec![blob],
+        accounting: ModelEvidence {
+            binding: test_binding(),
+            model_id: "fixture".into(),
+            purpose: ModelPurpose::Main,
+            quote: None,
+        },
+    }
+}
+
+struct IsArchived(String, String);
+impl Query for IsArchived {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        is_archived_sync(c, &self.0, &self.1)
+    }
+}
+
+struct NavIndexState(SnapshotId);
+impl Query for NavIndexState {
+    type Output = (Option<i64>, i64, Option<String>);
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let id = self.0.to_string();
+        let version: Option<i64> = c
+            .query_row(
+                "SELECT version FROM agent_history_snapshot_nav_heads WHERE snapshot=?",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let docs: i64 = c.query_row(
+            "SELECT COUNT(*) FROM agent_history_snapshot_nav_documents WHERE snapshot=?",
+            [&id],
+            |r| r.get(0),
+        )?;
+        let catalog_summary: Option<String> = c
+            .query_row(
+                "SELECT summary_json FROM agent_history_snapshot_catalog WHERE snapshot=?",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((version, docs, catalog_summary))
+    }
+}
+
+struct SeedPartialNavDocument(SnapshotId);
+impl Statement for SeedPartialNavDocument {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let snapshot = self.0.to_string();
+        let (kind, major, minor): (String, i64, i64) = c.query_row(
+            "SELECT kind, major, minor FROM agent_history_snapshot_positions WHERE snapshot=? ORDER BY major, minor LIMIT 1",
+            [&snapshot],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let doc_id: i64 = c.query_row(
+            "INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json)
+             VALUES(?,?,?,?,'partial-turn',NULL,?,'',0,NULL) RETURNING id",
+            rusqlite::params![snapshot, kind, major, minor, r#""assistant""#],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes)
+             VALUES(?,0,?,0,64)",
+            rusqlite::params![doc_id, r#""message""#],
+        )?;
+        let body = "defer_reply_marker_0 partial_cancelled_nav_ghost_8053";
+        let chunk_id: i64 = c.query_row(
+            "INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body)
+             VALUES(?,0,0,0,?) RETURNING id",
+            rusqlite::params![doc_id, body],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO agent_history_snapshot_nav_terms(rowid,grams) VALUES(?,?)",
+            rusqlite::params![chunk_id, body],
+        )?;
+        Ok(Prepared {
+            value: (),
+            changed: true,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_value: ()) {}
+    fn isolated_rejection(_error: &StoreError) -> bool {
+        false
+    }
+}
+
+fn find_request(query: &str) -> SourceFind {
+    SourceFind {
+        after: None,
+        query: query.into(),
+        case_sensitive: false,
+        whole_word: false,
+        include_internal: false,
+    }
+}
+
+fn root_filter() -> Filter {
+    Filter {
+        base: CatalogFilter {
+            roots_only: true,
+            archived_only: false,
+            include_archived: false,
+        },
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
+        room: None,
+        side: SideQuestions::Hidden,
+        exclude_incognito: false,
+        grouped_only: false,
+    }
+}
+
+#[tokio::test]
+async fn cold_archived_session_end_fork_thaws_and_preserves_history() {
+    let fx = Fixture::open().await;
+    let source = "s_cold_end_source";
+    let target = "s_cold_end_target";
+    let t0 = 1_700_000_000_000u64;
+    let source_rev = fx.create_session(source, "Cold Source", t0).await;
+    let _target_rev = fx.create_session(target, "Cold Target", t0 + 1_000).await;
+
+    let run = fx
+        .append_completed_turn(
+            source,
+            "Explain quantum cold archive fork behavior",
+            "Inherited answer cold_archive_end_fork_needle_8053",
+            t0 + 100,
+        )
+        .await;
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    let report = apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert_eq!(report.frozen_sessions, 1);
+    assert!(
+        data.query(IsArchived(owner_json.clone(), source.into()))
+            .await
+            .unwrap(),
+        "source session must be cold-archived before ForkPosition::End"
+    );
+
+    let source_history = fx.history(source);
+    let guard = fx.revision_guard(source, source_rev).await;
+    let stop = CancellationToken::new();
+    let captured = source_history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run },
+        "cold-archived non-empty session End fork must not be misclassified as Empty"
+    );
+    assert!(
+        !data
+            .query(IsArchived(owner_json, source.into()))
+            .await
+            .unwrap(),
+        "CaptureFork must thaw cold-archived source session inside the capture transaction"
+    );
+
+    fx.adopt_fork(
+        source,
+        source_rev,
+        target,
+        &captured,
+        t0 + 40 * MS_PER_DAY + 1,
+    )
+    .await;
+
+    let target_history = fx.history(target);
+    let target_cut = target_history.capture().await.unwrap();
+    let tree = SourceTree::live(&target_history, &target_cut)
+        .await
+        .unwrap();
+    let hits = tree
+        .find_page(
+            find_request("cold_archive_end_fork_needle_8053"),
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.matches.len(),
+        1,
+        "target session forked from cold-archived source must inherit full searchable history"
+    );
+    let metrics = target_history
+        .metrics(&target_cut, Some(&stop))
+        .await
+        .unwrap()
+        .expect("target session must inherit source model metrics");
+    assert_eq!(metrics.usage.input_tokens, Some(120));
+    assert_eq!(metrics.usage.output_tokens, Some(45));
+}
+
+#[tokio::test]
+async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation_cleanly() {
+    let fx = Fixture::open().await;
+    let source = "s_defer_source";
+    let target = "s_defer_target";
+    let t0 = 1_700_000_000_000u64;
+    let source_rev = fx.create_session(source, "Defer Source", t0).await;
+    let _target_rev = fx.create_session(target, "Defer Target", t0 + 1_000).await;
+
+    let filler = "alpha_beta_gamma_delta_中文分词载荷_".repeat(1200);
+    for i in 0..10u64 {
+        fx.append_completed_turn(
+            source,
+            &format!("Turn {i} prompt defer_prompt_marker_{i}"),
+            &format!("Turn {i} reply defer_reply_marker_{i} {filler}"),
+            t0 + (i + 1) * 1_000,
+        )
+        .await;
+    }
+
+    let source_history = fx.history(source);
+    let stop = CancellationToken::new();
+    let live_cut = source_history.capture().await.unwrap();
+    let full_snapshot = source_history
+        .capture_snapshot(
+            CaptureRequest {
+                id: SnapshotId::new(),
+                cut: live_cut.clone(),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+
+    let guard = fx.revision_guard(source, source_rev).await;
+    let captured = source_history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+        .await
+        .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let (full_version, full_docs, full_catalog_raw) =
+        data.query(NavIndexState(full_snapshot.id())).await.unwrap();
+    let full_version = full_version.expect("full snapshot must publish full navigation version");
+    assert!(full_docs > 0);
+    let full_catalog_json: serde_json::Value =
+        serde_json::from_str(&full_catalog_raw.expect("full catalog must exist")).unwrap();
+
+    let (meta_version, docs_before, meta_catalog_raw) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    let meta_version = meta_version.expect("live fork must publish metadata-only version");
+    assert_ne!(
+        meta_version, full_version,
+        "live fork must stay on METADATA_ONLY_VERSION until navigation is requested"
+    );
+    assert_eq!(
+        docs_before, 0,
+        "live fork must not eagerly materialize navigation documents"
+    );
+    let meta_catalog_json: serde_json::Value =
+        serde_json::from_str(&meta_catalog_raw.expect("live fork catalog must be ready")).unwrap();
+    assert_eq!(
+        meta_catalog_json["summary"], full_catalog_json["summary"],
+        "metadata-only catalog summary must match full navigation build"
+    );
+
+    let ForkSnapshotSource::Canonical { run: latest_run } = captured.source() else {
+        panic!("expected canonical source");
+    };
+    let catalog = fx.catalog();
+    let target_history = fx.history(target);
+    let (plan_spec, plan_contents) = fx.adopt_spec(target, latest_run, captured.snapshot());
+    let adoption_for_plan = captured
+        .snapshot()
+        .adopt(
+            &target_history,
+            Uuid::new_v4(),
+            plan_spec,
+            UnixMillis((t0 + 20_000) as i64),
+            plan_contents,
+        )
+        .unwrap();
+    let _planned = catalog.planned_adoption(&adoption_for_plan).await.unwrap();
+
+    fx.adopt_fork(source, source_rev, target, &captured, t0 + 20_000)
+        .await;
+    let target_cut = target_history.capture().await.unwrap();
+    let metrics = target_history
+        .metrics(&target_cut, Some(&stop))
+        .await
+        .unwrap()
+        .expect("metrics_metadata must be immediately readable after live fork");
+    assert_eq!(metrics.usage.input_tokens, Some(120));
+    assert_eq!(metrics.usage.output_tokens, Some(45));
+    let (version_after_meta_reads, docs_after_meta_reads, _) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    assert_eq!(version_after_meta_reads, Some(meta_version));
+    assert_eq!(
+        docs_after_meta_reads, 0,
+        "reading catalog/metrics must not trigger navigation indexing"
+    );
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert!(
+        captured
+            .snapshot()
+            .ensure_navigation(pre_cancelled)
+            .await
+            .is_err()
+    );
+    let (version_after_cancel, docs_after_cancel, _) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    assert_eq!(
+        version_after_cancel,
+        Some(meta_version),
+        "cancelling navigation rebuild must preserve METADATA_ONLY_VERSION"
+    );
+    assert_eq!(docs_after_cancel, 0);
+
+    data.write(SeedPartialNavDocument(captured.snapshot().id()))
+        .await
+        .unwrap();
+    let (version_with_partial, docs_with_partial, _) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    assert_eq!(version_with_partial, Some(meta_version));
+    assert_eq!(docs_with_partial, 1);
+    let _planned_with_partial = catalog.planned_adoption(&adoption_for_plan).await.unwrap();
+    let metrics_with_partial = target_history
+        .metrics(&target_cut, Some(&stop))
+        .await
+        .unwrap()
+        .expect("metrics must remain readable with incomplete navigation residue");
+    assert_eq!(metrics_with_partial.usage.input_tokens, Some(120));
+
+    let snap_tree = SourceTree::snapshot(captured.snapshot()).await.unwrap();
+    let all_reply_hits = snap_tree
+        .find_page(find_request("defer_reply_marker_"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        all_reply_hits.matches.len(),
+        10,
+        "cold upgrade must reset incomplete residue and match all 10 replies without duplicates"
+    );
+    let ghost_hits = snap_tree
+        .find_page(
+            find_request("partial_cancelled_nav_ghost_8053"),
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ghost_hits.matches.is_empty(),
+        "Edit::Reset during cold upgrade must purge incomplete navigation chunks and FTS terms"
+    );
+
+    let upgraded_landmarks = snap_tree.landmarks(32, &[], stop.clone()).await.unwrap();
+    let full_tree = SourceTree::snapshot(&full_snapshot).await.unwrap();
+    let full_landmarks = full_tree.landmarks(32, &[], stop.clone()).await.unwrap();
+    assert_eq!(upgraded_landmarks.len(), full_landmarks.len());
+    assert!(!upgraded_landmarks.is_empty());
+
+    let (upgraded_version, upgraded_docs, upgraded_catalog_raw) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    assert_eq!(upgraded_version, Some(full_version));
+    assert_eq!(upgraded_docs, full_docs);
+    let upgraded_catalog_json: serde_json::Value =
+        serde_json::from_str(&upgraded_catalog_raw.unwrap()).unwrap();
+    assert_eq!(
+        upgraded_catalog_json["summary"], full_catalog_json["summary"],
+        "catalog summary after cold upgrade must match full build"
+    );
+
+    let listed = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            50,
+        )
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .any(|item| item.metadata.id == target),
+        "adopted session must appear in SessionCatalog"
+    );
+}
+
+impl Fixture {
+    async fn append_interrupted_cell_run(
+        &self,
+        session: &str,
+        prompt: &str,
+        call: &str,
+        terminal: Terminal,
+        settlement: Option<ToolSettlement>,
+        queue_final_notice: bool,
+        at_ms: u64,
+    ) -> RunId {
+        let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let step = StepId::new();
+        let req = ContentBlob::json(&step_spec(
+            step,
+            surface.reference().clone(),
+            self.empty.reference().clone(),
+            self.empty.reference().clone(),
+        ))
+        .unwrap();
+        let attempt = ModelAttemptId::new();
+        let tool = ToolKey {
+            attempt,
+            call: call.to_string(),
+        };
+        let owner = CellOwner::Agent {
+            link: AgentStepLink { run, step, attempt },
+            call: call.to_string(),
+        };
+        let cell = owner.cell_id().unwrap();
+        let child_op = Uuid::new_v4();
+        let evidence = ContentBlob::json(&json!({"status": "ok"})).unwrap();
+        let mut children = std::collections::BTreeMap::new();
+        children.insert(
+            child_op,
+            CellChild {
+                name: "Read".into(),
+                display: None,
+                semantics: ToolSemantics::Parallel,
+                input: evidence.reference().clone(),
+                resources: Vec::new(),
+                reference: None,
+                reply: None,
+                local_result: None,
+                provider_result: None,
+                approvals: std::collections::BTreeMap::new(),
+                admitted: true,
+                rejected: None,
+            },
+        );
+        let report = ContentBlob::json(&CellInterruption {
+            cell,
+            diagnostic: format!("cell interrupted ({call})"),
+            children,
+            prior_output: None,
+        })
+        .unwrap();
+        let tool_return = ContentBlob::json(&ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: StoredToolResult::Inline(Box::new(ReturnedToolResult {
+                output: ToolOutput::Text(format!("result-{call}")),
+                projection: DurableToolProjection::Text {
+                    text: format!("result-{call}"),
+                },
+                is_error: false,
+                loaded_tools: Default::default(),
+                display_budget_chars: None,
+            })),
+        })
+        .unwrap();
+        let tool_accepted = ContentBlob::json(&AcceptedToolResult::Local {
+            result: tool_return.reference().clone(),
+        })
+        .unwrap();
+        let child_return = ContentBlob::json(&ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: StoredCellReturn::Inline(CellReturnedResult {
+                output: ToolOutput::Text(format!("child-result-{call}")),
+                projection: Some(DurableToolProjection::Text {
+                    text: format!("child-result-{call}"),
+                }),
+                is_error: false,
+            }),
+        })
+        .unwrap();
+
+        let mut changes = vec![
+            Change::new(
+                Fact::StepPrepared {
+                    step,
+                    request: req.reference().clone(),
+                    adjudications: Vec::new(),
+                },
+                UnixMillis((at_ms + 10) as i64),
+            ),
+            Change::new(
+                Fact::ModelAttemptPrepared { attempt, step },
+                UnixMillis((at_ms + 20) as i64),
+            ),
+            Change::new(
+                Fact::ModelAttemptAdmitted {
+                    attempt,
+                    upstream: json!({}),
+                },
+                UnixMillis((at_ms + 30) as i64),
+            ),
+            Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: 0,
+                    continuation: None,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: call.to_string(),
+                            name: "exec".into(),
+                            input: ToolInput::Json(json!({"code": "1 + 1"})),
+                            provider_options: None,
+                            provider_executed: false,
+                        },
+                    },
+                },
+                UnixMillis((at_ms + 40) as i64),
+            ),
+            Change::new(
+                Fact::ModelClosed {
+                    attempt,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: json!({}),
+                },
+                UnixMillis((at_ms + 50) as i64),
+            ),
+            Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt,
+                    cleanup: OperationCleanup::Confirmed,
+                },
+                UnixMillis((at_ms + 55) as i64),
+            ),
+            Change::new(
+                Fact::ToolDecided {
+                    tool: tool.clone(),
+                    decision: ToolDecision::Approved {
+                        input: self.empty.reference().clone(),
+                        resources: Vec::new(),
+                        approval: None,
+                        display: ToolDisplay {
+                            title: None,
+                            presentation: None,
+                        },
+                        semantics: ToolSemantics::Parallel,
+                    },
+                },
+                UnixMillis((at_ms + 60) as i64),
+            ),
+            Change::new(
+                Fact::ToolAdmitted { tool: tool.clone() },
+                UnixMillis((at_ms + 70) as i64),
+            ),
+            Change {
+                id: cell.started_fact_id(),
+                at: UnixMillis((at_ms + 80) as i64),
+                fact: Fact::Cell {
+                    event: CellEvent::Started {
+                        cell,
+                        owner,
+                        source: evidence.reference().clone(),
+                    },
+                },
+            },
+            Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildPrepared {
+                        cell,
+                        operation: child_op,
+                        name: "Read".into(),
+                        semantics: ToolSemantics::Parallel,
+                        input: evidence.reference().clone(),
+                        resources: Vec::new(),
+                    },
+                },
+                UnixMillis((at_ms + 90) as i64),
+            ),
+            Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildAdmitted {
+                        cell,
+                        operation: child_op,
+                    },
+                },
+                UnixMillis((at_ms + 100) as i64),
+            ),
+            Change::new(
+                Fact::Cell {
+                    event: CellEvent::Interrupted {
+                        cell,
+                        report: report.reference().clone(),
+                    },
+                },
+                UnixMillis((at_ms + 110) as i64),
+            ),
+        ];
+        let mut contents = vec![
+            surface,
+            req,
+            evidence.clone(),
+            report.clone(),
+            tool_return.clone(),
+            tool_accepted.clone(),
+            child_return.clone(),
+        ];
+        if let Some(settlement) = settlement {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::LocalChildReturned {
+                        cell,
+                        operation: child_op,
+                        result: child_return.reference().clone(),
+                        is_error: false,
+                        settlement,
+                    },
+                },
+                UnixMillis((at_ms + 115) as i64),
+            ));
+        }
+        if queue_final_notice {
+            let final_notice = ContentBlob::json(&CellNotification {
+                schema_version: CELL_NOTIFICATION_SCHEMA_VERSION,
+                body: CellNotificationBody::Interrupted {
+                    report: report.reference().clone(),
+                },
+            })
+            .unwrap();
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::FinalNotificationQueued {
+                        cell,
+                        notification: FactId::new(),
+                        content: final_notice.reference().clone(),
+                    },
+                },
+                UnixMillis((at_ms + 118) as i64),
+            ));
+            contents.push(final_notice);
+        }
+        changes.push(Change::new(
+            Fact::LocalToolReturned {
+                tool: tool.clone(),
+                settlement: ToolSettlement::Returned,
+                result: tool_return.reference().clone(),
+                is_error: false,
+                cell_observation: None,
+            },
+            UnixMillis((at_ms + 120) as i64),
+        ));
+        changes.push(Change::new(
+            Fact::ToolResultAccepted {
+                tool,
+                result: tool_accepted.reference().clone(),
+                outcome: AcceptedResult::Succeeded,
+            },
+            UnixMillis((at_ms + 125) as i64),
+        ));
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal,
+                diagnostic: Some(format!("interrupted ({call})")),
+            },
+            UnixMillis((at_ms + 130) as i64),
+        ));
+
+        self.store
+            .append(&claim, head, changes, contents)
+            .await
+            .unwrap();
+        run
+    }
+}
+
+#[tokio::test]
+async fn interrupted_cell_fork_allows_settled_cancelled_or_failed_runs_and_blocks_unsettled() {
+    for terminal in [Terminal::Cancelled, Terminal::Failed] {
+        let fx = Fixture::open().await;
+        let suffix = match terminal {
+            Terminal::Cancelled => "cancelled",
+            Terminal::Failed => "failed",
+            Terminal::Completed => unreachable!(),
+        };
+        let t0 = 1_700_000_000_000u64;
+        let stop = CancellationToken::new();
+
+        let settled_src = format!("s_cell_{suffix}_settled_src");
+        let settled_dst = format!("s_cell_{suffix}_settled_dst");
+        let settled_rev = fx.create_session(&settled_src, "Settled Source", t0).await;
+        let _dst_rev = fx
+            .create_session(&settled_dst, "Settled Target", t0 + 1_000)
+            .await;
+        let prompt = format!("Settled interrupted cell ({suffix})");
+        let run = fx
+            .append_interrupted_cell_run(
+                &settled_src,
+                &prompt,
+                &format!("call-settled-{suffix}"),
+                terminal.clone(),
+                Some(ToolSettlement::Returned),
+                true,
+                t0 + 100,
+            )
+            .await;
+
+        let settled_history = fx.history(&settled_src);
+        let guard = fx.revision_guard(&settled_src, settled_rev).await;
+        let captured = settled_history
+            .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+            .await
+            .unwrap();
+        assert_eq!(captured.source(), ForkSnapshotSource::Canonical { run });
+
+        fx.adopt_fork(&settled_src, settled_rev, &settled_dst, &captured, t0 + 500)
+            .await;
+
+        let target_history = fx.history(&settled_dst);
+        let target_cut = target_history.capture().await.unwrap();
+        let tree = SourceTree::live(&target_history, &target_cut)
+            .await
+            .unwrap();
+        let hits = tree
+            .find_page(find_request(&prompt), stop.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.matches.len(),
+            1,
+            "target session forked from settled {suffix} run must inherit source history"
+        );
+
+        for (label, settlement) in [
+            ("unreturned", None),
+            ("unknown", Some(ToolSettlement::Unknown)),
+        ] {
+            let blocked_src = format!("s_cell_{suffix}_{label}_src");
+            let blocked_rev = fx
+                .create_session(&blocked_src, "Blocked Source", t0 + 2_000)
+                .await;
+            fx.append_interrupted_cell_run(
+                &blocked_src,
+                &format!("Unsettled cell ({suffix}, {label})"),
+                &format!("call-{label}-{suffix}"),
+                terminal.clone(),
+                settlement,
+                false,
+                t0 + 2_100,
+            )
+            .await;
+
+            let blocked_history = fx.history(&blocked_src);
+            let guard = fx.revision_guard(&blocked_src, blocked_rev).await;
+            let result = blocked_history
+                .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+                .await;
+            assert!(
+                matches!(result, Err(StoreError::InvalidTransition(_))),
+                "capture_fork_snapshot must reject unsettled ({suffix}, {label}) cell"
+            );
+            assert!(
+                matches!(
+                    blocked_history.fork_cut(ForkPosition::End).await,
+                    Err(StoreError::InvalidTransition(_))
+                ),
+                "fork_cut must reject unsettled ({suffix}, {label}) cell"
+            );
+        }
+    }
+}
+
+struct ReadPendingExternalEffect(RunId, ExternalEffectKey);
+impl Query for ReadPendingExternalEffect {
+    type Output = Option<(bool, bool)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let row: Option<(i64, String)> = c
+            .query_row(
+                "SELECT pending, body FROM agent_external_effects WHERE run=?1 AND operation=?2 AND task=?3",
+                rusqlite::params![
+                    self.0.to_string(),
+                    self.1.operation.to_string(),
+                    self.1.task.to_string()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(pending, body)| {
+            let effect: maka_agent_state::external_effects::ExternalEffect =
+                serde_json::from_str(&body)?;
+            Ok((pending != 0, effect.admitted))
+        })
+        .transpose()
+    }
+}
+
+impl Fixture {
+    async fn admit_external_run(
+        &self,
+        session: &str,
+        prompt: &str,
+        at_ms: u64,
+    ) -> (RunId, String, Head, DriverClaim) {
+        let input_text = MessageInput::from(prompt.to_string());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let mut spec = self.run_spec(session, input.reference().clone());
+        spec.backend = serde_json::from_value(json!({
+            "kind": "executor",
+            "selection": {
+                "executor": "external",
+                "settings": { "runtime": "antigravity" }
+            },
+            "descriptor": self.empty.reference()
+        }))
+        .unwrap();
+        let turn_id = spec.turn_id.clone();
+        let run = RunId::new();
+        let head = self
+            .store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(at_ms as i64),
+                vec![input, self.empty.clone()],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = self.store.claim(run).await.unwrap();
+        (run, turn_id, head, claim)
+    }
+
+    async fn append_external_effect_run(
+        &self,
+        session: &str,
+        prompt: &str,
+        admitted: bool,
+        terminal: Terminal,
+        with_unknown_blocker: bool,
+        close_task: bool,
+        at_ms: u64,
+    ) -> (RunId, ExternalEffectKey) {
+        let (run, turn_id, head, claim) = self.admit_external_run(session, prompt, at_ms).await;
+        let task = ExternalTaskId::new();
+        let operation = Uuid::new_v4();
+        let activation = Uuid::new_v4().to_string();
+        let key = ExternalEffectKey { task, operation };
+        let task_descriptor = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .unwrap();
+        let tool_def = maka_agent_facts::tools::ToolDefinition {
+            name: "Shell".into(),
+            description: "Run shell command".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let def_blob = ContentBlob::json(&tool_def).unwrap();
+        let effect_descriptor = ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.external-host-effect".into(),
+            execution: ExecutionIdentity {
+                session_id: session.into(),
+                turn_id,
+                run_id: run,
+            },
+            key,
+            origin: ToolOrigin::External {
+                task,
+                operation,
+                package_id: "maka.agent.agent".into(),
+                entry_id: "external".into(),
+                activation,
+            },
+            operation_id: format!("external:{task}:{operation}"),
+            name: tool_def.name.clone(),
+            input: json!({"command": "echo hi"}),
+            definition: tool_def,
+            catalog_digest: self.empty.reference().digest.clone(),
+            resources: vec![],
+        };
+        let stored_descriptor = StoredExternalEffectDescriptor::with_definition_ref(
+            &effect_descriptor,
+            def_blob.reference().clone(),
+        );
+        let descriptor_blob = ContentBlob::json(&stored_descriptor).unwrap();
+
+        let head = self
+            .store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_descriptor.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis((at_ms + 10) as i64),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskAdmitted { task },
+                        UnixMillis((at_ms + 20) as i64),
+                    ),
+                ],
+                vec![task_descriptor],
+            )
+            .await
+            .unwrap()
+            .head;
+        let mut changes = vec![Change::new(
+            Fact::ExternalEffect {
+                event: ExternalEffectEvent::Prepared {
+                    key,
+                    descriptor: descriptor_blob.reference().clone(),
+                },
+            },
+            UnixMillis((at_ms + 30) as i64),
+        )];
+        if admitted {
+            changes.push(Change::new(
+                Fact::ExternalEffect {
+                    event: ExternalEffectEvent::Admitted {
+                        key,
+                        approval: None,
+                    },
+                },
+                UnixMillis((at_ms + 35) as i64),
+            ));
+        }
+        if with_unknown_blocker {
+            changes.push(Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalEffectUnknown { task, operation },
+                },
+                UnixMillis((at_ms + 38) as i64),
+            ));
+        }
+        if terminal == Terminal::Cancelled {
+            changes.push(Change::new(
+                Fact::StopRequested {
+                    diagnostic: "native_interrupted".into(),
+                    requester: StopRequester::User,
+                },
+                UnixMillis((at_ms + 40) as i64),
+            ));
+        }
+        changes.push(Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task,
+                cleanup: OperationCleanup::Confirmed,
+            },
+            UnixMillis((at_ms + 50) as i64),
+        ));
+        if close_task {
+            changes.push(Change::new(
+                Fact::ExternalTaskClosed {
+                    task,
+                    outcome: terminal.clone(),
+                    diagnostic: Some("native_interrupted".into()),
+                    final_message: None,
+                },
+                UnixMillis((at_ms + 60) as i64),
+            ));
+        }
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal,
+                diagnostic: Some("native_interrupted".into()),
+            },
+            UnixMillis((at_ms + 70) as i64),
+        ));
+        self.store
+            .append(&claim, head, changes, vec![def_blob, descriptor_blob])
+            .await
+            .unwrap();
+        (run, key)
+    }
+}
+#[tokio::test]
+async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_while_admitted_blocks()
+{
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+
+    let src = "s_ext_unadmitted_src";
+    let side = "s_ext_unadmitted_side";
+    let src_rev = fx
+        .create_session(src, "Interrupted External Source", t0)
+        .await;
+    let _side_rev = fx.create_session(side, "Side Question", t0 + 1_000).await;
+
+    let (interrupted_run, unadmitted_key) = fx
+        .append_external_effect_run(
+            src,
+            "Interrupted turn",
+            false,
+            Terminal::Cancelled,
+            false,
+            true,
+            t0 + 100,
+        )
+        .await;
+    let row = fx
+        .root
+        .data_writer()
+        .unwrap()
+        .query_barrier(ReadPendingExternalEffect(interrupted_run, unadmitted_key))
+        .await
+        .unwrap();
+    assert_eq!(row, Some((true, false)));
+
+    let completed_run = fx
+        .append_completed_turn(src, "Follow-up prompt", "Follow-up reply", t0 + 2_000)
+        .await;
+
+    assert_eq!(
+        fx.store
+            .session_quiescence(fx.owner.clone(), src.into())
+            .await
+            .unwrap(),
+        SessionQuiescence::Quiescent
+    );
+
+    let history = fx.history(src);
+    let cut = history.fork_cut(ForkPosition::End).await.unwrap();
+    let guard = fx.revision_guard(src, src_rev).await;
+    let captured = history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: completed_run }
+    );
+
+    fx.adopt_fork(src, src_rev, side, &captured, t0 + 3_000)
+        .await;
+    fx.catalog()
+        .apply(
+            side.into(),
+            ControlCommand {
+                id: FactId::new(),
+                at: UnixMillis((t0 + 3_000) as i64),
+                expected_revision: 0,
+                edit: ControlEdit::EstablishLineage {
+                    lineage: Lineage::Branch {
+                        origin: BranchOrigin {
+                            parent_session_id: src.into(),
+                            position: ForkPosition::End,
+                            side: true,
+                        },
+                    },
+                    source: cut,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let side_history = fx.history(side);
+    let side_cut = side_history.capture().await.unwrap();
+    let tree = SourceTree::live(&side_history, &side_cut).await.unwrap();
+    let hits = tree
+        .find_page(find_request("Follow-up reply"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(hits.matches.len(), 1);
+
+    let blocked = "s_ext_admitted_blocked";
+    let blocked_rev = fx
+        .create_session(blocked, "Admitted Unsettled Source", t0 + 4_000)
+        .await;
+    let (blocked_run, admitted_key) = fx
+        .append_external_effect_run(
+            blocked,
+            "Admitted unsettled turn",
+            true,
+            Terminal::Cancelled,
+            false,
+            true,
+            t0 + 4_100,
+        )
+        .await;
+    let blocked_row = fx
+        .root
+        .data_writer()
+        .unwrap()
+        .query_barrier(ReadPendingExternalEffect(blocked_run, admitted_key))
+        .await
+        .unwrap();
+    assert_eq!(blocked_row, Some((true, true)));
+
+    assert_eq!(
+        fx.store
+            .session_quiescence(fx.owner.clone(), blocked.into())
+            .await
+            .unwrap(),
+        SessionQuiescence::Busy(SessionObligation::ExternalEffect)
+    );
+
+    let blocked_history = fx.history(blocked);
+    let blocked_guard = fx.revision_guard(blocked, blocked_rev).await;
+    assert!(matches!(
+        blocked_history
+            .capture_fork_snapshot(
+                SnapshotId::new(),
+                ForkPosition::End,
+                blocked_guard,
+                stop.clone(),
+            )
+            .await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        blocked_history.fork_cut(ForkPosition::End).await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert!(
+        data.query(IsArchived(owner_json.clone(), src.into()))
+            .await
+            .unwrap(),
+        "session with unadmitted pending=1 Prepared effect must be cold-archivable"
+    );
+    assert!(
+        !data
+            .query(IsArchived(owner_json, blocked.into()))
+            .await
+            .unwrap(),
+        "session with admitted pending=1 effect must not be cold-archived"
+    );
+}
+
+#[tokio::test]
+async fn unadmitted_external_task_allows_quiescence_and_fork() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+
+    let src = "s_ext_unadmitted_task_src";
+    let src_rev = fx
+        .create_session(src, "Unadmitted External Task Source", t0)
+        .await;
+
+    let (_, _, head, claim) = fx
+        .admit_external_run(src, "cancelled before task admission", t0 + 100)
+        .await;
+    let task = ExternalTaskId::new();
+    let task_descriptor = ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": Uuid::new_v4().to_string()
+        },
+        "payload": {}
+    }))
+    .unwrap();
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: task_descriptor.reference().clone(),
+                        live_workspace: true,
+                    },
+                    UnixMillis((t0 + 110) as i64),
+                ),
+                Change::new(
+                    Fact::StopRequested {
+                        diagnostic: "cancelled before task admission".into(),
+                        requester: StopRequester::User,
+                    },
+                    UnixMillis((t0 + 120) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Cancelled,
+                        diagnostic: Some("cancelled before task admission".into()),
+                    },
+                    UnixMillis((t0 + 130) as i64),
+                ),
+            ],
+            vec![task_descriptor],
+        )
+        .await
+        .unwrap();
+
+    let completed_run = fx
+        .append_completed_turn(
+            src,
+            "Follow-up after unadmitted task",
+            "Recovered",
+            t0 + 1_000,
+        )
+        .await;
+
+    assert_eq!(
+        fx.store
+            .session_quiescence(fx.owner.clone(), src.into())
+            .await
+            .unwrap(),
+        SessionQuiescence::Quiescent
+    );
+
+    let history = fx.history(src);
+    history.fork_cut(ForkPosition::End).await.unwrap();
+    let guard = fx.revision_guard(src, src_rev).await;
+    let captured = history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: completed_run }
+    );
+}
+
+#[tokio::test]
+async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_blocks_admitted() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+
+    let unadmitted_session = "s_hist_blocker_unadmitted";
+    fx.create_session(unadmitted_session, "Historical Unadmitted Blocker", t0)
+        .await;
+    let (unadmitted_run, _) = fx
+        .append_external_effect_run(
+            unadmitted_session,
+            "failed with blocker",
+            false,
+            Terminal::Failed,
+            true,
+            true,
+            t0 + 100,
+        )
+        .await;
+    let unadmitted_view = fx.store.frontier(unadmitted_run).await.unwrap();
+    assert!(!unadmitted_view.blocks_followup());
+    assert!(!unadmitted_view.blocks_continuation());
+    fx.append_completed_turn(
+        unadmitted_session,
+        "Follow-up after historical unadmitted blocker",
+        "Unblocked",
+        t0 + 1_000,
+    )
+    .await;
+
+    let admitted_session = "s_hist_blocker_admitted";
+    fx.create_session(admitted_session, "Historical Admitted Blocker", t0 + 2_000)
+        .await;
+    let (admitted_run, _) = fx
+        .append_external_effect_run(
+            admitted_session,
+            "failed with blocker",
+            true,
+            Terminal::Failed,
+            true,
+            true,
+            t0 + 2_100,
+        )
+        .await;
+    let admitted_view = fx.store.frontier(admitted_run).await.unwrap();
+    assert!(admitted_view.blocks_followup());
+    assert!(admitted_view.blocks_continuation());
+
+    let followup_text = MessageInput::from("must be blocked".to_string());
+    let followup_msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{}", Uuid::new_v4()),
+            submitted_content_digest: followup_text.content_digest().unwrap(),
+            content: followup_text.clone(),
+            origin: None,
+        },
+        unprepared_content: followup_text,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let followup_input = ContentBlob::json(&RunInput::Message {
+        content: followup_msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![followup_msg],
+    })
+    .unwrap();
+    let followup_spec = fx.run_spec(admitted_session, followup_input.reference().clone());
+    let blocked_admission = fx
+        .store
+        .admit(Admission::with_identity(
+            RunId::new(),
+            followup_spec,
+            UnixMillis((t0 + 3_000) as i64),
+            vec![followup_input, fx.empty.clone()],
+        ))
+        .await;
+    assert!(matches!(
+        blocked_admission,
+        Err(StoreError::InvalidTransition(_))
+    ));
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert!(
+        data.query(IsArchived(owner_json.clone(), unadmitted_session.into()))
+            .await
+            .unwrap(),
+        "historical unadmitted ExternalEffectUnknown blocker must not prevent cold archiving"
+    );
+    assert!(
+        !data
+            .query(IsArchived(owner_json, admitted_session.into()))
+            .await
+            .unwrap(),
+        "historical admitted ExternalEffectUnknown blocker must still block cold archiving"
+    );
+}
+
+#[tokio::test]
+async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_and_forks() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+
+    let src = "s_hist_unclosed_unadmitted";
+    let dst = "s_hist_unclosed_forked";
+    let src_rev = fx
+        .create_session(src, "Historical Unclosed Failed Source", t0)
+        .await;
+    let _dst_rev = fx.create_session(dst, "Forked Target", t0 + 500).await;
+
+    let (failed_run, _) = fx
+        .append_external_effect_run(
+            src,
+            "legacy_unclosed_unadmitted_prompt",
+            false,
+            Terminal::Failed,
+            true,
+            false,
+            t0 + 100,
+        )
+        .await;
+
+    let frontier = fx.store.frontier(failed_run).await.unwrap();
+    assert_eq!(frontier.terminal, Some(Terminal::Failed));
+    assert!(frontier.external.as_ref().unwrap().closed.is_none());
+    assert!(!frontier.blocks_followup());
+    assert!(!frontier.blocks_continuation());
+
+    let facts = fx.store.history(failed_run, 0, 100).await.unwrap();
+    let mut replayed =
+        maka_agent_state::fold::RunView::admitted(failed_run, frontier.spec.clone()).unwrap();
+    for fact in &facts {
+        replayed.apply(fact).unwrap();
+    }
+    assert_eq!(replayed.terminal, Some(Terminal::Failed));
+
+    let completed_run = fx
+        .append_completed_turn(
+            src,
+            "Follow-up after unclosed legacy failed run",
+            "legacy_unclosed_followup_reply",
+            t0 + 1_000,
+        )
+        .await;
+
+    let history = fx.history(src);
+    let cut = history.capture().await.unwrap();
+    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let live_hits = live_tree
+        .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(live_hits.matches.len(), 1);
+
+    let guard = fx.revision_guard(src, src_rev).await;
+    let captured = history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: completed_run }
+    );
+    fx.adopt_fork(src, src_rev, dst, &captured, t0 + 2_000)
+        .await;
+
+    let snap_tree = SourceTree::snapshot(captured.snapshot()).await.unwrap();
+    let snap_hits = snap_tree
+        .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(snap_hits.matches.len(), 1);
+
+    let blocked = "s_hist_unclosed_admitted";
+    let blocked_rev = fx
+        .create_session(blocked, "Historical Unclosed Admitted Source", t0 + 3_000)
+        .await;
+    let (blocked_run, _) = fx
+        .append_external_effect_run(
+            blocked,
+            "legacy_unclosed_admitted_prompt",
+            true,
+            Terminal::Failed,
+            true,
+            false,
+            t0 + 3_100,
+        )
+        .await;
+    let blocked_frontier = fx.store.frontier(blocked_run).await.unwrap();
+    assert_eq!(blocked_frontier.terminal, Some(Terminal::Failed));
+    assert!(blocked_frontier.blocks_followup());
+    assert!(blocked_frontier.blocks_continuation());
+
+    let blocked_facts = fx.store.history(blocked_run, 0, 100).await.unwrap();
+    let mut blocked_replayed =
+        maka_agent_state::fold::RunView::admitted(blocked_run, blocked_frontier.spec.clone())
+            .unwrap();
+    for fact in &blocked_facts {
+        blocked_replayed.apply(fact).unwrap();
+    }
+    assert_eq!(blocked_replayed.terminal, Some(Terminal::Failed));
+
+    let blocked_history = fx.history(blocked);
+    let blocked_guard = fx.revision_guard(blocked, blocked_rev).await;
+    assert!(matches!(
+        blocked_history
+            .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, blocked_guard, stop,)
+            .await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+}

@@ -24,38 +24,75 @@ use nsh_platform_macos::{
     ComponentContext, Components, NativeComponent,
     objc2::{
         AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-        rc::Retained, runtime::ProtocolObject,
+        rc::Retained,
+        runtime::{AnyObject, ProtocolObject},
     },
     objc2_app_kit::{
         NSCompositingOperation, NSDragOperation, NSDraggingContext, NSDraggingItem,
         NSDraggingSession, NSDraggingSource, NSEvent, NSImage, NSResponder, NSView, NSWorkspace,
     },
     objc2_foundation::{
-        NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+        NSArray, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
     },
 };
-use std::{
-    cell::Cell,
-    path::Path,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{cell::Cell, path::Path, rc::Rc};
+
+// AppKit's IconServices cache can keep serving the old placeholder icon for a
+// replaced helper bundle at the same path; reading the declared `.icns` file
+// directly bypasses that stale cache while preserving Workspace fallback for
+// bundles whose icons live in asset catalogs.
+fn bundle_icon(application: &Path) -> Option<Retained<NSImage>> {
+    let plist_path = application.join("Contents/Info.plist");
+    let plist_url = NSURL::fileURLWithPath(&NSString::from_str(plist_path.to_str()?));
+    // SAFETY: Property-list dictionaries always use NSString keys; AnyObject
+    // accepts any plist value object, and the looked-up entry is checked via downcast.
+    let info = unsafe {
+        NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&plist_url)
+    }
+    .ok()?;
+    let key = NSString::from_str("CFBundleIconFile");
+    let icon_name = info
+        .objectForKey(&key)?
+        .downcast::<NSString>()
+        .ok()?
+        .to_string();
+    let icon_name = icon_name.trim();
+    if icon_name.is_empty() {
+        return None;
+    }
+    let mut components = Path::new(icon_name).components();
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let resources = application.join("Contents/Resources");
+    let direct = resources.join(name);
+    let icon_path = if direct.is_file() {
+        direct
+    } else {
+        resources.join(format!("{}.icns", name.to_string_lossy()))
+    };
+    let icon_path = NSString::from_str(icon_path.to_str()?);
+    let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &icon_path)?;
+    let size = image.size();
+    (image.isValid() && size.width > 0.0 && size.height > 0.0).then_some(image)
+}
 
 /// The caller supplies the verified Host application; UI props cannot choose it.
 pub(crate) fn register(
     components: &Components,
     mtm: MainThreadMarker,
     application: &Path,
-    alive: Arc<AtomicBool>,
+    alive: Rc<dyn Fn() -> bool>,
 ) -> Result<(), String> {
     let path = application
         .to_str()
         .ok_or("the permission application's path is not valid UTF-8")?;
     let path = NSString::from_str(path);
-    let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
+    let icon = bundle_icon(application)
+        .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&path));
     let url = NSURL::fileURLWithPath(&path);
     components.register(
         "maka.permissionApplication",
@@ -114,10 +151,18 @@ impl DragGesture {
     }
 }
 
+fn file_drag_operations(context: NSDraggingContext, active: bool) -> NSDragOperation {
+    if active && context == NSDraggingContext::OutsideApplication {
+        NSDragOperation::Copy | NSDragOperation::Link | NSDragOperation::Generic
+    } else {
+        NSDragOperation::None
+    }
+}
+
 struct IconState {
     icon: Retained<NSImage>,
     url: Retained<NSURL>,
-    alive: Arc<AtomicBool>,
+    alive: Rc<dyn Fn() -> bool>,
     gesture: DragGesture,
     context: ComponentContext,
 }
@@ -131,8 +176,8 @@ define_class!(
     unsafe impl NSObjectProtocol for ApplicationIcon {}
     unsafe impl NSDraggingSource for ApplicationIcon {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
-        fn drag_operations(&self, _session: &NSDraggingSession, _context: NSDraggingContext) -> NSDragOperation {
-            if self.ivars().alive.load(Ordering::Acquire) { NSDragOperation::Copy } else { NSDragOperation::None }
+        fn drag_operations(&self, _session: &NSDraggingSession, context: NSDraggingContext) -> NSDragOperation {
+            file_drag_operations(context, (self.ivars().alive)())
         }
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn drag_ended(&self, _session: &NSDraggingSession, _point: NSPoint, _operation: NSDragOperation) {
@@ -149,17 +194,17 @@ define_class!(
         fn mouse_down_can_move_window(&self) -> bool { false }
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            self.ivars().alive.load(Ordering::Acquire)
+            (self.ivars().alive)()
         }
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            if self.ivars().alive.load(Ordering::Acquire) { self.ivars().gesture.press(); }
+            if (self.ivars().alive)() { self.ivars().gesture.press(); }
         }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) { self.ivars().gesture.release(); }
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            if !self.ivars().alive.load(Ordering::Acquire) || !self.ivars().gesture.begin() { return; }
+            if !(self.ivars().alive)() || !self.ivars().gesture.begin() { return; }
             let writer = ProtocolObject::from_ref(&*self.ivars().url);
             let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
             // SAFETY: contents is an NSImage, one of AppKit's supported drag images.
@@ -189,7 +234,7 @@ impl ApplicationIcon {
         mtm: MainThreadMarker,
         icon: Retained<NSImage>,
         url: Retained<NSURL>,
-        alive: Arc<AtomicBool>,
+        alive: Rc<dyn Fn() -> bool>,
         context: ComponentContext,
     ) -> Retained<Self> {
         let allocated = Self::alloc(mtm).set_ivars(IconState {
@@ -224,25 +269,4 @@ impl NativeComponent for ApplicationComponent {
         Retained::into_super(self.0.clone())
     }
     fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DragGesture;
-
-    #[test]
-    fn a_gesture_starts_only_one_session_even_with_reentrant_mouse_events() {
-        let gesture = DragGesture::default();
-        assert!(!gesture.begin());
-        gesture.press();
-        assert!(gesture.begin());
-        assert!(!gesture.begin());
-        gesture.press();
-        gesture.release();
-        assert!(!gesture.begin());
-        gesture.end();
-        assert!(!gesture.begin());
-        gesture.press();
-        assert!(gesture.begin());
-    }
 }

@@ -1,0 +1,1572 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  type AnimatedValue,
+  cleanup,
+  createAnimatedValue,
+  fontScale,
+  computed,
+  effect,
+  platform,
+  reduceMotion,
+  type Bounds,
+  type ScrollRef,
+  type Signal,
+  keyboardFrame,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  windowSize,
+} from 'nsh';
+import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
+import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
+import { formatCount, formatRelativeTime, tr } from '../../locale';
+import {
+  activeHostInfo,
+  connectedHosts,
+  directoryStatus,
+  dismissRecoveryNotice,
+  hostListStatus,
+  hostRecoveryNotice,
+  hostStatusKind,
+  hostStatusText,
+  joinedServer,
+  openAddComputerFlow,
+  savedHosts,
+  scopedHosts,
+  serverConfigured,
+  showToast,
+  selectedScopeRootId,
+  selectScope,
+} from '../../state/hostPool';
+import { hapticSelection } from '../../state/preferences';
+import {
+  changeSessionArchive,
+  deleteSession,
+  chatSection,
+  setCatalogBrowsing,
+  refreshAllSessions,
+  hostSessionSync,
+  retryHostSessions,
+  renameSession,
+  sessionSearchQuery,
+  canLoadMoreSessions,
+  loadingMoreSessions,
+  loadMoreSessions,
+  setSessionSearchQuery,
+  setShowingArchivedSessions,
+  showingArchivedSessions,
+  togglePinSession,
+  filteredSessions,
+  scopedBots,
+  scopedCatalogComplete,
+  scopedSessionLoad,
+  openHostBot,
+  readRoom,
+  type ScopedSession,
+} from '../../state/sessions';
+import { spacing, type } from '../../theme/tokens';
+import {
+  ActionButton,
+  BannerNotice,
+  Button,
+  EmptyState,
+  glassSurfaceStyle,
+  GroupDivider,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  ScopePills,
+  ScreenHeader,
+  SearchField,
+  StatusDot,
+  type ScopePillItem,
+} from '../../ui';
+import { HostListNotices } from '../../ui/HostListNotices';
+import { ListSkeleton } from '../../ui/Skeleton';
+import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
+import { ProjectFilter, projectMenu } from './ProjectFilter';
+import { selectableChats, type Selection } from './chatListSelection';
+import {
+  ChatListSelectionBar,
+  type ChatSelection,
+  createChatSelection,
+} from './ChatListSelectionBar';
+import { NewChatSheet } from './NewChatSheet';
+
+const catalogEdge = 160;
+const projectPreviewLimit = 6;
+
+const categories = [
+  { id: 'all', label: 'All' },
+  { id: 'attention', label: 'Pending' },
+  { id: 'working', label: 'Running' },
+  { id: 'unread', label: 'Unread' },
+  { id: 'agent', label: 'Chats' },
+  { id: 'room', label: 'Rooms' },
+] as const;
+type Category = (typeof categories)[number]['id'];
+
+function ChatTabs(props: {
+  scroll: AnimatedValue;
+  selected: Category;
+  counts: Partial<Record<Category, number>>;
+  onSelect: (category: Category) => void;
+}) {
+  const insets = safeAreaInsets();
+  const origin = signal<number | null>(null);
+  const glassOpacity = computed(() => {
+    const y = origin();
+    if (y === null) return 0;
+    const edge = y - insets().top;
+    return props.scroll.interpolate({
+      inputRange: [edge, edge + (reduceMotion() ? 1 : 12)],
+      outputRange: [0, 1],
+    });
+  });
+  const width = signal(0);
+  let strip: ScrollRef | undefined;
+  const frames = new Map<Category, Bounds>();
+  const showTab = (id: Category, animated: boolean) => {
+    const bounds = frames.get(id);
+    if (!bounds || !width()) return;
+    // reveal() would also move the vertical catalog to the sticky strip.
+    strip?.scrollTo({
+      x: Math.max(0, bounds.origin.x + (bounds.size.width - width()) / 2),
+      animated,
+    });
+  };
+  return (
+    <View
+      onLayout={({ bounds }) => origin.set(bounds.origin.y)}
+      style={{
+        position: 'sticky',
+        top: insets().top,
+        backgroundColor: token('grouped-bg'),
+        paddingBottom: 4,
+        marginBottom: 8,
+      }}
+    >
+      <View
+        style={{
+          ...glassSurfaceStyle(spacing.controlRadius),
+          position: 'absolute',
+          top: 0,
+          bottom: 4,
+          left: 8,
+          right: 8,
+          pointerEvents: 'none',
+          opacity: glassOpacity(),
+        }}
+      />
+      <Scroll
+        style={{ marginHorizontal: 8, borderRadius: spacing.controlRadius, overflow: 'hidden' }}
+        horizontal
+        scrollsToTop={false}
+        ref={(ref) => (strip = ref)}
+        scrollbar={false}
+        keyboardShouldPersistTaps="handled"
+        onLayout={({ bounds }) => {
+          width.set(bounds.size.width);
+          showTab(props.selected, false);
+        }}
+      >
+        <Tabs
+          orientation="horizontal"
+          accessibilityLabel={tr('Chats')}
+          style={{ flexDirection: 'row' }}
+          indicatorStyle={{
+            bottom: 0,
+            marginHorizontal: 8,
+            height: 3,
+            borderRadius: spacing.pillRadius,
+            backgroundColor: token('primary'),
+          }}
+        >
+          <Each of={categories} key={(tab) => tab.id}>
+            {(tab) => {
+              const active = () => props.selected === tab().id;
+              const label = () => tr(tab().label);
+              const count = () => props.counts[tab().id] ?? 0;
+              return (
+                <Tab
+                  testID={'chat-tab-' + tab().id}
+                  selected={active()}
+                  accessibilityLabel={count() ? label() + ', ' + formatCount(count()) : label()}
+                  onLayout={({ bounds }) => {
+                    frames.set(tab().id, bounds);
+                    if (active()) showTab(tab().id, false);
+                  }}
+                  onPress={() => {
+                    showTab(tab().id, !reduceMotion());
+                    props.onSelect(tab().id);
+                  }}
+                  activeStyle={{ backgroundColor: token('row-pressed') }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                    maxWidth: width() || undefined,
+                    minWidth: 44,
+                    minHeight: 44,
+                    paddingHorizontal: 8,
+                    paddingVertical: 8,
+                    gap: 6,
+                    borderRadius: spacing.controlRadius,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...type.bodyMedium,
+                      color: active() ? token('primary') : token('muted-foreground'),
+                      flexShrink: 1,
+                    }}
+                  >
+                    {label()}
+                  </Text>
+                  <If when={count() > 0}>
+                    <Text
+                      style={{
+                        ...type.caption,
+                        fontWeight: '600',
+                        fontVariant: ['tabular-nums'],
+                        color: active() ? token('primary') : token('foreground'),
+                        backgroundColor: active() ? token('primary-tint') : token('surface-muted'),
+                        borderRadius: spacing.pillRadius,
+                        paddingHorizontal: 6,
+                        paddingVertical: 2,
+                      }}
+                    >
+                      {formatCount(count())}
+                    </Text>
+                  </If>
+                </Tab>
+              );
+            }}
+          </Each>
+        </Tabs>
+      </Scroll>
+    </View>
+  );
+}
+
+async function confirmDelete(title: string, computer: string) {
+  const { action } = await AlertDialog.show({
+    title: tr('Delete conversation?'),
+    description: tr('“{title}” on {computer} will be permanently deleted.', { title, computer }),
+    actions: [
+      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      { id: 'delete', label: tr('Delete'), role: 'destructive' },
+    ],
+  });
+  return action === 'delete';
+}
+
+function SessionRow(props: {
+  selection: ChatSelection;
+  item: ScopedSession;
+  divider: boolean;
+  onOpen: (item: ScopedSession) => void;
+  onRequestRename: (item: ScopedSession) => void;
+}) {
+  const s = () => props.item.session;
+  const selection = props.selection;
+  const checked = computed(() => selection.checked(props.item.key));
+  const unavailable = computed(() => selection.editing() && !selection.selectable(props.item.key));
+  const disabled = () => unavailable() || selection.busy();
+  const workerRunning = () => s().activity === 'idle' && s().hasActiveChildren;
+  const workspaceName = () => s().workspace?.path?.split(/[\\/]/).filter(Boolean).pop() || '';
+  const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const attribution = () =>
+    [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
+
+  const memberSummary = signal('');
+  const roomId = computed(() => (s().kind === 'room' ? s().id : null));
+  const rootId = computed(() => props.item.rootId);
+  const generation = computed(() => activeHostInfo(rootId())?.generation);
+  effect(() => {
+    const id = roomId();
+    memberSummary.set('');
+    if (!id || generation() === undefined) return;
+    let cancelled = false;
+    cleanup(() => {
+      cancelled = true;
+    });
+    void readRoom(rootId(), id)
+      .then(({ members }) => {
+        if (!cancelled) memberSummary.set(members.map((member) => member.title).join(', '));
+      })
+      .catch((cause) => {
+        if (!cancelled) console.warn('Room members unavailable', cause);
+      });
+  });
+
+  // UIKit can deliver a selection after dismissal, when the mounted row has already changed.
+  const actionId = (action: 'archive' | 'restore' | 'delete') =>
+    `${action}:${s().revision}:${generation()}`;
+  const archiveId = () => actionId(s().archived ? 'restore' : 'archive');
+  const actions = computed(() => {
+    const { archived, pinned } = s();
+    const items = archived
+      ? [{ id: archiveId(), label: tr('Restore'), icon: 'arrow.uturn.backward' }]
+      : [
+          {
+            id: 'pin',
+            label: pinned ? tr('Unpin') : tr('Pin'),
+            icon: pinned ? 'pin.slash' : 'pin',
+          },
+          { id: 'rename', label: tr('Rename'), icon: 'pencil' },
+          { id: archiveId(), label: tr('Archive'), icon: 'archivebox' },
+        ];
+    return [
+      ...items,
+      { id: actionId('delete'), label: tr('Delete'), icon: 'trash', destructive: true },
+    ];
+  });
+
+  const selectAction = (id: string) => {
+    if (selection.editing() || selection.busy()) return;
+    if (id === 'pin') void togglePinSession(props.item);
+    else if (id === 'rename') props.onRequestRename(props.item);
+    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
+    else if (id === archiveId()) void changeSessionArchive(props.item, generation());
+    else showToast(tr('Refresh and try again.'));
+  };
+
+  const statusKind = () => {
+    if (s().activity === 'waiting') return 'waiting' as const;
+    if (unread(props.item)) return 'working' as const;
+    return null;
+  };
+
+  const rowTrigger = (
+    <View
+      role="button"
+      accessibilityLabel={[
+        tr('Conversation: {title}', { title: s().title }),
+        unread(props.item) && tr('Unread'),
+        selection.editing() && s().kind === 'room' && tr('Room'),
+        selection.editing() && props.item.hostName,
+        unavailable() &&
+          (generation() === undefined ? tr('Computer is offline') : tr('Unavailable')),
+      ]
+        .filter(Boolean)
+        .join(', ')}
+      accessibilityState={{ selected: checked(), disabled: disabled() }}
+      accessibilityActions={
+        selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
+      }
+      onAccessibilityAction={({ actionName }) => selectAction(actionName)}
+      onPress={() => {
+        if (disabled()) return;
+        if (selection.editing()) selection.toggle(props.item.key);
+        else props.onOpen(props.item);
+      }}
+      class={
+        disabled()
+          ? undefined
+          : 'active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none'
+      }
+      style={{
+        minHeight: 70,
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 12,
+      }}
+    >
+      <If when={selection.editing()}>
+        <View
+          accessibilityElementsHidden
+          style={{ width: 24, height: 24, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <If
+            when={!unavailable()}
+            else={<View style={{ width: 12, height: 2, backgroundColor: token('glass-muted') }} />}
+          >
+            <View
+              class="transition-colors duration-150 motion-reduce:transition-none"
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: spacing.pillRadius,
+                borderWidth: 2,
+                borderColor: token(checked() ? 'glass-accent' : 'glass-muted'),
+                backgroundColor: checked() ? token('glass-accent') : 'transparent',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <If when={checked()}>
+                <Icon name="check" size={18} color={token('glass-primary-fg')} strokeWidth={2.5} />
+              </If>
+            </View>
+          </If>
+        </View>
+      </If>
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+          <If when={statusKind()}>
+            <StatusDot kind={statusKind()!} size={8} />
+          </If>
+          <If when={s().kind === 'room'}>
+            <Icon name="users" color={token('muted-foreground')} size={14} />
+          </If>
+          <If when={s().activity === 'working' || s().activity === 'waiting' || workerRunning()}>
+            <ThinkingMark
+              size={14}
+              surface="surface"
+              state={() => (s().activity === 'waiting' ? 'waiting' : 'working')}
+            />
+          </If>
+          <If when={!s().archived && s().pinned && s().activity === 'idle'}>
+            <Icon name="pin" color={token('primary')} size={13} />
+          </If>
+          <Text
+            style={{
+              ...type.headline,
+              fontSize: 16,
+              color: token('foreground'),
+              flex: 1,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {s().title}
+          </Text>
+          <If when={s().updatedAt > 0}>
+            <Text
+              style={{
+                ...type.caption,
+                fontVariant: ['tabular-nums'],
+                color: token('muted-foreground'),
+              }}
+            >
+              {formatRelativeTime(s().updatedAt)}
+            </Text>
+          </If>
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <If when={showComputer()}>
+            <Icon name="laptop" color={token('muted-foreground')} size={13} />
+          </If>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              flex: 1,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {[
+              unavailable() && generation() === undefined && tr('Offline'),
+              attribution(),
+              memberSummary(),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </Text>
+          <If when={s().activity === 'waiting'}>
+            <Text style={{ ...type.caption, fontWeight: '600', color: token('warning') }}>
+              {tr('Needs approval')}
+            </Text>
+          </If>
+          <If when={s().activity === 'working' || workerRunning()}>
+            <ShimmerText
+              text={workerRunning() ? tr('Subagents') + ' · ' + tr('Running') : tr('Running')}
+              style={type.caption}
+              surface="surface"
+            />
+          </If>
+          <If when={s().kind === 'room' && s().activity === 'idle'}>
+            <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>
+          </If>
+        </View>
+      </View>
+
+      <If when={!selection.editing()}>
+        <Icon
+          name="chevronRight"
+          color={token('tertiary-foreground')}
+          size={16}
+          strokeWidth={2.1}
+        />
+      </If>
+    </View>
+  );
+
+  return (
+    <View>
+      <ContextMenu
+        disabled={selection.editing() || selection.busy()}
+        title={s().title}
+        items={actions()}
+        onSelect={({ id }) => selectAction(id)}
+        trigger={rowTrigger}
+      />
+      <If when={props.divider}>
+        <GroupDivider inset={16} />
+      </If>
+    </View>
+  );
+}
+
+function unread(item: ScopedSession) {
+  return !item.session.archived && item.session.hasUnread;
+}
+
+function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclosure) {
+  if (!project?.limited || items.length <= projectPreviewLimit) return items;
+  return items.filter((item, index) => index < projectPreviewLimit || unread(item));
+}
+
+function SessionSection(props: {
+  selection: ChatSelection;
+  title: string;
+  items: readonly ScopedSession[];
+  project?: ProjectDisclosure;
+  onOpen: (item: ScopedSession) => void;
+  onRequestRename: (item: ScopedSession) => void;
+}) {
+  const closed = computed(() => props.project?.collapsed() ?? false);
+  const expanded = computed(() => props.project?.expanded() ?? false);
+  const hiddenUnread = computed(() => closed() && props.items.some(unread));
+  const preview = computed(() => projectPreview(props.items, props.project));
+  const visible = () => (expanded() ? props.items : preview());
+  const hidden = () => props.items.length - preview().length;
+  const action = () =>
+    expanded() ? tr('Back to preview') : tr('Show {count} more', { count: formatCount(hidden()) });
+  return (
+    <If when={props.items.length > 0}>
+      <If when={props.project}>
+        {(state) => (
+          <Button
+            accessibilityLabel={
+              hiddenUnread() ? `${props.title} · ${tr('Has unread chats')}` : props.title
+            }
+            accessibilityState={{ expanded: !closed() }}
+            onPress={() => state().toggleGroup()}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: spacing.rowMinHeight,
+              marginHorizontal: spacing.pageX,
+              paddingHorizontal: 16,
+              paddingVertical: 8,
+              marginBottom: closed() ? spacing.sectionGap : 6,
+              borderRadius: spacing.controlRadius,
+            }}
+          >
+            <Text
+              style={{
+                ...type.footnote,
+                fontWeight: '500',
+                color: token('muted-foreground'),
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {props.title}
+            </Text>
+            <If when={hiddenUnread()}>
+              <StatusDot kind="working" size={7} />
+            </If>
+            <Icon
+              name={closed() ? 'chevronRight' : 'chevronDown'}
+              color={token('muted-foreground')}
+              size={16}
+            />
+          </Button>
+        )}
+      </If>
+      <If when={!closed()}>
+        <InsetGroup header={props.project ? undefined : props.title}>
+          <Each of={visible()} key={(item) => item.key}>
+            {(item, index) => (
+              <SessionRow
+                selection={props.selection}
+                item={item()}
+                divider={index() < visible().length - 1}
+                onOpen={props.onOpen}
+                onRequestRename={props.onRequestRename}
+              />
+            )}
+          </Each>
+          <If when={hidden() > 0 ? props.project : undefined}>
+            {(state) => (
+              <>
+                <GroupDivider />
+                <Button
+                  accessibilityLabel={`${action()} · ${props.title}`}
+                  accessibilityState={{ expanded: expanded() }}
+                  onPress={() => state().togglePreview()}
+                  style={{
+                    minHeight: spacing.rowMinHeight,
+                    paddingHorizontal: 16,
+                    paddingVertical: 8,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Text style={{ ...type.footnote, color: token('primary'), textAlign: 'center' }}>
+                    {action()}
+                  </Text>
+                </Button>
+              </>
+            )}
+          </If>
+        </InsetGroup>
+      </If>
+    </If>
+  );
+}
+
+export function ChatListScreen(props: {
+  active: () => boolean;
+  bottomPadding: number;
+  selectedChats: Signal<Selection | null>;
+  onOpenMirror(rootId?: string): void;
+  onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
+}) {
+  const insets = safeAreaInsets();
+  const newChatOpen = signal(false);
+  const renameLayout = sheetInsets();
+  const renamingItem = signal<ScopedSession | null>(null);
+  const renameValue = signal('');
+  const renamingBusy = signal(false);
+
+  const category = signal<Category>('all');
+  // NavPage can report its header inset before UIKit sends the first offset.
+  // Start below every sticky threshold with a value that stays finite in f32.
+  const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
+  let catalog: ScrollRef | undefined;
+  const positions = new Map<Category, number>();
+  const projects = createChatProjects();
+  const listScope = computed(() =>
+    JSON.stringify([
+      selectedScopeRootId(),
+      showingArchivedSessions(),
+      sessionSearchQuery(),
+      projects.selectionKey(),
+    ]),
+  );
+  const catalogScope = computed(() => JSON.stringify([listScope(), category()]));
+  const pagingScope = computed(() =>
+    JSON.stringify([
+      catalogScope(),
+      connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
+    ]),
+  );
+  let pagingDrag: string | undefined;
+  let selectionEpoch = 0;
+  effect(() => {
+    listScope();
+    positions.clear();
+  });
+  effect(() => {
+    pagingScope();
+    pagingDrag = undefined;
+  });
+  // Restore only after the new content extent has been applied. Otherwise the
+  // native shrink clamp and scrollTo can both subtract the old offset.
+  const restorePosition = () => {
+    const top = -insets().top;
+    // UIKit clamps scrollTo against the actual adjustedContentInset, including
+    // the current tab bar and accessory. A JS content-height cap loses that range.
+    const saved = positions.get(category()) ?? top;
+    const y =
+      platform.os === 'ios'
+        ? saved
+        : Math.max(top, Math.min(saved, catalogEnd() + bottomPadding() - viewportHeight()));
+    positions.set(category(), y);
+    catalog?.scrollTo({ y, animated: false });
+    setCatalogBrowsing(y > 1);
+  };
+  cleanup(() => {
+    selectionEpoch++;
+    setCatalogBrowsing(false);
+  });
+  const openRow = (item: ScopedSession) => {
+    const epoch = selectionEpoch;
+    props.onOpenSession(item, () => selectionEpoch === epoch);
+  };
+  let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
+  const viewportHeight = signal(0);
+  const catalogEnd = signal(0);
+  const barHeight = signal(spacing.rowMinHeight + 8);
+  const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
+  const bottomPadding = () =>
+    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
+  const filtered = computed(() =>
+    filteredSessions((item) => {
+      const group = projects.projectFor(item.session);
+      return group && projects.title(group);
+    }),
+  );
+  const sections = computed(() => {
+    const result: Record<ReturnType<typeof chatSection>, ScopedSession[]> = {
+      attention: [],
+      working: [],
+      pinned: [],
+      recent: [],
+    };
+    const project = projects.selected();
+    const grouped = projects.grouped();
+    const byProject = new Map<string, { group: LogicalProjectGroup; items: ScopedSession[] }>();
+    const selected = category();
+    const counts = { attention: 0, working: 0, unread: 0 };
+    for (const item of filtered()) {
+      const group = grouped || project ? projects.projectFor(item.session) : undefined;
+      if (project && group?.key !== project.key) continue;
+      const section = chatSection(item);
+      if (section === 'attention' || section === 'working') counts[section]++;
+      if (item.session.hasUnread) counts.unread++;
+      if (
+        selected !== 'all' &&
+        selected !== section &&
+        selected !== item.session.kind &&
+        !(selected === 'unread' && item.session.hasUnread)
+      )
+        continue;
+      if (group && grouped && section === 'recent') {
+        const bucket = byProject.get(group.key);
+        if (bucket) bucket.items.push(item);
+        else byProject.set(group.key, { group, items: [item] });
+      } else {
+        result[section].push(item);
+      }
+    }
+    return { ...result, counts, projects: [...byProject.values()] };
+  });
+  const disclosure = (group: LogicalProjectGroup) =>
+    category() === 'unread' || sessionSearchQuery().trim() ? undefined : projects.disclosure(group);
+  function* visibleRows() {
+    const { attention, working, pinned, recent, projects: groups } = sections();
+    yield* attention;
+    yield* working;
+    yield* pinned;
+    yield* recent;
+    for (const { group, items } of groups) {
+      const state = disclosure(group);
+      if (state?.collapsed()) continue;
+      yield* state?.expanded() ? items : projectPreview(items, state);
+    }
+  }
+  const choices = (limit?: number) => {
+    const generations = new Map(
+      connectedHosts()
+        .filter(({ connection }) => hasAgentEndpoint(connection))
+        .map(({ host, connection }) => [host.rootId, connection.generation]),
+    );
+    return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
+  };
+  const selection = createChatSelection(
+    props.selectedChats,
+    choices,
+    props.active,
+    () => selectionEpoch,
+  );
+  effect(() => {
+    catalogScope();
+    props.active();
+    selectionEpoch++;
+    selection.reset();
+  });
+  const beginSelection = () => {
+    if (selection.begin()) selectionEpoch++;
+  };
+  const title = () =>
+    selection.editing()
+      ? tr('{count} selected', { count: formatCount(selection.count()) })
+      : showingArchivedSessions()
+        ? tr('Archived')
+        : tr('Chats');
+  const canCompose = () =>
+    connectedHosts().some(
+      (c) =>
+        hasAgentEndpoint(c.connection) &&
+        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
+    );
+  const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const offlineMirroredHosts = computed(() =>
+    scopedHosts().filter((host) => host.mirrored && !activeHostInfo(host.rootId)),
+  );
+  const openBot = async (rootId: string, hostName: string) => {
+    try {
+      props.onOpenSession(await openHostBot(rootId, hostName));
+    } catch (cause) {
+      showToast(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const scopeItems = (): ScopePillItem[] => [
+    { id: '', label: tr('All') },
+    ...savedHosts().map((host) => ({
+      id: host.rootId,
+      label: host.hostName,
+      status: hostStatusKind(host.rootId),
+      statusLabel: hostStatusText(host.rootId),
+    })),
+  ];
+
+  const hasAnySessions = () =>
+    sections().attention.length > 0 ||
+    sections().working.length > 0 ||
+    sections().pinned.length > 0 ||
+    sections().recent.length > 0 ||
+    sections().projects.length > 0;
+
+  const canCreateFromEmpty = () =>
+    category() === 'all' && !sessionSearchQuery().trim() && canCompose();
+
+  const initialLoading = () => {
+    const load = scopedSessionLoad();
+    return !load.failed && !load.hasItems && (load.loading || listStatus() === 'connecting');
+  };
+  const refreshingEmptyList = () =>
+    !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
+
+  const pullRefreshing = signal(false);
+  const pullKeepEmpty = signal(false);
+  const serverEmpty = () => (scopedHosts().length === 0 ? directoryStatus() : undefined);
+  const showEmpty = () =>
+    !hasAnySessions() &&
+    (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
+    (canCompose() || scopedHosts().length === 0) &&
+    (pullKeepEmpty() || (!initialLoading() && !refreshingEmptyList()));
+
+  let pullToken = 0;
+  const resetPull = () => {
+    pullRefreshing.set(false);
+    pullKeepEmpty.set(false);
+  };
+  effect(() => {
+    selectedScopeRootId();
+    pullToken++;
+    resetPull();
+  });
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    const token = ++pullToken;
+    pullKeepEmpty.set(showEmpty());
+    pullRefreshing.set(true);
+    void refreshAllSessions('retry', selectedScopeRootId()).finally(() => {
+      if (token === pullToken) resetPull();
+    });
+  };
+
+  const recoveryBannerText = (rec: OperationRecovery) => {
+    if (rec.error) return tr('Could not recover operations');
+    return rec.pending > 0
+      ? tr(
+          'Recovered {settled, plural, one {# result} other {# results}}. {pending, plural, one {# operation is} other {# operations are}} still unconfirmed. No automatic retry.',
+          { settled: rec.settled, pending: rec.pending },
+        )
+      : tr(
+          'Recovered {settled, plural, one {# result} other {# results}}. Check the synced conversation.',
+          { settled: rec.settled },
+        );
+  };
+
+  const openRename = (item: ScopedSession) => {
+    renameValue.set(item.session.title);
+    renamingItem.set(item);
+  };
+
+  const renameDirty = () => renameValue() !== renamingItem()?.session.title;
+  const canDismissRename = () => !renamingBusy() && !renameDirty();
+  const closeRename = async () => {
+    if (renamingBusy() || (renameDirty() && !(await confirmDiscard()))) return;
+    renamingItem.set(null);
+  };
+
+  const submitRename = async () => {
+    const item = renamingItem();
+    if (!item || renamingBusy()) return;
+    renamingBusy.set(true);
+    try {
+      const ok = await renameSession(item, renameValue());
+      if (ok) renamingItem.set(null);
+    } finally {
+      renamingBusy.set(false);
+    }
+  };
+
+  const headerLeftItems = computed(() =>
+    selection.editing()
+      ? [
+          {
+            key: 'select-all',
+            label: selection.allLabel(),
+            disabled: selection.busy(),
+            onPress: () => selection.toggle(),
+          },
+        ]
+      : [
+          {
+            key: 'chat-projects',
+            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
+            label: tr('Projects'),
+            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+            menu: projectMenu(projects),
+          },
+        ],
+  );
+  const headerRightItems = computed(() => {
+    if (selection.editing())
+      return [
+        {
+          key: 'done',
+          systemItem: 'done' as const,
+          label: tr('Done'),
+          disabled: selection.busy(),
+          onPress: selection.done,
+        },
+      ];
+    const archived = showingArchivedSessions();
+    return [
+      {
+        key: 'compose',
+        symbol: 'square.and.pencil',
+        label: tr('New Chat'),
+        onPress: () => {
+          if (canCompose()) newChatOpen.set(true);
+          else openAddComputerFlow();
+        },
+      },
+      {
+        key: 'filter-menu',
+        transitionId: 'chats-overflow',
+        symbol: 'ellipsis.circle',
+        label: tr('More'),
+        menu: [
+          {
+            label: tr('Select Chats'),
+            symbol: 'checkmark.circle',
+            disabled: !selection.canBegin(),
+            onSelect: beginSelection,
+          },
+          {
+            label: archived ? tr('Show active chats') : tr('Show archived chats'),
+            onSelect: () => setShowingArchivedSessions(!archived),
+          },
+          {
+            label: tr('Add Computer…'),
+            onSelect: openAddComputerFlow,
+          },
+        ],
+      },
+    ];
+  });
+
+  return (
+    <NavPage
+      style={{ flex: 1 }}
+      title={title()}
+      headerLargeTitle={!selection.editing()}
+      headerTransparent
+      headerBackgroundOnScroll
+      headerShadowVisible={false}
+      ios={{
+        headerLeftItems: headerLeftItems(),
+        headerRightItems: headerRightItems(),
+      }}
+      header={
+        <ScreenHeader
+          title={title()}
+          large={!selection.editing()}
+          trailing={
+            <View style={{ flexDirection: 'row' }}>
+              <If when={selection.editing()}>
+                <ActionButton
+                  variant="quiet"
+                  compact
+                  minHeight={44}
+                  title={selection.allLabel()}
+                  disabled={selection.busy()}
+                  onPress={() => selection.toggle()}
+                />
+                <ActionButton
+                  variant="quiet"
+                  compact
+                  minHeight={44}
+                  title={tr('Done')}
+                  disabled={selection.busy()}
+                  onPress={selection.done}
+                />
+              </If>
+              <If when={!selection.editing() && selection.canBegin()}>
+                <ActionButton
+                  variant="quiet"
+                  compact
+                  minHeight={44}
+                  title={tr('Select Chats')}
+                  onPress={beginSelection}
+                />
+              </If>
+              <If when={!selection.editing() && canCompose()}>
+                <View
+                  role="button"
+                  accessibilityLabel={tr('New Chat')}
+                  onPress={() => newChatOpen.set(true)}
+                  style={{
+                    minHeight: 44,
+                    minWidth: 44,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="compose" color={token('primary')} size={20} />
+                </View>
+              </If>
+            </View>
+          }
+        />
+      }
+    >
+      <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+        <Scroll
+          ref={(ref) => (catalog = ref)}
+          testID="chat-catalog"
+          scrollValue={catalogOffset}
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
+          style={{ flex: 1 }}
+          onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
+          onScrollDragStart={() => {
+            pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
+          }}
+          onScroll={({ offset, delta, size, contentSize }) => {
+            positions.set(category(), offset.y);
+            setCatalogBrowsing(offset.y > 1);
+            const scope = pagingScope();
+            const height = contentSize.height;
+            const distance = height - size.height - offset.y;
+            const previous = lastCatalogScroll;
+            lastCatalogScroll = { scope, height, viewport: size.height, y: offset.y };
+            const sameLayout =
+              previous?.scope === scope &&
+              previous.height === height &&
+              previous.viewport === size.height;
+            const crossedEdge = sameLayout && height - size.height - previous.y > catalogEdge;
+            // A resize invalidates the old distance, not the user's offset movement.
+            const reachedBottom =
+              previous?.scope === scope &&
+              offset.y > previous.y &&
+              height - size.height > 1 &&
+              distance <= 1 &&
+              distance + delta.y > 1;
+            if (
+              delta.y > 0 &&
+              distance <= catalogEdge &&
+              (pagingDrag === scope || (pagingDrag === undefined && (crossedEdge || reachedBottom)))
+            ) {
+              pagingDrag = undefined;
+              void loadMoreSessions();
+            }
+          }}
+          onScrollEnd={() => {
+            pagingDrag = undefined;
+          }}
+          contentStyle={{
+            flexGrow: 1,
+            paddingTop: 8,
+            paddingBottom: bottomPadding(),
+          }}
+        >
+          <SearchField
+            value={sessionSearchQuery()}
+            placeholder={tr('Search chats or projects')}
+            onChange={setSessionSearchQuery}
+          />
+
+          <ChatTabs
+            scroll={catalogOffset}
+            selected={category()}
+            counts={sections().counts}
+            onSelect={(next) => {
+              hapticSelection(category(), next);
+              category.set(next);
+            }}
+          />
+          <ProjectFilter projects={projects} />
+
+          <If when={savedHosts().length > 1}>
+            <ScopePills
+              items={scopeItems()}
+              selectedId={selectedScopeRootId() ?? ''}
+              onSelect={(id) => selectScope(id || null)}
+            />
+          </If>
+
+          <If
+            when={
+              !selection.editing() &&
+              !projects.selected() &&
+              !showingArchivedSessions() &&
+              scopedBots().length > 0 &&
+              (category() === 'all' || category() === 'agent')
+            }
+          >
+            <If
+              when={botStrip()}
+              else={
+                <View
+                  style={{
+                    marginHorizontal: spacing.pageX,
+                    marginBottom: 12,
+                    borderRadius: spacing.groupRadius,
+                    borderCurve: 'continuous',
+                    backgroundColor: token('surface'),
+                    overflow: 'hidden',
+                  }}
+                >
+                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
+                    {(bot) => (
+                      <GroupRow
+                        title="Maka Bot"
+                        subtitle={bot().outbox?.preview || undefined}
+                        chevron
+                        leading={
+                          bot().session?.session.activity === 'working' ||
+                          bot().session?.session.activity === 'waiting' ? (
+                            <ThinkingMark
+                              size={18}
+                              surface="surface"
+                              state={() =>
+                                bot().session?.session.activity === 'waiting'
+                                  ? 'waiting'
+                                  : 'working'
+                              }
+                            />
+                          ) : (
+                            <Icon name="sparkles" color={token('primary')} size={16} />
+                          )
+                        }
+                        trailing={
+                          bot().session?.session.activity === 'working' ? (
+                            <ShimmerText
+                              text={tr('Running')}
+                              style={type.caption}
+                              surface="surface"
+                            />
+                          ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
+                            bot().session?.session.hasUnread ? (
+                            <StatusDot kind="working" size={7} />
+                          ) : undefined
+                        }
+                        onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                      />
+                    )}
+                  </Each>
+                </View>
+              }
+            >
+              <Scroll
+                horizontal
+                scrollbar={false}
+                style={{ flexGrow: 0, flexShrink: 0, marginBottom: 12 }}
+                contentStyle={{ paddingHorizontal: spacing.pageX }}
+              >
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
+                    {(bot) => (
+                      <View
+                        role="button"
+                        accessibilityLabel={tr('{name} Bot', { name: bot().host.hostName })}
+                        onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                        class="active:bg-row-pressed"
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 7,
+                          minHeight: 38,
+                          maxWidth: 172,
+                          paddingHorizontal: 12,
+                          backgroundColor: token('surface'),
+                          borderRadius: 12,
+                          borderCurve: 'continuous',
+                        }}
+                      >
+                        <If
+                          when={
+                            bot().session?.session.activity === 'working' ||
+                            bot().session?.session.activity === 'waiting'
+                          }
+                          else={
+                            (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
+                            bot().session?.session.hasUnread ? (
+                              <StatusDot kind="working" size={7} />
+                            ) : (
+                              <Icon name="sparkles" color={token('muted-foreground')} size={14} />
+                            )
+                          }
+                        >
+                          <ThinkingMark
+                            size={14}
+                            surface="surface"
+                            state={() =>
+                              bot().session?.session.activity === 'waiting' ? 'waiting' : 'working'
+                            }
+                          />
+                        </If>
+                        <Text
+                          style={{
+                            ...type.footnote,
+                            color: token('foreground'),
+                            numberOfLines: 1,
+                            textOverflow: 'ellipsis',
+                            flexShrink: 1,
+                          }}
+                        >
+                          {tr('{name} Bot', { name: bot().host.hostName })}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </Scroll>
+            </If>
+          </If>
+
+          <If when={!selection.editing() && serverConfigured()}>
+            <View
+              style={{
+                marginHorizontal: spacing.pageX,
+                marginBottom: 12,
+                borderRadius: spacing.groupRadius,
+                borderCurve: 'continuous',
+                backgroundColor: token('surface'),
+                overflow: 'hidden',
+              }}
+            >
+              <GroupRow
+                leading={<Icon name="search" color={token('primary')} size={17} />}
+                title={tr('Search across computers')}
+                disabled={joinedServer()?.sync === 'accessDenied'}
+                chevron
+                divider={offlineMirroredHosts().length > 0}
+                onPress={() => props.onOpenMirror()}
+              />
+              <Each of={offlineMirroredHosts()} key={(host) => host.rootId}>
+                {(host, index) => (
+                  <GroupRow
+                    leading={<Icon name="laptop" color={token('muted-foreground')} size={17} />}
+                    title={host().hostName}
+                    subtitle={tr('Offline · Read-only')}
+                    chevron
+                    divider={index() < offlineMirroredHosts().length - 1}
+                    onPress={() => props.onOpenMirror(host().rootId)}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <HostListNotices
+            hosts={scopedHosts()}
+            sync={hostSessionSync}
+            syncErrorTitle={tr('Could not sync chats')}
+            onRetry={retryHostSessions}
+            showSyncProgress={
+              !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
+            }
+          />
+
+          <Each of={scopedHosts()} key={(host) => host.rootId}>
+            {(host) => (
+              <If when={hostRecoveryNotice(host().rootId)}>
+                {(notice) => (
+                  <BannerNotice
+                    tone={notice().error || notice().pending > 0 ? 'warning' : 'info'}
+                    title={recoveryBannerText(notice())}
+                    source={scopedHosts().length > 1 ? host().hostName : undefined}
+                    detail={notice().error}
+                    onDismiss={() => dismissRecoveryNotice(host().rootId)}
+                  />
+                )}
+              </If>
+            )}
+          </Each>
+
+          <SessionSection
+            selection={selection}
+            title={tr('Needs Attention')}
+            items={sections().attention}
+            onOpen={openRow}
+            onRequestRename={openRename}
+          />
+          <SessionSection
+            selection={selection}
+            title={tr('Running')}
+            items={sections().working}
+            onOpen={openRow}
+            onRequestRename={openRename}
+          />
+          <SessionSection
+            selection={selection}
+            title={tr('Pinned')}
+            items={sections().pinned}
+            onOpen={openRow}
+            onRequestRename={openRename}
+          />
+          <Each of={sections().projects} key={(section) => section.group.key}>
+            {(section) => (
+              <SessionSection
+                selection={selection}
+                title={projects.title(section().group)}
+                items={section().items}
+                project={disclosure(section().group)}
+                onOpen={openRow}
+                onRequestRename={openRename}
+              />
+            )}
+          </Each>
+          <SessionSection
+            selection={selection}
+            title={
+              projects.grouped()
+                ? tr('Rooms')
+                : showingArchivedSessions()
+                  ? tr('Archived')
+                  : tr('Recent')
+            }
+            items={sections().recent}
+            onOpen={openRow}
+            onRequestRename={openRename}
+          />
+
+          <If when={initialLoading() && !pullRefreshing()}>
+            <ListSkeleton />
+          </If>
+          <If when={refreshingEmptyList() && !pullRefreshing()}>
+            <Text
+              style={{
+                ...type.footnote,
+                color: token('muted-foreground'),
+                paddingHorizontal: spacing.pageX,
+              }}
+            >
+              {tr('Loading…')}
+            </Text>
+          </If>
+          <If when={showEmpty() ? serverEmpty() : undefined}>
+            {(status) => (
+              <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                <EmptyState
+                  icon="laptop"
+                  tint="muted"
+                  title={status()}
+                  subtitle={
+                    joinedServer()?.sync === 'accessDenied'
+                      ? tr('Check your access with the server administrator.')
+                      : undefined
+                  }
+                />
+              </View>
+            )}
+          </If>
+          <If when={showEmpty() && !serverEmpty()}>
+            <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+              <EmptyState
+                icon="chat"
+                title={
+                  category() !== 'all' || sessionSearchQuery().trim() || projects.selected()
+                    ? scopedCatalogComplete()
+                      ? tr('No matching chats')
+                      : tr('No matches yet')
+                    : tr('No conversations yet')
+                }
+                actionTitle={
+                  projects.selected()
+                    ? tr('Clear project filter')
+                    : canCreateFromEmpty()
+                      ? tr('New Chat')
+                      : undefined
+                }
+                onAction={
+                  projects.selected()
+                    ? () => projects.choose(null)
+                    : canCreateFromEmpty()
+                      ? () => newChatOpen.set(true)
+                      : undefined
+                }
+              />
+            </View>
+          </If>
+          <If
+            when={
+              !hasAnySessions() &&
+              !initialLoading() &&
+              !refreshingEmptyList() &&
+              !scopedSessionLoad().failed &&
+              listStatus() === 'offline' &&
+              offlineMirroredHosts().length === 0
+            }
+          >
+            <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+              <EmptyState
+                icon="laptop"
+                tint="muted"
+                title={
+                  scopedHosts().length === 1
+                    ? tr('{name} is offline', { name: scopedHosts()[0].hostName })
+                    : tr('Computer is offline')
+                }
+              />
+            </View>
+          </If>
+          <Each of={[catalogScope()]} key={(scope) => scope}>
+            {() => {
+              let first = true;
+              return (
+                <View
+                  onLayout={({ bounds }) => {
+                    catalogEnd.set(bounds.origin.y);
+                    if (first) restorePosition();
+                    first = false;
+                  }}
+                />
+              );
+            }}
+          </Each>
+          <If
+            when={
+              loadingMoreSessions() &&
+              !initialLoading() &&
+              !refreshingEmptyList() &&
+              !pullRefreshing()
+            }
+          >
+            <Text
+              style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
+            >
+              {tr('Loading…')}
+            </Text>
+          </If>
+          <If
+            when={
+              canLoadMoreSessions() &&
+              (projects.selectionKey() !== undefined ||
+                !hasAnySessions() ||
+                (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
+            }
+          >
+            <View style={{ alignItems: 'center', paddingHorizontal: spacing.pageX }}>
+              <ActionButton
+                variant="quiet"
+                title={tr('Load more chats')}
+                onPress={() => void loadMoreSessions()}
+              />
+            </View>
+          </If>
+        </Scroll>
+
+        <If when={selection.editing()}>
+          <ChatListSelectionBar
+            selection={selection}
+            archived={showingArchivedSessions()}
+            bottom={selectionBarBottom()}
+            onHeight={barHeight.set}
+          />
+        </If>
+        <NewChatSheet
+          open={newChatOpen()}
+          onClose={() => newChatOpen.set(false)}
+          onCreated={(created) => props.onOpenSession(created)}
+        />
+
+        {/* Rename Conversation Sheet */}
+        <Sheet
+          open={renamingItem() !== null}
+          accessibilityLabel={tr('Rename conversation')}
+          detents={[windowSize().height <= 430 ? 'large' : 'medium']}
+          closeOnSwipe={canDismissRename()}
+          closeOnEscape={canDismissRename()}
+          closeOnBackdropPress={canDismissRename()}
+          onOpenChange={({ open }) => {
+            if (!open && canDismissRename()) renamingItem.set(null);
+          }}
+          backdropStyle={{ backgroundColor: token('scrim') }}
+          popupStyle={{
+            ...renameLayout.extraGutters(),
+            ...renameLayout.keyboardBounds(),
+            backgroundColor: token('grouped-bg'),
+            borderTopLeftRadius: 20,
+            borderTopRightRadius: 20,
+            borderCurve: 'continuous',
+            paddingTop: 4,
+          }}
+        >
+          <SheetHeader
+            title={tr('Rename conversation')}
+            action={tr('Cancel')}
+            disabled={renamingBusy()}
+            onPress={() => void closeRename()}
+          />
+          <Scroll
+            testID="rename-form"
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{ paddingBottom: renameLayout.bottomPadding() }}
+            keyboardShouldPersistTaps="handled"
+          >
+            <InsetGroup elevated>
+              <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+                <Input
+                  accessibilityLabel={tr('Conversation title')}
+                  value={renameValue()}
+                  placeholder={tr('Conversation title')}
+                  onChange={({ value }) => renameValue.set(value)}
+                  style={{
+                    minHeight: 44,
+                    ...type.body,
+                    color: token('foreground'),
+                    placeholderColor: token('muted-foreground'),
+                    backgroundColor: 'transparent',
+                  }}
+                />
+              </View>
+            </InsetGroup>
+            <View style={{ paddingHorizontal: spacing.pageX }}>
+              <ActionButton
+                title={tr('Save')}
+                variant="glassPrimary"
+                disabled={renamingBusy() || !renameValue().trim()}
+                onPress={() => void submitRename()}
+              />
+            </View>
+          </Scroll>
+        </Sheet>
+      </View>
+    </NavPage>
+  );
+}
