@@ -19,7 +19,10 @@
 
 //! Session history is a scoped read of canonical Agent facts, not a second
 //! event sink. A captured prefix is immutable even when old work settles late.
-use maka_agent_facts::durable::*;
+use maka_agent_facts::{
+    durable::*,
+    tool_call::{ToolStageReducer, ToolStageResolution},
+};
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -39,6 +42,7 @@ pub mod snapshot;
 pub mod source_tree;
 mod sql;
 pub mod tool_result_source;
+mod tool_stages;
 pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
 #[cfg(test)]
@@ -87,10 +91,11 @@ pub struct ToolResultMetadata {
     pub images: u32,
     pub external_settlement: Option<maka_agent_facts::tool_call::ToolSettlement>,
 }
-/// Read-time projection of native assistant text at a captured history cut.
+/// Read-time projection of executor output at a captured history cut.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecutorTranscript {
     messages: std::collections::BTreeMap<(String, bool), ExecutorText>,
+    tools: std::collections::BTreeMap<String, ToolStageReducer<(u64, FactId)>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorText {
@@ -114,11 +119,24 @@ impl ExecutorTranscript {
         })
     }
 
+    fn tool_stages(&self, id: &str) -> Option<ToolStageResolution<(u64, FactId)>> {
+        self.tools.get(id).cloned().map(ToolStageReducer::finish)
+    }
+
     fn observe(&mut self, sequence: u64, record: &RecordedFact) {
         use maka_agent_facts::executor::Output;
         let Fact::ExternalTaskObserved { output, .. } = &record.fact else {
             return;
         };
+        use maka_agent_facts::tool_call::{fact_tool_use_id, tool_history_stage};
+        if let Some(stage) = tool_history_stage(&record.fact, None)
+            && let Some((id, _)) = fact_tool_use_id(record.run, &record.fact)
+        {
+            self.tools
+                .entry(id)
+                .or_default()
+                .observe((sequence, record.id), Some(stage));
+        }
         let (id, text, thinking) = match output {
             Output::OutputDelta { message_id, text } => (message_id, text, false),
             Output::ThinkingDelta { message_id, text } => (message_id, text, true),
@@ -147,7 +165,12 @@ impl ExecutorTranscript {
                     .saturating_add(entry.body.len_bytes())
                     .saturating_add(96)
             })
-            .sum()
+            .chain(
+                self.tools
+                    .keys()
+                    .map(|id| id.capacity().saturating_add(128)),
+            )
+            .fold(0, usize::saturating_add)
     }
 }
 
@@ -1141,6 +1164,7 @@ impl Query for ExecutorViewAt {
             &self.0.namespace,
             &self.1,
             self.2,
+            None,
         )
     }
 }
