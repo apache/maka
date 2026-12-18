@@ -57,6 +57,7 @@
   "Base URL": "Basis-URL",
   "Bearer token": "Bearer-Token",
   "Bindings": "Bindungen",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Der Bot-Arbeitsbereich ist nicht verfügbar. Prüfe deinen Benutzerordner oder starte Bot neu und versuche es erneut.",
   "Bring to Main Draft": "Zum Hauptentwurf hinzufügen",
   "Browser profile: {browser} · {generation}": "Browserprofil: {browser} · {generation}",
   "Bundled skills": "Mitgelieferte Fähigkeiten",

@@ -19,7 +19,7 @@
 
 # maka.apache.org
 
-A bilingual Astro homepage and download guide with an independent manifest and lockfile.
+A bilingual Astro homepage, downloads guide, and Browser Connector privacy policy for Apache Maka (Incubating) with an independent manifest and lockfile.
 
 ```sh
 just website-setup
@@ -29,11 +29,11 @@ just website-check
 
 Commands can also be run from this directory with npm. Site dependency changes update `website/package-lock.json`.
 
-Copy lives in `src/copy/`; both languages share one type and the built-page tests verify navigation, link previews, accessibility metadata and local asset loading. Product and contributor guidance links to the repository's maintained documents.
+Copy lives in `src/copy/`; both languages share one type and the built-page tests verify ASF compliance, navigation, link previews, accessibility metadata, and zero third-party asset loading.
 
 Machine-readable entry points live in `public/`: page changes must update `sitemap.xml`, and authoritative document changes must update `llms.txt`. The latter links to raw Markdown in the repository rather than copying documentation into the site.
 
-The design tokens live in `src/styles/site.css`. Geist and Geist Mono are self-hosted under the SIL Open Font License. `assets/logo.png` is the product mark; `src/assets/incubator.png` is the unmodified Apache Incubator logo from https://www.apache.org/logos/res/incubator/default.png, used as an ASF trademark.
+The design tokens live in `src/styles/site.css`. Geist and Geist Mono are self-hosted under the SIL Open Font License. `assets/logo.png` is the product mark; `src/assets/incubator.png` is the unmodified Apache Incubator logo from https://www.apache.org/logos/res/incubator/default.png, used as an ASF trademark. Product screenshots (`src/assets/desktop-workbench.png` and `src/assets/desktop-workers.png`) are self-hosted local captures from the native desktop app.
 
 After changing the hero, run `npm --prefix website run social-preview` from the repository root to regenerate the localized social images and their text manifest.
 

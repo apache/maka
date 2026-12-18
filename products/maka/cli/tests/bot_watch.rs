@@ -379,7 +379,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let worker = wait_worker(&client, &bot, &state).await;
     wait_completed(&client, &bot, &sent["messageId"]).await;
 
-    // Move the Bot away from the route cached when the worker was created.
+    // Bot sessions are pinned to $HOME and reject changeSessionWorkspace.
     let session = call(
         &client,
         "agent",
@@ -388,6 +388,10 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
+    let original_workspace = session["session"]["workspacePath"]
+        .as_str()
+        .expect("bot workspace path")
+        .to_owned();
     let changed = call(
         &client,
         "agent",
@@ -400,9 +404,24 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
-    assert_eq!(changed["kind"], "changed", "{changed}");
+    assert_eq!(changed["kind"], "rejected", "{changed}");
+    assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+    let after_reject = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({"sessionId": bot}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        after_reject["session"]["workspacePath"].as_str(),
+        Some(original_workspace.as_str()),
+        "rejected workspace change must leave the Bot workspace unchanged"
+    );
 
-    // The model picker updates the saved preference without starting a Run.
+    // Move the Bot away from the route cached when the worker was created:
+    // the model picker updates the saved preference without starting a Run.
     let selected = call(
         &client,
         "agent",

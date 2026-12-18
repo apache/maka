@@ -73,13 +73,15 @@ export function sanitizeExportImgSrc(
   return null;
 }
 
+export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
+
 export function formatTextEmphases(raw: string): string {
   let out = escHtml(raw);
   out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
   out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
-  out = out.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>');
+  out = out.replace(ASTERISK_EMPHASIS_RE, '<em>$1</em>');
   out = out.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '<em>$1</em>');
   return out;
 }

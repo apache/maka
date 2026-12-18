@@ -839,6 +839,8 @@ export function ActionButton(props: {
   ref?: (node: ViewRef) => void;
   label: string;
   accessibilityLabel?: string;
+  onPressDown?: () => void;
+  onPressUp?: () => void;
   onPress(): void;
   disabled?: boolean;
   selected?: boolean;
@@ -878,6 +880,8 @@ export function ActionButton(props: {
       }
       disabled={props.disabled}
       selected={props.selected}
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
       onPress={props.onPress}
       style={{
         ...controlStyle(),

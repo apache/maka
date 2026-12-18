@@ -26,7 +26,7 @@ import { SettingsEditor } from './SettingsField';
 import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { C, bodyTextStyle } from './ui';
+import { C, bodyTextStyle, isTouchIdiom } from './ui';
 
 export function CompactDialog(props: {
   owner: ConversationHandle;
@@ -36,6 +36,7 @@ export function CompactDialog(props: {
   const host = useHost();
   const draft = signal('');
   const state = signal<'loading' | 'ready' | 'failed' | 'submitting'>('loading');
+  const composing = signal(false);
   const error = createText();
   let alive = true;
   cleanup(() => {
@@ -59,7 +60,7 @@ export function CompactDialog(props: {
   };
   void load();
   const close = () => {
-    if (alive && state() !== 'submitting') props.close();
+    if (alive && state() !== 'submitting' && !composing()) props.close();
   };
   const submit = async (prompt: string) => {
     if (!alive || state() !== 'ready') return;
@@ -75,7 +76,7 @@ export function CompactDialog(props: {
     }
   };
   return (
-    <ModalDialog size="editor" height={560} onCancel={close}>
+    <ModalDialog size="editor" height={800} onCancel={close}>
       <DialogHeader
         title={tr('Compact conversation')}
         detail={tr('Instructions for this compaction only')}
@@ -88,8 +89,10 @@ export function CompactDialog(props: {
           label={tr('One-time compaction prompt')}
           value={draft()}
           change={(value) => draft.set(value)}
+          composing={composing.set}
           disabled={state() === 'submitting'}
-          autoFocus
+          autoFocus={!isTouchIdiom()}
+          selectedRange={{ start: 0 }}
         />
       </If>
       <If when={error()}>

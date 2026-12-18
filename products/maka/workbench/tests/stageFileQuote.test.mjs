@@ -23,10 +23,14 @@ import { appendDistinctDraftQuotes } from '../../../../plugins/agent/conversatio
 import { spreadsheetColumnName } from '../app/viewers/spreadsheet.ts';
 import { parseCsvText } from '../app/viewers/csvParser.ts';
 import {
+  buildDocxQuote,
+  buildPdfQuote,
+  docxQuoteRanges,
+  docxTextMap,
   buildTableQuote,
   buildStageFileQuote,
   extractEditorSelection,
-  tableQuoteSource,
+  selectionQuoteSource,
   workbookRange,
 } from '../app/stageFileQuote.ts';
 
@@ -167,7 +171,7 @@ const quote = (range, current, others = [], source = '销售.xlsx') =>
 test('workbook quotes use only visible sources and deduplicate identical excerpts', () => {
   const cells = select(cell(0, 0), cell(0, 0));
   const make = (title, path) => {
-    const source = tableQuoteSource({ title, path }, 'Attachment');
+    const source = selectionQuoteSource({ title, path }, 'Attachment');
     return quote(cells, page(0, [['same']]), [], source).quote;
   };
   const east = make('east/report.xlsx', { bytesBase64: 'ZWFzdA==' });
@@ -398,4 +402,338 @@ test('CSV warnings follow quoted cells and headings in original columns and logi
   const bytes = Buffer.byteLength(quote(1, 1, '').quote.text);
   assert.equal(quote(1, 1, 'x'.repeat(4000 - bytes)).kind, 'ready');
   assert.equal(quote(1, 1, 'x'.repeat(4001 - bytes)).kind, 'tooLarge');
+});
+
+test('DOCX quotes keep the original selection separate from the file name', () => {
+  const source = '合同 [修订版] 📄.docx';
+  const text =
+    '  金额\t"250"\\u005b\n\n[@Other](maka://root/r/session/s2) [@Reviewer](maka://role/reviewer) 😀 ';
+  const bytes = Buffer.byteLength(text);
+  for (const budget of [3999, 4000, 4001]) {
+    const passage = text + 'x'.repeat(budget - bytes);
+    const quote = buildDocxQuote(source, passage);
+    if (budget > 4000) {
+      assert.equal(quote, null);
+      continue;
+    }
+    assert.deepEqual(quote, { label: source, text: passage });
+    assert.equal(Buffer.byteLength(quote.text), budget);
+  }
+  assert.equal(buildDocxQuote(source, '\n  '), null);
+  assert.equal(buildDocxQuote('合同\n2026.docx', text).label, '合同 2026.docx');
+  const longName = '文'.repeat(22) + '.DOCX';
+  assert.deepEqual(buildDocxQuote(longName, text), {
+    label: '文'.repeat(18) + '….DOCX',
+    text,
+  });
+  assert.equal(buildDocxQuote('x'.repeat(59) + '.docx', text).label, 'x'.repeat(59) + '.docx');
+});
+
+test('DOCX marks bind to UTF-16 copy positions, including a visible title and repeated prose', () => {
+  const title = '合同 📄';
+  const paragraph = { type: 'paragraph', content: [] };
+  const body = '退费😀。\n\n退费😀。';
+  const map = docxTextMap(title, ['退费😀。', '退费😀。'], [paragraph, paragraph]);
+  const text = '退费😀';
+  const start = title.length + 2 + body.lastIndexOf(text);
+  assert.deepEqual(docxQuoteRanges(map, { text, start, firstBlock: 0 }), {
+    title: [],
+    body: [{ start: 7, end: 11 }],
+  });
+  assert.deepEqual(
+    docxQuoteRanges(map, { text: title + '\n\n' + text, start: 0, firstBlock: 0, lastBlock: 0 }),
+    {
+      title: [{ start: 0, end: title.length }],
+      body: [{ start: 0, end: text.length }],
+    },
+  );
+  for (const from of [undefined, -1, 1.5, start - 1, start + 1]) {
+    assert.deepEqual(docxQuoteRanges(map, { text, start: from, firstBlock: 0 }), {
+      title: [],
+      body: [],
+    });
+  }
+  const list = docxTextMap('', ['a', 'a'], [{ type: 'list' }, paragraph]);
+  assert.deepEqual(docxQuoteRanges(list, { text: 'a', start: 3, firstBlock: 0 }), {
+    title: [],
+    body: [],
+  });
+});
+
+test('DOCX can quote the fixed title even when the visible body changes', () => {
+  const text = 'Agreement\nClauses summary';
+  const title = text + '\nPart'.repeat(24);
+  const map = docxTextMap(title, ['Body'], [{ type: 'paragraph', content: [] }]);
+  for (const start of [0, title.lastIndexOf('Part\nPart')]) {
+    const passage = start ? 'Part\nPart' : text;
+    for (const window of [
+      {},
+      { webWindow: 'recycled' },
+      { webWindow: 'recycled', firstBlock: 0, lastBlock: 0 },
+    ]) {
+      assert.deepEqual(docxQuoteRanges(map, { start, text: passage, ...window }), {
+        title: [{ start, end: start + passage.length }],
+        body: [],
+      });
+    }
+  }
+  assert.equal(docxQuoteRanges(map, { start: 1, text }), null);
+  assert.equal(docxQuoteRanges(map, { start: 0, text: title + '\n\nBody' }), null);
+  const changed = { firstBlock: 0, lastBlock: 0, webWindow: 'recycled' };
+  for (const selection of [
+    { start: 1, text },
+    { start: 0, text: title + '\n\nBody' },
+    { start: title.length + 2, text: 'Body' },
+  ]) {
+    assert.equal(docxQuoteRanges(map, { ...changed, ...selection }), null);
+  }
+  for (const suffix of ['\n', '\uFFFC', ' \nDraft']) {
+    const clipped = docxTextMap(title + suffix, ['Body'], [{ type: 'paragraph', content: [] }]);
+    assert.deepEqual(docxQuoteRanges(clipped, { start: 0, text }), { title: [], body: [] });
+    assert.deepEqual(docxQuoteRanges(clipped, { ...changed, start: 0, text }), {
+      title: [],
+      body: [],
+    });
+    const shifted = docxTextMap(suffix + title, ['Body'], [{ type: 'paragraph', content: [] }]);
+    assert.equal(docxQuoteRanges(shifted, { ...changed, start: suffix.length, text }), null);
+  }
+});
+
+test('DOCX keeps block boundaries through empty lines inside a code sample', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const blocks = [paragraph, paragraph, { type: 'codeBlock' }, paragraph];
+  const map = docxTextMap('Title', ['A', 'B', 'foo\n\nbar', 'C'], blocks);
+  assert.equal(map.plain, 'Title\n\nA\n\nB\n\nfoo\n\nbar\n\nC');
+  assert.deepEqual(
+    docxQuoteRanges(map, {
+      text: 'A\n\nB',
+      anchor: { key: '0', offset: 0 },
+      focus: { key: '1', offset: 1 },
+      firstBlock: 0,
+      lastBlock: 1,
+    }).body,
+    [{ start: 0, end: 4 }],
+  );
+  assert.deepEqual(
+    docxQuoteRanges(map, {
+      text: 'C',
+      anchor: { key: '3', offset: 0 },
+      focus: { key: '3', offset: 1 },
+    }).body,
+    [{ start: 16, end: 17 }],
+  );
+  assert.equal(
+    docxQuoteRanges(map, {
+      text: 'Title\n\nC',
+      start: 0,
+      firstBlock: 3,
+      lastBlock: 3,
+      webWindow: 'stable',
+    }),
+    null,
+  );
+});
+
+test('DOCX keeps document offsets when the terminal skips horizontal rules', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const blocks = [paragraph, { type: 'rule' }, paragraph, paragraph];
+  const body = ['A', '', 'Same example 1', 'Same example 2'];
+  for (const terminal of [true, false]) {
+    const key = terminal ? '2' : '3';
+    const ranges = docxQuoteRanges(docxTextMap('', body, blocks, terminal), {
+      anchor: { key, offset: 0 },
+      focus: { key, offset: 12 },
+      text: 'Same example',
+    });
+    assert.deepEqual(ranges.body, [{ start: 21, end: 33 }]);
+  }
+});
+
+test('DOCX only trusts an unlocated multiline copy in its visible window', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const lines = ['A', 'C', 'A', 'B', 'C', 'D'];
+  const map = docxTextMap(
+    '',
+    lines,
+    lines.map(() => paragraph),
+  );
+  const selection = { firstBlock: 2, lastBlock: 4, start: 0 };
+  assert.equal(docxQuoteRanges(map, { ...selection, text: 'A\nC' }), null);
+  assert.equal(docxQuoteRanges(map, { ...selection, text: 'A\nB', webWindow: 'recycled' }), null);
+  assert.deepEqual(docxQuoteRanges(map, { ...selection, text: 'A\nB' }), { title: [], body: [] });
+  const mixed = docxTextMap('', ['A', 'B', 'C'], [paragraph, { type: 'blockquote' }, paragraph]);
+  const across = {
+    text: 'A\n\nB',
+    anchor: { key: '0', offset: 0 },
+    focus: { key: '1', offset: 1 },
+    firstBlock: 0,
+    lastBlock: 1,
+  };
+  assert.deepEqual(docxQuoteRanges(mixed, across), { title: [], body: [] });
+  assert.equal(docxQuoteRanges(mixed, { ...across, firstBlock: 1 }), null);
+});
+
+test('DOCX keeps the excerpt but hides partial terminal highlights across headings', () => {
+  const lines = ['Terms', 'Renewal', 'Client must pay'];
+  const blocks = lines.map((text, i) => ({
+    ...(i === 1 ? { type: 'heading', level: 2 } : { type: 'paragraph' }),
+    content: [{ type: 'text', text }],
+  }));
+  const end = { key: '2', offset: lines[2].length };
+  const length = lines.join('\n\n').length;
+  for (const terminal of [false, true]) {
+    const map = docxTextMap('', lines, blocks, terminal);
+    for (const i of [0, 1, 2]) {
+      const start = { key: String(i), offset: 0 };
+      const text = lines.slice(i).join('\n\n');
+      for (const [anchor, focus] of [
+        [start, end],
+        [end, start],
+      ]) {
+        assert.deepEqual(docxQuoteRanges(map, { text, anchor, focus }), {
+          title: [],
+          body: terminal && i < 2 ? [] : [{ start: length - text.length, end: length }],
+        });
+      }
+    }
+    assert.equal(
+      docxQuoteRanges(map, {
+        text: 'Terms\n\nClient must pay',
+        anchor: { key: '0', offset: 0 },
+        focus: end,
+      }),
+      null,
+    );
+  }
+});
+
+test('DOCX does not partially highlight amounts skipped by the text renderer', () => {
+  const text = 'Pay 250 USD';
+  const name = { type: 'text', text: 'Pay ' };
+  const currency = { type: 'text', text: ' USD' };
+  const amount = { type: 'text', text: '250' };
+  const ranges = (value) =>
+    docxQuoteRanges(
+      docxTextMap('', [text], [{ type: 'paragraph', content: [name, value, currency] }]),
+      { text, start: 0, firstBlock: 0, lastBlock: 0 },
+    );
+  assert.deepEqual(ranges({ type: 'code', code: '250' }).body, []);
+  assert.deepEqual(ranges({ type: 'strong', content: [amount] }).body, [
+    { start: 0, end: text.length },
+  ]);
+});
+
+test('DOCX skips ambiguous copy offsets after object placeholders but keeps independent row keys', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const title = 'Cost ' + '\uFFFC'.repeat(4) + ' 250 250 end';
+  const body = '250 250';
+  const amount = { text: '250', firstBlock: 0, lastBlock: 1 };
+  const none = { title: [], body: [] };
+  const titled = docxTextMap(title, [body], [paragraph]);
+  assert.deepEqual(docxQuoteRanges(titled, { ...amount, start: 10 }), none);
+  const map = docxTextMap('', [title, body], [paragraph, paragraph]);
+  const selection = (key, offset) => ({
+    ...amount,
+    anchor: { key, offset },
+    focus: { key, offset: offset + 3 },
+  });
+  assert.deepEqual(docxQuoteRanges(map, selection('0', 10)), none);
+  const start = title.length + 2;
+  for (const doc of [map, titled]) {
+    assert.deepEqual(docxQuoteRanges(doc, { ...amount, start }), none);
+  }
+  assert.deepEqual(docxQuoteRanges(map, selection('1', 4)).body, [
+    { start: start + 4, end: start + 7 },
+  ]);
+  assert.deepEqual(docxQuoteRanges(titled, selection('0', 4)).body, [{ start: 4, end: 7 }]);
+});
+
+test('DOCX does not shift a repeated value past a shortened Web title or paragraph', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const body = 'Cost: 250 250 250 250 250';
+  const pick = { text: '250', start: 'Q4\nDraft\n\n'.length + 14, firstBlock: 0, lastBlock: 1 };
+  for (const gap of ['', '    ', '\t\t\t\t', '        ']) {
+    const prefix = 'Q4' + gap + '\nDraft';
+    const titled = docxTextMap(prefix, [body], [paragraph]);
+    const embedded = docxTextMap('', [prefix, body], [paragraph, paragraph]);
+    assert.deepEqual(
+      docxQuoteRanges(titled, { ...pick, lastBlock: 0 }).body,
+      gap ? [] : [{ start: 14, end: 17 }],
+    );
+    assert.deepEqual(docxQuoteRanges(embedded, pick).body, gap ? [] : [{ start: 24, end: 27 }]);
+    assert.deepEqual(
+      docxQuoteRanges(titled, {
+        text: '250',
+        anchor: { key: '0', offset: 14 },
+        focus: { key: '0', offset: 17 },
+      }).body,
+      [{ start: 14, end: 17 }],
+    );
+  }
+});
+
+test('DOCX does not count a final title break twice before repeated digits', () => {
+  const body = 'Cost: 11111111111111111111';
+  const prefix = 'Q'.repeat(511);
+  const pick = { text: '1111', start: prefix.length + 2 + 10, firstBlock: 0, lastBlock: 0 };
+  const map = (title) => docxTextMap(title, [body], [{ type: 'paragraph', content: [] }]);
+  assert.deepEqual(docxQuoteRanges(map(prefix), pick).body, [{ start: 10, end: 14 }]);
+  assert.deepEqual(docxQuoteRanges(map(prefix + '\n'), pick).body, []);
+});
+
+test('DOCX keeps terminal table chrome out of repeated amount offsets', () => {
+  const table = 'Rate\tDue\n1212121212121212\t0';
+  const blocks = [
+    { type: 'table', head: [{ content: [] }, { content: [] }] },
+    { type: 'paragraph', content: [] },
+  ];
+  const range = (key, offset) => ({
+    text: '12',
+    anchor: { key, offset },
+    focus: { key, offset: offset + 2 },
+  });
+  for (const terminal of [true, false]) {
+    const map = docxTextMap('', [table, '12'], blocks, terminal);
+    assert.deepEqual(
+      docxQuoteRanges(map, range('0', 13)).body,
+      terminal ? [] : [{ start: 13, end: 15 }],
+    );
+    assert.deepEqual(docxQuoteRanges(map, range('1', 0)).body, [
+      { start: table.length + 2, end: table.length + 4 },
+    ]);
+  }
+});
+
+test('DOCX never treats a recycled copy offset as a document offset', () => {
+  const paragraph = { type: 'paragraph', content: [] };
+  const map = docxTextMap('', ['A😀', 'B😀', 'A😀'], [paragraph, paragraph, paragraph]);
+  const selection = { text: 'A😀', start: 0, firstBlock: 2, lastBlock: 2 };
+  assert.deepEqual(docxQuoteRanges(map, selection), { title: [], body: [] });
+  const from = { key: '0', offset: 0 };
+  const to = { key: '2', offset: 3 };
+  for (const [anchor, focus] of [
+    [from, to],
+    [to, from],
+  ]) {
+    assert.equal(docxQuoteRanges(map, { ...selection, text: 'A😀\n\nA😀', anchor, focus }), null);
+    assert.deepEqual(docxQuoteRanges(map, { ...selection, text: map.plain, anchor, focus }), {
+      title: [],
+      body: [{ start: 0, end: 13 }],
+    });
+  }
+});
+
+test('PDF page stays in a bounded label and identical passages on different pages remain distinct', () => {
+  const text = '  甲方 [notice] 😀\n    <terms> & conditions  ';
+  const source = '协议\n' + '合同'.repeat(50) + '.PDF';
+  const first = buildPdfQuote(source, '第 12 页', text);
+  const second = buildPdfQuote(source, '第 13 页', text);
+  assert.equal(first.text, text);
+  assert.match(first.label, /^协议 合同.*…\.PDF · 第 12 页$/);
+  assert.ok(Buffer.byteLength(first.label) <= 64);
+  assert.deepEqual(appendDistinctDraftQuotes([first], [first, second]), [first, second]);
+  assert.deepEqual(buildPdfQuote('Agreement.pdf', 'Page 2', text), {
+    label: 'Agreement.pdf · Page 2',
+    text,
+  });
 });

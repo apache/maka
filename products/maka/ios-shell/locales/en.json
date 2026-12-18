@@ -57,6 +57,7 @@
   "Base URL": "Base URL",
   "Bearer token": "Bearer token",
   "Bindings": "Bindings",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.",
   "Bring to Main Draft": "Bring to Main Draft",
   "Browser profile: {browser} · {generation}": "Browser profile: {browser} · {generation}",
   "Bundled skills": "Bundled skills",

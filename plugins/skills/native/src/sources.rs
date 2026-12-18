@@ -109,10 +109,22 @@ fn standard(
         })
         .collect()
 }
+fn same_directory_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 pub(super) fn home(
     path: &str,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
-) -> Result<Vec<CapturedSource>, String> {
+) -> Result<((PathBuf, directory::Observation), Vec<CapturedSource>), String> {
     if !Path::new(path).is_absolute() {
         return Err("skills_configuration_invalid".into());
     }
@@ -125,7 +137,8 @@ pub(super) fn home(
     )
     .restrict(policy)
     .map_err(|_| "skills_source_unavailable")?;
-    Ok(standard(root, handle, &path, None))
+    let sources = standard(root, handle, &path, None);
+    Ok(((path, identity), sources))
 }
 impl Library {
     pub(super) async fn for_workspace(
@@ -176,11 +189,12 @@ impl Library {
                     project_id: None,
                     worktree: None,
                 });
-                let (path, handle, _) = maka_workspace_support::open_workspace_observation_sync(
-                    &selected,
-                    &library.private.join("subagent-worktrees"),
-                )
-                .map_err(|_| "skills_workspace_unavailable")?;
+                let (path, handle, observation) =
+                    maka_workspace_support::open_workspace_observation_sync(
+                        &selected,
+                        &library.private.join("subagent-worktrees"),
+                    )
+                    .map_err(|_| "skills_workspace_unavailable")?;
                 let policy = if selected.worktree.is_some() {
                     // Managed subagent worktrees live inside private/subagent-worktrees,
                     // so carve out read-only access for this verified worktree while keeping
@@ -205,6 +219,11 @@ impl Library {
                 } else {
                     if path.starts_with(&library.private) || path.starts_with(&library.control) {
                         return Err("skills_workspace_unavailable".into());
+                    }
+                    if library.home.as_ref().is_some_and(|(home_path, home_obs)| {
+                        home_obs == &observation || same_directory_path(home_path, &path)
+                    }) {
+                        return Ok(library);
                     }
                     library.policy.clone()
                 };
@@ -546,6 +565,63 @@ mod tests {
                 .await
                 .unwrap_err(),
             "skills_workspace_unavailable"
+        );
+
+        log.drain().await;
+    }
+
+    #[tokio::test]
+    async fn home_workspace_skips_duplicate_project_skill_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library, log) = library(dir.path()).await;
+        let call = scope();
+        let home = dir.path().join("home");
+        write(
+            &home.join(".agents/skills"),
+            "home-agent-skill",
+            "User skill under ~/.agents/skills",
+        );
+        write(
+            &home.join(".maka/skills"),
+            "home-maka-skill",
+            "User skill under ~/.maka/skills",
+        );
+
+        let home_ws = workspace(&home).await;
+        let scoped = library
+            .for_workspace(Some(home_ws.clone()), &call)
+            .await
+            .expect("home workspace should observe cleanly");
+        assert!(
+            scoped.sources.iter().all(|source| !source.project()),
+            "home workspace must not mount duplicate project skill sources"
+        );
+
+        let search = library
+            .model(
+                "search",
+                json!({
+                    "workspace": home_ws,
+                    "tools": ["Skill", "SkillSearch"],
+                    "input": { "query": "home-" }
+                }),
+                &call,
+            )
+            .await
+            .expect("search in home workspace");
+        let results = search["matches"].as_array().expect("search matches");
+        let refs: Vec<&str> = results
+            .iter()
+            .filter_map(|item| item["ref"].as_str())
+            .collect();
+        assert_eq!(
+            refs.len(),
+            2,
+            "each home skill must appear once: {results:?}"
+        );
+        assert!(
+            refs.iter().all(|r| r.starts_with("user:")),
+            "home workspace skills must keep user: refs, got {refs:?}"
         );
 
         log.drain().await;

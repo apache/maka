@@ -1,6 +1,6 @@
 # Apache Maka (Incubating)
 
-Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.
+Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, terminal, and Web.
 
 ## Website
 
@@ -13,9 +13,8 @@ Apache Maka (Incubating) is a high-performance agent workspace that keeps a comp
 
 ## Authoritative repository documents
 
+- [Overview](https://raw.githubusercontent.com/apache/maka/main/README.md)
 - [Architecture](https://raw.githubusercontent.com/apache/maka/main/ARCHITECTURE.md)
-- [Event log](https://raw.githubusercontent.com/apache/maka/main/platform/event-log/README.md)
 - [Plugins](https://raw.githubusercontent.com/apache/maka/main/plugins/README.md)
-- [CLI distribution](https://raw.githubusercontent.com/apache/maka/main/packages/cli/README.md)
 - [Security policy](https://raw.githubusercontent.com/apache/maka/main/SECURITY.md)
 - [Contributor guide](https://raw.githubusercontent.com/apache/maka/main/CONTRIBUTING.md)

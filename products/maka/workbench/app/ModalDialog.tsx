@@ -42,8 +42,8 @@ const openModalSurfaces = (): Signal<number> => {
   if (!host[OPEN_MODAL_SURFACES_KEY]) host[OPEN_MODAL_SURFACES_KEY] = signal(0);
   return host[OPEN_MODAL_SURFACES_KEY]!;
 };
-/** Whether any main-window modal dialog is currently open above the main shell. */
-export const hasOpenModalSurface = () => openModalSurfaces()() > 0;
+export const hasOpenModalSurface = (insideDialog = false) =>
+  openModalSurfaces()() > (insideDialog ? 1 : 0);
 
 /**
  * Main-window modal `<Dialog>` wrapper: tracks mounted modal dialogs so page-level

@@ -588,6 +588,7 @@ export type RootBotSummary = {
   readonly unread: boolean;
   readonly unreadThrough?: number | null;
   readonly hasUnreadSessionRow?: boolean;
+  readonly openChoiceCount?: number;
   readonly workers: readonly CatalogSession[];
 };
 
@@ -750,6 +751,31 @@ export function hasAnyBotUnread(input: {
     if (botStates.get(root.rootId)?.unread) return true;
   }
   return false;
+}
+
+export function countBotOpenChoices(input: {
+  localRootId: string | null;
+  localOpenChoiceCount: number;
+  roots: readonly RootInfo[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+  computerFilter: string | null;
+}): number {
+  const { localRootId, localOpenChoiceCount, roots, botStates, computerFilter } = input;
+  let total = 0;
+  if (localRootId !== null && (computerFilter === null || computerFilter === localRootId)) {
+    total += Math.max(0, localOpenChoiceCount);
+  }
+  for (const root of roots) {
+    if (!root.connected) continue;
+    if (localRootId !== null && root.rootId === localRootId) continue;
+    if (computerFilter !== null && root.rootId !== computerFilter) continue;
+    const state = botStates.get(root.rootId);
+    const openChoices = Math.max(0, state?.openChoiceCount ?? 0);
+    const waitingWorkers =
+      state?.workers.filter((w) => !w.archived && w.activity === 'waiting').length ?? 0;
+    total += openChoices + waitingWorkers;
+  }
+  return total;
 }
 
 export function resolveMultiComputerTargetRoot(input: {

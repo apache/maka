@@ -2979,6 +2979,7 @@ export function NotesStageView(props: {
         <View
           style={{
             flex: 1,
+            flexDirection: 'column',
             minHeight: 0,
             minWidth: 0,
             display: stageMode() === 'doc' ? 'flex' : 'none',
@@ -3565,6 +3566,7 @@ export function NotesStageView(props: {
             styles={buildNotesEditorStyles(stageProps.fullscreen())}
             style={{
               display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
+              flexDirection: 'column',
               flex: 1,
               minHeight: 0,
               backgroundColor: C.panel,

@@ -218,36 +218,38 @@ impl Query for RequestAt {
 pub(super) struct LiveToolPositions(
     pub(super) HistoryNamespace,
     pub(super) HistoryCut,
-    pub(super) String,
-    pub(super) Option<(u64, u64)>,
-    pub(super) u64,
-    pub(super) u32,
+    pub(super) sql::ToolPositionWindow,
 );
 impl Query for LiveToolPositions {
     type Output = Vec<SnapshotPosition>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         crate::recall::checked_source_cut(c, &self.0.owner, &self.1)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        let Some(source) = crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
         else {
             return Ok(Vec::new());
         };
-        let bound = self.3.unwrap_or((0, 0));
-        let rows:Vec<(String,u64,u64,String,u64,bool)>=c.prepare_cached("SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal FROM agent_session_history h INDEXED BY agent_session_history_tool CROSS JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3 AND h.admission_sequence>?4 AND (d.sequence,d.ordinal)>(?5,?6) ORDER BY d.sequence,d.ordinal LIMIT ?7")?.query_map(params![namespace_id,self.2,sql::bind_u64(self.1.through_sequence)?,sql::bind_u64(self.4)?,sql::bind_u64(bound.0)?,sql::bind_u64(bound.1)?,i64::from(self.5)],|r|Ok((r.get(0)?,sql::read_u64(r,1)?,sql::read_u64(r,2)?,r.get(3)?,sql::read_u64(r,4)?,r.get(5)?)))?.collect::<Result<_,_>>()?;
-        rows.into_iter()
-            .map(
-                |(run, sequence, admission_sequence, fact, item_index, internal)| {
-                    Ok(SnapshotPosition::Canonical {
-                        run: sql::identity(run)?,
-                        sequence,
-                        admission_sequence,
-                        fact: sql::identity(fact)?,
-                        item_index,
-                        internal,
-                    })
-                },
-            )
-            .collect()
+        self.2.query(
+            c,
+            "SELECT d.run,h.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+             FROM agent_session_history h INDEXED BY agent_session_history_tool
+             CROSS JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence
+             WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3 AND h.admission_sequence>?4",
+            ("h.sequence", "d.ordinal"),
+            &source,
+            self.1.through_sequence,
+        )
+    }
+}
+
+pub(super) struct LiveToolStages(
+    pub(super) SessionHistory,
+    pub(super) HistoryCut,
+    pub(super) tool_stages::Request,
+);
+impl Query for LiveToolStages {
+    type Output = tool_stages::Output;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::resolve_tool_stages(c, &self.0, &self.1, self.2)
     }
 }
 

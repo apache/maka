@@ -299,6 +299,7 @@ struct Library {
     sources: Vec<CapturedSource>,
     private: PathBuf,
     control: PathBuf,
+    home: Option<(PathBuf, maka_fs_tools::directory::Observation)>,
     workspace: Option<maka_agent_api::contract::Workspace>,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
     preferences: preferences::Store,
@@ -354,14 +355,17 @@ impl Library {
                 .map_err(|_| "skills_source_unavailable")?;
             sources.push(CapturedSource::custom(source, root));
         }
+        let mut home_identity = None;
         if let Some(home) = configuration.home {
-            let mut standard = sources::home(&home, policy.clone())?;
+            let (captured_home, mut standard) = sources::home(&home, policy.clone())?;
+            home_identity = Some(captured_home);
             standard.append(&mut sources);
             sources = standard;
         }
         Ok(Self {
             private: managed,
             control,
+            home: home_identity,
             workspace: None,
             policy,
             bundled: configuration.bundled,
