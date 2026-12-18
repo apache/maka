@@ -76,6 +76,8 @@ impl Plan {
                 "Windows execution requires a read-default path policy without deny globs",
             ));
         }
+        let normalized_helper = maka_sandbox::policy_path_from_resolved(helper);
+        let helper = normalized_helper.as_deref().unwrap_or(helper);
         if !compiled.access(cwd).can_read()
             || !compiled.access(executable).can_read()
             || !compiled.access(helper).can_read()
@@ -476,5 +478,81 @@ mod tests {
             .filter(|rule| same_path(&rule.path, &executable))
             .collect();
         assert_eq!(exe_reads.len(), 1);
+    }
+
+    #[test]
+    fn verbatim_helper_path_is_normalized_for_policy_matching() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = maka_sandbox::canonical_policy_path(directory.path()).unwrap();
+        let raw_exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(
+            raw_exe.to_string_lossy().starts_with(r"\\?\"),
+            "expected std::fs::canonicalize to return a verbatim path on Windows: {}",
+            raw_exe.display()
+        );
+        let executable = maka_sandbox::policy_path_from_resolved(&raw_exe)
+            .unwrap()
+            .into_owned();
+        let plan = Plan::compile(
+            &Policy {
+                default: Access::Read,
+                rules: vec![Rule::subtree(&root, Access::Write)],
+                deny_globs: Vec::new(),
+            },
+            &raw_exe,
+            &executable,
+            &root,
+        )
+        .unwrap();
+        let helper_read = plan
+            .reads
+            .iter()
+            .find(|rule| same_path(&rule.path, &executable))
+            .expect("normalized helper read rule");
+        assert_eq!(helper_read.path, executable);
+        assert_eq!(helper_read.scope, Scope::Exact);
+        assert_eq!(helper_read.access, Access::Read);
+    }
+
+    #[test]
+    fn denied_and_unsafe_verbatim_helper_paths_fail_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = maka_sandbox::canonical_policy_path(directory.path()).unwrap();
+        let raw_exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let executable = maka_sandbox::policy_path_from_resolved(&raw_exe)
+            .unwrap()
+            .into_owned();
+        let exe_dir = executable.parent().unwrap();
+        let denied = Plan::compile(
+            &Policy {
+                default: Access::Read,
+                rules: vec![
+                    Rule::subtree(exe_dir, Access::Deny),
+                    Rule::subtree(&root, Access::Write),
+                ],
+                deny_globs: Vec::new(),
+            },
+            &raw_exe,
+            &root,
+            &root,
+        );
+        assert_eq!(
+            denied.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        let unsafe_helper = Plan::compile(
+            &Policy {
+                default: Access::Read,
+                rules: vec![Rule::subtree(&root, Access::Write)],
+                deny_globs: Vec::new(),
+            },
+            Path::new(r"\\?\C:\project.\maka.exe"),
+            &executable,
+            &root,
+        );
+        assert_eq!(
+            unsafe_helper.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
     }
 }
