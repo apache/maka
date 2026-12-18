@@ -62,6 +62,7 @@
   "Base URL": "基础 URL",
   "Bearer token": "Bearer 令牌",
   "Bindings": "绑定",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot 工作区不可用。请检查主目录或重启 Bot 后重试。",
   "Bring to Main Draft": "带回主草稿",
   "Browser profile: {browser} · {generation}": "浏览器配置文件：{browser} · {generation}",
   "Bundled skills": "内置技能",
@@ -962,5 +963,10 @@
   "No available projects": "没有可用的项目",
   "Maka Bot can’t be edited in bulk.": "无法批量编辑 Maka Bot。",
   "Already in this project: {count}": "已在此项目中：{count} 项",
-  "The project directory is unavailable.": "项目目录不可用。"
+  "The project directory is unavailable.": "项目目录不可用。",
+  "Notifications are off in Settings.": "系统设置中已关闭通知。",
+  "Notifications": "通知",
+  "Turn completed": "回合已完成",
+  "Turn failed": "回合失败",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在后台或断开连接时，你可能收不到通知。"
 }

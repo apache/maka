@@ -357,6 +357,7 @@ function SessionRow(props: {
 
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
+    if (unread(props.item)) return 'working' as const;
     return null;
   };
 
@@ -365,6 +366,7 @@ function SessionRow(props: {
       role="button"
       accessibilityLabel={[
         tr('Conversation: {title}', { title: s().title }),
+        unread(props.item) && tr('Unread'),
         selection.editing() && s().kind === 'room' && tr('Room'),
         selection.editing() && props.item.hostName,
         unavailable() &&

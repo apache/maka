@@ -36,7 +36,11 @@ import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
-import { BotChoiceCard, type BotChoiceSubmitHandler } from './BotChoiceCard';
+import {
+  BotChoiceCard,
+  type BotChoiceDismissHandler,
+  type BotChoiceSubmitHandler,
+} from './BotChoiceCard';
 import { formatBotMessagePlainText } from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
@@ -109,6 +113,7 @@ export function BotReply(props: {
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   onSubmitChoice?: BotChoiceSubmitHandler;
+  onDismissChoice?: BotChoiceDismissHandler;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -538,6 +543,7 @@ export function BotReply(props: {
                     sequence={message().sequence}
                     choices={() => message().choices!}
                     onSubmit={props.onSubmitChoice}
+                    onDismiss={props.onDismissChoice}
                   />
                 </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>

@@ -159,7 +159,11 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
       hostById: () => null,
       showToast: noop,
     },
-    './sessions': { refreshHostSessions: noop, listHostModels: async () => [] },
+    './sessions': {
+      isHostBotSession: () => false,
+      refreshHostSessions: noop,
+      listHostModels: async () => [],
+    },
     './goal': { createGoalController: () => ({}) },
     './preferences': { hapticImpact: noop, hapticNotification: noop, hapticSelection: noop },
     './attachments': {
@@ -192,6 +196,23 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   }
   return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
+
+test('the composer hides automated followups and holds without dropping user messages', async () => {
+  const f = fixture();
+  const { ctrl } = f.open();
+  const origin = { kind: 'automation', automationId: 'watch', title: 'Review watcher' };
+  f.queue.entries = [
+    { kind: 'followup', messageId: 'trigger', origin },
+    { kind: 'followup', messageId: 'mine' },
+    { kind: 'held', messageId: 'held-trigger', origin },
+    { kind: 'held', messageId: 'held-mine', origin: null },
+  ];
+  await ctrl.refreshAll();
+  assert.deepEqual(
+    ctrl.queuedMessages().map((entry) => entry.messageId),
+    ['mine', 'held-mine'],
+  );
+});
 
 test('a prepared steer settles after leaving and reopening the chat', async () => {
   const f = fixture();

@@ -161,7 +161,8 @@ async fn directory_membership_survives_failed_sync_and_replacement_retires_old_a
     let root = "a".repeat(64);
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
     let join = json!({"serverUrl": origin, "inviteToken": "one-time", "deviceName": "Phone"});
-    let directory = roster(bridge, &root, &peer, false);
+    let mut directory = roster(bridge, &root, &peer, false);
+    directory["hosts"][0]["authorizationId"] = json!(Uuid::new_v4());
     let joined = directory_fixture(
         bridge,
         &listener,
@@ -244,6 +245,27 @@ async fn directory_membership_survives_failed_sync_and_replacement_retires_old_a
     }
     let bootstrap = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
     assert_eq!(bootstrap["server"], replacement["server"]);
+    let next = refresh(200).await;
+    let binding = &next["hosts"][0]["serverBinding"];
+    assert!(binding.is_string());
+    assert_ne!(*binding, previous["hosts"][0]["serverBinding"]);
+    assert_eq!(*binding, refresh(200).await["hosts"][0]["serverBinding"]);
+    let mut rotated = directory.clone();
+    for authorization in [json!(Uuid::new_v4()), Value::Null] {
+        rotated["hosts"][0]["authorizationId"] = authorization.clone();
+        let refreshed = directory_fixture(
+            bridge,
+            &listener,
+            "ios.refreshServer",
+            json!({"generation":next["server"]["generation"]}),
+            200,
+            &rotated,
+        )
+        .await;
+        let current = &refreshed["hosts"][0]["serverBinding"];
+        assert_ne!(current, binding);
+        assert_eq!(current.is_string(), authorization.is_string());
+    }
 }
 
 #[tokio::test]

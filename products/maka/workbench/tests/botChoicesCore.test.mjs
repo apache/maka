@@ -23,15 +23,21 @@ import {
   BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
   buildChoiceRespondInput,
   canSubmitChoice,
+  createBotChoiceDispatcher,
   createChoiceDraft,
   createChoicePointerClickState,
+  deriveBotActionQueue,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
   formatChoiceOptionDisplayLabels,
   formatChoiceResolutionSummary,
   handleBotChoiceOptionPress,
+  hasNewBotActionQueueItems,
   initialChoiceFocusIndex,
+  isBotChoiceDismissed,
+  isSingleActionChoice,
   mapBotChoiceErrorKey,
+  resolveChoiceSubmitDraft,
   setChoiceNote,
   stepBotChoiceKeyboard,
   toggleChoiceOption,
@@ -814,4 +820,198 @@ test('single-choice double-click submits without allowOther deselect bug, blocks
   const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
   assert.deepEqual(m2.draft.selectedIds, []);
   assert.equal(m2.submit, false);
+});
+
+test('single-option CTA, dismissedBy formatting, action queue derivation, and closed error mapping', () => {
+  const ctaPrompt = {
+    id: 'dns_cutover',
+    prompt: 'Switch DNS to 10.0.0.1',
+    mode: 'single',
+    options: [{ id: 'done', label: 'Done', description: 'After TTL propagates' }],
+    allowOther: false,
+  };
+  assert.equal(isSingleActionChoice(ctaPrompt), true);
+  assert.equal(isSingleActionChoice(singlePrompt), false);
+  assert.equal(isSingleActionChoice({ ...ctaPrompt, mode: 'multi' }), false);
+
+  const ctaWithOther = { ...ctaPrompt, allowOther: true };
+  const noteDraft = setChoiceNote(createChoiceDraft(), '暂时无法完成');
+  const noteOnlyPayload = buildChoiceRespondInput(
+    'bot-1',
+    3,
+    ctaWithOther,
+    resolveChoiceSubmitDraft(ctaWithOther, noteDraft, false),
+  );
+  assert.deepEqual(noteOnlyPayload, {
+    sessionId: 'bot-1',
+    sequence: 3,
+    choiceId: 'dns_cutover',
+    selectedOptionIds: [],
+    note: '暂时无法完成',
+  });
+  const ctaPayload = buildChoiceRespondInput(
+    'bot-1',
+    3,
+    ctaWithOther,
+    resolveChoiceSubmitDraft(ctaWithOther, noteDraft, true),
+  );
+  assert.deepEqual(ctaPayload, {
+    sessionId: 'bot-1',
+    sequence: 3,
+    choiceId: 'dns_cutover',
+    selectedOptionIds: ['done'],
+    note: '暂时无法完成',
+  });
+
+  const dismissedByBot = {
+    ...ctaPrompt,
+    resolution: {
+      selectedOptionIds: [],
+      selectedLabels: [],
+      note: 'Superseded by 10.0.0.9',
+      resolvedAt: 1700000000000,
+      dismissedBy: 'bot',
+    },
+  };
+  assert.equal(isBotChoiceDismissed(dismissedByBot.resolution), true);
+  assert.equal(
+    isBotChoiceDismissed({
+      selectedOptionIds: ['done'],
+      selectedLabels: ['Done'],
+      resolvedAt: 1700000000001,
+    }),
+    false,
+  );
+  assert.match(formatBotChoicePlainText(dismissedByBot, 3), /Closed: Superseded by 10\.0\.0\.9/);
+  assert.match(
+    formatBotChoicePlainText(
+      {
+        ...dismissedByBot,
+        resolution: { ...dismissedByBot.resolution, note: null, dismissedBy: 'user' },
+      },
+      3,
+    ),
+    /Closed\./,
+  );
+  assert.equal(mapBotChoiceErrorKey('bot_choice_already_resolved'), 'This item is already closed.');
+
+  const queue = deriveBotActionQueue(
+    [
+      { sequence: 2, at: 20, choices: dismissedByBot },
+      { sequence: 3, at: 30, choices: ctaPrompt },
+    ],
+    [
+      { id: 'w-run', title: 'Indexing repo', activity: 'working' },
+      { id: 'w-wait', title: 'Approve deploy', activity: 'waiting' },
+    ],
+  );
+  assert.equal(queue.totalCount, 2);
+  assert.equal(queue.isEmpty, false);
+  assert.equal(queue.firstSummary, 'Switch DNS to 10.0.0.1');
+  assert.deepEqual(queue.itemKeys, ['c:3:dns_cutover', 'w:w-wait']);
+  assert.equal(hasNewBotActionQueueItems(new Set(['c:3:dns_cutover']), queue.itemKeys), true);
+  assert.equal(
+    hasNewBotActionQueueItems(new Set(['c:3:dns_cutover', 'w:w-wait']), queue.itemKeys),
+    false,
+  );
+});
+
+test('createBotChoiceDispatcher runs distinct cards D1 and D2 concurrently without blocking', async () => {
+  const resolvers = new Map();
+  const calls = [];
+  const dispatcher = createBotChoiceDispatcher((method, input) => {
+    calls.push(`${method}:${input.sequence}`);
+    return new Promise((resolve) => {
+      resolvers.set(input.sequence, resolve);
+    });
+  });
+
+  const p1 = dispatcher.submit({
+    sessionId: 'bot-1',
+    sequence: 1,
+    choiceId: 'deploy',
+    selectedOptionIds: ['canary'],
+  });
+  const p2 = dispatcher.dismiss({
+    sessionId: 'bot-1',
+    sequence: 2,
+    choiceId: 'dns_cutover',
+  });
+  // Duplicate concurrent click on the exact same card (seq 1) coalesces onto p1.
+  const p1Dup = dispatcher.submit({
+    sessionId: 'bot-1',
+    sequence: 1,
+    choiceId: 'deploy',
+    selectedOptionIds: ['canary'],
+  });
+
+  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+  assert.equal(p1Dup, p1);
+
+  // Conflicting action on the same card (dismiss while submit is in flight) must reject,
+  // never returning the submit promise typed as a dismiss result.
+  await assert.rejects(
+    dispatcher.dismiss({ sessionId: 'bot-1', sequence: 1, choiceId: 'deploy' }),
+    /bot_choice_action_in_flight/,
+  );
+  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+
+  // Resolve D2 before D1 to prove both cards execute independently in parallel.
+  resolvers.get(2)({
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: {
+            kind: 'success',
+            value: {
+              kind: 'dismissed',
+              sequence: 2,
+              choiceId: 'dns_cutover',
+              resolution: {
+                selectedOptionIds: [],
+                selectedLabels: [],
+                resolvedAt: 20,
+                dismissedBy: 'user',
+              },
+              choiceResolutionRevision: 1,
+            },
+          },
+        },
+      },
+    },
+  });
+  const r2 = await p2;
+  assert.equal(r2.kind, 'dismissed');
+  assert.equal(r2.resolution.dismissedBy, 'user');
+
+  resolvers.get(1)({
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: {
+            kind: 'success',
+            value: {
+              kind: 'resolved',
+              sequence: 1,
+              choiceId: 'deploy',
+              resolution: {
+                selectedOptionIds: ['canary'],
+                selectedLabels: ['Canary'],
+                resolvedAt: 21,
+              },
+              messageId: 'm1',
+              choiceResolutionRevision: 2,
+            },
+          },
+        },
+      },
+    },
+  });
+  const r1 = await p1;
+  assert.equal(r1.kind, 'resolved');
+  assert.equal(r1.sequence, 1);
 });

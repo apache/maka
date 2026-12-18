@@ -71,7 +71,7 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
     const content = ++end;
     let closed = false;
     for (; end < text.length && text[end] !== '\r' && text[end] !== '\n'; end++) {
-      if (text[end] === '\\') end++;
+      if (text[end] === '\\' && text[end + 1] !== '\r' && text[end + 1] !== '\n') end++;
       else if (text[end] === '"') {
         closed = true;
         break;

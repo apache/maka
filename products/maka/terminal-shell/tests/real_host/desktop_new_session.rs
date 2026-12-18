@@ -1980,7 +1980,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     desktop.finish_turn(follow_up).await;
 
     // A single-line user message with a session-reference token renders via read-only
-    // SkillInput. Selecting one word inside it and clicking Quote selection must quote only
+    // RichInput. Selecting one word inside it and clicking Quote selection must quote only
     // that selected word rather than falling back to the full message.
     let token_msg = "[@Ref](maka://session/s_ref_1) TARGET_TOKEN_WORD";
     desktop.type_text(token_msg).await;
@@ -2037,7 +2037,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             }
         }
     };
-    // First select TARGET_TOKEN_WORD and then blur the read-only SkillInput by focusing
+    // First select TARGET_TOKEN_WORD and then blur the read-only RichInput by focusing
     // the composer: the stale selection must clear so quoting captures the full token line.
     select_token_word();
     desktop.control("Quote selection").await;
@@ -3156,6 +3156,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let unavailable = maka_app_client::RecentModel {
         backend: maka_agent_facts::executor::BackendPreference::Executor {
             selection: maka_agent_facts::executor::Selection {
+                host_root_id: None,
                 executor: "external".into(),
                 settings: maka_agent_facts::executor::Settings {
                     runtime: Some("antigravity".into()),

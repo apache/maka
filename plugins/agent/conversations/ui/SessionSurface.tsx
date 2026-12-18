@@ -53,6 +53,7 @@ import {
   hasOpenModalSurface,
   WindowDialog,
 } from '../../../../products/maka/workbench/app/ModalDialog';
+import { resolveSessionWorkspaceCommands } from './botWorkspaceUi';
 import { CompactComposer } from './CompactComposer';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
@@ -251,6 +252,11 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
+import { BotActionQueueShelf } from '../../../../products/maka/workbench/app/ComposerDetails';
+import {
+  createBotChoiceDispatcher,
+  type BotOpenChoiceLike,
+} from '../../../../products/maka/workbench/app/botChoicesCore';
 import {
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
@@ -1443,6 +1449,7 @@ export function createConversationUi(
     }
   };
   const chooseSessionWorkspace = async (owner: ConversationHandle) => {
+    if (owner.sessionId === botSession()) return;
     try {
       const { session } = await owner.refresh();
       if (handle() === owner && !session.archived)
@@ -2023,6 +2030,14 @@ export function createConversationUi(
     const botId = botSession();
     return Boolean(botId) && selected() === botId;
   });
+  const sessionWorkspaceUi = computed(() =>
+    resolveSessionWorkspaceCommands({
+      isBotSession: isBotSession(),
+      hasHandle: handle() !== null,
+      hasWorkspace: workspace() !== null,
+      workspaceUnavailable: Boolean(handle()?.workspaceUnavailable()),
+    }),
+  );
   effect(() => {
     const bot = isBotSession();
     const lost = connectionLost();
@@ -2033,9 +2048,9 @@ export function createConversationUi(
         .catch(() => undefined);
     });
   });
-  const activeBotWorkers = computed(() => {
+  const allActiveBotWorkers = computed(() => {
     const botId = botSession();
-    if (!botId || selected() !== botId) return [];
+    if (!botId) return [];
     return activeWorkers(
       botWorkers.sessions(),
       botId,
@@ -2043,6 +2058,21 @@ export function createConversationUi(
       botWorkers.receipts(),
     );
   });
+  const activeBotWorkers = computed(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return allActiveBotWorkers();
+  });
+  const localWaitingBotWorkersCount = computed(
+    () => allActiveBotWorkers().filter((worker) => worker.activity === 'waiting').length,
+  );
+  // Waiting workers surface in BotActionQueueShelf so they are not duplicated in BotWorkerPills.
+  const pillBotWorkers = computed(() =>
+    activeBotWorkers().filter((worker) => worker.activity !== 'waiting'),
+  );
+  const botChoiceActions = createBotChoiceDispatcher((method, payload) =>
+    host.control(method, payload),
+  );
   const pinnedBotTemplates = computed(() =>
     isBotSession() ? pinnedPromptTemplates(promptTemplates.templates(host.rootId)) : [],
   );
@@ -2413,6 +2443,7 @@ export function createConversationUi(
     await browsing.refresh();
   };
   const commandWorkspace = (context: ActionContext) => {
+    if (context.sessionId && context.sessionId === botSession()) return;
     if (closeCommand(context)) void openWorkspacePicker(context.sessionId);
   };
   const commandModels = (context: ActionContext) => {
@@ -2428,6 +2459,7 @@ export function createConversationUi(
       open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
   };
   const commandFiles = (context: ActionContext) => {
+    if (context.sessionId && context.sessionId === botSession()) return;
     if (closeCommand(context) && context.sessionId)
       resources.openFiles({ sessionId: context.sessionId });
   };
@@ -2797,6 +2829,13 @@ export function createConversationUi(
         readSession: (sessionId) =>
           host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
+    } else if (!side) {
+      const botHead = watchBotHead(host);
+      effect(() => {
+        const head = botHead();
+        if (alive && head) botSession.set(head.sessionId ?? null);
+      });
+      notificationBotHeadRef.set(() => botHead());
     }
   }
   const recoverControls = async () => {
@@ -3087,6 +3126,16 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const fromHead = notificationBotHead()?.openChoices;
+    if (fromHead) return fromHead;
+    return effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
+  });
+  const activeBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return botOpenChoices();
+  });
   const ensureLocalSurface = async (): Promise<boolean> => {
     const fleet = navigationFleet();
     if (!fleet || fleet.localRootId === null || fleet.activeRootId() === fleet.localRootId) {
@@ -3408,6 +3457,7 @@ export function createConversationUi(
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
     botWorkers: botWorkers.sessions,
+    botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
@@ -4140,7 +4190,7 @@ export function createConversationUi(
 
       const request = (
         <View style={{ minHeight: 0, flexShrink: 1 }}>
-          <If when={handle()?.workspaceUnavailable()}>
+          <If when={sessionWorkspaceUi().showWorkspaceUnavailableBanner}>
             <InlineCallout
               tone="warning"
               message={tr('The workspace for this task is unavailable.')}
@@ -4479,6 +4529,7 @@ export function createConversationUi(
                     client={host.session(id())}
                     connectionLost={connectionLost}
                     botSession={botSession}
+                    botChoiceActions={botChoiceActions}
                     visible={() => selected() === id() && paneVisible() && !automationsOpen()}
                     foreground={foreground}
                     control={control}
@@ -4698,21 +4749,31 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <BotWorkerPills
-                      workers={activeBotWorkers}
-                      pinnedTemplates={pinnedBotTemplates}
-                      onActivatePinnedTemplate={activatePinnedPrompt}
-                      canSendPinnedTemplate={canSendPinnedPrompt}
-                      canInsertPinnedTemplate={canInsertPinnedPrompt}
-                      pinnedSendBlockMessage={pinnedSendBlockMessage}
-                      open={openBotWorker}
-                      reference={referenceBotWorker}
-                      canReference={() => Boolean(handle()?.editable())}
-                      measureDropTarget={() =>
-                        measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                      }
-                      onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                    />
+                    <View style={{ alignSelf: 'stretch' }}>
+                      <BotWorkerPills
+                        workers={pillBotWorkers}
+                        pinnedTemplates={pinnedBotTemplates}
+                        onActivatePinnedTemplate={activatePinnedPrompt}
+                        canSendPinnedTemplate={canSendPinnedPrompt}
+                        canInsertPinnedTemplate={canInsertPinnedPrompt}
+                        pinnedSendBlockMessage={pinnedSendBlockMessage}
+                        open={openBotWorker}
+                        reference={referenceBotWorker}
+                        canReference={() => Boolean(handle()?.editable())}
+                        measureDropTarget={() =>
+                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
+                        }
+                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
+                      />
+                      <BotActionQueueShelf
+                        sessionId={() => (isBotSession() ? (botSession() ?? null) : null)}
+                        openChoices={activeBotOpenChoices}
+                        waitingWorkers={activeBotWorkers}
+                        onSubmitChoice={botChoiceActions.submit}
+                        onDismissChoice={botChoiceActions.dismiss}
+                        onOpenWorker={(worker) => openBotWorker(worker.id)}
+                      />
+                    </View>
                   }
                   blocked={reloading}
                   active={() =>
@@ -4870,6 +4931,7 @@ export function createConversationUi(
                     id: 'workspace',
                     sessionId: selected(),
                   })}
+                  hideWorkspace={() => sessionWorkspaceUi().hideComposerWorkspace}
                   usageLimits={
                     platform.idiom === 'terminal' ? undefined : (
                       <ComposerUsageLimits
@@ -5191,7 +5253,10 @@ export function createConversationUi(
       if (!shell() || reloading()) return false;
       // A side pane holds one open conversation; navigation belongs to the main pane.
       if (side && ['new', 'workspace', 'browse', 'sessions'].includes(id)) return false;
-      if (id === 'files') return handle() !== null && workspace() !== null;
+      if (id === 'workspace' || id === 'files') {
+        const policy = sessionWorkspaceUi();
+        return id === 'workspace' ? policy.allowWorkspaceCommand : policy.allowFilesCommand;
+      }
       if (id === 'bot') return true;
       if (id === 'goal') return handle()?.goal.view()?.enabled ?? pendingWorkspace() !== null;
       if (['compact', 'latest', 'history-focus', 'activity-focus'].includes(id))

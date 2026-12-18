@@ -47,6 +47,7 @@ export async function confirmAfterProjectMcp<T>(
 
 export function sendReceiptFailure(
   receipt: Receipt | null | undefined,
+  options?: { isBot?: boolean },
 ): { detail: UiText; retryable: boolean } | null {
   if (receipt?.kind !== 'recorded') return null;
   const outcome = receipt.outcome;
@@ -69,7 +70,14 @@ export function sendReceiptFailure(
     case 'turn_stopped':
       return { detail: message('Stopped before delivery. Your message is kept.'), retryable: true };
     case 'workspace_unavailable':
-      return { detail: message('Not sent. Choose a workspace, then retry.'), retryable: true };
+      return {
+        detail: message(
+          options?.isBot
+            ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+            : 'Not sent. Choose a workspace, then retry.',
+        ),
+        retryable: true,
+      };
     case 'model_unavailable':
       return {
         detail: message('The selected model is unavailable. Try again or choose another model.'),

@@ -63,9 +63,9 @@ pub(super) fn visible(fact: &Fact) -> bool {
         } => true,
         Fact::Cell {
             event: CellEvent::ChildObserved { reply, .. },
-        } => super::super::delivery::recorded_settlement(reply).is_some(),
+        } => maka_agent_facts::operation::recorded_settlement(reply).is_some(),
         Fact::OperationObserved { reply, .. } => {
-            super::super::delivery::recorded_settlement(reply).is_some()
+            maka_agent_facts::operation::recorded_settlement(reply).is_some()
         }
         Fact::Cell { .. } | Fact::ModelInterrupted { .. } => false,
         Fact::ExternalTaskObserved {
@@ -912,7 +912,7 @@ pub(super) async fn project(
         }
         Fact::OperationObserved { tool: key, reply } => {
             let mut row = base(item, turn, 0, Role::ToolResult, address)?;
-            let settlement = super::super::delivery::recorded_settlement(reply);
+            let settlement = maka_agent_facts::operation::recorded_settlement(reply);
             tool(
                 &mut row,
                 super::super::delivery::tool_id(item.recorded.run, key),
@@ -927,6 +927,10 @@ pub(super) async fn project(
                 .and_then(|tool| tool.result.as_mut())
             {
                 result.settlement = settlement;
+            }
+            if settlement.is_some() {
+                row.fields
+                    .push((SourceField::Result, Field::Receipt(Box::new(reply.clone()))));
             }
             row.fields.push((
                 SourceField::Receipt,

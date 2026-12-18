@@ -62,6 +62,7 @@
   "Base URL": "Base URL",
   "Bearer token": "Bearer token",
   "Bindings": "Bindings",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.",
   "Bring to Main Draft": "Bring to Main Draft",
   "Browser profile: {browser} · {generation}": "Browser profile: {browser} · {generation}",
   "Bundled skills": "Bundled skills",
@@ -962,5 +963,10 @@
   "No available projects": "No available projects",
   "Maka Bot can’t be edited in bulk.": "Maka Bot can’t be edited in bulk.",
   "Already in this project: {count}": "Already in this project: {count}",
-  "The project directory is unavailable.": "The project directory is unavailable."
+  "The project directory is unavailable.": "The project directory is unavailable.",
+  "Notifications are off in Settings.": "Notifications are off in Settings.",
+  "Notifications": "Notifications",
+  "Turn completed": "Turn completed",
+  "Turn failed": "Turn failed",
+  "You may not receive notifications when Maka is in the background or disconnected.": "You may not receive notifications when Maka is in the background or disconnected."
 }

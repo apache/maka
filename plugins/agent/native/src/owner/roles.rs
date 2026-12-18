@@ -564,12 +564,35 @@ fn fingerprint_location(root: &Dir, location: RoleLocation, hash: &mut Sha256) {
     hash.update(b";");
 }
 
-fn discover_all_sync(home: Option<&Dir>, project: Option<&Dir>) -> Vec<DiscoveredRoleFile> {
+fn same_directory_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn discover_all_sync(
+    home: Option<(&Dir, &std::path::Path)>,
+    project: Option<(&Dir, &std::path::Path)>,
+) -> Vec<DiscoveredRoleFile> {
+    let project = match (home, project) {
+        (Some((_, home_path)), Some((_, project_path)))
+            if same_directory_path(home_path, project_path) =>
+        {
+            None
+        }
+        (_, project) => project,
+    };
     let mut all = Vec::new();
     for location in RoleLocation::ALL {
         let root = match location.scope() {
-            RoleScope::Project => project,
-            RoleScope::User => home,
+            RoleScope::Project => project.map(|(dir, _)| dir),
+            RoleScope::User => home.map(|(dir, _)| dir),
         };
         if let Some(root) = root {
             all.extend(scan_location(root, location));
@@ -1002,6 +1025,7 @@ impl Owner {
         session_id: Option<&str>,
         workspace_sel: Option<&WorkspaceSelection>,
         scope: &Scope,
+        user_path: Option<&std::path::Path>,
     ) -> Result<Option<(Arc<Dir>, std::path::PathBuf)>, String> {
         let target_workspace = if let Some(sel) = workspace_sel {
             match sel {
@@ -1047,27 +1071,26 @@ impl Owner {
         let Some(ws) = target_workspace else {
             return Ok(None);
         };
+        self.open_distinct_project_root(&ws, user_path).await
+    }
+
+    async fn open_distinct_project_root(
+        &self,
+        ws: &Workspace,
+        user_path: Option<&std::path::Path>,
+    ) -> Result<Option<(Arc<Dir>, std::path::PathBuf)>, String> {
         let (resolved_path, dir, _obs) =
-            match workspace::open_workspace_observation(&ws, &self.managed_worktrees).await {
+            match workspace::open_workspace_observation(ws, &self.managed_worktrees).await {
                 Ok(pair) => pair,
                 Err(_) => return Ok(None),
             };
         let policy_path = maka_sandbox::policy_path_from_resolved(&resolved_path)
             .map(|p| p.into_owned())
             .map_err(|e| e.to_string())?;
+        if user_path.is_some_and(|home_path| same_directory_path(&policy_path, home_path)) {
+            return Ok(None);
+        }
         Ok(Some((Arc::new(dir), policy_path)))
-    }
-
-    async fn resolve_project_dir(
-        &self,
-        session_id: Option<&str>,
-        workspace_sel: Option<&WorkspaceSelection>,
-        scope: &Scope,
-    ) -> Result<Option<Arc<Dir>>, String> {
-        Ok(self
-            .resolve_project_root(session_id, workspace_sel, scope)
-            .await?
-            .map(|(dir, _)| dir))
     }
 
     async fn resolve_user_root(&self) -> Result<Option<(Arc<Dir>, std::path::PathBuf)>, String> {
@@ -1085,7 +1108,10 @@ impl Owner {
             return Ok(None);
         };
         let canonical = tokio::task::spawn_blocking(move || {
-            std::fs::canonicalize(&raw_path).unwrap_or(raw_path)
+            let resolved = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+            maka_sandbox::policy_path_from_resolved(&resolved)
+                .map(|p| p.into_owned())
+                .unwrap_or(resolved)
         })
         .await
         .map_err(|_| "role_path_unavailable".to_owned())?;
@@ -1094,12 +1120,19 @@ impl Owner {
 
     async fn build_role_details(
         &self,
-        project_dir: Option<Arc<Dir>>,
+        user_root: Option<(Arc<Dir>, std::path::PathBuf)>,
+        project_root: Option<(Arc<Dir>, std::path::PathBuf)>,
     ) -> Result<Vec<RoleDetail>, String> {
         self.ensure_legacy_presets_migrated().await?;
-        let home_dir = self.instruction_home.clone();
         let discovered = tokio::task::spawn_blocking(move || {
-            discover_all_sync(home_dir.as_deref(), project_dir.as_deref())
+            discover_all_sync(
+                user_root
+                    .as_ref()
+                    .map(|(dir, path)| (dir.as_ref(), path.as_path())),
+                project_root
+                    .as_ref()
+                    .map(|(dir, path)| (dir.as_ref(), path.as_path())),
+            )
         })
         .await
         .map_err(|_| "role_discovery_failed")?;
@@ -1262,10 +1295,17 @@ impl Owner {
         input: &RolesRead,
         scope: &Scope,
     ) -> Result<String, String> {
+        let user_root = self.resolve_user_root().await?;
         let project_dir = self
-            .resolve_project_dir(input.session_id.as_deref(), input.workspace.as_ref(), scope)
-            .await?;
-        let home_dir = self.instruction_home.clone();
+            .resolve_project_root(
+                input.session_id.as_deref(),
+                input.workspace.as_ref(),
+                scope,
+                user_root.as_ref().map(|(_, path)| path.as_path()),
+            )
+            .await?
+            .map(|(dir, _)| dir);
+        let home_dir = user_root.map(|(dir, _)| dir);
         let roles_rev = *self.roles_tx.borrow();
         let config_rev = self.configuration.change_revision();
         tokio::task::spawn_blocking(move || {
@@ -1288,10 +1328,15 @@ impl Owner {
     }
 
     pub(crate) async fn roles(&self, input: RolesRead, scope: &Scope) -> Result<RolesView, String> {
-        let project_root = self
-            .resolve_project_root(input.session_id.as_deref(), input.workspace.as_ref(), scope)
-            .await?;
         let user_root = self.resolve_user_root().await?;
+        let project_root = self
+            .resolve_project_root(
+                input.session_id.as_deref(),
+                input.workspace.as_ref(),
+                scope,
+                user_root.as_ref().map(|(_, path)| path.as_path()),
+            )
+            .await?;
         let mut writable_locations = Vec::new();
         if let Some((_, project_path)) = &project_root
             && Self::sandbox_allows_role_dir(
@@ -1311,8 +1356,7 @@ impl Owner {
         {
             writable_locations.push(RoleLocation::UserMaka);
         }
-        let project_dir = project_root.map(|(dir, _)| dir);
-        let details = self.build_role_details(project_dir).await?;
+        let details = self.build_role_details(user_root, project_root).await?;
         let revision = *self.roles_tx.borrow();
         Ok(RolesView {
             revision,
@@ -1326,10 +1370,16 @@ impl Owner {
         input: RoleRead,
         scope: &Scope,
     ) -> Result<Option<RoleDetail>, String> {
-        let project_dir = self
-            .resolve_project_dir(input.session_id.as_deref(), input.workspace.as_ref(), scope)
+        let user_root = self.resolve_user_root().await?;
+        let project_root = self
+            .resolve_project_root(
+                input.session_id.as_deref(),
+                input.workspace.as_ref(),
+                scope,
+                user_root.as_ref().map(|(_, path)| path.as_path()),
+            )
             .await?;
-        let details = self.build_role_details(project_dir).await?;
+        let details = self.build_role_details(user_root, project_root).await?;
         let found = if let Some(location) = input.location {
             details
                 .into_iter()
@@ -1347,14 +1397,18 @@ impl Owner {
         &self,
         workspace: Option<&Workspace>,
     ) -> Result<Vec<RoleSummary>, String> {
-        let project_dir = match workspace {
-            Some(ws) => workspace::open_workspace(ws, &self.managed_worktrees)
-                .await
-                .ok()
-                .map(Arc::new),
+        let user_root = self.resolve_user_root().await?;
+        let project_root = match workspace {
+            Some(ws) => {
+                self.open_distinct_project_root(
+                    ws,
+                    user_root.as_ref().map(|(_, path)| path.as_path()),
+                )
+                .await?
+            }
             None => None,
         };
-        let details = self.build_role_details(project_dir).await?;
+        let details = self.build_role_details(user_root, project_root).await?;
         Ok(details
             .into_iter()
             .filter(|d| {
@@ -1374,14 +1428,18 @@ impl Owner {
         workspace: Option<&Workspace>,
         has_explicit_backend: bool,
     ) -> Result<Result<ResolvedRoleCreation, Rejection>, String> {
-        let project_dir = match workspace {
-            Some(ws) => workspace::open_workspace(ws, &self.managed_worktrees)
-                .await
-                .ok()
-                .map(Arc::new),
+        let user_root = self.resolve_user_root().await?;
+        let project_root = match workspace {
+            Some(ws) => {
+                self.open_distinct_project_root(
+                    ws,
+                    user_root.as_ref().map(|(_, path)| path.as_path()),
+                )
+                .await?
+            }
             None => None,
         };
-        let details = self.build_role_details(project_dir).await?;
+        let details = self.build_role_details(user_root, project_root).await?;
         let found = if let Some(loc) = location {
             details
                 .into_iter()
@@ -1480,10 +1538,12 @@ impl Owner {
         };
         let root = match input.location.scope() {
             RoleScope::Project => {
+                let user_root = self.resolve_user_root().await?;
                 self.resolve_project_root(
                     input.session_id.as_deref(),
                     input.workspace.as_ref(),
                     scope,
+                    user_root.as_ref().map(|(_, path)| path.as_path()),
                 )
                 .await?
             }
@@ -1680,10 +1740,12 @@ impl Owner {
         };
         let root = match input.location.scope() {
             RoleScope::Project => {
+                let user_root = self.resolve_user_root().await?;
                 self.resolve_project_root(
                     input.session_id.as_deref(),
                     input.workspace.as_ref(),
                     scope,
+                    user_root.as_ref().map(|(_, path)| path.as_path()),
                 )
                 .await?
             }
@@ -1890,4 +1952,63 @@ pub(crate) fn format_available_roles_prompt(roles: &[RoleSummary], language: Lan
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_role(root: &std::path::Path, rel: &str, name: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!("---\nname: {name}\ndescription: Test role\n---\nRole instructions.\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn discover_all_sync_skips_project_scan_when_project_equals_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        write_role(&home, ".maka/agents/reviewer.md", "Reviewer");
+
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let home_dir =
+            Dir::open_ambient_dir(&canonical_home, cap_std::ambient_authority()).unwrap();
+        let project_dir =
+            Dir::open_ambient_dir(&canonical_home, cap_std::ambient_authority()).unwrap();
+
+        let discovered = discover_all_sync(
+            Some((&home_dir, canonical_home.as_path())),
+            Some((&project_dir, canonical_home.as_path())),
+        );
+        assert_eq!(discovered.len(), 1, "home role must not be scanned twice");
+        assert_eq!(discovered[0].slug.as_str(), "reviewer");
+        assert_eq!(discovered[0].location, RoleLocation::UserMaka);
+        assert_eq!(discovered[0].location.scope(), RoleScope::User);
+
+        let other = dir.path().join("project");
+        std::fs::create_dir_all(&other).unwrap();
+        write_role(&other, ".maka/agents/builder.md", "Builder");
+        let canonical_other = std::fs::canonicalize(&other).unwrap();
+        let other_dir =
+            Dir::open_ambient_dir(&canonical_other, cap_std::ambient_authority()).unwrap();
+
+        let both = discover_all_sync(
+            Some((&home_dir, canonical_home.as_path())),
+            Some((&other_dir, canonical_other.as_path())),
+        );
+        assert_eq!(both.len(), 2);
+        assert!(
+            both.iter()
+                .any(|r| r.slug.as_str() == "builder" && r.location == RoleLocation::ProjectMaka)
+        );
+        assert!(
+            both.iter()
+                .any(|r| r.slug.as_str() == "reviewer" && r.location == RoleLocation::UserMaka)
+        );
+    }
 }

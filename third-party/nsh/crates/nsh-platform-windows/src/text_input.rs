@@ -2338,7 +2338,6 @@ pub(crate) fn engine_caught_up(surface: &Rc<Surface>) {
 }
 
 pub(crate) fn hold_key(surface: &Surface, event: &KeyEvent) -> bool {
-    let m = event.modifiers;
     let vk = event.vk;
     let edits = matches!(
         vk,
@@ -2356,7 +2355,7 @@ pub(crate) fn hold_key(surface: &Surface, event: &KeyEvent) -> bool {
             || x == VK_NEXT.0
             || (0x70..=0x87).contains(&x)
     );
-    let chord = (m.ctrl || m.alt || m.meta) && !crate::input::is_modifier(vk);
+    let chord = crate::keyboard::holds_shortcut(event) && !crate::input::is_modifier(vk);
     if is_replaying(surface) || (event.down && !(edits || chord)) || !is_armed(surface) {
         return false;
     }
@@ -2390,9 +2389,16 @@ pub(crate) fn hold_key(surface: &Surface, event: &KeyEvent) -> bool {
         {
             return false;
         }
+        // `input::key` drops the translated `WM_CHAR` once when holding a key
+        // down; clear `translated` so replaying through `keymap::key` does not
+        // pop an unrelated `WM_CHAR` from the Win32 queue a second time.
+        let mut held = *event;
+        if held.down {
+            held.translated = false;
+        }
         focus.pending.push_back(Held::Key {
             window,
-            event: *event,
+            event: held,
         });
         true
     })

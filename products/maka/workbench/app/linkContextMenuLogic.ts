@@ -20,7 +20,7 @@
 import { Buffer } from 'buffer';
 import type { TextViewDocument } from 'nsh/base';
 import { visitDocumentLinks } from './documentLinks.ts';
-import { localDesktop, type FileActions } from './fileActions.ts';
+import { isMacOsAppBundlePath, localDesktop, type FileActions } from './fileActions.ts';
 import type { Host } from './host';
 
 export const COPY_LINK_URL_MENU_ID = 'copyLinkUrl';
@@ -40,13 +40,13 @@ export function isCopyableLinkUrl(url: string | null | undefined): url is string
   return typeof url === 'string' && url.trim().length > 0;
 }
 
-function diskLink(host: Host, url: string | null | undefined) {
+function diskLink(host: Host, url: string | null | undefined, os?: string) {
   if (!isCopyableLinkUrl(url)) return;
   try {
     const link = host.markdownLink(url);
     if (link.kind !== 'disk') return;
     const path = Buffer.from(link.pathBytes, 'base64').toString('utf8');
-    const directory = /(?:^|[\\/])\.{1,2}$|[\\/]$/.test(path);
+    const directory = /(?:^|[\\/])\.{1,2}$|[\\/]$/.test(path) || isMacOsAppBundlePath(path, os);
     return { pathBytes: link.pathBytes, directory };
   } catch {
     // The native parser rejects unsupported schemes and non-local file authorities.
@@ -59,9 +59,10 @@ export function linkFileActions(
   idiom: string,
   sessionId: string | undefined,
   url: string | null | undefined,
+  os?: string,
 ): FileActions {
   if (!host || !sessionId || !localDesktop(host, idiom)) return {};
-  const link = diskLink(host, url);
+  const link = diskLink(host, url, os);
   if (!link) return {};
   const { pathBytes, directory } = link;
   const resolve = () => host.query('agent', 'resolveFileLink', { sessionId, pathBytes });
@@ -77,6 +78,7 @@ export function markdownFileMenu(
   host: Host,
   markdown: string | null | undefined,
   parse: (text: string) => TextViewDocument,
+  os?: string,
 ): 'none' | 'reveal' | 'openAndReveal' {
   if (!markdown || !/\][(:]|<(?:file:\/\/|a\s)/i.test(markdown)) return 'none';
   let hasDisk = false;
@@ -84,7 +86,7 @@ export function markdownFileMenu(
   let canOpen = Boolean(host.openWorkspaceFile);
   visitDocumentLinks(parse(markdown), (node) => {
     if (hasOther || node.type !== 'link' || !isCopyableLinkUrl(node.url)) return;
-    const link = diskLink(host, node.url);
+    const link = diskLink(host, node.url, os);
     if (!link) {
       hasOther = true;
       return;
