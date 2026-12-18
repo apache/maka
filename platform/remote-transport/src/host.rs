@@ -40,7 +40,12 @@ use tokio_util::sync::CancellationToken;
 
 pub type PeerStreamIngress = mpsc::Receiver<AuthenticatedPeerStream>;
 
+type AlpnHandler = Box<
+    dyn Fn(Connection) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync,
+>;
+
 pub struct HostPeerTransport {
+    protocols: HashMap<Vec<u8>, AlpnHandler>,
     peer: Arc<PeerEndpoint>,
     host: Arc<Host>,
     revoked: broadcast::Receiver<PeerId>,
@@ -75,6 +80,7 @@ impl HostPeerTransport {
         )
         .await?;
         Ok(Self {
+            protocols: HashMap::new(),
             peer: Arc::new(peer),
             host: host.clone(),
             revoked,
@@ -82,6 +88,22 @@ impl HostPeerTransport {
             pairing_timeout: Duration::from_secs(120),
             admission: Admission::PairingWindow,
         })
+    }
+
+    pub fn with_alpn<F, Fut>(mut self, alpn: &[u8], handler: F) -> Result<Self>
+    where
+        F: Fn(Connection) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        if matches!(alpn, HOST_ALPN | PAIRING_INFO_ALPN) || self.protocols.contains_key(alpn) {
+            return Err("ALPN already registered".into());
+        }
+        self.protocols
+            .insert(alpn.to_vec(), Box::new(move |conn| Box::pin(handler(conn))));
+        let mut alpns = vec![PAIRING_INFO_ALPN.to_vec(), HOST_ALPN.to_vec()];
+        alpns.extend(self.protocols.keys().cloned());
+        self.peer.endpoint.set_alpns(alpns);
+        Ok(self)
     }
 
     pub fn with_connection_limits(mut self, max: NonZeroUsize, pairing_timeout: Duration) -> Self {
@@ -141,6 +163,7 @@ impl HostPeerTransport {
     ) -> Result<()> {
         let mut pending = JoinSet::new();
         let mut streams = JoinSet::new();
+        let mut protocols = JoinSet::new();
         let (observe, observations) = mpsc::channel(16);
         let observe_stop = CancellationToken::new();
         let mut observer = JoinSet::new();
@@ -214,6 +237,12 @@ impl HostPeerTransport {
                                 continue;
                             }
                         };
+                        if !matches!(conn.alpn(), HOST_ALPN | PAIRING_INFO_ALPN) {
+                            if let Some(handler) = self.protocols.get(conn.alpn()) {
+                                protocols.spawn(handler(conn));
+                            }
+                            continue;
+                        }
                         let canonical = hex::encode(conn.remote_id().as_bytes());
                         let client_key = match parse_peer_id(&canonical) {
                             Ok(key) => key,
@@ -254,8 +283,13 @@ impl HostPeerTransport {
                             }
                         }
                     }
+                    Some(outcome) = protocols.join_next() => {
+                        if let Err(error) = outcome? {
+                            tracing::debug!(%error, "peer protocol handler failed");
+                        }
+                    }
                     incoming = self.peer.endpoint.accept() => match incoming {
-                        Some(incoming) if pending.len() + streams.len() >= self.max_connections.get() => {
+                        Some(incoming) if pending.len() + streams.len() + protocols.len() >= self.max_connections.get() => {
                             incoming.refuse();
                         }
                         Some(incoming) => {
@@ -277,6 +311,7 @@ impl HostPeerTransport {
         let withdraw = self.host.set_native_relays(Vec::new());
         self.peer.close().await;
         pending.shutdown().await;
+        protocols.shutdown().await;
         let drained: Result<()> = async {
             while let Some(outcome) = streams.join_next().await {
                 outcome?;
