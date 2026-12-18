@@ -869,6 +869,17 @@ impl Owner {
                 validate_id(&source_room_id)?;
                 validate_id(&source_message_id)?;
                 validate_id(&target_session_id)?;
+                let author = match author {
+                    RoomAuthor::Human => RoomAuthor::RemoteHuman {
+                        root_id: inbox.source_root.clone(),
+                    },
+                    RoomAuthor::Remote { .. } | RoomAuthor::RemoteHuman { .. } => author,
+                    RoomAuthor::Session { .. }
+                    | RoomAuthor::GuestHuman { .. }
+                    | RoomAuthor::GuestAgent { .. } => {
+                        return Err("cross_root_invalid_room_author".into());
+                    }
+                };
                 if self
                     .rooms()?
                     .exists(&target_session_id)
@@ -973,7 +984,9 @@ impl Owner {
                             root_id: inbox.source_root.clone(),
                             session_id: caller.session_id,
                         },
-                        None => RoomAuthor::Human,
+                        None => RoomAuthor::RemoteHuman {
+                            root_id: inbox.source_root.clone(),
+                        },
                     };
                     return self
                         .send_room_relay(

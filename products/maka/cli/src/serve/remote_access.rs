@@ -26,6 +26,7 @@ mod web_gateway;
 
 use super::{BackgroundRouting, ReadyRouting, root_routes::DirectoryRouter};
 use crate::server::{Membership, enroll};
+use maka_cli::room_protocol::{GuestRooms, RoomHome};
 use maka_host_runtime::{
     HostError,
     application::host::{
@@ -75,7 +76,60 @@ pub(super) struct PublicRelay {
     pub(super) force_relay_only: bool,
 }
 
+#[derive(Clone)]
+struct RoomListener {
+    socket: Arc<Path>,
+    data: maka_event_log::root_store::DataWriter,
+    home: Arc<tokio::sync::OnceCell<RoomHome>>,
+}
+
+impl RoomListener {
+    fn attach(
+        &self,
+        host: &Arc<Host>,
+        transport: HostPeerTransport,
+    ) -> Result<HostPeerTransport, HostError> {
+        let rooms = self.clone();
+        let host = host.clone();
+        transport.with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
+            let rooms = rooms.clone();
+            let host = host.clone();
+            async move {
+                let home = rooms
+                    .home
+                    .get_or_try_init(|| async {
+                        let mut client =
+                            maka_host_runtime::application::host::Client::connect_internal(
+                                &rooms.socket,
+                                host.epoch(),
+                            )
+                            .await?;
+                        let namespace = client
+                            .catalogue()
+                            .select(maka_agent_api::EXPORT)?
+                            .description()
+                            .provider
+                            .clone();
+                        let deployment = client.source().deployment;
+                        client.close().await?;
+                        Ok::<_, HostError>(RoomHome::new(
+                            host,
+                            rooms.data.clone(),
+                            maka_agent_facts::durable::RunOwner {
+                                deployment,
+                                namespace,
+                            },
+                        ))
+                    })
+                    .await?;
+                home.clone().serve(connection).await
+            }
+        })
+    }
+}
+
 struct Public {
+    rooms: RoomListener,
     config: watch::Sender<Arc<PublicRelay>>,
     initial: Option<HostPeerTransport>,
 }
@@ -84,12 +138,17 @@ impl Public {
     fn current(&self) -> Arc<PublicRelay> {
         self.config.borrow().clone()
     }
-    async fn load(host: &Host, relay: Option<(HostPeerTransport, PublicRelay)>) -> Self {
+    async fn load(
+        host: &Host,
+        rooms: RoomListener,
+        relay: Option<(HostPeerTransport, PublicRelay)>,
+    ) -> Self {
         let (initial, config) = match relay {
             Some((transport, config)) => (Some(transport), config),
             None => (None, Self::saved(host).await),
         };
         Self {
+            rooms,
             config: watch::channel(Arc::new(config)).0,
             initial,
         }
@@ -133,7 +192,15 @@ pub(super) async fn supervise(
     let loaded_builtin = builtin_server::load_config(host.root_owner().canonical_path()).await;
     let saved_builtin = loaded_builtin.as_ref().cloned().unwrap_or_default();
     let mut active_builtin_config = saved_builtin.clone();
-    let mut public = Public::load(host, routing.relay).await;
+    let data = product.store.data_writer()?;
+    let guests = GuestRooms::new(data.clone(), host.root_owner().canonical_path().to_owned());
+    guests.resume().await?;
+    let rooms = RoomListener {
+        socket: socket.into(),
+        data,
+        home: Default::default(),
+    };
+    let mut public = Public::load(host, rooms, routing.relay).await;
     let sync = async |membership, public: &mut Public| {
         start_sync(
             product,
@@ -993,6 +1060,7 @@ async fn start_unmanaged(
         return (Directory::None(None), Some(error.to_string()));
     }
     let running = start_public(
+        &public.rooms,
         host,
         ingress,
         stop,
@@ -1062,6 +1130,7 @@ fn remote_transport_to_update(transport: RemoteTransport) -> RemoteAccessUpdate 
 }
 
 fn start_public(
+    rooms: &RoomListener,
     host: &Arc<Host>,
     ingress: &mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
@@ -1086,6 +1155,7 @@ fn start_public(
         host.stop_remote_path(PathSource::ManualPublic);
         return None;
     }
+    let rooms = rooms.clone();
     let initial = initial.filter(|_| relays.len() == config.relays.len());
     let cancel = stop.child_token();
     host.start_remote_path(PathSource::ManualPublic);
@@ -1112,7 +1182,7 @@ fn start_public(
                 () = cancel.cancelled() => {host.stop_remote_path(PathSource::ManualPublic);return Ok(());},
                 result = bind => result,
             };
-            let result = match transport {
+            let result = match transport.and_then(|transport| rooms.attach(&host, transport)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ManualPublic, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |peer, sas| {
@@ -1148,6 +1218,7 @@ async fn start_sync(
     match membership.client().await {
         Ok(client) => {
             host.start_remote_path(PathSource::ServerDefault);
+            let rooms = public.rooms.clone();
             let config = public.config.subscribe();
             let initial = public.initial.take();
             let cancel = stop.child_token();
@@ -1163,6 +1234,7 @@ async fn start_sync(
                     tokio::join!(
                         async {
                             sync_directory(
+                                &rooms,
                                 &host,
                                 &client,
                                 membership.clone(),
@@ -1220,6 +1292,7 @@ async fn start_sync(
 }
 
 async fn sync_directory(
+    rooms: &RoomListener,
     host: &Arc<Host>,
     client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: Membership,
@@ -1257,6 +1330,7 @@ async fn sync_directory(
     let mut manual: Option<Running> = if membership.ephemeral && !initial_public.relays.is_empty() {
         host.stop_remote_path(PathSource::ServerDefault);
         transport = start_public(
+            rooms,
             host,
             &ingress,
             stop,
@@ -1268,6 +1342,7 @@ async fn sync_directory(
         None
     } else {
         start_public(
+            rooms,
             host,
             &ingress,
             stop,
@@ -1292,7 +1367,7 @@ async fn sync_directory(
                     host.remote_path_error(PathSource::ManualPublic, error.to_string());
                 }
                 host.stop_remote_path(PathSource::ServerDefault);
-                transport = start_public(host, &ingress, stop, &router, next, None, &[]);
+                transport = start_public(rooms, host, &ingress, stop, &router, next, None, &[]);
             } else {
                 if let Some(previous) = manual.take()
                     && let Err(error) = previous.stop().await
@@ -1300,6 +1375,7 @@ async fn sync_directory(
                     host.remote_path_error(PathSource::ManualPublic, error.to_string());
                 }
                 manual = start_public(
+                    rooms,
                     host,
                     &ingress,
                     stop,
@@ -1418,6 +1494,7 @@ async fn sync_directory(
                 if transport.is_none() {
                     host.stop_remote_path(PathSource::ServerDefault);
                     transport = start_public(
+                        rooms,
                         host,
                         &ingress,
                         stop,
@@ -1454,6 +1531,7 @@ async fn sync_directory(
                     previous.stop().await?;
                 }
                 manual = start_public(
+                    rooms,
                     host,
                     &ingress,
                     stop,
@@ -1467,6 +1545,7 @@ async fn sync_directory(
                 let config = public.borrow().clone();
                 let relays = membership.relays()?;
                 transport = Some(start_joined(
+                    rooms,
                     host,
                     relays,
                     config.relay_only
@@ -1614,6 +1693,7 @@ async fn sync_directory(
 }
 
 fn start_joined(
+    rooms: &RoomListener,
     host: &Arc<Host>,
     relays: Vec<Relay>,
     relay_only: bool,
@@ -1623,6 +1703,7 @@ fn start_joined(
     client: maka_remote_transport::maka_server::MakaServerClient,
     host_token: String,
 ) -> Running {
+    let rooms = rooms.clone();
     let cancel = stop.child_token();
     let task = tokio::spawn({
         let host = host.clone();
@@ -1635,7 +1716,7 @@ fn start_joined(
                     result.and_then(|transport| transport.require_directory_grant(client, host_token))
                 },
             };
-            let result = match transport {
+            let result = match transport.and_then(|transport| rooms.attach(&host, transport)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |_, _| {}).await;

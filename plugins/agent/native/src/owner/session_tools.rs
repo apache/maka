@@ -2008,15 +2008,13 @@ fn fact_to_room_post_entry(
     names: &std::collections::HashMap<String, String>,
 ) -> RoomPostEntry {
     let author_name = match &m.author {
-        RoomAuthor::Human => Some("Human".to_owned()),
-        RoomAuthor::Remote {
-            root_id,
-            session_id,
-        } => Some(format!("{root_id}/{session_id}")),
+        RoomAuthor::GuestHuman { display_name, .. }
+        | RoomAuthor::GuestAgent { display_name, .. } => Some(display_name.clone()),
         RoomAuthor::Session { execution } => names
             .get(&execution.session_id)
             .cloned()
             .or_else(|| Some(execution.session_id.clone())),
+        author => Some(author.to_string()),
     };
     let attachments = m
         .content
@@ -2101,17 +2099,13 @@ fn format_room_post_markdown(
 ) -> String {
     let mut out = String::new();
     let author = match &post.author {
-        RoomAuthor::Human => "Human".to_owned(),
-        RoomAuthor::Remote {
-            root_id,
-            session_id,
-        } => format!("{root_id}/{session_id}"),
         RoomAuthor::Session { execution } => match &post.author_name {
             Some(name) if name != &execution.session_id => {
                 format!("{name} ({})", execution.session_id)
             }
             _ => format!("Agent {}", execution.session_id),
         },
+        author => author.to_string(),
     };
     let ts = format_utc_millis(post.at);
     out.push_str(&format!(
@@ -2176,6 +2170,12 @@ fn format_room_post_markdown(
                     .iter()
                     .map(|a| match a {
                         RoomActor::Human => "Human".to_owned(),
+                        RoomActor::GuestHuman { membership_id } => {
+                            format!("Guest human ({membership_id})")
+                        }
+                        RoomActor::GuestAgent { membership_id } => {
+                            format!("Guest agent ({membership_id})")
+                        }
                         RoomActor::Session { session_id } => names
                             .get(session_id)
                             .cloned()

@@ -19,6 +19,7 @@
 
 pub mod directory;
 mod identity;
+pub mod room_invite;
 
 pub use identity::{DeviceIdentity, DevicePublicKey, parse_peer_id};
 

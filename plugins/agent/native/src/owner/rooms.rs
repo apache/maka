@@ -355,7 +355,13 @@ impl Owner {
                     hop_count,
                     ..
                 }) if root_id.is_some()
-                    || matches!(author, RoomAuthor::Remote { .. })
+                    || matches!(
+                        author,
+                        RoomAuthor::Remote { .. }
+                            | RoomAuthor::RemoteHuman { .. }
+                            | RoomAuthor::GuestAgent { .. }
+                            | RoomAuthor::GuestHuman { .. }
+                    )
                     || room_id.is_none_or(|room| room == session_id) =>
                 {
                     *latest = Some(hop_count.unwrap_or(0));
@@ -661,15 +667,11 @@ impl Owner {
         base_forwarded.display_text = Some(input.message.clone());
         if let Some(replied) = &replied {
             let replied_author = match &replied.author {
-                RoomAuthor::Human => "Human".to_owned(),
-                RoomAuthor::Remote {
-                    root_id,
-                    session_id,
-                } => format!("{root_id}/{session_id}"),
                 RoomAuthor::Session { execution } => names
                     .get(execution.session_id.as_str())
                     .map(|m| format!("{} ({})", m.title, execution.session_id))
                     .unwrap_or_else(|| execution.session_id.clone()),
+                author => author.to_string(),
             };
             let quote_text = if replied.deleted_at.is_some() {
                 "[Deleted message]".to_owned()
@@ -1145,7 +1147,6 @@ fn format_author_label(
     names: &HashMap<&str, &RoomMember>,
 ) -> String {
     match author {
-        RoomAuthor::Human => "Human".to_owned(),
         RoomAuthor::Remote {
             root_id,
             session_id,
@@ -1178,6 +1179,7 @@ fn format_author_label(
             }
             None => execution.session_id.clone(),
         },
+        author => author.to_string(),
     }
 }
 

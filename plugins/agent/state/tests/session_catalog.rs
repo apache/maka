@@ -970,6 +970,123 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
 }
 
 #[tokio::test]
+async fn room_guests_have_distinct_reactions_and_can_only_mutate_their_own_posts() {
+    use maka_agent_facts::room::{RoomActor, RoomAuthor, RoomReaction};
+    use maka_agent_state::room::{Post, RoomStore};
+    use maka_event_log::StoreError;
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner);
+    create_session(&root, "s_room", "Room", 1_000, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+
+    let human = RoomActor::GuestHuman {
+        membership_id: "one".into(),
+    };
+    let agent = RoomActor::GuestAgent {
+        membership_id: "one".into(),
+    };
+    let other = RoomActor::GuestHuman {
+        membership_id: "two".into(),
+    };
+    let posts = [
+        ("owner", RoomAuthor::Human, RoomActor::Human),
+        (
+            "human",
+            RoomAuthor::GuestHuman {
+                membership_id: "one".into(),
+                display_name: "Sam".into(),
+            },
+            human,
+        ),
+        (
+            "agent",
+            RoomAuthor::GuestAgent {
+                membership_id: "one".into(),
+                display_name: "Sam".into(),
+            },
+            agent,
+        ),
+        (
+            "other",
+            RoomAuthor::GuestHuman {
+                membership_id: "two".into(),
+                display_name: "Sam".into(),
+            },
+            other,
+        ),
+    ];
+    for (i, (id, author, actor)) in posts.iter().enumerate() {
+        data.write(rooms.post_statement(Post {
+            session: "s_room".into(),
+            id: (*id).into(),
+            at: UnixMillis(1_100 + i as i64),
+            author: author.clone(),
+            content: serde_json::from_value(json!({"text": "original"})).unwrap(),
+            reply_to: None,
+            mentions: vec![],
+            deliveries: vec![],
+            published_evidence: vec![],
+        }))
+        .await
+        .unwrap();
+        data.write(rooms.react_statement(
+            "s_room".into(),
+            "owner".into(),
+            actor.clone(),
+            "👀".into(),
+            Some(true),
+            UnixMillis(1_200 + i as i64),
+        ))
+        .await
+        .unwrap();
+    }
+    let owner_post = rooms.get("s_room", "owner").await.unwrap().unwrap();
+    assert_eq!(
+        owner_post.reactions,
+        [RoomReaction {
+            emoji: "👀".into(),
+            actors: posts.iter().map(|(_, _, actor)| actor.clone()).collect(),
+        }]
+    );
+    for (id, author, sender) in &posts {
+        let edit = |actor| {
+            rooms.edit_message_statement(
+                "s_room".into(),
+                (*id).into(),
+                actor,
+                "edited".into(),
+                UnixMillis(1_300),
+            )
+        };
+        let delete = |actor| {
+            rooms.delete_message_statement("s_room".into(), (*id).into(), actor, UnixMillis(1_400))
+        };
+        for (_, _, guest) in &posts[1..] {
+            if guest != sender {
+                assert!(matches!(
+                    data.write(edit(guest.clone())).await,
+                    Err(StoreError::InvalidTransition(_))
+                ));
+                assert!(matches!(
+                    data.write(delete(guest.clone())).await,
+                    Err(StoreError::InvalidTransition(_))
+                ));
+            }
+        }
+        let edited = data.write(edit(sender.clone())).await.unwrap();
+        assert_eq!(&edited.author, author);
+        assert_eq!(edited.content.text, "edited");
+        let deleted = data.write(delete(sender.clone())).await.unwrap();
+        assert_eq!(deleted.deleted_at, Some(1_400));
+    }
+}
+
+#[tokio::test]
 async fn revision_by_id_and_room_revision_track_room_amendments() {
     let dir = tempdir().unwrap();
     let (root, _store, owner) = open_test_root(dir.path()).await;

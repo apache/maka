@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use crate::{Result, TlsTrust, tls};
+use crate::{ROOM_ALPN, Result, TlsTrust, tls};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
@@ -33,7 +33,7 @@ use iroh_relay::{
 };
 use maka_remote_pairing::{
     DeviceIdentity, DevicePublicKey, RelayEndpoint, SAS_EXPORTER_LABEL, SignedPairingTicket,
-    derive_handshake_sas, parse_peer_id,
+    derive_handshake_sas, parse_peer_id, room_invite::RoomRoutes,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -176,6 +176,16 @@ impl PeerEndpoint {
         Self::bind_alpn(identity, &[], false, alpns).await
     }
 
+    pub async fn bind_room(identity: &DeviceIdentity, routes: &RoomRoutes) -> Result<Self> {
+        routes.validate()?;
+        let relays = routes
+            .relays
+            .iter()
+            .map(|route| Relay::new(route, None, None))
+            .collect::<Result<Vec<_>>>()?;
+        Self::bind(identity, &relays, routes.direct_addrs.is_empty()).await
+    }
+
     pub async fn bind_alpn(
         identity: &DeviceIdentity,
         relays: &[Relay],
@@ -256,6 +266,25 @@ impl PeerEndpoint {
 
     pub async fn connect_addr(&self, target: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
         Ok(self.endpoint.connect(target, alpn).await?)
+    }
+
+    pub async fn connect_room(&self, peer_id: &str, routes: &RoomRoutes) -> Result<Connection> {
+        let key = parse_peer_id(peer_id)?;
+        let mut target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
+            .with_addrs(routes.direct_addrs.iter().copied().map(TransportAddr::Ip));
+        for route in &routes.relays {
+            let url = route.url.parse::<RelayUrl>()?;
+            if self.routes.get(&url) != Some(route) {
+                return Err("room relay does not match the configured endpoint".into());
+            }
+            target = target.with_relay_url(url);
+        }
+        let dial = self.connect_addr(target, ROOM_ALPN);
+        if routes.direct_addrs.is_empty() {
+            self.with_relay_auth(dial).await
+        } else {
+            dial.await
+        }
     }
 
     fn require_relays(&self) -> Result<()> {

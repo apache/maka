@@ -210,3 +210,105 @@ fn identity_survives_restart_with_a_canonical_id_and_private_permissions() {
         ));
     }
 }
+
+#[test]
+fn room_invites_authenticate_routes_mode_and_expiry_separately_from_pairing() {
+    use maka_remote_pairing::room_invite::{RoomInvite, RoomMode, RoomRoutes};
+    use sha2::{Digest, Sha256};
+
+    let host = identity(1);
+    let issue = |routes| {
+        RoomInvite::issue(
+            &host,
+            "room-1".into(),
+            "讨论".into(),
+            "Host".into(),
+            "home_1".into(),
+            RoomMode::ChatOnly,
+            routes,
+            100,
+            99,
+        )
+    };
+    let direct = RoomRoutes {
+        relays: vec![],
+        direct_addrs: vec!["127.0.0.1:1234".parse().unwrap()],
+    };
+    let relays = payload(&host).relays;
+    let mixed = RoomRoutes {
+        relays: relays.clone(),
+        ..direct.clone()
+    };
+    let relay = RoomRoutes {
+        relays,
+        direct_addrs: vec![],
+    };
+    for routes in [direct, relay.clone(), mixed] {
+        let (invite, uri) = issue(routes).unwrap();
+        let parsed = RoomInvite::parse(&uri, 99).unwrap();
+        assert_eq!(parsed, invite);
+        assert_eq!(parsed.home_peer_id, host.public_key().to_string());
+        assert_eq!(parsed.mode.as_str(), "chat_only");
+        assert_eq!(
+            parsed.secret_hash().as_slice(),
+            Sha256::digest(parsed.redeem_secret.as_bytes()).as_slice()
+        );
+        assert!(!format!("{parsed:?}").contains(&parsed.redeem_secret));
+        assert!(matches!(
+            RoomInvite::parse(&uri, 100),
+            Err(PairingError::Expired)
+        ));
+        assert!(RoomInvite::parse(&format!("{uri}&extra=1"), 99).is_err());
+        assert!(SignedPairingTicket::parse_and_verify_uri(&uri, 99).is_err());
+        let again = issue(parsed.routes).unwrap().0;
+        assert_ne!(again.invite_id, invite.invite_id);
+        assert_ne!(again.redeem_secret, invite.redeem_secret);
+
+        let prefix = "maka://room-invite/v1?payload=";
+        let bytes = URL_SAFE_NO_PAD
+            .decode(uri.strip_prefix(prefix).unwrap())
+            .unwrap();
+        let (signature, payload) = bytes.split_at(64);
+        let mut altered = invite;
+        altered.mode = RoomMode::Collaborate;
+        for forged in [
+            [host.sign_enrollment(payload).as_slice(), payload].concat(),
+            [signature, &serde_json::to_vec(&altered).unwrap()].concat(),
+        ] {
+            assert!(matches!(
+                RoomInvite::parse(&format!("{prefix}{}", URL_SAFE_NO_PAD.encode(forged)), 99),
+                Err(PairingError::Signature)
+            ));
+        }
+    }
+
+    assert!(
+        issue(RoomRoutes {
+            relays: vec![],
+            direct_addrs: vec![]
+        })
+        .is_err()
+    );
+    for invalid in [
+        "127.0.0.1:0",
+        "0.0.0.0:1",
+        "[::]:1",
+        "[::ffff:0.0.0.0]:1",
+        "224.0.0.1:1",
+        "255.255.255.255:1",
+    ] {
+        let mut routes = relay.clone();
+        routes.direct_addrs.push(invalid.parse().unwrap());
+        assert!(issue(routes).is_err(), "{invalid}");
+    }
+    for invalid in [
+        "https://host?token=secret",
+        "https://user:password@host",
+        "https://0.0.0.0",
+        "ws://host",
+    ] {
+        let mut routes = relay.clone();
+        routes.relays[0].url = invalid.into();
+        assert!(issue(routes).is_err(), "{invalid}");
+    }
+}

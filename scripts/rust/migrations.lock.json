@@ -401,6 +401,10 @@
       "plugins/agent/state/migrations/0101_computer_capabilities.sql": {
         "version": 101,
         "sha384": "3f2b959aef06698744802e11475ebfde6cd60ec557ea38deac95c1401bbb28e86dc8844bdaf4f8210f1802a5b1924d4d"
+      },
+      "plugins/agent/state/migrations/0102_room_invites.sql": {
+        "version": 102,
+        "sha384": "f9c8377866260c0b9cdb2198f5666316d3bede990c0535a2f8275376d26da614e64f8226e0a4fdc3452e10d8417a4814"
       }
     },
     "checkpoint-repository": {

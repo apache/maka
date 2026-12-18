@@ -63,6 +63,9 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   const author = message.author;
   switch (author.kind) {
     case 'human':
+    case 'remote_human':
+    case 'guest_human':
+    case 'guest_agent':
       return null;
     case 'session':
       return author.execution.sessionId;
@@ -71,8 +74,26 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   }
 }
 
+function roomAuthorKey(message: AgentRoomMessage): string {
+  const author = message.author;
+  switch (author.kind) {
+    case 'human':
+      return 'human';
+    case 'remote_human':
+      return `remote_human:${author.rootId}`;
+    case 'guest_human':
+      return `guest_human:${author.membershipId}`;
+    case 'guest_agent':
+      return `guest_agent:${author.membershipId}`;
+    case 'session':
+      return `session:${author.execution.sessionId}`;
+    case 'remote':
+      return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+  }
+}
+
 export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  return roomAuthorSession(a) === roomAuthorSession(b);
+  return roomAuthorKey(a) === roomAuthorKey(b);
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;

@@ -17,6 +17,10 @@
  * under the License.
  */
 
+pub mod guest;
+pub mod invite;
+pub mod projection;
+
 use crate::store::invalid;
 use maka_agent_facts::{
     durable::{RunOwner, Terminal, UnixMillis},
@@ -804,7 +808,7 @@ impl Statement for EditMessageStatement {
         }
         if !can_mutate_message(&existing.author, &self.actor) {
             return Err(invalid(
-                "Only the author or a human user may edit this Room message",
+                "Only the author or the Room owner may edit this Room message",
             ));
         }
         if self.text.trim().is_empty()
@@ -872,7 +876,7 @@ impl Statement for DeleteMessageStatement {
         };
         if !can_mutate_message(&existing.author, &self.actor) {
             return Err(invalid(
-                "Only the author or a human user may delete this Room message",
+                "Only the author or the Room owner may delete this Room message",
             ));
         }
         if existing.deleted_at.is_some() {
@@ -933,7 +937,19 @@ fn can_mutate_message(author: &RoomAuthor, actor: &RoomActor) -> bool {
         (RoomAuthor::Session { execution }, RoomActor::Session { session_id }) => {
             execution.session_id == *session_id
         }
-        (RoomAuthor::Human | RoomAuthor::Remote { .. }, RoomActor::Session { .. }) => false,
+        (
+            RoomAuthor::GuestHuman { membership_id, .. },
+            RoomActor::GuestHuman {
+                membership_id: actor_id,
+            },
+        )
+        | (
+            RoomAuthor::GuestAgent { membership_id, .. },
+            RoomActor::GuestAgent {
+                membership_id: actor_id,
+            },
+        ) => membership_id == actor_id,
+        _ => false,
     }
 }
 
@@ -1698,7 +1714,7 @@ fn enrich_messages(
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (actor_key, emoji) = row?;
-            let actor = RoomActor::from_storage_key(&actor_key);
+            let actor = RoomActor::from_storage_key(&actor_key).map_err(invalid)?;
             if let Some(&idx) = reaction_index.get(&emoji) {
                 reactions[idx].actors.push(actor);
             } else {
