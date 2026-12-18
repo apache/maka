@@ -106,7 +106,12 @@ import {
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
-import { markSessionRead, watchSideQuestions, type ScopedSession } from '../../state/sessions';
+import {
+  markSessionRead,
+  scopedBots,
+  watchSideQuestions,
+  type ScopedSession,
+} from '../../state/sessions';
 import {
   createSideDraft,
   sideDraftAnchor,
@@ -131,6 +136,7 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
+import { resolveChatSubtitleLine, showChatFilesEntry } from './chatWorkspaceChrome';
 import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
@@ -803,16 +809,30 @@ export function ChatScreen(
       : session().title;
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
-  const subtitleLine = () => {
-    if (ctrl.forking()) return tr('Creating fork…');
-    if (pending) return pending.request.main.session.title;
-    const main = props.mainChat;
-    if (main) return tr('Side Question · {title}', { title: main.session.title });
-    if (side()) return tr('Side Question');
-    const workspace =
-      session().workspace?.path?.split('/').filter(Boolean).pop() || tr('Default workspace');
-    return savedHosts().length > 1 ? hostName() + ' · ' + workspace : workspace;
-  };
+  const isBot = computed(
+    () =>
+      ctrl.isBot() ||
+      scopedBots().some(
+        (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
+      ),
+  );
+  const subtitleLine = () =>
+    resolveChatSubtitleLine({
+      forking: ctrl.forking(),
+      pendingMainTitle: pending?.request.main.session.title,
+      mainChatTitle: props.mainChat?.session.title,
+      side: side(),
+      isBot: isBot(),
+      hostName: hostName(),
+      workspacePath: session().workspace?.path,
+      multiHost: savedHosts().length > 1,
+      labels: {
+        creatingFork: tr('Creating fork…'),
+        sideQuestion: tr('Side Question'),
+        sideQuestionWithTitle: (title) => tr('Side Question · {title}', { title }),
+        defaultWorkspace: tr('Default workspace'),
+      },
+    });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const turns = computed(() => groupHistoryTurns(ctrl.chunks()));
   const hasMoreBefore = ctrl.hasMoreBefore;
@@ -930,7 +950,9 @@ export function ChatScreen(
     inputRef?.blur();
   };
   const composerCommands = () => [
-    { trigger: navigationTriggers.files, title: tr('Files'), run: openFiles },
+    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).composerCommand
+      ? [{ trigger: navigationTriggers.files, title: tr('Files'), run: openFiles }]
+      : []),
     {
       trigger: navigationTriggers.latest,
       title: tr('Latest'),
@@ -1896,7 +1918,7 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
-    if (!props.onOpenProjectFiles) return;
+    if (isBot() || !props.onOpenProjectFiles) return;
     closeSearch();
     inputRef?.blur();
     props.onOpenProjectFiles({
@@ -2280,7 +2302,9 @@ export function ChatScreen(
           icon: 'magnifyingglass',
           disabled: dictation.active(),
         },
-        { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem
+          ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
+          : []),
         ...(previewAction ? [previewAction] : []),
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
@@ -2364,6 +2388,7 @@ export function ChatScreen(
     closeSearch();
     switch (id) {
       case 'files':
+        if (isBot()) return;
         return openFiles();
       case computerAction()?.id:
         computer.set(computer() ? null : previewRun());
@@ -2420,14 +2445,25 @@ export function ChatScreen(
       sideDraft || selection.active()
         ? []
         : [
-            ctrl.isRoom()
-              ? { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openDetails }
-              : {
-                  key: 'files',
-                  symbol: 'folder',
-                  label: tr('Files & Changes'),
-                  onPress: openFiles,
-                },
+            ...(ctrl.isRoom()
+              ? [
+                  {
+                    key: 'info',
+                    symbol: 'info.circle',
+                    label: tr('Room info'),
+                    onPress: openDetails,
+                  },
+                ]
+              : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
+                ? [
+                    {
+                      key: 'files',
+                      symbol: 'folder',
+                      label: tr('Files & Changes'),
+                      onPress: openFiles,
+                    },
+                  ]
+                : []),
             ...(canBringBack()
               ? [
                   {
@@ -2455,18 +2491,20 @@ export function ChatScreen(
   }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      <Button
-        accessibilityLabel={tr('Files & Changes')}
-        style={{
-          minWidth: spacing.rowMinHeight,
-          minHeight: spacing.rowMinHeight,
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-        onPress={openFiles}
-      >
-        <Icon name="folder" color={token('glass-accent')} size={20} />
-      </Button>
+      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem}>
+        <Button
+          accessibilityLabel={tr('Files & Changes')}
+          style={{
+            minWidth: spacing.rowMinHeight,
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          onPress={openFiles}
+        >
+          <Icon name="folder" color={token('glass-accent')} size={20} />
+        </Button>
+      </If>
       <If when={canBringBack()}>
         <Button
           accessibilityLabel={bringBackLabel()}
@@ -3891,10 +3929,10 @@ export function ChatScreen(
                     style={{
                       opacity:
                         !dropHint() &&
-                        folded() &&
                         !foldedStatus() &&
                         hostOnline() &&
-                        !ctrl.forking()
+                        !ctrl.forking() &&
+                        (folded() || !subtitleLine())
                           ? 0
                           : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
@@ -4347,38 +4385,44 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <View
-                  role="button"
-                  accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
-                  hitSlop={{ top: 4, bottom: 4 }}
-                  onPress={openFiles}
-                  activeStyle={
-                    hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                <If
+                  when={
+                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).keyboardAccessory
                   }
-                  style={{
-                    ...glassSurfaceStyle(18, { interactive: true }),
-                    minWidth: 44,
-                    minHeight: 36,
-                    paddingHorizontal: 10,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 5,
-                  }}
                 >
-                  <Icon name="diff" color={token('glass-foreground')} size={14} />
-                  <If when={!iconOnlyAccessory()}>
-                    <Text
-                      style={{
-                        ...type.caption,
-                        fontWeight: '600',
-                        color: token('glass-foreground'),
-                      }}
-                    >
-                      {tr('Changes')}
-                    </Text>
-                  </If>
-                </View>
+                  <View
+                    role="button"
+                    accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
+                    hitSlop={{ top: 4, bottom: 4 }}
+                    onPress={openFiles}
+                    activeStyle={
+                      hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                    }
+                    style={{
+                      ...glassSurfaceStyle(18, { interactive: true }),
+                      minWidth: 44,
+                      minHeight: 36,
+                      paddingHorizontal: 10,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
+                    }}
+                  >
+                    <Icon name="diff" color={token('glass-foreground')} size={14} />
+                    <If when={!iconOnlyAccessory()}>
+                      <Text
+                        style={{
+                          ...type.caption,
+                          fontWeight: '600',
+                          color: token('glass-foreground'),
+                        }}
+                      >
+                        {tr('Changes')}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
 
                 <View
                   role="button"

@@ -3218,6 +3218,7 @@ mod tests {
 
     struct Harness {
         _dir: tempfile::TempDir,
+        home: std::path::PathBuf,
         config: Arc<ConfigurationStore>,
         store: Arc<RootStore>,
         deployment: Uuid,
@@ -3237,6 +3238,8 @@ mod tests {
 
         async fn new_with_options(mock: &MockAiServer, interactive: bool) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("create isolated home");
             let root = Arc::new(
                 RootOwner::create(
                     &dir.path().join("root"),
@@ -3394,6 +3397,7 @@ mod tests {
                 "configuration": {
                     "values": {
                         "bot": true,
+                        "assistant": { "home": home.to_string_lossy() },
                         "permissions": { "access": "read_only", "requestPermissions": false },
                         "tools": tools
                     }
@@ -3485,6 +3489,7 @@ mod tests {
             .expect("serialize backend preference");
             Self {
                 _dir: dir,
+                home,
                 config,
                 store,
                 deployment,
@@ -5729,18 +5734,9 @@ mod tests {
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
 
-        let ws_dir = h._dir.path().join("bot-choice-ws");
-        let ws_moved = h._dir.path().join("bot-choice-ws-moved");
-        std::fs::create_dir_all(&ws_dir).expect("create workspace");
-        let bot = parse_bot_opened(
-            gateway_mutate(
-                &services,
-                "openBot",
-                json!({ "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() } }),
-            )
-            .await,
-        )
-        .expect("openBot");
+        let ws_moved = h._dir.path().join("bot-choice-home-moved");
+        let bot = parse_bot_opened(gateway_mutate(&services, "openBot", json!({})).await)
+            .expect("openBot");
 
         let sent = gateway_mutate(
             &services,
@@ -5755,8 +5751,8 @@ mod tests {
         wait_bot_outbox_past(&services, &bot, 0).await;
         wait_bot_run_completed(&services, &bot, sent["messageId"].as_str().unwrap()).await;
 
-        // Temporarily make workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
-        std::fs::rename(&ws_dir, &ws_moved).expect("move workspace away");
+        // Temporarily make Bot's $HOME workspace unavailable so send fails with SendRejection::WorkspaceUnavailable.
+        std::fs::rename(&h.home, &ws_moved).expect("move workspace away");
         let rejected = gateway_mutate(
             &services,
             "respondBotChoice",
@@ -5788,7 +5784,7 @@ mod tests {
         );
 
         // Restore workspace and retry: succeeds cleanly.
-        std::fs::rename(&ws_moved, &ws_dir).expect("restore workspace");
+        std::fs::rename(&ws_moved, &h.home).expect("restore workspace");
         let retried = gateway_mutate(
             &services,
             "respondBotChoice",

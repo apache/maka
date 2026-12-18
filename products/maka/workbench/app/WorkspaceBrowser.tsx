@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
@@ -700,7 +701,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   const scopes = computed(() => [
     { id: 'all', title: tr('All workspaces'), detail: '', scope: { kind: 'all' } as BrowserScope },
-    ...(props.selected()
+    ...(shouldShowCurrentWorkspaceScope(props.selected(), botSelected())
       ? [
           {
             id: 'workspace',

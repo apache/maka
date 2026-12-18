@@ -57,6 +57,7 @@
   "Base URL": "基底 URL",
   "Bearer token": "Bearer 權杖",
   "Bindings": "繫結",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot 工作區無法使用。請檢查主目錄或重啟 Bot 後重試。",
   "Bring to Main Draft": "帶回主草稿",
   "Browser profile: {browser} · {generation}": "瀏覽器設定檔：{browser} · {generation}",
   "Bundled skills": "內建技能",

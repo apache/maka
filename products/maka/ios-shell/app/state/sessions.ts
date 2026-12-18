@@ -89,6 +89,10 @@ const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
 const botsByHost = signal<Record<string, BotOutbox>>({});
 
+export function isHostBotSession(rootId: string, sessionId: string): boolean {
+  return botsByHost()[rootId]?.sessionId === sessionId;
+}
+
 export const scopedBots = computed(() =>
   connectedHosts()
     .filter(

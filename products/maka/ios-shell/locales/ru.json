@@ -57,6 +57,7 @@
   "Base URL": "Базовый URL",
   "Bearer token": "Токен Bearer",
   "Bindings": "Привязки",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Рабочая область Bot недоступна. Проверьте домашнюю папку или перезапустите Bot и повторите попытку.",
   "Bring to Main Draft": "Добавить в черновик основного чата",
   "Browser profile: {browser} · {generation}": "Профиль браузера: {browser} · {generation}",
   "Bundled skills": "Встроенные навыки",

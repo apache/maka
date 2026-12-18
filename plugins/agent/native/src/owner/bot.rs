@@ -1314,16 +1314,11 @@ impl Owner {
                 Err(error) => return Err(error),
             }
         }
-        let workspace = match input.workspace {
-            Some(workspace) => workspace,
-            None => match self.default_bot_workspace().await? {
-                Some(workspace) => workspace,
-                None => {
-                    return Ok(NativeMutation::Returned(BotOpened::Rejected {
-                        reason: BotRejection::NoWorkspace,
-                    }));
-                }
-            },
+        let _ = input.workspace;
+        let Some(workspace) = self.default_bot_workspace().await? else {
+            return Ok(NativeMutation::Returned(BotOpened::Rejected {
+                reason: BotRejection::NoWorkspace,
+            }));
         };
         let mine = self.operation_id(operation);
         let marker_key = former_key(&mine);
@@ -1373,22 +1368,28 @@ impl Owner {
         })
         .await
     }
-    /// The Host's default workspace directory for the Bot.
+    /// The Host's default workspace directory for the Bot: always the user's home directory,
+    /// without falling back to filesystem roots.
     async fn default_bot_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
+        let Some(home) = self
+            .settings
+            .assistant
+            .as_ref()
+            .and_then(|assistant| assistant.home.as_deref())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.home.clone())
+        else {
+            return Ok(None);
+        };
+        let Some(home_str) = home.to_str() else {
+            return Ok(None);
+        };
         let excluded = self.private_exclusions()?;
-        let page = maka_workspace_support::browse(
-            crate::contract::Directories::Roots,
-            self.home.as_deref(),
-            excluded,
+        Ok(
+            workspace::observed(home_str, self.home.as_deref(), &excluded)
+                .await?
+                .map(|located| WorkspaceSelection::Directory { path: located.path }),
         )
-        .await?;
-        Ok(match page {
-            crate::contract::DirectoryPage::Roots { roots } => roots
-                .into_iter()
-                .next()
-                .map(|root| WorkspaceSelection::Directory { path: root.path }),
-            _ => None,
-        })
     }
     /// The Bot uses the available coordination tools within its Session's explicit
     /// ceiling. Admitted work retains the authority captured for it.
@@ -3188,5 +3189,375 @@ mod prompt_tests {
         let bot_b_cached = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
         assert_eq!(bot_b_cached, bot_b_labels);
         assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_fixed_to_home_without_project_pollution_or_workspace_change() {
+        use maka_agent_state::DriverDomain;
+        use maka_capabilities::call::Identity;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_host_runtime::application::{
+            Attachments, NativeActivation, NativeRegistry, NativeServices,
+            host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+        };
+        use maka_packages::Package;
+        use maka_plugin_core::{
+            contract::{Availability, Cardinality, Export, Import},
+            operation::{OperationOutcome, OperationResult, Receipt},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        fn test_pkg(id: &str, declaration: Declaration) -> Package {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "id": id,
+                "displayName": id,
+                "description": "test",
+                "application": declaration,
+            });
+            let files = BTreeMap::from([(
+                "maka.extension.json".into(),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )]);
+            Package::new(files).expect("test package")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path().join("fake-home");
+        let other_dir = dir.path().join("other-workspace");
+        std::fs::create_dir_all(fake_home.join(".maka/agents")).expect("create home agents dir");
+        std::fs::create_dir_all(&other_dir).expect("create other dir");
+        std::fs::write(
+            fake_home.join(".maka/agents/home-reviewer.md"),
+            "---\nname: Home Reviewer\ndescription: User-level role\n---\nReview carefully.\n",
+        )
+        .expect("write home role");
+        let expected_home = maka_fs_tools::workspace::project::host_path(
+            &std::fs::canonicalize(&fake_home).expect("canonical fake home"),
+        )
+        .expect("host path for fake home")
+        .to_string();
+
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = Arc::new(
+            RootStore::open(root_owner, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = root_store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<NativeServices>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state,
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+
+        let agent_pkg = test_pkg(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(1);
+        let agent_key = Uuid::from_u128(2);
+        let source = root_store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "assistant": {
+                                        "home": fake_home.to_string_lossy()
+                                    },
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": [
+                            "openBot",
+                            "observe",
+                            "sessionRead",
+                            "projects",
+                            "roles",
+                            "changeSessionWorkspace"
+                        ],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        root_store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            root_store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+        let services = rx.await.expect("gateway services");
+
+        let query = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                req.call("agent", 0, method, payload, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("reply")
+            }
+        };
+        let mutate = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method,
+                        payload,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate reply");
+                match reply.receipt {
+                    Receipt::Recorded {
+                        outcome:
+                            OperationOutcome::Returned {
+                                result: OperationResult::Success { value },
+                            },
+                        ..
+                    } => value,
+                    other => panic!("unexpected mutation receipt: {other:?}"),
+                }
+            }
+        };
+
+        // 1. openBot accepts legacy workspace field for wire compat, but pins Bot to $HOME.
+        let opened = mutate(
+            "openBot",
+            json!({
+                "title": "Bot Home",
+                "workspace": { "kind": "directory", "path": other_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        let bot_id = opened["sessionId"].as_str().expect("bot id").to_owned();
+
+        let session = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            session["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+            "Bot workspace must be pinned to home directory: {session}"
+        );
+        let observed = query("observe", json!({ "sessionId": bot_id })).await;
+        assert!(
+            observed["session"]["workspace"]["projectId"].is_null(),
+            "Bot workspace must not attach a projectId: {observed}"
+        );
+
+        // 2. Opening Bot must not register $HOME into the persisted projects table.
+        let projects = query("projects", json!({ "kind": "list", "cursor": null })).await;
+        assert_eq!(
+            projects["projects"].as_array().map(Vec::len),
+            Some(0),
+            "Bot creation must not pollute projects table with $HOME: {projects}"
+        );
+
+        // 3. Roles for Bot ($HOME) must not duplicate user roles as project scope.
+        let roles = query("roles", json!({ "sessionId": bot_id })).await;
+        let role_list = roles["roles"].as_array().expect("roles array");
+        assert_eq!(role_list.len(), 1, "home role must appear once: {roles}");
+        assert_eq!(role_list[0]["slug"], "home-reviewer");
+        assert_eq!(role_list[0]["scope"], "user");
+        let writable = roles["writableLocations"]
+            .as_array()
+            .expect("writable locations");
+        assert!(
+            !writable.iter().any(|loc| loc == "project:maka"),
+            "home workspace must not advertise project:maka as writable: {roles}"
+        );
+        assert!(
+            writable.iter().any(|loc| loc == "user:maka"),
+            "home workspace must advertise user:maka as writable: {roles}"
+        );
+
+        // 4. changeSessionWorkspace rejects Bot sessions and leaves workspace untouched.
+        let changed = mutate(
+            "changeSessionWorkspace",
+            json!({
+                "sessionId": bot_id,
+                "expectedRevision": session["session"]["revision"],
+                "path": other_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(changed["kind"], "rejected", "{changed}");
+        assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+        let after = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            after["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+        );
+
+        while !host.retire(false, true, false).await.expect("retire host") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }
