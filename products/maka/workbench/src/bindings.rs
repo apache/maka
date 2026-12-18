@@ -84,8 +84,9 @@ fn absolute_local_path(path: String) -> Result<String, String> {
 
 fn require_file_to_open(path: impl AsRef<std::path::Path>) -> Result<(), String> {
     match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
         Ok(meta) if meta.is_dir() => Err("open_path_directory".into()),
-        Ok(_) => Ok(()),
+        Ok(_) => Err("open_path_unsupported".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err("agent_reveal_missing".into())
         }
@@ -3185,6 +3186,20 @@ mod tests {
         assert_eq!(
             require_file_to_open(&broken_link),
             Err("agent_reveal_missing".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_file_to_open_rejects_non_regular_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sock_path = temp.path().join("test.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        assert_eq!(
+            require_file_to_open(&sock_path),
+            Err("open_path_unsupported".to_owned())
         );
     }
 }
