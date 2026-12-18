@@ -389,10 +389,28 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string) {
+export function openChatLink(url: string, rootId: string, preview: (path: string) => void) {
   const link = sessionLink(url, rootId);
-  if (link) deepLinkRequest.set(link);
-  else if (!/^maka:/i.test(url)) void openUrl(url);
+  if (link) return deepLinkRequest.set(link);
+  if (/^maka:/i.test(url)) return;
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return void openUrl(url);
+  const target = url.split(/[?#]/, 1)[0]!;
+  if (!target) return;
+  let path: string;
+  try {
+    path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
+  } catch (cause) {
+    if (!(cause instanceof URIError)) throw cause;
+    return showToast(tr('Invalid file'));
+  }
+  if (
+    !path ||
+    /[\\\0]/.test(path) ||
+    path.split('/').some((part) => !part || part === '..' || part === '.')
+  )
+    return showToast(tr('Invalid file'));
+  preview(path);
 }
 
 export function handleIncomingUrl(url: string) {

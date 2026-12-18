@@ -10,6 +10,11 @@ demo: el-video
 
 视频视图用平台自带的播放器播放视频文件或视频流：iOS 和 Mac Catalyst 上是 AVPlayer，Android 上是 MediaPlayer。播放通过属性控制（`paused`、`muted`、`rate` 等），因此播放器会像其他视图一样跟随你的状态。Rust 用 `video(url)` 创建，TSX 用从 `nsh` 导入的 `<Video>`。
 
+在 iOS 和 Mac Catalyst 上，`src` 也接受同一 JS 运行时里 `URL.createObjectURL(blob)` 生成的 URL。
+请指定 Blob 的视频类型（如 `video/mp4` 或 `video/quicktime`）。NSH 为 AVPlayer 准备临时文件，
+不需要应用申请文件权限，切换视频或卸载播放器时会删除文件。设置 `src` 后撤销 URL 不影响当前播放器播放和跳转，
+但再次加载该 URL 会触发 `onError`。
+
 ```tsx tabs
 import { signal, Text, Video, type VideoRef, View } from "nsh";
 

@@ -21,7 +21,7 @@ mod document_scan;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick, Playback},
+    media::{self, MediaPick},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
@@ -179,10 +179,6 @@ struct UploadRequest {
 impl IosAttachments {
     pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
         Later::new(media::pick(camera, limit))
-    }
-
-    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(blob.0, mime_type))
     }
 
     pub fn document_preview(

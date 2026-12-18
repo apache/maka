@@ -378,6 +378,21 @@ pub(crate) fn resolve_blob_bytes(cx: Ctx, url: &str) -> Option<nsh_core::ImageDa
     Some(find_blob_url(cx, url)?.blob.image_data())
 }
 
+/// Capture the bytes before revocation, without hashing them as an image.
+pub(crate) fn resolve_video_source(cx: Ctx, src: &mut nsh_core::NativeProp) {
+    use nsh_core::NativeProp;
+    if let NativeProp::Src(Some(url)) = src
+        && url.starts_with("blob:")
+        && let Some(entry) = find_blob_url(cx, url)
+    {
+        *src = NativeProp::VideoBlob(
+            url.clone(),
+            entry.blob.mime.as_str().into(),
+            entry.blob.image_data(),
+        );
+    }
+}
+
 /// Gives the image source of `prop` its blob's bytes when it is a `blob:`
 /// URL ([`resolve_image_url`]). One revoked or never created keeps its URL
 /// and gets no bytes: the image fails.
