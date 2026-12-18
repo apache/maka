@@ -754,13 +754,15 @@ async fn load_video_source(
     let live = access.live_configuration().await?;
     let workspace = live.workspace;
     let raw_path = source.to_owned();
-    let (workspace_root, dir, _identity) =
-        tokio::task::spawn_blocking(move || maka_workspace_support::capture_selected(&workspace))
-            .await
-            .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))?
+    let (workspace_root, dir, rel) = tokio::task::spawn_blocking(move || {
+        let (workspace_root, dir, _identity) = maka_workspace_support::capture_selected(&workspace)
             .map_err(|e| ToolError::Failed(format!("Workspace unavailable: {e}")))?;
-    let rel = resolve_workspace_rel_path(&raw_path, &workspace_root, Some(&dir))
-        .map_err(ToolError::Failed)?;
+        let rel = resolve_workspace_rel_path(&raw_path, &workspace_root, Some(&dir))
+            .map_err(ToolError::Failed)?;
+        Ok::<_, ToolError>((workspace_root, dir, rel))
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))??;
     let file_name = rel
         .file_name()
         .and_then(|n| n.to_str())

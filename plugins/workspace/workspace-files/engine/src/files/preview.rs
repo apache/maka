@@ -565,17 +565,21 @@ mod tests {
             .unwrap();
         assert!(saved.is_some());
 
-        // 3. Long path > 260 chars (dunce::canonicalize keeps `\\?\`) reads, reveals, and saves
-        //    under compiled policy, including when parent <= 256 chars and file > 256 chars.
+        // 3. Long path > 260 UTF-16 code units (dunce::canonicalize keeps `\\?\`) reads, reveals,
+        //    and saves under compiled policy, including when parent <= 256 and file > 260.
+        let wide_len = |p: &Path| {
+            use std::os::windows::ffi::OsStrExt;
+            p.as_os_str().encode_wide().count()
+        };
         let mut long_rel = PathBuf::new();
-        while policy_root.join(&long_rel).as_os_str().len() < 220 {
+        while wide_len(&policy_root.join(&long_rel)) < 220 {
             long_rel.push("segment_0123456789_abcdef");
         }
         let boundary_dir = policy_root.join(&long_rel);
-        assert!(boundary_dir.as_os_str().len() <= 256);
+        assert!(wide_len(&boundary_dir) <= 256);
         let boundary_file_name = "long_boundary_crossing_file_name_0123456789_0123456789.txt";
         let boundary_file = boundary_dir.join(boundary_file_name);
-        assert!(boundary_file.as_os_str().len() > 260);
+        assert!(wide_len(&boundary_file) > 260);
         std::fs::create_dir_all(&boundary_dir).unwrap();
         let verbatim_boundary_file = PathBuf::from(format!(r"\\?\{}", boundary_file.display()));
         std::fs::write(&verbatim_boundary_file, "boundary\n").unwrap();
@@ -610,10 +614,10 @@ mod tests {
             .is_some()
         );
 
-        // Also test a directory anchor itself > 260 chars.
+        // Also test a directory anchor itself > 260 UTF-16 code units.
         let deeper_rel = long_rel.join("deep_dir_0123456789_0123456789_0123456789");
         let deeper_dir = policy_root.join(&deeper_rel);
-        assert!(deeper_dir.as_os_str().len() > 260);
+        assert!(wide_len(&deeper_dir) > 260);
         let verbatim_deeper_dir = PathBuf::from(format!(r"\\?\{}", deeper_dir.display()));
         std::fs::create_dir_all(&verbatim_deeper_dir).unwrap();
         std::fs::write(verbatim_deeper_dir.join("note.txt"), "deep\n").unwrap();
