@@ -61,7 +61,7 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
-import { diskFileActions, type FileActions } from './fileActions';
+import { diskFileActions, isMacOsAppBundlePath, type FileActions } from './fileActions';
 import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
@@ -973,7 +973,9 @@ export function CurrentFile(props: {
             value.fileKind === 'symlink'
               ? tr('symbolic link')
               : value.fileKind === 'directory'
-                ? tr('directory')
+                ? isMacOsAppBundlePath(model.externalPath ?? model.target.title, platform.os)
+                  ? tr('application bundle')
+                  : tr('directory')
                 : value.fileKind === 'file'
                   ? tr('file')
                   : tr('other'),
@@ -999,8 +1001,7 @@ export function CurrentFile(props: {
       value.kind === 'binary' ||
       value.kind === 'docx_error' ||
       value.kind === 'spreadsheet_too_large' ||
-      value.kind === 'spreadsheet_invalid' ||
-      (value.kind === 'unsupported' && value.fileKind === 'directory')
+      value.kind === 'spreadsheet_invalid'
     );
   };
   const emptyMessage = () => {

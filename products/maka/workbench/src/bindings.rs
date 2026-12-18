@@ -82,6 +82,17 @@ fn absolute_local_path(path: String) -> Result<String, String> {
     }
 }
 
+fn require_file_to_open(path: impl AsRef<std::path::Path>) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Err("open_path_directory".into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("agent_reveal_missing".into())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn translate_host_path(filesystem: &HostFilesystem, path: String) -> Result<String, String> {
     match filesystem {
         HostFilesystem::Native => absolute_local_path(path),
@@ -1703,7 +1714,14 @@ impl ApplicationHost {
     ) -> Result<(), String> {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
-        let path = resolve_local_file_target(owner, source, session_id, path).await?;
+        let path = resolve_local_file_target(owner.clone(), source, session_id, path).await?;
+        let target = path.clone();
+        execute(owner, async move {
+            tokio::task::spawn_blocking(move || require_file_to_open(&target))
+                .await
+                .map_err(|error| format!("File metadata check failed: {error}"))?
+        })
+        .await?;
         nsh_core::element::open_path(path).await
     }
 
@@ -3104,5 +3122,69 @@ impl ScopedSubscription {
             this.with(|item| (item.owner.clone(), item.subscription.clone()));
         drop(this);
         execute(owner, async move { subscription.close().await }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_file_to_open;
+
+    #[test]
+    fn require_file_to_open_allows_regular_file_and_rejects_directories_and_app_bundles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, b"hello").expect("write file");
+        assert_eq!(require_file_to_open(&file), Ok(()));
+
+        let dir = temp.path().join("folder");
+        std::fs::create_dir(&dir).expect("create dir");
+        assert_eq!(
+            require_file_to_open(&dir),
+            Err("open_path_directory".to_owned())
+        );
+
+        for bundle_name in ["Example.app", "UPPER.APP"] {
+            let bundle = temp.path().join(bundle_name);
+            std::fs::create_dir(&bundle).expect("create app bundle dir");
+            assert_eq!(
+                require_file_to_open(&bundle),
+                Err("open_path_directory".to_owned())
+            );
+        }
+
+        let missing = temp.path().join("missing.txt");
+        assert_eq!(
+            require_file_to_open(&missing),
+            Err("agent_reveal_missing".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_file_to_open_follows_symlinks_to_app_bundles_and_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bundle = temp.path().join("Target.app");
+        std::fs::create_dir(&bundle).expect("create app bundle dir");
+        let bundle_link = temp.path().join("AliasToApp");
+        symlink(&bundle, &bundle_link).expect("create symlink to app bundle");
+        assert_eq!(
+            require_file_to_open(&bundle_link),
+            Err("open_path_directory".to_owned())
+        );
+
+        let file = temp.path().join("readme.md");
+        std::fs::write(&file, b"# hi").expect("write file");
+        let file_link = temp.path().join("readme-link.md");
+        symlink(&file, &file_link).expect("create symlink to file");
+        assert_eq!(require_file_to_open(&file_link), Ok(()));
+
+        let broken_link = temp.path().join("broken");
+        symlink(temp.path().join("gone.app"), &broken_link).expect("create broken symlink");
+        assert_eq!(
+            require_file_to_open(&broken_link),
+            Err("agent_reveal_missing".to_owned())
+        );
     }
 }
