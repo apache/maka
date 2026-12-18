@@ -167,6 +167,18 @@ fn serialized_origin(value: &Value) -> Result<crate::BrowserAttachmentOrigin, To
     Ok(crate::BrowserAttachmentOrigin::Site(raw.to_owned()))
 }
 
+fn is_chrome_error_url(url: &str) -> bool {
+    url.starts_with("chrome-error://")
+}
+
+fn strip_empty_fragment(url: &str) -> &str {
+    url.strip_suffix('#').unwrap_or(url)
+}
+
+fn urls_match_document(frame_url: &str, tab_url: &str) -> bool {
+    strip_empty_fragment(frame_url) == strip_empty_fragment(tab_url)
+}
+
 /// Resolve the same fixed origin getter using an existing owned CDP route.
 /// The caller admits metadata first and supplies freshly observed tab metadata;
 /// this function grants no authority and cannot run caller-provided expressions.
@@ -176,13 +188,28 @@ pub(super) async fn resolve_document_origin(
     previous: Option<&DocumentOrigin>,
 ) -> Result<DocumentOrigin, ToolError> {
     let before = document_identity(cdp).await?;
-    if before.url() != document.url {
-        return Err(failed(
-            "browser tab metadata and current document differ; retry the operation",
-        ));
+    if is_chrome_error_url(before.url()) {
+        // Chrome keeps the failed navigation URL in chrome.tabs while the frame
+        // commits an opaque chrome-error:// document. Admit it as Opaque so the
+        // agent can observe the error page or navigate away without deadlocking.
+        return Ok(DocumentOrigin {
+            document,
+            identity: before,
+            origin: crate::BrowserAttachmentOrigin::Opaque,
+            context: String::new(),
+        });
+    }
+    if !urls_match_document(before.url(), &document.url) {
+        return Err(failed(format!(
+            "browser tab metadata ({}) and current document ({}) differ; retry the operation",
+            document.url,
+            before.url()
+        )));
     }
     let reusable = previous
-        .filter(|proof| proof.document == document && proof.identity == before)
+        .filter(|proof| {
+            !proof.context.is_empty() && proof.document == document && proof.identity == before
+        })
         .map(|proof| proof.context.clone());
     let context = match reusable {
         Some(context) => context,
@@ -359,5 +386,123 @@ impl Tab {
         check_input(cancellation)?;
         super::read_step(budget, cancellation, self.connect_metadata()).await?;
         check_input(cancellation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_error_url_is_recognized_separately_from_regular_urls() {
+        assert!(is_chrome_error_url("chrome-error://chromewebdata/"));
+        assert!(!is_chrome_error_url("https://releases.apache.org/auth"));
+        assert!(!is_chrome_error_url("about:blank"));
+    }
+
+    #[test]
+    fn url_match_ignores_trailing_empty_fragment_only() {
+        assert!(urls_match_document(
+            "https://example.com/page",
+            "https://example.com/page#"
+        ));
+        assert!(urls_match_document(
+            "https://example.com/page#",
+            "https://example.com/page"
+        ));
+        assert!(!urls_match_document(
+            "https://example.com/page#a",
+            "https://example.com/page#b"
+        ));
+        assert!(!urls_match_document(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_document_origin_admits_chrome_error_page_as_opaque_and_reports_url_diff() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn serve_frame_url(frame_url: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    assert_eq!(method, "Page.getFrameTree");
+                    let reply = json!({
+                        "id": id,
+                        "result": {
+                            "frameTree": {
+                                "frame": {
+                                    "id": "main",
+                                    "loaderId": "loader-1",
+                                    "url": frame_url
+                                }
+                            }
+                        }
+                    });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            (format!("ws://{addr}"), handle)
+        }
+
+        let doc = |url: &str| crate::BrowserDocument {
+            browser_id: "chrome".into(),
+            generation: "gen-1".into(),
+            tab_id: "tab-1".into(),
+            url: url.into(),
+        };
+
+        async fn connect_cdp(ws_url: &str) -> super::super::Cdp {
+            let conn = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
+                ws_url,
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+            super::super::Cdp {
+                connection: std::sync::Arc::new(conn),
+                dialogs: None,
+            }
+        }
+
+        let (ws_url, server) = serve_frame_url("chrome-error://chromewebdata/").await;
+        let cdp = connect_cdp(&ws_url).await;
+        let proof = resolve_document_origin(
+            &cdp,
+            doc("https://releases.apache.org/auth?state=abc&code=xyz"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof.origin(), crate::BrowserAttachmentOrigin::Opaque);
+        assert_eq!(
+            proof.document_identity().url(),
+            "chrome-error://chromewebdata/"
+        );
+        drop(cdp);
+        server.abort();
+
+        let (ws_url, server) = serve_frame_url("https://other.example/next").await;
+        let cdp = connect_cdp(&ws_url).await;
+        let err = resolve_document_origin(&cdp, doc("https://releases.apache.org/auth"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("https://releases.apache.org/auth"), "{err}");
+        assert!(err.contains("https://other.example/next"), "{err}");
+        drop(cdp);
+        server.abort();
     }
 }
