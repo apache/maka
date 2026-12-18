@@ -4754,5 +4754,14 @@
   "Model & external agent sharing": "Uso compartido de modelos y agentes externos",
   "Share external agents": "Compartir agentes externos",
   "Share models with peer computers": "Compartir modelos con equipos pares",
-  "Share with co-located local peers (WSL)": "Compartir con pares locales colocalizados (WSL)"
+  "Share with co-located local peers (WSL)": "Compartir con pares locales colocalizados (WSL)",
+  "Dismissed": "Descartado",
+  "Dismissed by Maka": "Descartado por Maka",
+  "This item is already closed.": "Este elemento ya está cerrado.",
+  "Dismiss item": "Descartar elemento",
+  "Waiting on you": "Pendiente de ti",
+  "{count} waiting on you": "{count} pendientes de ti",
+  "Open waiting task {title}": "Abrir tarea en espera {title}",
+  "Card updated": "Actualizada",
+  "This card was updated. Review the latest options and try again.": "Esta tarjeta se ha actualizado. Revisa las opciones más recientes e inténtalo de nuevo."
 }

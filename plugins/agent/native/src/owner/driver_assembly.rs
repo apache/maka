@@ -333,6 +333,7 @@ impl Owner {
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
             bot::SEND_USER,
+            bot::CHOICE_STATUS,
             bot::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,

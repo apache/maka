@@ -36,6 +36,8 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
+/// Update or silently dismiss an open Bot choice card without sending a chat message.
+pub(super) const CHOICE_STATUS: &str = "ChoiceStatus";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
@@ -104,6 +106,10 @@ impl Registration {
 struct Record {
     session_id: String,
 }
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Head {
@@ -114,7 +120,45 @@ struct Head {
     choice_resolution: Option<BotChoiceResolutionUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    choice_update_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choice_updates: Vec<BotChoiceUpdate>,
 }
+
+impl Head {
+    pub(super) fn push_choice_update(
+        &mut self,
+        sequence: u64,
+        turn_id: Option<String>,
+        choices: BotChoicePrompt,
+    ) -> u64 {
+        let base = self
+            .choice_update_revision
+            .max(self.choice_updates.last().map_or(0, |u| u.revision));
+        let next_revision = base + 1;
+        self.choice_update_revision = next_revision;
+        self.choice_updates.push(BotChoiceUpdate {
+            revision: next_revision,
+            sequence,
+            turn_id,
+            choices,
+        });
+        if self.choice_updates.len() > choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
+            let overflow = self.choice_updates.len() - choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
+            self.choice_updates.drain(..overflow);
+        }
+        next_revision
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OpenChoicesIndex {
+    #[serde(default)]
+    pub items: Vec<BotOpenChoice>,
+}
+
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
 #[derive(Clone, Serialize, Deserialize)]
@@ -126,6 +170,8 @@ struct Call {
     count: u64,
     #[serde(default)]
     proactive: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    updated_choices: u64,
 }
 
 pub(super) fn is_proactive_message_origin(
@@ -145,8 +191,8 @@ pub(super) fn is_proactive_message_origin(
 }
 
 pub(super) enum Appended {
-    Recorded(u64),
-    Duplicate(u64),
+    Recorded { count: u64, updated_choices: u64 },
+    Duplicate { count: u64, updated_choices: u64 },
 }
 
 struct AppendBotOutbox {
@@ -163,6 +209,7 @@ struct AppendBotOutbox {
     messages: Vec<RecordedBotMessage>,
     at: i64,
     discovery: Option<DiscoveryPublication>,
+    choice_guards: Vec<Arc<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 fn append_root_error(error: &maka_event_log::StoreError) -> ToolError {
@@ -201,7 +248,11 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
     type Output = Appended;
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
-        let mut retained = Vec::new();
+        let mut retained: Vec<Arc<dyn std::marker::Send + Sync>> = self
+            .choice_guards
+            .iter()
+            .map(|guard| guard.clone() as Arc<dyn std::marker::Send + Sync>)
+            .collect();
         for copy in &self.copies {
             retained.extend(
                 self.artifacts
@@ -225,7 +276,13 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         {
             if call.message_id == self.message_id && call.fingerprint == self.fingerprint {
                 return Ok(Prepared {
-                    value: (Appended::Duplicate(call.count), None),
+                    value: (
+                        Appended::Duplicate {
+                            count: call.count,
+                            updated_choices: call.updated_choices,
+                        },
+                        None,
+                    ),
                     changed: false,
                     notification: Notification::NONE,
                 });
@@ -238,29 +295,121 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         let (revision, head) = self.read_optional::<Head>(db, &head_key(&self.session))?;
         let mut head = head.unwrap_or_default();
         let through = head.through;
-        let count = self.messages.len() as u64;
-        head.through += count;
+        let has_any_choices = self.messages.iter().any(|item| item.choices.is_some());
+        let (open_rev, mut open_index) = if has_any_choices {
+            read_open_choices_in_tx(&self.storage, db, &self.writer, &self.session, through)?
+        } else {
+            (None, OpenChoicesIndex::default())
+        };
 
-        let mut mutations = vec![
-            Mutation {
-                key: head_key(&self.session),
-                expected_revision: revision,
-                data: Data::Present(serde_json::to_value(&head)?),
-            },
-            Mutation {
-                key: call_key(&self.session, &self.message_id),
-                expected_revision: None,
-                data: Data::Present(serde_json::to_value(&Call {
-                    message_id: self.message_id.clone(),
-                    fingerprint: self.fingerprint.clone(),
-                    first: through + 1,
-                    count,
-                    proactive: self.proactive,
-                })?),
-            },
-        ];
+        let mut mutations = Vec::with_capacity(self.messages.len() + 3);
+        let mut appended_count = 0u64;
+        let mut updated_choices = 0u64;
+        let mut open_choices_dirty = false;
+        let updated_at = u64::try_from(self.at.max(0)).unwrap_or(0);
+
+        let batch_explicit_ids: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .filter_map(|item| item.choices.as_ref().and_then(|c| c.id.as_deref()))
+            .collect();
+
         for (index, item) in self.messages.iter().enumerate() {
-            let sequence = through + index as u64 + 1;
+            let mut attached_choices = item.choices.clone();
+            if let Some(choice_input) = attached_choices.as_ref()
+                && let Some(explicit_id) = choice_input.id.as_deref()
+            {
+                let matching_positions: Vec<usize> = open_index
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, entry)| {
+                        (entry.choices.id == explicit_id && entry.choices.is_open()).then_some(pos)
+                    })
+                    .collect();
+                if matching_positions.len() > 1 {
+                    return Err(RootError::InvalidTransition(format!(
+                        "Multiple open choice cards share id '{explicit_id}'; cannot update unambiguously."
+                    )));
+                }
+                if let Some(&existing_pos) = matching_positions.first() {
+                    let target_seq = open_index.items[existing_pos].sequence;
+                    let target_key = message_key(&self.session, target_seq);
+                    let (target_rev, existing_msg) =
+                        self.read_optional::<BotMessage>(db, &target_key)?;
+                    let Some(mut target_msg) = existing_msg else {
+                        return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+                    };
+                    let Some(target_prompt) = target_msg.choices.as_mut() else {
+                        return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+                    };
+                    if target_prompt.is_open() {
+                        target_prompt.prompt = choice_input.prompt.clone();
+                        target_prompt.mode = choice_input.mode;
+                        target_prompt.options = choice_input.options.clone();
+                        target_prompt.allow_other = choice_input.allow_other;
+                        target_prompt.revision = target_prompt.revision.saturating_add(1);
+                        target_prompt.updated_at = Some(updated_at);
+                        let updated_prompt = target_prompt.clone();
+                        open_index.items[existing_pos].choices = updated_prompt.clone();
+                        head.push_choice_update(
+                            target_seq,
+                            target_msg.turn_id.clone(),
+                            updated_prompt,
+                        );
+                        mutations.push(Mutation {
+                            key: target_key,
+                            expected_revision: target_rev,
+                            data: Data::Present(serde_json::to_value(&target_msg)?),
+                        });
+                        updated_choices += 1;
+                        open_choices_dirty = true;
+                        attached_choices = None;
+                        if item.text.trim().is_empty() && item.attachments.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        open_index.items.remove(existing_pos);
+                        open_choices_dirty = true;
+                    }
+                }
+            }
+
+            appended_count += 1;
+            let sequence = through + appended_count;
+            let prompt = attached_choices.map(|mut c| {
+                if c.id.is_none() {
+                    let id_taken = |candidate: &str| {
+                        open_index
+                            .items
+                            .iter()
+                            .any(|entry| entry.choices.id == candidate)
+                            || batch_explicit_ids.contains(candidate)
+                    };
+                    let default_id = format!("D{sequence}");
+                    if id_taken(&default_id) {
+                        let mut suffix = 1u32;
+                        loop {
+                            let candidate = format!("D{sequence}_{suffix}");
+                            if !id_taken(&candidate) {
+                                c.id = Some(candidate);
+                                break;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                }
+                c.into_prompt(sequence)
+            });
+            if let Some(open_prompt) = prompt.as_ref() {
+                open_index.items.push(BotOpenChoice {
+                    sequence,
+                    turn_id: Some(self.turn.clone()),
+                    at: self.at,
+                    choices: open_prompt.clone(),
+                });
+                open_choices_dirty = true;
+            }
             mutations.push(Mutation {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
@@ -271,10 +420,41 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
-                    choices: item.choices.clone().map(|c| c.into_prompt(sequence)),
+                    choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
+            });
+        }
+
+        head.through = through + appended_count;
+        mutations.push(Mutation {
+            key: head_key(&self.session),
+            expected_revision: revision,
+            data: Data::Present(serde_json::to_value(&head)?),
+        });
+        mutations.push(Mutation {
+            key: call_key(&self.session, &self.message_id),
+            expected_revision: None,
+            data: Data::Present(serde_json::to_value(&Call {
+                message_id: self.message_id.clone(),
+                fingerprint: self.fingerprint.clone(),
+                first: if appended_count > 0 {
+                    through + 1
+                } else {
+                    through
+                },
+                count: appended_count,
+                proactive: self.proactive,
+                updated_choices,
+            })?),
+        });
+        if open_choices_dirty {
+            open_index.items.sort_by_key(|entry| entry.sequence);
+            mutations.push(Mutation {
+                key: open_choices_key(&self.session),
+                expected_revision: open_rev,
+                data: Data::Present(serde_json::to_value(&open_index)?),
             });
         }
 
@@ -296,7 +476,13 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         notification = notification.combine(outbox.notification);
 
         Ok(Prepared {
-            value: (Appended::Recorded(count), Some(self.changed.clone())),
+            value: (
+                Appended::Recorded {
+                    count: appended_count,
+                    updated_choices,
+                },
+                Some(self.changed.clone()),
+            ),
             changed,
             notification,
         })
@@ -334,6 +520,35 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
+pub(super) fn open_choices_key(session: &str) -> String {
+    format!("outbox/{session}/open_choices")
+}
+
+pub(super) fn read_open_choices_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &rusqlite::Connection,
+    writer: &maka_event_log::root_store::DataWriter,
+    session: &str,
+    through: u64,
+) -> Result<(Option<u64>, OpenChoicesIndex), maka_event_log::StoreError> {
+    let key = open_choices_key(session);
+    if let Some(entry) = storage.read_in_transaction(db, &key, writer)? {
+        let index = match entry.data.value() {
+            Some(value) => serde_json::from_value::<OpenChoicesIndex>(value.clone())?,
+            None => OpenChoicesIndex::default(),
+        };
+        return Ok((Some(entry.revision), index));
+    }
+    if through == 0 {
+        return Ok((None, OpenChoicesIndex::default()));
+    }
+    // Cold backfill runs asynchronously via `Bot::ensure_open_choices_index` outside SQLite
+    // write locks; never synchronously scan `1..=through` inside a write transaction.
+    Err(maka_event_log::StoreError::InvalidTransition(
+        "bot_open_choices_index_uninitialized".into(),
+    ))
+}
+
 fn call_key(session: &str, message_id: &str) -> String {
     format!(
         "outbox/{session}/call/{}",
@@ -351,9 +566,12 @@ mod choices;
 mod publication;
 mod wake;
 
+#[cfg(test)]
+pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
 pub(in crate::owner) use choices::{
     BotChoiceImSelection, combine_bot_message_text_and_choices,
-    format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
+    format_bot_choice_im_already_resolved, format_bot_choice_im_dismissed,
+    format_bot_choice_im_invalid, format_bot_choice_im_updated, format_open_choices_transient_note,
     parse_bot_choice_im_command, parse_bot_choice_im_selection,
 };
 
@@ -361,6 +579,7 @@ pub(in crate::owner) use choices::{
 struct LandmarkLabelCache {
     session_id: String,
     through: u64,
+    choice_update_revision: u64,
     labels: HashMap<String, String>,
 }
 
@@ -524,9 +743,23 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 2..8 single/multi options, multiple cards may coexist across messages), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; reusing an open choice's id updates that card in place instead of creating a duplicate), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
+                    output_schema: None,
+                    freeform: None,
+                },
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::ExclusiveStep,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider: None,
+                    name: CHOICE_STATUS.into(),
+                    description: "Update or silently dismiss an open Bot choice card in place without sending a new chat message. Use action='update' when facts or options change, and action='dismiss' as soon as an open card is no longer needed.".into(),
+                    input_schema: serde_json::to_value(schemars::schema_for!(ChoiceStatusInput))
+                        .expect("ChoiceStatus schema"),
                     output_schema: None,
                     freeform: None,
                 },
@@ -579,16 +812,85 @@ impl Bot {
             ),
         })
     }
-    /// Append one `SendUser` call atomically: its call record, its messages and the
-    /// advanced head commit together. A retried call with the same id and content is
-    /// a duplicate; the same id with different content is refused.
-    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn open_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+        self.ensure_open_choices_index(session).await
+    }
+
+    pub(super) async fn ensure_open_choices_index(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+        let key = open_choices_key(session);
+        if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
+            return Ok(index.items);
+        }
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if head.through == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = None;
+        let mut items = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                let Some(value) = entry.record.data.value() else {
+                    continue;
+                };
+                let message: BotMessage = serde_json::from_value(value.clone())
+                    .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                if let Some(choices) = message.choices
+                    && choices.is_open()
+                {
+                    items.push(BotOpenChoice {
+                        sequence: message.sequence,
+                        turn_id: message.turn_id,
+                        at: message.at,
+                        choices,
+                    });
+                }
+            }
+            if page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        items.sort_by_key(|entry| entry.sequence);
+        let index = OpenChoicesIndex { items };
+        match self
+            .storage
+            .batch(vec![Self::mutation(key.clone(), None, &index)?])
+            .await
+        {
+            Ok(_) => Ok(index.items),
+            Err(StoreError::Conflict { .. }) => Ok(self
+                .read::<OpenChoicesIndex>(&key)
+                .await?
+                .1
+                .map_or_else(Vec::new, |latest| latest.items)),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) async fn existing_call(
         &self,
         session: &str,
         message_id: &str,
         fingerprint: &str,
-    ) -> Result<Option<u64>, ToolError> {
+    ) -> Result<Option<(u64, u64)>, ToolError> {
         let Some(call) = self
             .read::<Call>(&call_key(session, message_id))
             .await
@@ -598,13 +900,16 @@ impl Bot {
             return Ok(None);
         };
         if call.message_id == message_id && call.fingerprint == fingerprint {
-            Ok(Some(call.count))
+            Ok(Some((call.count, call.updated_choices)))
         } else {
             Err(ToolError::Failed(
                 "messageId was already used with different content; choose a new messageId".into(),
             ))
         }
     }
+    /// Append one `SendUser` call atomically: its call record, its messages and the
+    /// advanced head commit together. A retried call with the same id and content is
+    /// a duplicate; the same id with different content is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn append(
         &self,
@@ -620,6 +925,28 @@ impl Bot {
         at: i64,
         discovery: Option<DiscoveryPublication>,
     ) -> Result<Appended, ToolError> {
+        let mut choice_guards = Vec::new();
+        if messages.iter().any(|item| item.choices.is_some()) {
+            let open = self
+                .ensure_open_choices_index(session)
+                .await
+                .map_err(storage)?;
+            let mut target_seqs: Vec<u64> = messages
+                .iter()
+                .filter_map(|item| item.choices.as_ref()?.id.as_deref())
+                .filter_map(|explicit_id| {
+                    open.iter()
+                        .rev()
+                        .find(|entry| entry.choices.id == explicit_id)
+                        .map(|entry| entry.sequence)
+                })
+                .collect();
+            target_seqs.sort_unstable();
+            target_seqs.dedup();
+            for seq in target_seqs {
+                choice_guards.push(Arc::new(self.choice_locks.lock(session, seq).await));
+            }
+        }
         writer
             .write(AppendBotOutbox {
                 storage: self.storage.clone(),
@@ -635,6 +962,7 @@ impl Bot {
                 messages,
                 at,
                 discovery,
+                choice_guards,
             })
             .await
             .map_err(|error| append_root_error(&error))
@@ -744,31 +1072,145 @@ impl Bot {
                     *guard = Some(LandmarkLabelCache {
                         session_id: session.to_owned(),
                         through: 0,
+                        choice_update_revision: head.choice_update_revision,
                         labels: HashMap::new(),
                     });
                 }
             }
             return Ok(HashMap::new());
         }
-        let (base_through, mut labels) = if is_active {
+        enum CacheSeed {
+            Exact(HashMap<String, String>),
+            Incremental {
+                base_through: u64,
+                labels: HashMap<String, String>,
+                prompt_edit_sequences: Vec<u64>,
+            },
+            FullRescan,
+        }
+
+        let seed = if is_active {
             let guard = self.landmark_cache.read().expect("bot landmark cache");
             match guard.as_ref() {
-                Some(cached) if cached.session_id == session && cached.through == head.through => {
-                    return Ok(cached.labels.clone());
+                Some(cached)
+                    if cached.session_id == session
+                        && cached.through == head.through
+                        && cached.choice_update_revision == head.choice_update_revision =>
+                {
+                    CacheSeed::Exact(cached.labels.clone())
                 }
-                Some(cached) if cached.session_id == session && cached.through < head.through => {
-                    (cached.through, cached.labels.clone())
+                Some(cached)
+                    if cached.session_id == session
+                        && cached.through <= head.through
+                        && cached.choice_update_revision <= head.choice_update_revision =>
+                {
+                    let updates_contiguous = cached.choice_update_revision
+                        == head.choice_update_revision
+                        || (head.choice_updates.first().is_some_and(|first| {
+                            first.revision <= cached.choice_update_revision + 1
+                        }) && head
+                            .choice_updates
+                            .last()
+                            .is_some_and(|last| last.revision >= head.choice_update_revision));
+                    if updates_contiguous {
+                        // Only in-place prompt edits on open cards can change a turn's landmark
+                        // preview; terminal resolve/dismiss updates keep the prompt untouched.
+                        let mut prompt_edit_sequences = Vec::new();
+                        for update in &head.choice_updates {
+                            if update.revision > cached.choice_update_revision
+                                && update.choices.is_open()
+                                && update.sequence <= cached.through
+                                && !prompt_edit_sequences.contains(&update.sequence)
+                            {
+                                prompt_edit_sequences.push(update.sequence);
+                            }
+                        }
+                        CacheSeed::Incremental {
+                            base_through: cached.through,
+                            labels: cached.labels.clone(),
+                            prompt_edit_sequences,
+                        }
+                    } else {
+                        CacheSeed::FullRescan
+                    }
                 }
-                _ => (0, HashMap::new()),
+                _ => CacheSeed::FullRescan,
             }
         } else {
-            (0, HashMap::new())
+            CacheSeed::FullRescan
         };
+
+        let (base_through, mut labels, prompt_edit_sequences) = match seed {
+            CacheSeed::Exact(labels) => return Ok(labels),
+            CacheSeed::Incremental {
+                base_through,
+                labels,
+                prompt_edit_sequences,
+            } => (base_through, labels, prompt_edit_sequences),
+            CacheSeed::FullRescan => (0, HashMap::new(), Vec::new()),
+        };
+
+        for edited_seq in prompt_edit_sequences {
+            if stop.is_cancelled() {
+                return Err("bot landmark scan cancelled".into());
+            }
+            let (_, Some(message)) = self
+                .read::<BotLandmarkEntry>(&message_key(session, edited_seq))
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            let Some(turn_id) = message.turn_id.filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !message.text.trim().is_empty() {
+                continue;
+            }
+            // If a later message in the same turn (within cached.through) produced a non-empty
+            // label, that later message still owns the turn preview.
+            let mut overridden_by_later_in_turn = false;
+            let mut probe_seq = edited_seq + 1;
+            while probe_seq <= base_through {
+                let (_, Some(next_msg)) = self
+                    .read::<BotLandmarkEntry>(&message_key(session, probe_seq))
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    break;
+                };
+                if next_msg.turn_id.as_deref() != Some(turn_id.as_str()) {
+                    break;
+                }
+                let next_label = landmark_preview_fields(
+                    &next_msg.text,
+                    next_msg.choices.as_ref().map(|c| c.prompt.as_str()),
+                    &next_msg.attachments,
+                );
+                if !next_label.is_empty() {
+                    overridden_by_later_in_turn = true;
+                    break;
+                }
+                probe_seq += 1;
+            }
+            if !overridden_by_later_in_turn {
+                let label = landmark_preview_fields(
+                    &message.text,
+                    message.choices.as_ref().map(|c| c.prompt.as_str()),
+                    &message.attachments,
+                );
+                if !label.is_empty() {
+                    labels.insert(turn_id, label);
+                } else {
+                    labels.entry(turn_id).or_default();
+                }
+            }
+        }
 
         let prefix = messages_prefix(session);
         let mut cursor = (base_through > 0).then(|| message_key(session, base_through));
         let mut reached_head = false;
-        loop {
+        while base_through < head.through {
             if stop.is_cancelled() {
                 return Err("bot landmark scan cancelled".into());
             }
@@ -824,6 +1266,7 @@ impl Bot {
                 let should_update = match guard.as_ref() {
                     Some(existing) if existing.session_id == session => {
                         head.through > existing.through
+                            || head.choice_update_revision > existing.choice_update_revision
                     }
                     _ => true,
                 };
@@ -831,6 +1274,7 @@ impl Bot {
                     *guard = Some(LandmarkLabelCache {
                         session_id: session.to_owned(),
                         through: head.through,
+                        choice_update_revision: head.choice_update_revision,
                         labels: labels.clone(),
                     });
                 }
@@ -899,6 +1343,43 @@ struct DiscoveryDecision {
     reason: String,
 }
 
+/// Action to apply to an open Bot inline choice card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ChoiceStatusAction {
+    Update,
+    Dismiss,
+}
+
+/// Update or silently dismiss an open inline choice card without sending a chat message.
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChoiceStatusInput {
+    /// `"update"` refreshes an open card in place; `"dismiss"` closes it silently.
+    action: ChoiceStatusAction,
+    /// Choice card id to update or dismiss.
+    #[schemars(length(min = 1, max = 24))]
+    id: String,
+    /// Replacement prompt text (only for `action: "update"`).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 400))]
+    prompt: Option<String>,
+    /// Replacement selection mode (only for `action: "update"`).
+    #[serde(default)]
+    mode: Option<BotChoiceMode>,
+    /// Replacement option list, 1..=8 items (only for `action: "update"`).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 8))]
+    options: Option<Vec<choices::SendUserChoiceOptionInput>>,
+    /// Replacement `allowOther` flag (only for `action: "update"`).
+    #[serde(default)]
+    allow_other: Option<bool>,
+    /// Optional short reason recorded on dismissal (only for `action: "dismiss"`).
+    #[serde(default)]
+    #[schemars(length(max = 240))]
+    reason: Option<String>,
+}
+
 /// `sleep` has no duration; an optional discovery decision settles with the Turn.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -909,7 +1390,7 @@ struct SleepInput {
 
 impl ToolPreparer for Bot {
     fn names(&self) -> Vec<String> {
-        vec![SEND_USER.into(), SLEEP.into()]
+        vec![SEND_USER.into(), CHOICE_STATUS.into(), SLEEP.into()]
     }
     fn prepare(
         &self,
@@ -923,10 +1404,212 @@ impl ToolPreparer for Bot {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != SLEEP {
+            if name != SEND_USER && name != CHOICE_STATUS && name != SLEEP {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == CHOICE_STATUS {
+                let parsed: ChoiceStatusInput = serde_json::from_value(input).map_err(invalid)?;
+                owner
+                    .check_bot_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                let choice_id = choices::validate_choice_id(&parsed.id).map_err(invalid)?;
+                match parsed.action {
+                    ChoiceStatusAction::Update => {
+                        if parsed.reason.is_some() {
+                            return Err(invalid("ChoiceStatus update does not accept reason"));
+                        }
+                        let ChoiceStatusInput {
+                            prompt,
+                            mode,
+                            options,
+                            allow_other,
+                            ..
+                        } = parsed;
+                        let prompt = prompt
+                            .as_deref()
+                            .map(choices::validate_choice_prompt_text)
+                            .transpose()
+                            .map_err(invalid)?;
+                        let options = options
+                            .as_deref()
+                            .map(choices::validate_choice_options)
+                            .transpose()
+                            .map_err(invalid)?;
+                        if prompt.is_none()
+                            && mode.is_none()
+                            && options.is_none()
+                            && allow_other.is_none()
+                        {
+                            return Err(invalid(
+                                "ChoiceStatus update requires at least one of prompt, mode, options, or allowOther",
+                            ));
+                        }
+                        return Ok(PreparedEffect::new(move |cancellation| {
+                            Box::pin(async move {
+                                if cancellation.is_cancelled() {
+                                    return Err(ToolError::Failed(
+                                        "ChoiceStatus call cancelled".into(),
+                                    ));
+                                }
+                                owner
+                                    .check_bot_invocation(&context)
+                                    .await
+                                    .map_err(ToolError::Failed)?;
+                                let writer = owner
+                                    .store
+                                    .data_writer()
+                                    .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                let updated = owner
+                                    .bot
+                                    .update_open_choice_by_id(
+                                        writer,
+                                        &context.execution.session_id,
+                                        &choice_id,
+                                        choices::ChoicePatch {
+                                            prompt,
+                                            mode,
+                                            options,
+                                            allow_other,
+                                        },
+                                        now(),
+                                    )
+                                    .await?;
+                                Ok(ToolSuccess::projected(
+                                    ToolOutput::Json(serde_json::json!({
+                                        "action": "update",
+                                        "id": updated.choice_id,
+                                        "sequence": updated.sequence,
+                                        "revision": updated.revision,
+                                        "updatedAt": updated.updated_at,
+                                    })),
+                                    DurableToolProjection::Text {
+                                        text: format!(
+                                            "Updated choice '{}' (seq {}, rev {}) in place.",
+                                            updated.choice_id, updated.sequence, updated.revision
+                                        ),
+                                    },
+                                ))
+                            })
+                        })
+                        .presented("maka.agent.Builtin@1/ChoiceStatus".into()));
+                    }
+                    ChoiceStatusAction::Dismiss => {
+                        if parsed.prompt.is_some()
+                            || parsed.mode.is_some()
+                            || parsed.options.is_some()
+                            || parsed.allow_other.is_some()
+                        {
+                            return Err(invalid(
+                                "ChoiceStatus dismiss only accepts id and optional reason",
+                            ));
+                        }
+                        let reason = choices::normalize_dismiss_reason(parsed.reason.as_deref())
+                            .map_err(invalid)?;
+                        return Ok(PreparedEffect::new(move |cancellation| {
+                            Box::pin(async move {
+                                if cancellation.is_cancelled() {
+                                    return Err(ToolError::Failed(
+                                        "ChoiceStatus call cancelled".into(),
+                                    ));
+                                }
+                                owner
+                                    .check_bot_invocation(&context)
+                                    .await
+                                    .map_err(ToolError::Failed)?;
+                                let writer = owner
+                                    .store
+                                    .data_writer()
+                                    .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                let outcome = owner
+                                    .bot
+                                    .dismiss_open_choice_by_id(
+                                        writer,
+                                        &context.execution.session_id,
+                                        &choice_id,
+                                        reason,
+                                        now(),
+                                    )
+                                    .await?;
+                                match outcome {
+                                    Some(BotChoiceDismissResult::Dismissed {
+                                        sequence,
+                                        choice_id,
+                                        dismissed,
+                                        choice_update_revision,
+                                    }) => Ok(ToolSuccess::projected(
+                                        ToolOutput::Json(serde_json::json!({
+                                            "action": "dismiss",
+                                            "id": choice_id,
+                                            "sequence": sequence,
+                                            "dismissed": true,
+                                            "at": dismissed.at,
+                                            "reason": dismissed.reason,
+                                            "choiceUpdateRevision": choice_update_revision,
+                                        })),
+                                        DurableToolProjection::Text {
+                                            text: format!(
+                                                "Dismissed open choice '{choice_id}' (seq {sequence})."
+                                            ),
+                                        },
+                                    )),
+                                    Some(BotChoiceDismissResult::AlreadyResolved {
+                                        sequence,
+                                        choice_id,
+                                        ..
+                                    }) => Ok(ToolSuccess::projected(
+                                        ToolOutput::Json(serde_json::json!({
+                                            "action": "dismiss",
+                                            "id": choice_id,
+                                            "sequence": sequence,
+                                            "dismissed": false,
+                                            "status": "already_closed",
+                                        })),
+                                        DurableToolProjection::Text {
+                                            text: format!(
+                                                "Choice '{choice_id}' (seq {sequence}) was already closed."
+                                            ),
+                                        },
+                                    )),
+                                    Some(BotChoiceDismissResult::StaleRevision {
+                                        sequence,
+                                        choice_id,
+                                        ..
+                                    }) => Ok(ToolSuccess::projected(
+                                        ToolOutput::Json(serde_json::json!({
+                                            "action": "dismiss",
+                                            "id": choice_id,
+                                            "sequence": sequence,
+                                            "dismissed": false,
+                                            "status": "stale_revision",
+                                        })),
+                                        DurableToolProjection::Text {
+                                            text: format!(
+                                                "Choice '{choice_id}' (seq {sequence}) changed concurrently; retry."
+                                            ),
+                                        },
+                                    )),
+                                    None => Ok(ToolSuccess::projected(
+                                        ToolOutput::Json(serde_json::json!({
+                                            "action": "dismiss",
+                                            "id": choice_id,
+                                            "dismissed": false,
+                                            "status": "not_open",
+                                        })),
+                                        DurableToolProjection::Text {
+                                            text: format!(
+                                                "No open choice card with id '{choice_id}'."
+                                            ),
+                                        },
+                                    )),
+                                }
+                            })
+                        })
+                        .presented("maka.agent.Builtin@1/ChoiceStatus".into()));
+                    }
+                }
+            }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
                 owner
@@ -1000,6 +1683,18 @@ impl ToolPreparer for Bot {
                 })
                 .collect::<Result<_, _>>()
                 .map_err(invalid)?;
+            {
+                let mut seen_choice_ids = std::collections::HashSet::new();
+                for choice in normalized_choices.iter().flatten() {
+                    if let Some(id) = choice.id.as_deref()
+                        && !seen_choice_ids.insert(id)
+                    {
+                        return Err(invalid(format!(
+                            "duplicate choices.id '{id}' within the same SendUser call"
+                        )));
+                    }
+                }
+            }
             let discovery = input.discovery;
             let fingerprint =
                 send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
@@ -1036,12 +1731,15 @@ impl ToolPreparer for Bot {
                             .is_proactive_bot_run(context.execution.run_id)
                             .await
                             .map_err(ToolError::Failed)?;
-                        let appended = if let Some(count) = captured
+                        let appended = if let Some((count, updated_choices)) = captured
                             .bot
                             .existing_call(&context.execution.session_id, &message_id, &fingerprint)
                             .await?
                         {
-                            Appended::Duplicate(count)
+                            Appended::Duplicate {
+                                count,
+                                updated_choices,
+                            }
                         } else {
                             let at = now();
                             let call_digest =
@@ -1091,25 +1789,53 @@ impl ToolPreparer for Bot {
                                 )
                                 .await?
                         };
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
+                        let (count, updated_choices, duplicate) = match appended {
+                            Appended::Recorded {
+                                count,
+                                updated_choices,
+                            } => (count, updated_choices, false),
+                            Appended::Duplicate {
+                                count,
+                                updated_choices,
+                            } => (count, updated_choices, true),
                         };
                         if let Some(decision) = discovery {
                             captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
                                 .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
                         }
                         let text = if duplicate {
-                            format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
+                            if updated_choices > 0 && count == 0 {
+                                format!(
+                                    "Already updated: {updated_choices} open choice card(s) with messageId {message_id}. Nothing was changed again."
+                                )
+                            } else if updated_choices > 0 {
+                                format!(
+                                    "Already sent: {count} message(s) and updated {updated_choices} choice card(s) with messageId {message_id}. Nothing was sent again."
+                                )
+                            } else {
+                                format!(
+                                    "Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again."
+                                )
+                            }
+                        } else if updated_choices > 0 && count == 0 {
+                            format!("Updated {updated_choices} open choice card(s) in place.")
+                        } else if updated_choices > 0 {
+                            format!(
+                                "Sent {count} message(s) and updated {updated_choices} open choice card(s) in place."
+                            )
                         } else {
                             format!("Sent {count} message(s) to the user.")
                         };
+                        let mut payload = serde_json::json!({
+                            "messageId": message_id,
+                            "count": count,
+                            "duplicate": duplicate,
+                        });
+                        if updated_choices > 0 {
+                            payload["updatedChoices"] = serde_json::json!(updated_choices);
+                        }
                         Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({
-                                "messageId": message_id,
-                                "count": count,
-                                "duplicate": duplicate,
-                            })),
+                            ToolOutput::Json(payload),
                             DurableToolProjection::Text { text },
                         ))
                     });
@@ -1608,6 +2334,14 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let open_choices = match target.as_ref().filter(|_| is_bot) {
+            Some(session) => self
+                .bot
+                .open_choices(session)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
         let choice_resolutions = if !head.choice_resolutions.is_empty() {
             head.choice_resolutions
         } else {
@@ -1623,6 +2357,8 @@ impl Owner {
             discovery_link: head.discovery_link,
             choice_resolution: head.choice_resolution,
             choice_resolutions,
+            choice_updates: head.choice_updates,
+            open_choices,
             messages,
             next_after,
         })
@@ -2008,7 +2744,7 @@ pub(super) fn bot_prompt(
             language,
         ));
     }
-    text.push_str(" When asking the user to make a structured decision, you may attach a non-blocking `choices` card (2-8 single/multi options, optional free-text note) inside SendUser; multiple choice cards may remain open at once without blocking other work.");
+    text.push_str(" When you genuinely need a user decision or a human action, surface it with a SendUser `choices` card using a stable semantic `id` and 1-8 options instead of burying it in prose. Never put pure FYI updates, completed work, or open-ended small talk into `choices`. When facts change, refresh the open card in place with ChoiceStatus (`action: \"update\"`), and as soon as external events or a user reply make an open card obsolete, silently close it with ChoiceStatus (`action: \"dismiss\"`). Open cards stay visible in the user's pinned action queue, so do not nag in chat unless urgency or material facts change.");
     text.push_str(&bot_modality_guidance(held, modalities));
     text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text
@@ -2890,6 +3626,7 @@ mod prompt_tests {
                             discovery_link: None,
                             choice_resolution: None,
                             choice_resolutions: Vec::new(),
+                            ..Head::default()
                         })
                         .unwrap(),
                     ),
@@ -3060,6 +3797,7 @@ mod prompt_tests {
                             discovery_link: None,
                             choice_resolution: None,
                             choice_resolutions: Vec::new(),
+                            ..Head::default()
                         })
                         .unwrap(),
                     ),
@@ -3109,6 +3847,7 @@ mod prompt_tests {
                             discovery_link: None,
                             choice_resolution: None,
                             choice_resolutions: Vec::new(),
+                            ..Head::default()
                         })
                         .unwrap(),
                     ),
@@ -3169,6 +3908,7 @@ mod prompt_tests {
                             discovery_link: None,
                             choice_resolution: None,
                             choice_resolutions: Vec::new(),
+                            ..Head::default()
                         })
                         .unwrap(),
                     ),
@@ -3559,5 +4299,628 @@ mod prompt_tests {
         while !host.retire(false, true, false).await.expect("retire host") {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    #[test]
+    fn bot_prompt_states_action_queue_and_choice_status_principles() {
+        let prompt = bot_prompt(
+            Language::default(),
+            &[SEND_USER.into(), CHOICE_STATUS.into(), SLEEP.into()],
+            None,
+        );
+        assert!(prompt.contains("1-8 options"), "{prompt}");
+        assert!(prompt.contains("ChoiceStatus"), "{prompt}");
+        assert!(prompt.contains("update"), "{prompt}");
+        assert!(prompt.contains("dismiss"), "{prompt}");
+        assert!(prompt.contains("pinned action queue"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn open_choices_backfills_legacy_outbox_once_and_reads_o1() {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let bot = Bot::new(root_store, "test/".into());
+        let session = "s_legacy_open_choices";
+
+        let open_prompt = BotChoicePrompt {
+            id: "dns_cutover".into(),
+            prompt: "Point A record to new IP".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "done".into(),
+                label: "Completed".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+            dismissed: None,
+            updated_at: None,
+            revision: 0,
+        };
+        let resolved_prompt = BotChoicePrompt {
+            id: "old_resolved".into(),
+            prompt: "Already decided".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: Some(BotChoiceResolution {
+                selected_option_ids: vec!["yes".into()],
+                selected_labels: vec!["Yes".into()],
+                note: None,
+                resolved_at: 2_000,
+                message_id: Some("u-1".into()),
+                turn_id: Some("t-u1".into()),
+            }),
+            dismissed: None,
+            updated_at: None,
+            revision: 0,
+        };
+        let dismissed_prompt = BotChoicePrompt {
+            id: "old_dismissed".into(),
+            prompt: "Already closed".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "ok".into(),
+                label: "OK".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+            dismissed: Some(BotChoiceDismissal {
+                at: 3_000,
+                by: BotChoiceDismissActor::Bot,
+                reason: Some("No longer needed".into()),
+            }),
+            updated_at: None,
+            revision: 0,
+        };
+
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m-1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(open_prompt.clone()),
+                            at: 1_000,
+                            turn_id: Some("t-1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(session, 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m-2".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(resolved_prompt),
+                            at: 2_000,
+                            turn_id: Some("t-2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(session, 3),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 3,
+                            message_id: "m-3".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(dismissed_prompt),
+                            at: 3_000,
+                            turn_id: Some("t-3".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 3,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed legacy outbox");
+
+        assert!(
+            bot.storage
+                .read(open_choices_key(session))
+                .await
+                .unwrap()
+                .is_none(),
+            "legacy database starts without open_choices index"
+        );
+
+        let first = bot
+            .open_choices(session)
+            .await
+            .expect("backfill open_choices");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].sequence, 1);
+        assert_eq!(first[0].choices, open_prompt);
+
+        let persisted = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .expect("read persisted index")
+            .1
+            .expect("index must be persisted after first read");
+        assert_eq!(persisted.items, first);
+
+        let second = bot.open_choices(session).await.expect("second o1 read");
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn choice_status_tool_schema_is_flat_object_without_top_level_combinators() {
+        let schema = serde_json::to_value(schemars::schema_for!(ChoiceStatusInput))
+            .expect("ChoiceStatus schema");
+        assert_eq!(
+            schema.get("type").and_then(Value::as_str),
+            Some("object"),
+            "ChoiceStatus schema must have root type=object: {schema}"
+        );
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                schema.get(forbidden).is_none(),
+                "ChoiceStatus schema must not contain top-level {forbidden}: {schema}"
+            );
+        }
+        let props = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties object");
+        for field in [
+            "action",
+            "id",
+            "prompt",
+            "mode",
+            "options",
+            "allowOther",
+            "reason",
+        ] {
+            assert!(
+                props.contains_key(field),
+                "missing property {field}: {schema}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn landmark_cache_invalidates_when_choice_updates_in_place() {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let bot = Bot::new(root_store, "lm_choice_".into());
+        let session = "s_lm_choice";
+        bot.observe(Registration {
+            revision: Some(1),
+            session: Some(session.into()),
+        });
+        let prompt_v0 = BotChoicePrompt {
+            id: "gate".into(),
+            prompt: "Original gate prompt".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "ok".into(),
+                label: "OK".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+            dismissed: None,
+            updated_at: None,
+            revision: 0,
+        };
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(prompt_v0.clone()),
+                            at: 100,
+                            turn_id: Some("t-gate".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 1,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed v0");
+
+        let stop = CancellationToken::new();
+        let labels_v0 = bot.landmark_labels(session, &stop).await.unwrap();
+        assert_eq!(
+            labels_v0.get("t-gate").map(String::as_str),
+            Some("Original gate prompt")
+        );
+        let scans_after_v0 = bot
+            .landmark_scan_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // In-place prompt edit refreshes the affected turn via point lookup with 0 full rescans.
+        let mut prompt_v1 = prompt_v0;
+        prompt_v1.prompt = "Updated gate prompt".into();
+        prompt_v1.revision = 1;
+        let (msg_rev, _) = bot
+            .read::<BotMessage>(&message_key(session, 1))
+            .await
+            .unwrap();
+        let (head_rev, head_opt) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let mut head = head_opt.unwrap();
+        head.push_choice_update(1, Some("t-gate".into()), prompt_v1.clone());
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: msg_rev,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(prompt_v1.clone()),
+                            at: 100,
+                            turn_id: Some("t-gate".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: head_rev,
+                    data: Data::Present(serde_json::to_value(&head).unwrap()),
+                },
+            ])
+            .await
+            .expect("update in place");
+
+        let labels_v1 = bot.landmark_labels(session, &stop).await.unwrap();
+        assert_eq!(
+            labels_v1.get("t-gate").map(String::as_str),
+            Some("Updated gate prompt")
+        );
+        assert_eq!(
+            bot.landmark_scan_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            scans_after_v0,
+            "in-place prompt edit must not trigger a full history rescan"
+        );
+
+        // Terminal dismiss/resolve updates do not change the prompt and must perform 0 scans.
+        let mut prompt_v2 = prompt_v1;
+        prompt_v2.dismissed = Some(BotChoiceDismissal {
+            at: 200,
+            by: BotChoiceDismissActor::User,
+            reason: None,
+        });
+        let (msg_rev2, _) = bot
+            .read::<BotMessage>(&message_key(session, 1))
+            .await
+            .unwrap();
+        let (head_rev2, head_opt2) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let mut head2 = head_opt2.unwrap();
+        head2.push_choice_update(1, Some("t-gate".into()), prompt_v2.clone());
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: msg_rev2,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(prompt_v2),
+                            at: 100,
+                            turn_id: Some("t-gate".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: head_rev2,
+                    data: Data::Present(serde_json::to_value(&head2).unwrap()),
+                },
+            ])
+            .await
+            .expect("dismiss choice");
+
+        let labels_v2 = bot.landmark_labels(session, &stop).await.unwrap();
+        assert_eq!(
+            labels_v2.get("t-gate").map(String::as_str),
+            Some("Updated gate prompt")
+        );
+        assert_eq!(
+            bot.landmark_scan_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            scans_after_v0,
+            "terminal dismiss/resolve update must not rescan outbox history"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_batch_auto_choice_id_avoids_explicit_id_and_duplicate_legacy_ids_fail_ambiguously()
+     {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let writer = root_store.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let bot = Arc::new(Bot::new(root_store.clone(), "batch_id_".into()));
+        let session = "s_batch_id";
+
+        let opt = vec![BotChoiceOption {
+            id: "ok".into(),
+            label: "OK".into(),
+            description: None,
+        }];
+        let messages = vec![
+            RecordedBotMessage {
+                text: String::new(),
+                attachments: Vec::new(),
+                choices: Some(choices::NormalizedChoiceInput {
+                    id: None,
+                    prompt: "First auto card".into(),
+                    mode: BotChoiceMode::Single,
+                    options: opt.clone(),
+                    allow_other: false,
+                }),
+            },
+            RecordedBotMessage {
+                text: String::new(),
+                attachments: Vec::new(),
+                choices: Some(choices::NormalizedChoiceInput {
+                    id: Some("D1".into()),
+                    prompt: "Second explicit D1 card".into(),
+                    mode: BotChoiceMode::Single,
+                    options: opt.clone(),
+                    allow_other: false,
+                }),
+            },
+        ];
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            "t1",
+            false,
+            "msg-batch-1",
+            "fp-batch-1",
+            messages,
+            100,
+            None,
+        )
+        .await
+        .expect("append same-batch choices");
+
+        let open = bot.open_choices(session).await.expect("open choices");
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0].sequence, 1);
+        assert_eq!(open[0].choices.id, "D1_1");
+        assert_eq!(open[1].sequence, 2);
+        assert_eq!(open[1].choices.id, "D1");
+
+        // Legacy DB with two open cards sharing the same explicit id:
+        // both remain visible in open_choices, while by-id update/dismiss reject unambiguously.
+        let legacy_session = "s_legacy_dup";
+        let dup_prompt = |title: &str| BotChoicePrompt {
+            id: "dup_gate".into(),
+            prompt: title.into(),
+            mode: BotChoiceMode::Single,
+            options: opt.clone(),
+            allow_other: false,
+            resolution: None,
+            dismissed: None,
+            updated_at: None,
+            revision: 0,
+        };
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(legacy_session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(dup_prompt("First dup")),
+                            at: 100,
+                            turn_id: Some("t1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(legacy_session, 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(dup_prompt("Second dup")),
+                            at: 101,
+                            turn_id: Some("t2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(legacy_session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed legacy duplicate ids");
+
+        let backfilled = bot
+            .open_choices(legacy_session)
+            .await
+            .expect("backfill open choices");
+        assert_eq!(backfilled.len(), 2);
+
+        let update_err = bot
+            .update_open_choice_by_id(
+                writer.clone(),
+                legacy_session,
+                "dup_gate",
+                choices::ChoicePatch {
+                    prompt: Some("Attempt update".into()),
+                    mode: None,
+                    options: None,
+                    allow_other: None,
+                },
+                200,
+            )
+            .await
+            .expect_err("ambiguous update must fail");
+        assert!(
+            update_err
+                .to_string()
+                .contains("Multiple open choice cards"),
+            "{update_err:?}"
+        );
+
+        let dismiss_err = bot
+            .dismiss_open_choice_by_id(
+                writer.clone(),
+                legacy_session,
+                "dup_gate",
+                Some("cleanup".into()),
+                200,
+            )
+            .await
+            .expect_err("ambiguous dismiss must fail");
+        assert!(
+            dismiss_err
+                .to_string()
+                .contains("Multiple open choice cards"),
+            "{dismiss_err:?}"
+        );
     }
 }

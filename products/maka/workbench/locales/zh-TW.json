@@ -4754,5 +4754,14 @@
   "Model & external agent sharing": "模型與外部 Agent 共享",
   "Share external agents": "共享外部 Agent",
   "Share models with peer computers": "向對等電腦共享模型連線",
-  "Share with co-located local peers (WSL)": "向同機本機節點（如 WSL）共享"
+  "Share with co-located local peers (WSL)": "向同機本機節點（如 WSL）共享",
+  "Dismissed": "已關閉",
+  "Dismissed by Maka": "Maka 已關閉",
+  "This item is already closed.": "此事項已關閉。",
+  "Dismiss item": "關閉事項",
+  "Waiting on you": "待你處理",
+  "{count} waiting on you": "{count} 項待你處理",
+  "Open waiting task {title}": "開啟等待處理的任務 {title}",
+  "Card updated": "已更新",
+  "This card was updated. Review the latest options and try again.": "此卡片已更新，請檢視最新選項後再試。"
 }

@@ -38,6 +38,8 @@ type Query = (
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
   choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
   choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
+  choiceUpdates?: ServiceMethods['agent']['botOutbox']['output']['choiceUpdates'];
+  openChoices?: ServiceMethods['agent']['botOutbox']['output']['openChoices'];
   nextAfter?: number | null;
   messages: BotTranscriptMessage[];
 }>;
@@ -47,11 +49,14 @@ type Subscribe = (
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
 export type BotHost = { query: Query; subscribe: Subscribe };
-export type BotTranscriptChoiceResolution = NonNullable<
-  NonNullable<
-    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
-  >['resolution']
+export type BotTranscriptChoice = NonNullable<
+  ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
 >;
+export type BotTranscriptChoiceResolution = NonNullable<BotTranscriptChoice['resolution']>;
+export type BotTranscriptChoiceDismissal = NonNullable<BotTranscriptChoice['dismissed']>;
+export type BotTranscriptOpenChoice = NonNullable<
+  ServiceMethods['agent']['botOutbox']['output']['openChoices']
+>[number];
 export type BotTranscriptMessage = {
   discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
@@ -130,33 +135,88 @@ export function createBotTranscriptCore(
   let cursor = 0;
   let linkRevision = 0;
   let choiceResolutionRevision = 0;
+  let choiceUpdateRevision = 0;
   let latest: BotTranscriptMessage | null = null;
-  // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
-  // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
-  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
-  const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
+  let openChoices: readonly BotTranscriptOpenChoice[] = [];
+  // Monotonic cache of choice states (keyed by `sequence:choiceId`) so an in-flight
+  // `catchUp` page returning an older snapshot can never regress a settled, dismissed,
+  // or newer-revision card back to an older state.
+  type KnownChoiceState = {
+    choice?: BotTranscriptChoice;
+    resolution?: BotTranscriptChoiceResolution;
+    dismissed?: BotTranscriptChoiceDismissal;
+  };
+  const knownChoices = new Map<string, KnownChoiceState>();
+  const choiceKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
 
-  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
-    if (!message.choices) return message;
-    const key = resolutionKey(message.sequence, message.choices.id);
-    if (message.choices.resolution) {
-      knownResolutions.set(key, message.choices.resolution);
-      return message;
+  const isClosed = (choice: BotTranscriptChoice) => Boolean(choice.resolution || choice.dismissed);
+
+  const mergeMonotonicChoice = (
+    sequence: number,
+    incoming: BotTranscriptChoice,
+  ): BotTranscriptChoice => {
+    const key = choiceKey(sequence, incoming.id);
+    const state = knownChoices.get(key);
+    const known = state?.choice;
+    let merged = incoming;
+    if (known) {
+      if (isClosed(known) && !isClosed(incoming)) {
+        merged = known;
+      } else if (!isClosed(incoming) && (incoming.revision ?? 0) < (known.revision ?? 0)) {
+        merged = known;
+      }
     }
-    const known = knownResolutions.get(key);
-    return known ? { ...message, choices: { ...message.choices, resolution: known } } : message;
+    const resolution = merged.resolution ?? state?.resolution;
+    const dismissed = !resolution ? (merged.dismissed ?? state?.dismissed) : undefined;
+    if (resolution && !merged.resolution) {
+      merged = { ...merged, resolution };
+    } else if (dismissed && !merged.dismissed) {
+      merged = { ...merged, dismissed };
+    }
+    if (isClosed(merged) || (merged.revision ?? 0) > 0 || state) {
+      knownChoices.set(key, { choice: merged, resolution, dismissed });
+    }
+    return merged;
   };
 
-  const patchChoiceResolution = (
+  const preserveKnownChoice = (message: BotTranscriptMessage): BotTranscriptMessage => {
+    if (!message.choices) return message;
+    const merged = mergeMonotonicChoice(message.sequence, message.choices);
+    return merged === message.choices ? message : { ...message, choices: merged };
+  };
+
+  const openChoicesEqual = (
+    left: readonly BotTranscriptOpenChoice[],
+    right: readonly BotTranscriptOpenChoice[],
+  ): boolean => {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      const a = left[i]!;
+      const b = right[i]!;
+      if (
+        a.sequence !== b.sequence ||
+        a.choices.id !== b.choices.id ||
+        (a.choices.revision ?? 0) !== (b.choices.revision ?? 0) ||
+        a.choices.prompt !== b.choices.prompt ||
+        a.choices.options.length !== b.choices.options.length
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const applyMessageChoiceTransform = (
     sequence: number,
     choiceId: string,
-    resolution: BotTranscriptChoiceResolution,
+    transform: (current: BotTranscriptChoice) => BotTranscriptChoice,
     turnId?: string | null,
   ): boolean => {
-    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
     const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
       if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
-      return { ...m, choices: { ...m.choices, resolution } };
+      const nextChoices = transform(m.choices);
+      if (nextChoices === m.choices) return m;
+      return { ...m, choices: nextChoices };
     };
     let updated = false;
     const targetTurnIds = turnId && byTurn.has(turnId) ? [turnId] : [...byTurn.keys()];
@@ -182,6 +242,110 @@ export function createBotTranscriptCore(
         updated = true;
       }
     }
+    return updated;
+  };
+
+  const patchChoiceState = (
+    sequence: number,
+    nextChoices: BotTranscriptChoice,
+    turnId?: string | null,
+  ): boolean => {
+    const merged = mergeMonotonicChoice(sequence, nextChoices);
+    let updated = applyMessageChoiceTransform(sequence, merged.id, () => merged, turnId);
+    if (isClosed(merged)) {
+      const filtered = openChoices.filter(
+        (item) => !(item.sequence === sequence && item.choices.id === merged.id),
+      );
+      if (filtered.length !== openChoices.length) {
+        openChoices = filtered;
+        updated = true;
+      }
+    } else {
+      const idx = openChoices.findIndex(
+        (item) => item.sequence === sequence && item.choices.id === merged.id,
+      );
+      if (idx >= 0) {
+        const copy = [...openChoices];
+        copy[idx] = { ...copy[idx]!, choices: merged };
+        openChoices = copy;
+        updated = true;
+      }
+    }
+    if (updated) changed();
+    return updated;
+  };
+
+  const patchChoiceResolution = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotTranscriptChoiceResolution,
+    turnId?: string | null,
+  ): boolean => {
+    const key = choiceKey(sequence, choiceId);
+    const prev = knownChoices.get(key);
+    knownChoices.set(key, {
+      choice: prev?.choice ? { ...prev.choice, resolution } : undefined,
+      resolution,
+    });
+    let updated = applyMessageChoiceTransform(
+      sequence,
+      choiceId,
+      (current) => {
+        const next = { ...current, resolution };
+        knownChoices.set(key, { choice: next, resolution });
+        return next;
+      },
+      turnId,
+    );
+    const filtered = openChoices.filter((item) => {
+      if (item.sequence === sequence && item.choices.id === choiceId) {
+        knownChoices.set(key, { choice: { ...item.choices, resolution }, resolution });
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length !== openChoices.length) {
+      openChoices = filtered;
+      updated = true;
+    }
+    if (updated) changed();
+    return updated;
+  };
+
+  const patchChoiceDismissal = (
+    sequence: number,
+    choiceId: string,
+    dismissed: BotTranscriptChoiceDismissal,
+    turnId?: string | null,
+  ): boolean => {
+    const key = choiceKey(sequence, choiceId);
+    const prev = knownChoices.get(key);
+    knownChoices.set(key, {
+      choice: prev?.choice ? { ...prev.choice, dismissed } : undefined,
+      resolution: prev?.resolution,
+      dismissed,
+    });
+    let updated = applyMessageChoiceTransform(
+      sequence,
+      choiceId,
+      (current) => {
+        const next = { ...current, dismissed };
+        knownChoices.set(key, { choice: next, dismissed });
+        return next;
+      },
+      turnId,
+    );
+    const filtered = openChoices.filter((item) => {
+      if (item.sequence === sequence && item.choices.id === choiceId) {
+        knownChoices.set(key, { choice: { ...item.choices, dismissed }, dismissed });
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length !== openChoices.length) {
+      openChoices = filtered;
+      updated = true;
+    }
     if (updated) changed();
     return updated;
   };
@@ -198,7 +362,7 @@ export function createBotTranscriptCore(
       // rebuilding untouched historical turn arrays on every page.
       const next = new Map<string, BotTranscriptMessage[]>(rebuild ? turns : byTurn);
       for (const rawMessage of page.messages) {
-        const message = preserveKnownResolution(rawMessage);
+        const message = preserveKnownChoice(rawMessage);
         after = message.sequence;
         if (!message.turnId) continue;
         last = message;
@@ -212,11 +376,11 @@ export function createBotTranscriptCore(
           next.set(message.turnId, [...existing, message]);
         }
       }
-      if (rebuild && (after >= through || page.nextAfter == null) && knownResolutions.size > 0) {
+      if (rebuild && (after >= through || page.nextAfter == null) && knownChoices.size > 0) {
         for (const [turnId, list] of next) {
           let patched = false;
           const updated = list.map((item) => {
-            const preserved = preserveKnownResolution(item);
+            const preserved = preserveKnownChoice(item);
             if (preserved !== item) patched = true;
             return preserved;
           });
@@ -227,7 +391,7 @@ export function createBotTranscriptCore(
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        latest = last ? preserveKnownResolution(last) : null;
+        latest = last ? preserveKnownChoice(last) : null;
         changed();
       }
       if (page.nextAfter == null) break;
@@ -238,6 +402,17 @@ export function createBotTranscriptCore(
   const sync = async (): Promise<void> => {
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
+    const rawOpenChoices = head.openChoices ?? [];
+    const nextOpenChoices = rawOpenChoices
+      .map((entry) => ({
+        ...entry,
+        choices: mergeMonotonicChoice(entry.sequence, entry.choices),
+      }))
+      .filter((entry) => !isClosed(entry.choices));
+    if (!openChoicesEqual(openChoices, nextOpenChoices)) {
+      openChoices = nextOpenChoices;
+      changed();
+    }
     const link = head.discoveryLink;
     const ring =
       head.choiceResolutions && head.choiceResolutions.length > 0
@@ -247,6 +422,9 @@ export function createBotTranscriptCore(
           : [];
     const latestChoice = ring.at(-1) ?? head.choiceResolution ?? null;
     const latestChoiceRev = latestChoice?.revision ?? 0;
+    const updateRing = head.choiceUpdates ?? [];
+    const latestUpdate = updateRing.at(-1) ?? null;
+    const latestUpdateRev = latestUpdate?.revision ?? 0;
 
     const missedLink = Boolean(
       link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
@@ -276,12 +454,37 @@ export function createBotTranscriptCore(
       }
     }
 
-    if (missedLink || missedChoice) {
+    let pendingUpdates: typeof updateRing = [];
+    let missedUpdate = false;
+    if (latestUpdate && latestUpdateRev > choiceUpdateRevision && cursor) {
+      pendingUpdates = updateRing
+        .filter((entry) => entry.revision > choiceUpdateRevision)
+        .sort((a, b) => a.revision - b.revision);
+      let contiguous =
+        pendingUpdates.length > 0 && pendingUpdates[0]!.revision === choiceUpdateRevision + 1;
+      if (contiguous) {
+        for (let i = 1; i < pendingUpdates.length; i += 1) {
+          if (pendingUpdates[i]!.revision !== pendingUpdates[i - 1]!.revision + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (pendingUpdates.at(-1)!.revision !== latestUpdateRev) {
+          contiguous = false;
+        }
+      }
+      if (!contiguous) {
+        missedUpdate = true;
+      }
+    }
+
+    if (missedLink || missedChoice || missedUpdate) {
       // After missed edits beyond the head ring buffer, keep the old transcript visible until
       // all replacement pages arrive.
       if (await catchUp(head.through, true)) {
         if (link) linkRevision = link.revision;
         if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+        if (latestUpdateRev > choiceUpdateRevision) choiceUpdateRevision = latestUpdateRev;
       }
       return;
     }
@@ -296,7 +499,13 @@ export function createBotTranscriptCore(
       }
       linkRevision = link.revision;
     }
-    if (pendingChoices.length > 0) {
+    if (pendingUpdates.length > 0) {
+      for (const entry of pendingUpdates) {
+        patchChoiceState(entry.sequence, entry.choices, entry.turnId);
+      }
+      choiceUpdateRevision = latestUpdateRev;
+      if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+    } else if (pendingChoices.length > 0 && updateRing.length === 0) {
       for (const entry of pendingChoices) {
         patchChoiceResolution(entry.sequence, entry.choiceId, entry.resolution, entry.turnId);
       }
@@ -304,6 +513,7 @@ export function createBotTranscriptCore(
     }
     if (await catchUp(head.through)) {
       if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+      if (latestUpdateRev > choiceUpdateRevision) choiceUpdateRevision = latestUpdateRev;
     }
   };
 
@@ -429,14 +639,26 @@ export function createBotTranscriptCore(
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    openChoices: () => openChoices,
     // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
-    // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
+    // head revisions so out-of-order AlreadyResolved replies can never skip peer updates.
     applyChoiceResolution: (
       sequence: number,
       choiceId: string,
       resolution: BotTranscriptChoiceResolution,
       turnId?: string | null,
     ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
+    applyChoiceDismissal: (
+      sequence: number,
+      choiceId: string,
+      dismissed: BotTranscriptChoiceDismissal,
+      turnId?: string | null,
+    ) => patchChoiceDismissal(sequence, choiceId, dismissed, turnId),
+    applyChoiceUpdate: (
+      sequence: number,
+      nextChoices: BotTranscriptChoice,
+      turnId?: string | null,
+    ) => patchChoiceState(sequence, nextChoices, turnId),
     close() {
       alive = false;
       resolveIdentified();

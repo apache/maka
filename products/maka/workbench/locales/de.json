@@ -4754,5 +4754,14 @@
   "Model & external agent sharing": "Modell- & externe Agent-Freigabe",
   "Share external agents": "Externe Agents teilen",
   "Share models with peer computers": "Modelle mit Peer-Computern teilen",
-  "Share with co-located local peers (WSL)": "Mit lokalen Co-Location-Peers (WSL) teilen"
+  "Share with co-located local peers (WSL)": "Mit lokalen Co-Location-Peers (WSL) teilen",
+  "Dismissed": "Verworfen",
+  "Dismissed by Maka": "Von Maka verworfen",
+  "This item is already closed.": "Dieser Punkt ist bereits geschlossen.",
+  "Dismiss item": "Punkt verwerfen",
+  "Waiting on you": "Wartet auf dich",
+  "{count} waiting on you": "{count} warten auf dich",
+  "Open waiting task {title}": "Wartende Aufgabe {title} öffnen",
+  "Card updated": "Aktualisiert",
+  "This card was updated. Review the latest options and try again.": "Diese Karte wurde aktualisiert. Prüfe die neuesten Optionen und versuche es erneut."
 }

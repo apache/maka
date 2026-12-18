@@ -52,12 +52,18 @@ import { collectUnread } from './unread';
 
 const PAGE_SIZE = 32;
 
+export type RootBotOpenChoice = NonNullable<
+  Output<'agent', 'watchBotOutbox'>['openChoices']
+>[number];
+
 export type RootBotState = {
   readonly ready: boolean;
   readonly sessionId: string | null;
   readonly unread: boolean;
   readonly unreadThrough: number | null;
   readonly hasUnreadSessionRow: boolean;
+  readonly openChoices: readonly RootBotOpenChoice[];
+  readonly openChoiceCount: number;
   readonly workers: readonly CatalogSession[];
 };
 
@@ -80,6 +86,7 @@ type RootRead = {
   botSessionId?: string | null;
   botUnread?: boolean;
   botUnreadThrough?: number | null;
+  botOpenChoices?: readonly RootBotOpenChoice[];
   botWorkerStream?: RootSubscription<AgentSessionPage>;
   botWorkerTimer?: ReturnType<typeof setTimeout>;
   botWorkerSessionId?: string | null;
@@ -473,6 +480,19 @@ export function createRootCatalog(
           const nextBotId = frame.isBot ? (frame.sessionId ?? null) : null;
           const nextUnread = Boolean(frame.isBot && nextBotId && frame.through > frame.readThrough);
           const nextUnreadThrough = nextUnread ? frame.through : null;
+          const nextOpenChoices = frame.isBot && nextBotId ? (frame.openChoices ?? []) : [];
+          const prevOpenChoices = read.botOpenChoices ?? [];
+          const openChoicesChanged =
+            prevOpenChoices.length !== nextOpenChoices.length ||
+            prevOpenChoices.some((item, idx) => {
+              const next = nextOpenChoices[idx]!;
+              return (
+                item.sequence !== next.sequence ||
+                item.choices.id !== next.choices.id ||
+                (item.choices.revision ?? 0) !== (next.choices.revision ?? 0) ||
+                item.choices.prompt !== next.choices.prompt
+              );
+            });
           const readyChanged = !read.botReady || Boolean(read.botError);
           const idChanged = read.botSessionId !== nextBotId;
           const unreadChanged = read.botUnread !== nextUnread;
@@ -482,6 +502,7 @@ export function createRootCatalog(
           read.botSessionId = nextBotId;
           read.botUnread = nextUnread;
           read.botUnreadThrough = nextUnreadThrough;
+          read.botOpenChoices = nextOpenChoices;
           if (idChanged) {
             if (nextBotId && read.root.rootId !== excludedCatalogRootId()) {
               watchBotWorkers(read, nextBotId);
@@ -490,7 +511,8 @@ export function createRootCatalog(
               read.botWorkers = [];
             }
           }
-          if (readyChanged || idChanged || unreadChanged || throughChanged) publish();
+          if (readyChanged || idChanged || unreadChanged || throughChanged || openChoicesChanged)
+            publish();
         }
       } catch {
         if (owns(read) && !read.botError) {
@@ -842,12 +864,15 @@ export function createRootCatalog(
       const hasUnreadSessionRow = Boolean(
         botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
       );
+      const openChoices = read.botOpenChoices ?? [];
       map.set(rootId, {
         ready: Boolean(read.botReady),
         sessionId: botId,
         unread: Boolean(read.botUnread),
         unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
         hasUnreadSessionRow,
+        openChoices,
+        openChoiceCount: openChoices.length,
         workers,
       });
     }

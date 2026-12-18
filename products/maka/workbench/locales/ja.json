@@ -4754,5 +4754,14 @@
   "Model & external agent sharing": "モデルと外部エージェントの共有",
   "Share external agents": "外部エージェントを共有",
   "Share models with peer computers": "ピアコンピューターとモデルを共有",
-  "Share with co-located local peers (WSL)": "同居ローカルピア（WSL）と共有"
+  "Share with co-located local peers (WSL)": "同居ローカルピア（WSL）と共有",
+  "Dismissed": "閉じました",
+  "Dismissed by Maka": "Maka が閉じました",
+  "This item is already closed.": "この項目はすでに閉じられています。",
+  "Dismiss item": "項目を閉じる",
+  "Waiting on you": "対応待ち",
+  "{count} waiting on you": "対応待ち {count} 件",
+  "Open waiting task {title}": "待機中のタスク「{title}」を開く",
+  "Card updated": "更新済み",
+  "This card was updated. Review the latest options and try again.": "このカードは更新されました。最新の選択肢を確認してやり直してください。"
 }

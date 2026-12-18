@@ -377,3 +377,108 @@ async fn chat_wire_prefix_commits_deferred_media_when_closed_by_tool_notificatio
     assert_eq!(prefix.messages(), messages.len());
     assert_wire_matches_reference(&encoding, &res, recipes, &wire, "closing-notification").await;
 }
+
+#[tokio::test]
+async fn anthropic_ephemeral_tail_metadata_and_cursor_handle_transient_messages() {
+    let provider = ProviderConfig {
+        remote: None,
+        image_input: None,
+        adapter: None,
+        connection_id: None,
+        capabilities: Default::default(),
+        kind: ProviderKind::Anthropic,
+        model: "claude-fixture".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        auth: ProviderAuth::ApiKey("test".into()),
+        headers: Default::default(),
+        network: Default::default(),
+        body_overlay: None,
+        request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+    };
+    let encoding = WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap();
+    let res = resources();
+
+    let messages_with_transient = vec![
+        Message::System {
+            content: "You are Maka Bot.".into(),
+            provider_options: None,
+        },
+        Message::user("Handle DNS migration."),
+        Message::user(
+            "[Open user action cards (visible in pinned queue; use ChoiceStatus to update or dismiss silently)]\n- id=manual_dns seq=1 rev=0: Point DNS A record",
+        ),
+    ];
+    let recipes = Arc::new(GeneratedMessages::new(&messages_with_transient));
+    let (prefix, wire) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        recipes.clone(),
+        res.clone(),
+        None,
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("anthropic prefix with ephemeral tail should succeed");
+    assert_eq!(prefix.messages(), 2);
+
+    // AnthropicMetadata cursor must traverse the ephemeral tail without out-of-bounds panic.
+    let mut meta_cursor = wire
+        .source
+        .open_metadata(0)
+        .expect("anthropic metadata cursor");
+    let mut meta_messages = Vec::new();
+    while let Some(record) = meta_cursor.next().await.unwrap() {
+        meta_messages.push(record.message_index);
+    }
+    assert!(
+        meta_messages.contains(&2),
+        "expected ephemeral message index 2 in AnthropicMetadata cursor, got {meta_messages:?}"
+    );
+
+    // Regular wire cursor must emit both payload and Anthropic metadata for the ephemeral item.
+    let mut cursor = wire.source.open(0);
+    let mut saw_ephemeral_metadata = false;
+    let mut ephemeral_bytes = Vec::new();
+    while let Some(chunk) = cursor.next().await.unwrap() {
+        if chunk.message_index == 2 {
+            if chunk.item_start && chunk.metadata.is_some() {
+                saw_ephemeral_metadata = true;
+            }
+            ephemeral_bytes.extend_from_slice(&chunk.bytes);
+        }
+    }
+    assert!(
+        saw_ephemeral_metadata,
+        "regular Anthropic cursor must attach metadata on ephemeral item_start"
+    );
+    assert!(
+        String::from_utf8_lossy(&ephemeral_bytes).contains("manual_dns"),
+        "expected ephemeral tail payload on wire"
+    );
+
+    // Follow-up step (ToolContinuation without transient tail) reuses the committed 2-message prefix.
+    let continuation_messages = vec![
+        Message::System {
+            content: "You are Maka Bot.".into(),
+            provider_options: None,
+        },
+        Message::user("Handle DNS migration."),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checking status.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+    ];
+    let cont_recipes = Arc::new(GeneratedMessages::new(&continuation_messages));
+    let (next_prefix, _next_wire) =
+        ChatWirePrefix::prepare_with_ephemeral_tail(&encoding, cont_recipes, res, Some(prefix), 0)
+            .await
+            .unwrap()
+            .expect("continuation should reuse committed Anthropic prefix");
+    assert_eq!(next_prefix.reused_messages(), 2);
+    assert_eq!(next_prefix.messages(), 3);
+}

@@ -2581,6 +2581,10 @@ pub fn contract() -> Contract {
                     method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
+                    "dismissBotChoice".into(),
+                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),

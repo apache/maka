@@ -277,6 +277,8 @@ import {
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
 import type {
+  BotChoiceDismissInput,
+  BotChoiceDismissResultLike,
   BotChoiceRespondInput,
   BotChoiceRespondResultLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
@@ -7989,6 +7991,88 @@ export function Conversation(props: ConversationProps) {
                               messageId: result.resolution.messageId ?? undefined,
                               turnId: result.resolution.turnId ?? undefined,
                             },
+                            initial.turnId,
+                          );
+                        } else if (result.kind === 'dismissed') {
+                          bot.applyChoiceDismissal(
+                            result.sequence,
+                            result.choiceId,
+                            {
+                              at: result.dismissed.at,
+                              by: result.dismissed.by,
+                              reason: result.dismissed.reason ?? undefined,
+                            },
+                            initial.turnId,
+                          );
+                        } else if (result.kind === 'stale_revision') {
+                          bot.applyChoiceUpdate(
+                            result.sequence,
+                            result.current as never,
+                            initial.turnId,
+                          );
+                        }
+                        return result;
+                      }
+                }
+                onDismissChoice={
+                  formerBot()
+                    ? undefined
+                    : async (input: BotChoiceDismissInput): Promise<BotChoiceDismissResultLike> => {
+                        const attempt = await host.control('dismissBotChoice', input);
+                        const reply = attempt.reply as OperationReply;
+                        if (
+                          reply.receipt.kind !== 'recorded' ||
+                          reply.receipt.outcome.kind !== 'returned'
+                        ) {
+                          throw new Error('bot_choice_outcome_unknown');
+                        }
+                        if (reply.receipt.outcome.result.kind === 'failure') {
+                          throw new Error(reply.receipt.outcome.result.diagnostic);
+                        }
+                        const result = reply.receipt.outcome.result
+                          .value as BotChoiceDismissResultLike;
+                        if (result.kind === 'dismissed') {
+                          bot.applyChoiceDismissal(
+                            result.sequence,
+                            result.choiceId,
+                            {
+                              at: result.dismissed.at,
+                              by: result.dismissed.by,
+                              reason: result.dismissed.reason ?? undefined,
+                            },
+                            initial.turnId,
+                          );
+                        } else if (result.kind === 'already_resolved') {
+                          if (result.resolution) {
+                            bot.applyChoiceResolution(
+                              result.sequence,
+                              result.choiceId,
+                              {
+                                selectedOptionIds: [...result.resolution.selectedOptionIds],
+                                selectedLabels: [...result.resolution.selectedLabels],
+                                note: result.resolution.note ?? undefined,
+                                resolvedAt: result.resolution.resolvedAt,
+                                messageId: result.resolution.messageId ?? undefined,
+                                turnId: result.resolution.turnId ?? undefined,
+                              },
+                              initial.turnId,
+                            );
+                          } else if (result.dismissed) {
+                            bot.applyChoiceDismissal(
+                              result.sequence,
+                              result.choiceId,
+                              {
+                                at: result.dismissed.at,
+                                by: result.dismissed.by,
+                                reason: result.dismissed.reason ?? undefined,
+                              },
+                              initial.turnId,
+                            );
+                          }
+                        } else if (result.kind === 'stale_revision') {
+                          bot.applyChoiceUpdate(
+                            result.sequence,
+                            result.current as never,
                             initial.turnId,
                           );
                         }

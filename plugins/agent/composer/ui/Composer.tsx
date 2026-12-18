@@ -844,6 +844,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       {props.request}
       <If when={props.session() !== null}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
+        <If when={props.session() !== null}>{props.shelf}</If>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
             <Each of={shelfStatuses()} key="index">

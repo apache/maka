@@ -413,6 +413,8 @@ export interface ComposerViewInput<Element = unknown> {
   fileDragging?(): boolean;
   /** Optional product-owned content rendered directly above the composer tray. */
   readonly aboveTray?: Element;
+  /** Optional product-owned shelf rendered inside the composer tray above details. */
+  readonly shelf?: Element;
   /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
   measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
   /** External drag-and-drop highlight state for the composer card. */

@@ -4754,5 +4754,14 @@
   "Model & external agent sharing": "Общий доступ к моделям и внешним агентам",
   "Share external agents": "Делиться внешними агентами",
   "Share models with peer computers": "Делиться моделями с одноранговыми компьютерами",
-  "Share with co-located local peers (WSL)": "Делиться с локальными узлами на той же машине (WSL)"
+  "Share with co-located local peers (WSL)": "Делиться с локальными узлами на той же машине (WSL)",
+  "Dismissed": "Закрыто",
+  "Dismissed by Maka": "Закрыто Maka",
+  "This item is already closed.": "Этот пункт уже закрыт.",
+  "Dismiss item": "Закрыть пункт",
+  "Waiting on you": "Ожидают вас",
+  "{count} waiting on you": "Ожидают вас: {count}",
+  "Open waiting task {title}": "Открыть ожидающую задачу {title}",
+  "Card updated": "Обновлено",
+  "This card was updated. Review the latest options and try again.": "Эта карточка обновилась. Проверьте актуальные варианты и попробуйте снова."
 }

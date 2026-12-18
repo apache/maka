@@ -1885,6 +1885,7 @@ impl Owner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn channel_respond_bot_choice(
         &self,
         session_id: &str,
@@ -1892,6 +1893,7 @@ impl Owner {
         choice_id: &str,
         selected_option_ids: &[String],
         note: Option<&str>,
+        expected_revision: Option<u64>,
         inbox_operation_id: Uuid,
         stop: &CancellationToken,
     ) -> Result<crate::contract::BotChoiceRespondResult, BackendError> {
@@ -1903,6 +1905,9 @@ impl Owner {
         });
         if let Some(note) = note {
             payload["note"] = json!(note);
+        }
+        if let Some(expected_revision) = expected_revision {
+            payload["expectedRevision"] = json!(expected_revision);
         }
         // Reuse `pending.operation_id` directly so `channel_inbox_contains_operation`
         // returns true and the enqueued user decision message retains `from_channel = true`.
@@ -2099,7 +2104,11 @@ impl Owner {
                         if let Some((bot_session, prompt)) = matched_card {
                             let parsed =
                                 super::bot::parse_bot_choice_im_selection(&prompt, &cmd.body);
-                            if !matches!(parsed, super::bot::BotChoiceImSelection::NotAChoiceReply)
+                            if cmd.revision.is_some()
+                                || !matches!(
+                                    parsed,
+                                    super::bot::BotChoiceImSelection::NotAChoiceReply
+                                )
                             {
                                 let authorized = self
                                     .configuration
@@ -2123,6 +2132,46 @@ impl Owner {
                                         .await
                                         .map(|outcome| (outcome, after_sequence));
                                 }
+                                let claimed_rev = cmd.revision.unwrap_or(0);
+                                if cmd.revision.is_some() {
+                                    if let Some(existing) = &prompt.resolution {
+                                        let reply_text =
+                                            super::bot::format_bot_choice_im_already_resolved(
+                                                cmd.sequence,
+                                                existing,
+                                            );
+                                        return self
+                                            .complete_interactive_inbox(
+                                                account, &pending, reply_text,
+                                            )
+                                            .await
+                                            .map(|outcome| (outcome, after_sequence));
+                                    }
+                                    if let Some(dismissed) = &prompt.dismissed {
+                                        let reply_text = super::bot::format_bot_choice_im_dismissed(
+                                            cmd.sequence,
+                                            dismissed,
+                                        );
+                                        return self
+                                            .complete_interactive_inbox(
+                                                account, &pending, reply_text,
+                                            )
+                                            .await
+                                            .map(|outcome| (outcome, after_sequence));
+                                    }
+                                    if claimed_rev != prompt.revision {
+                                        let reply_text = super::bot::format_bot_choice_im_updated(
+                                            cmd.sequence,
+                                            &prompt,
+                                        );
+                                        return self
+                                            .complete_interactive_inbox(
+                                                account, &pending, reply_text,
+                                            )
+                                            .await
+                                            .map(|outcome| (outcome, after_sequence));
+                                    }
+                                }
                                 match parsed {
                                     super::bot::BotChoiceImSelection::InvalidSyntax => {
                                         let reply_text = if let Some(existing) = &prompt.resolution
@@ -2130,6 +2179,16 @@ impl Owner {
                                             super::bot::format_bot_choice_im_already_resolved(
                                                 cmd.sequence,
                                                 existing,
+                                            )
+                                        } else if let Some(dismissed) = &prompt.dismissed {
+                                            super::bot::format_bot_choice_im_dismissed(
+                                                cmd.sequence,
+                                                dismissed,
+                                            )
+                                        } else if claimed_rev != prompt.revision {
+                                            super::bot::format_bot_choice_im_updated(
+                                                cmd.sequence,
+                                                &prompt,
                                             )
                                         } else {
                                             super::bot::format_bot_choice_im_invalid(
@@ -2144,11 +2203,38 @@ impl Owner {
                                             .await
                                             .map(|outcome| (outcome, after_sequence));
                                     }
-                                    super::bot::BotChoiceImSelection::NotAChoiceReply => {}
+                                    super::bot::BotChoiceImSelection::NotAChoiceReply => {
+                                        if cmd.revision.is_some() {
+                                            let reply_text =
+                                                super::bot::format_bot_choice_im_invalid(
+                                                    cmd.sequence,
+                                                    &prompt,
+                                                );
+                                            return self
+                                                .complete_interactive_inbox(
+                                                    account, &pending, reply_text,
+                                                )
+                                                .await
+                                                .map(|outcome| (outcome, after_sequence));
+                                        }
+                                    }
                                     super::bot::BotChoiceImSelection::Valid {
                                         selected_option_ids,
                                         note,
                                     } => {
+                                        if prompt.is_open() && claimed_rev != prompt.revision {
+                                            let reply_text =
+                                                super::bot::format_bot_choice_im_updated(
+                                                    cmd.sequence,
+                                                    &prompt,
+                                                );
+                                            return self
+                                                .complete_interactive_inbox(
+                                                    account, &pending, reply_text,
+                                                )
+                                                .await
+                                                .map(|outcome| (outcome, after_sequence));
+                                        }
                                         if pending.feedback_stage == FeedbackStage::Accepted
                                             && self
                                                 .configuration
@@ -2203,6 +2289,7 @@ impl Owner {
                                                 &prompt.id,
                                                 &selected_option_ids,
                                                 note.as_deref(),
+                                                Some(claimed_rev),
                                                 pending.operation_id,
                                                 stop,
                                             )
@@ -2250,6 +2337,42 @@ impl Owner {
                                                     super::bot::format_bot_choice_im_already_resolved(
                                                         cmd.sequence,
                                                         &resolution,
+                                                    );
+                                                return self
+                                                    .complete_interactive_inbox(
+                                                        account, &pending, reply_text,
+                                                    )
+                                                    .await
+                                                    .map(|outcome| (outcome, after_sequence));
+                                            }
+                                            Ok(
+                                                crate::contract::BotChoiceRespondResult::StaleRevision {
+                                                    current,
+                                                    ..
+                                                },
+                                            ) => {
+                                                let reply_text =
+                                                    super::bot::format_bot_choice_im_updated(
+                                                        cmd.sequence,
+                                                        &current,
+                                                    );
+                                                return self
+                                                    .complete_interactive_inbox(
+                                                        account, &pending, reply_text,
+                                                    )
+                                                    .await
+                                                    .map(|outcome| (outcome, after_sequence));
+                                            }
+                                            Ok(
+                                                crate::contract::BotChoiceRespondResult::Dismissed {
+                                                    dismissed,
+                                                    ..
+                                                },
+                                            ) => {
+                                                let reply_text =
+                                                    super::bot::format_bot_choice_im_dismissed(
+                                                        cmd.sequence,
+                                                        &dismissed,
                                                     );
                                                 return self
                                                     .complete_interactive_inbox(
@@ -2663,6 +2786,8 @@ mod tests {
         steering_seen: AtomicUsize,
         steered_reply: AtomicUsize,
         leaked_interactive_commands: AtomicUsize,
+        recorded_requests: std::sync::Mutex<Vec<Vec<(NormalizedRole, String)>>>,
+        recorded_tools: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl Script {
@@ -2811,11 +2936,28 @@ mod tests {
 
     async fn respond(script: &Script, request: &NormalizedRequest) -> TurnPlan {
         let n = script.calls.fetch_add(1, Ordering::SeqCst);
+        script.recorded_requests.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|m| (m.role.clone(), m.text.clone()))
+                .collect(),
+        );
+        script
+            .recorded_tools
+            .lock()
+            .unwrap()
+            .push(request.tools.iter().map(|t| t.name.clone()).collect());
         let latest = request
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == NormalizedRole::User)
+            .find(|message| {
+                message.role == NormalizedRole::User
+                    && !message
+                        .text
+                        .starts_with(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
+            })
             .map_or("", |message| message.text.as_str());
         let last = request.messages.last();
         if latest.contains("desktop steering")
@@ -3053,6 +3195,122 @@ mod tests {
                 }),
             );
         }
+        if latest.contains("send single option action") {
+            return tool_call(
+                format!("send-action-one-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("action-one-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "manual_dns",
+                            "prompt": "Point DNS A record to 10.0.0.8",
+                            "mode": "single",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "done", "label": "Completed" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("upsert manual dns silent") {
+            return tool_call(
+                format!("upsert-silent-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("upsert-silent-msg-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "manual_dns",
+                            "prompt": "Point DNS A record to 10.0.0.9",
+                            "mode": "single",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "done", "label": "Updated DNS" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("upsert manual dns with note") {
+            return tool_call(
+                format!("upsert-text-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("upsert-text-msg-{n}"),
+                    "messages": [{
+                        "text": "IP changed again after LB redeploy.",
+                        "choices": {
+                            "id": "manual_dns",
+                            "prompt": "Point DNS A record to 10.0.0.10",
+                            "mode": "single",
+                            "allowOther": true,
+                            "options": [
+                                { "id": "done", "label": "Updated DNS" }
+                            ]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("choice status update dns") {
+            return tool_call(
+                format!("cs-update-{n}"),
+                "ChoiceStatus",
+                json!({
+                    "action": "update",
+                    "id": "manual_dns",
+                    "prompt": "Point DNS A record to 10.0.0.11",
+                    "allowOther": false
+                }),
+            );
+        }
+        if latest.contains("choice status dismiss dns") {
+            return tool_call(
+                format!("cs-dismiss-{n}"),
+                "ChoiceStatus",
+                json!({
+                    "action": "dismiss",
+                    "id": "manual_dns",
+                    "reason": "DNS propagated automatically"
+                }),
+            );
+        }
+        if latest.contains("reorder d1 options via choice status") {
+            return tool_call(
+                format!("cs-reorder-d1-{n}"),
+                "ChoiceStatus",
+                json!({
+                    "action": "update",
+                    "id": "D1",
+                    "prompt": "Updated rollout order?",
+                    "options": [
+                        { "id": "full", "label": "Full rollout" },
+                        { "id": "staging", "label": "Staging first" }
+                    ]
+                }),
+            );
+        }
+        if latest.contains("remove staging from d1 via choice status") {
+            return tool_call(
+                format!("cs-drop-staging-d1-{n}"),
+                "ChoiceStatus",
+                json!({
+                    "action": "update",
+                    "id": "D1",
+                    "prompt": "Confirm final full rollout?",
+                    "options": [
+                        { "id": "full", "label": "Full rollout" }
+                    ]
+                }),
+            );
+        }
+        if latest.contains("check quiet open queue") {
+            return tool_call(format!("sleep-quiet-{n}"), "sleep", json!({}));
+        }
         if latest.contains("send inline choice only multi") {
             return tool_call(
                 format!("send-choice-multi-{n}"),
@@ -3229,14 +3487,29 @@ mod tests {
 
     impl Harness {
         async fn new(mock: &MockAiServer) -> Self {
-            Self::new_with_options(mock, false).await
+            Self::new_with_protocol(mock, false, "openai-compatible", None).await
         }
 
         async fn new_interactive(mock: &MockAiServer) -> Self {
-            Self::new_with_options(mock, true).await
+            Self::new_with_protocol(mock, true, "openai-compatible", None).await
         }
 
-        async fn new_with_options(mock: &MockAiServer, interactive: bool) -> Self {
+        async fn new_anthropic(mock: &MockAiServer) -> Self {
+            Self::new_with_protocol(
+                mock,
+                false,
+                "anthropic-compatible",
+                Some("anthropic-messages"),
+            )
+            .await
+        }
+
+        async fn new_with_protocol(
+            mock: &MockAiServer,
+            interactive: bool,
+            provider_name: &str,
+            api_protocol: Option<&str>,
+        ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("home");
             std::fs::create_dir_all(&home).expect("create isolated home");
@@ -3255,7 +3528,8 @@ mod tests {
                     .await
                     .expect("open config store"),
             );
-            let connection_id = configure_model(&config, &mock.base_url()).await;
+            let connection_id =
+                configure_model(&config, &mock.base_url(), provider_name, api_protocol).await;
             let mut migrations = ROOT_MIGRATIONS.to_vec();
             migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
             let store = Arc::new(
@@ -3919,13 +4193,22 @@ mod tests {
         }
     }
 
-    async fn configure_model(config: &Arc<ConfigurationStore>, base: &str) -> String {
+    async fn configure_model(
+        config: &Arc<ConfigurationStore>,
+        base: &str,
+        provider_name: &str,
+        api_protocol: Option<&str>,
+    ) -> String {
         let provider = json!({
             "packageId": "maka.providers",
             "entryId": "maka.providers",
             "scope": "profile",
-            "name": "openai-compatible"
+            "name": provider_name
         });
+        let mut model_override = json!({ "contextWindow": 128000, "codeMode": false });
+        if let Some(protocol) = api_protocol {
+            model_override["apiProtocol"] = json!(protocol);
+        }
         let CatalogMutationResult::Committed {
             connection: Some(connection),
             ..
@@ -3941,7 +4224,7 @@ mod tests {
                         "enabled": true,
                         "enabledModelIds": [TEST_MODEL],
                         "modelOverrides": {
-                            TEST_MODEL: { "contextWindow": 128000, "codeMode": false }
+                            TEST_MODEL: model_override
                         }
                     }
                 }))
@@ -7833,5 +8116,624 @@ mod tests {
             !backoff.is_cooling_down(&account_id),
             "removing account must prune its panic backoff entry"
         );
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_action_queue_full_lifecycle_and_transient_injection() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        let s1 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send single option action", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+
+        let outbox1 = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox1["through"], 1);
+        assert_eq!(outbox1["openChoices"].as_array().unwrap().len(), 1);
+        assert_eq!(outbox1["openChoices"][0]["sequence"], 1);
+        assert_eq!(outbox1["openChoices"][0]["choices"]["id"], "manual_dns");
+        assert_eq!(
+            outbox1["openChoices"][0]["choices"]["options"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            let tools = script.recorded_tools.lock().unwrap();
+            assert!(
+                tools[0].iter().any(|name| name == "ChoiceStatus"),
+                "Bot must hold ChoiceStatus: {:?}",
+                tools[0]
+            );
+            assert!(
+                !reqs[0]
+                    .iter()
+                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)),
+                "empty openChoices must inject 0 tokens: {:?}",
+                reqs[0]
+            );
+        }
+
+        let req_count_before_s2 = script.recorded_requests.lock().unwrap().len();
+        let s2 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "upsert manual dns silent", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            let turn2_init = &reqs[req_count_before_s2];
+            let last_msg = turn2_init.last().expect("turn 2 last message");
+            assert_eq!(last_msg.0, NormalizedRole::User);
+            assert!(
+                last_msg
+                    .1
+                    .contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
+                    && last_msg.1.contains("id=manual_dns seq=1 rev=0"),
+                "expected transient open choice injection at tail: {last_msg:?}"
+            );
+        }
+
+        let outbox2 = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox2["through"], 1);
+        assert_eq!(outbox2["openChoices"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            outbox2["openChoices"][0]["choices"]["prompt"],
+            "Point DNS A record to 10.0.0.9"
+        );
+        assert_eq!(outbox2["openChoices"][0]["choices"]["revision"], 1);
+        assert!(
+            outbox2["openChoices"][0]["choices"]["updatedAt"]
+                .as_u64()
+                .is_some()
+        );
+        assert_eq!(outbox2["choiceUpdates"].as_array().unwrap().len(), 1);
+
+        let req_count_before_s3 = script.recorded_requests.lock().unwrap().len();
+        let s3 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "upsert manual dns with note", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, s3["messageId"].as_str().unwrap()).await;
+
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            let turn3_init = &reqs[req_count_before_s3];
+            let transient_count = turn3_init
+                .iter()
+                .filter(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX))
+                .count();
+            assert_eq!(
+                transient_count, 1,
+                "only current turn tail may contain transient open choices (no prefix pollution): {turn3_init:?}"
+            );
+            assert!(
+                turn3_init.last().unwrap().1.contains("rev=1"),
+                "tail must reflect rev=1: {:?}",
+                turn3_init.last()
+            );
+        }
+
+        let outbox3 = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox3["through"], 2);
+        assert_eq!(outbox3["openChoices"].as_array().unwrap().len(), 1);
+        assert_eq!(outbox3["messages"][0]["choices"]["revision"], 2);
+        assert_eq!(
+            outbox3["messages"][0]["choices"]["prompt"],
+            "Point DNS A record to 10.0.0.10"
+        );
+        assert_eq!(
+            outbox3["messages"][1]["text"],
+            "IP changed again after LB redeploy."
+        );
+        assert!(outbox3["messages"][1]["choices"].is_null());
+
+        let s4 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "choice status update dns", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s4["messageId"].as_str().unwrap()).await;
+
+        let outbox4 = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox4["through"], 2);
+        assert_eq!(outbox4["openChoices"][0]["choices"]["revision"], 3);
+        assert_eq!(
+            outbox4["openChoices"][0]["choices"]["prompt"],
+            "Point DNS A record to 10.0.0.11"
+        );
+
+        // Verify transient open-choices tail NEVER polluted ChatWirePrefix cache:
+        // Turn 2/3/4 each ran Initial (with transient tail) -> ToolContinuation (no tail)
+        // and MUST hit wire_prefix reuse without misses.
+        let prefix_stats =
+            crate::owner::driver_model::replay_cache::take_session_prefix_stats(&bot);
+        assert!(
+            prefix_stats.wire_hits >= 1 && prefix_stats.wire_misses == 0,
+            "transient open_choices tail must not cause wire_prefix misses: {prefix_stats:?}"
+        );
+
+        // Stale expectedRevision on respondBotChoice and dismissBotChoice returns stale_revision
+        // with latest card without mutating state or waking Bot.
+        let calls_before_stale = script.calls.load(Ordering::SeqCst);
+        let stale_resp = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "manual_dns",
+                "selectedOptionIds": ["done"],
+                "expectedRevision": 1
+            }),
+        )
+        .await;
+        assert_eq!(stale_resp["kind"], "stale_revision", "{stale_resp}");
+        assert_eq!(stale_resp["current"]["revision"], 3);
+
+        let stale_dismiss = gateway_mutate(
+            &services,
+            "dismissBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "manual_dns",
+                "expectedRevision": 2
+            }),
+        )
+        .await;
+        assert_eq!(stale_dismiss["kind"], "stale_revision", "{stale_dismiss}");
+        assert_eq!(stale_dismiss["current"]["revision"], 3);
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before_stale,
+            "stale_revision rejections must not wake Bot"
+        );
+
+        let s5 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "choice status dismiss dns", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s5["messageId"].as_str().unwrap()).await;
+
+        let outbox5 = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox5["through"], 2);
+        assert!(
+            outbox5["openChoices"].as_array().is_none_or(Vec::is_empty),
+            "{outbox5}"
+        );
+        assert_eq!(outbox5["messages"][0]["choices"]["dismissed"]["by"], "bot");
+        assert_eq!(
+            outbox5["messages"][0]["choices"]["dismissed"]["reason"],
+            "DNS propagated automatically"
+        );
+
+        let req_count_before_s6 = script.recorded_requests.lock().unwrap().len();
+        let s6 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "check quiet open queue", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s6["messageId"].as_str().unwrap()).await;
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert!(
+                !reqs[req_count_before_s6]
+                    .iter()
+                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)),
+                "empty queue must inject 0 transient notes: {:?}",
+                reqs[req_count_before_s6]
+            );
+        }
+
+        let s7 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send inline choice single", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 2).await;
+        wait_bot_run_completed(&services, &bot, s7["messageId"].as_str().unwrap()).await;
+
+        let calls_before_dismiss = script.calls.load(Ordering::SeqCst);
+        let d_req = json!({
+            "sessionId": bot,
+            "sequence": 3,
+            "choiceId": "D3",
+            "reason": "Handled manually",
+        });
+        let (da, db) = tokio::join!(
+            gateway_mutate(&services, "dismissBotChoice", d_req.clone()),
+            gateway_mutate(&services, "dismissBotChoice", d_req),
+        );
+        let kinds = [da["kind"].as_str().unwrap(), db["kind"].as_str().unwrap()];
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == "dismissed").count(),
+            1,
+            "exactly one concurrent dismiss must win: da={da} db={db}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == "already_resolved").count(),
+            1,
+            "loser must see already_resolved: da={da} db={db}"
+        );
+
+        let respond_after_dismiss = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 3,
+                "choiceId": "D3",
+                "selectedOptionIds": ["canary"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            respond_after_dismiss["kind"], "dismissed",
+            "{respond_after_dismiss}"
+        );
+        assert_eq!(respond_after_dismiss["dismissed"]["by"], "user");
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before_dismiss,
+            "user dismissBotChoice must not wake the Bot or consume tokens"
+        );
+
+        let outbox_final = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        assert!(
+            outbox_final["openChoices"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{outbox_final}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_im_reply_to_dismissed_choice_reports_closed() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im_dismiss", PairingDecision::Approved, None)
+            .await;
+
+        let sent = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, sent["messageId"].as_str().unwrap()).await;
+
+        let dismissed = gateway_mutate(
+            &services,
+            "dismissBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "D1",
+                "reason": "Superseded by PR #42",
+            }),
+        )
+        .await;
+        assert_eq!(dismissed["kind"], "dismissed", "{dismissed}");
+
+        let calls_before_im = script.calls.load(Ordering::SeqCst);
+
+        let seq_valid = h
+            .accepted(ch, generation, "im_dismiss", "D1 1", "tok-dis-1")
+            .await;
+        let items_valid = h.wait_completed(ch, generation, &[seq_valid]).await;
+        assert_eq!(items_valid.len(), 1);
+        assert!(
+            items_valid[0]
+                .text
+                .contains("Decision D1 is closed (Superseded by PR #42)."),
+            "{}",
+            items_valid[0].text
+        );
+        h.ack(ch, generation, items_valid[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_valid).await;
+
+        let seq_invalid = h
+            .accepted(ch, generation, "im_dismiss", "D1 99", "tok-dis-2")
+            .await;
+        let items_invalid = h.wait_completed(ch, generation, &[seq_invalid]).await;
+        assert_eq!(items_invalid.len(), 1);
+        assert!(
+            items_invalid[0]
+                .text
+                .contains("Decision D1 is closed (Superseded by PR #42)."),
+            "{}",
+            items_invalid[0].text
+        );
+        h.ack(ch, generation, items_invalid[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_invalid).await;
+
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before_im,
+            "IM replies to dismissed cards must not wake the Bot"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_im_reply_to_updated_choice_rejects_stale_index_and_refreshes() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im_rev", PairingDecision::Approved, None).await;
+
+        // 1. Send D1 (rev 0: 1. Canary 10%, 2. Full rollout) to IM.
+        let seq_init = h
+            .accepted(
+                ch,
+                generation,
+                "im_rev",
+                "send inline choice single",
+                "tok-r1",
+            )
+            .await;
+        let init_items = h.wait_completed(ch, generation, &[seq_init]).await;
+        assert_eq!(init_items.len(), 1);
+        assert!(
+            init_items[0].text.contains("1. Canary 10%"),
+            "{}",
+            init_items[0].text
+        );
+        h.ack(ch, generation, init_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_init).await;
+
+        // 2. Bot silently updates D1 in place to rev 1 (reordering option 1 to Full rollout).
+        let upd = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "reorder d1 options via choice status",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, upd["messageId"].as_str().unwrap()).await;
+
+        // 3. IM user replies with unversioned stale index `D1 1`: MUST NOT resolve silently!
+        let calls_before_stale = script.calls.load(Ordering::SeqCst);
+        let seq_stale = h.accepted(ch, generation, "im_rev", "D1 1", "tok-r2").await;
+        let stale_items = h.wait_completed(ch, generation, &[seq_stale]).await;
+        assert_eq!(stale_items.len(), 1);
+        assert!(
+            stale_items[0].text.contains("Decision D1 was updated")
+                && stale_items[0].text.contains("1. Full rollout")
+                && stale_items[0].text.contains("D1@r1 1"),
+            "expected refreshed options notice with D1@r1 anchor: {}",
+            stale_items[0].text
+        );
+        h.ack(ch, generation, stale_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_stale).await;
+
+        // 3b. A second unversioned `D1 1` or wrong revision `D1@r2 1` is STILL rejected
+        // (stateless revision anchor — no KV delivery guesswork window).
+        let seq_stale_repeat = h
+            .accepted(ch, generation, "im_rev", "D1 1", "tok-r2b")
+            .await;
+        let repeat_items = h.wait_completed(ch, generation, &[seq_stale_repeat]).await;
+        assert_eq!(repeat_items.len(), 1);
+        assert!(
+            repeat_items[0].text.contains("Decision D1 was updated")
+                && repeat_items[0].text.contains("D1@r1 1"),
+            "{}",
+            repeat_items[0].text
+        );
+        h.ack(ch, generation, repeat_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_stale_repeat).await;
+
+        let seq_wrong_rev = h
+            .accepted(ch, generation, "im_rev", "D1@r2 1", "tok-r2c")
+            .await;
+        let wrong_rev_items = h.wait_completed(ch, generation, &[seq_wrong_rev]).await;
+        assert_eq!(wrong_rev_items.len(), 1);
+        assert!(
+            wrong_rev_items[0].text.contains("Decision D1 was updated")
+                && wrong_rev_items[0].text.contains("D1@r1 1"),
+            "{}",
+            wrong_rev_items[0].text
+        );
+        h.ack(ch, generation, wrong_rev_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_wrong_rev).await;
+
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before_stale,
+            "stale/mismatched IM replies must not wake Bot"
+        );
+
+        // Card is still open at rev 1.
+        let mid = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        assert_eq!(mid["openChoices"].as_array().unwrap().len(), 1);
+
+        // 3c. Bot updates D1 again to rev 2 and removes the `staging` option that existed in rev 1.
+        // Replying `D1@r1 staging` MUST be intercepted as stale revision (not fall through as
+        // NotAChoiceReply into ordinary chat or wake the Bot).
+        let upd2 = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "remove staging from d1 via choice status",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, upd2["messageId"].as_str().unwrap()).await;
+
+        let calls_before_removed_opt = script.calls.load(Ordering::SeqCst);
+        let seq_removed_opt = h
+            .accepted(ch, generation, "im_rev", "D1@r1 staging", "tok-r2d")
+            .await;
+        let removed_opt_items = h.wait_completed(ch, generation, &[seq_removed_opt]).await;
+        assert_eq!(removed_opt_items.len(), 1);
+        assert!(
+            removed_opt_items[0]
+                .text
+                .contains("Decision D1 was updated")
+                && removed_opt_items[0].text.contains("D1@r2 1"),
+            "removed-option stale @r1 reply must return updated rev 2 card: {}",
+            removed_opt_items[0].text
+        );
+        h.ack(ch, generation, removed_opt_items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq_removed_opt).await;
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before_removed_opt,
+            "stale D1@r1 staging reply must not wake Bot or leak to ordinary chat"
+        );
+
+        // 4. User replies with matching revision anchor `D1@r2 1` -> resolves as `full`.
+        let seq_confirm = h
+            .accepted(ch, generation, "im_rev", "D1@r2 1", "tok-r3")
+            .await;
+        let confirm_items = h.wait_completed(ch, generation, &[seq_confirm]).await;
+        assert!(
+            confirm_items
+                .iter()
+                .any(|item| item.text.contains("Full rollout (full)")),
+            "confirmed D1@r2 reply must settle against rev 2: {confirm_items:?}"
+        );
+        for item in &confirm_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_confirm).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_action_queue_anthropic_projection_with_open_choices() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_anthropic(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        // Turn 1: publish an open choice card over real Anthropic Messages wire protocol.
+        let s1 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send single option action", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+
+        // Turn 2: non-empty open_choices injects ephemeral tail into real Anthropic request
+        // projection (exercising AnthropicMetadata + Cursor without panicking) and still
+        // preserves wire_prefix reuse across ToolContinuation.
+        let req_count_before_s2 = script.recorded_requests.lock().unwrap().len();
+        let s2 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "upsert manual dns silent", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert!(reqs.len() > req_count_before_s2);
+            let turn2_init = &reqs[req_count_before_s2];
+            assert!(
+                turn2_init.iter().any(|(_, t)| t
+                    .contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
+                    && t.contains("id=manual_dns seq=1 rev=0")),
+                "Anthropic request must include transient open_choices tail: {turn2_init:?}"
+            );
+        }
+
+        let outbox = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(outbox["openChoices"].as_array().unwrap().len(), 1);
+        assert_eq!(outbox["openChoices"][0]["choices"]["revision"], 1);
+
+        retire(&host).await;
+        h.finish(mock).await;
     }
 }

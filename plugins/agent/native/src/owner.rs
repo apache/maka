@@ -701,6 +701,7 @@ impl Owner {
             .collect();
         let always_visible: Vec<_> = [
             bot::SEND_USER,
+            bot::CHOICE_STATUS,
             bot::SLEEP,
             image_generation::NAME,
             video_view::NAME,
@@ -1329,9 +1330,9 @@ impl Owner {
         let mut tools = intersect_tools(input.tools, tool_ceiling);
         // SendUser and sleep follow Bot identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| name == bot::SEND_USER || name == bot::SLEEP)
+            names.iter().any(|name| {
+                name == bot::SEND_USER || name == bot::CHOICE_STATUS || name == bot::SLEEP
+            })
         }) {
             return Ok(creation::PreparedCreation::Rejected(
                 Rejection::ToolsUnavailable,
@@ -1865,7 +1866,8 @@ impl Owner {
             .definitions()
             .map(|definition| definition.name.as_str())
             .filter(|name| {
-                let bot_only = *name == bot::SEND_USER || *name == bot::SLEEP;
+                let bot_only =
+                    *name == bot::SEND_USER || *name == bot::CHOICE_STATUS || *name == bot::SLEEP;
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
                     || (memory && (!self.settings.scheduled_tasks || !(bot || investigation)))

@@ -268,6 +268,14 @@ export type AgentAutomaticMemoryOutput_MemoryResult =
   | {
       kind: 'invalid_state';
     };
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
+/**
+ * Who dismissed an open Bot choice card without submitting a choice.
+ */
+export type AgentBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
 export type AgentBotOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -276,10 +284,6 @@ export type AgentBotOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
-/**
- * Selection cardinality for an inline Bot decision prompt.
- */
-export type AgentBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -871,6 +875,14 @@ export type AgentDeliverRootOperationInput_CompletionDestination =
       sessionId: string;
     };
 export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
+/**
+ * Who dismissed an open Bot choice card without submitting a choice.
+ */
+export type AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentDismissBotChoiceOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -1414,6 +1426,14 @@ export type AgentLoadedHistoryCheckpointToolImageInput_HistoryRowAddress =
     };
 export type AgentLoadedHistoryCheckpointToolImageInput_FactId = string;
 export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentMarkBotReadOutput_AgentBotChoiceMode = 'single' | 'multi';
+/**
+ * Who dismissed an open Bot choice card without submitting a choice.
+ */
+export type AgentMarkBotReadOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
 export type AgentMarkBotReadOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -1422,10 +1442,6 @@ export type AgentMarkBotReadOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
-/**
- * Selection cardinality for an inline Bot decision prompt.
- */
-export type AgentMarkBotReadOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
 export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
@@ -2254,6 +2270,14 @@ export type AgentResolveRevealTargetInput_FileReadPath =
   | {
       absolute: string;
     };
+/**
+ * Who dismissed an open Bot choice card without submitting a choice.
+ */
+export type AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentRespondBotChoiceOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentRespondBotChoiceOutput_AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
@@ -4071,6 +4095,14 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentWatchBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
+/**
+ * Who dismissed an open Bot choice card without submitting a choice.
+ */
+export type AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user';
 export type AgentWatchBotOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
@@ -4079,10 +4111,6 @@ export type AgentWatchBotOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
-/**
- * Selection cardinality for an inline Bot decision prompt.
- */
-export type AgentWatchBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -4804,6 +4832,15 @@ export interface ServiceMethods {
          */
         choiceResolutions?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
         /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * card updates (refreshes, resolutions, and dismissals).
+         */
+        choiceUpdates?: AgentBotOutboxOutput_AgentBotChoiceUpdate[];
+        /**
+         * Currently open choice cards (neither resolved nor dismissed), ordered by sequence.
+         */
+        openChoices?: AgentBotOutboxOutput_AgentBotOpenChoice[];
+        /**
          * @maxItems 100
          */
         messages: AgentBotOutboxOutput_AgentBotMessage[];
@@ -5170,6 +5207,46 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentDirectories;
       output: Runtime.AgentDirectoryPage;
+    };
+    dismissBotChoice: {
+      mode: 'mutation';
+      /**
+       * Dismiss an open Bot inline choice card without waking the Bot.
+       */
+      input: {
+        sessionId: string;
+        sequence: number;
+        choiceId: string;
+        reason?: string | null;
+        /**
+         * Optional CAS guard matching the card `revision` last seen by the caller.
+         */
+        expectedRevision?: number | null;
+      };
+      /**
+       * Atomic settlement outcome for `agent.dismissBotChoice`.
+       */
+      output:
+        | {
+            kind: 'dismissed';
+            sequence: number;
+            choiceId: string;
+            dismissed: AgentDismissBotChoiceOutput_AgentBotChoiceDismissal;
+            choiceUpdateRevision: number;
+          }
+        | {
+            kind: 'already_resolved';
+            sequence: number;
+            choiceId: string;
+            resolution?: AgentDismissBotChoiceOutput_AgentBotChoiceResolution | null;
+            dismissed?: AgentDismissBotChoiceOutput_AgentBotChoiceDismissal | null;
+          }
+        | {
+            kind: 'stale_revision';
+            sequence: number;
+            choiceId: string;
+            current: AgentDismissBotChoiceOutput_AgentBotChoicePrompt;
+          };
     };
     editQueue: {
       mode: 'mutation';
@@ -5795,6 +5872,15 @@ export interface ServiceMethods {
          * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
          */
         choiceResolutions?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate[];
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * card updates (refreshes, resolutions, and dismissals).
+         */
+        choiceUpdates?: AgentMarkBotReadOutput_AgentBotChoiceUpdate[];
+        /**
+         * Currently open choice cards (neither resolved nor dismissed), ordered by sequence.
+         */
+        openChoices?: AgentMarkBotReadOutput_AgentBotOpenChoice[];
         /**
          * @maxItems 100
          */
@@ -6446,6 +6532,10 @@ export interface ServiceMethods {
         choiceId: string;
         selectedOptionIds?: string[];
         note?: string | null;
+        /**
+         * Optional CAS guard matching the card `revision` last seen by the caller.
+         */
+        expectedRevision?: number | null;
       };
       /**
        * Atomic settlement outcome for `agent.respondBotChoice`.
@@ -6465,6 +6555,18 @@ export interface ServiceMethods {
             choiceId: string;
             resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
             choiceResolutionRevision?: number | null;
+          }
+        | {
+            kind: 'dismissed';
+            sequence: number;
+            choiceId: string;
+            dismissed: AgentRespondBotChoiceOutput_AgentBotChoiceDismissal;
+          }
+        | {
+            kind: 'stale_revision';
+            sequence: number;
+            choiceId: string;
+            current: AgentRespondBotChoiceOutput_AgentBotChoicePrompt;
           }
         | {
             kind: 'rejected';
@@ -7212,6 +7314,15 @@ export interface ServiceMethods {
          * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
          */
         choiceResolutions?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * card updates (refreshes, resolutions, and dismissals).
+         */
+        choiceUpdates?: AgentWatchBotOutboxOutput_AgentBotChoiceUpdate[];
+        /**
+         * Currently open choice cards (neither resolved nor dismissed), ordered by sequence.
+         */
+        openChoices?: AgentWatchBotOutboxOutput_AgentBotOpenChoice[];
         /**
          * @maxItems 100
          */
@@ -9131,6 +9242,55 @@ export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
   turnId?: string | null;
 }
 /**
+ * In-place inline choice state update (refresh, resolution, or dismissal) carried on the
+ * outbox head without advancing the unread cursor.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choices: AgentBotOutboxOutput_AgentBotChoicePrompt;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentBotOutboxOutput_AgentBotChoiceResolution | null;
+  dismissed?: AgentBotOutboxOutput_AgentBotChoiceDismissal | null;
+  updatedAt?: number | null;
+  revision?: number;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+/**
+ * Durable record of a Bot choice card being closed without a user decision.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceDismissal {
+  at: number;
+  by: AgentBotOutboxOutput_AgentBotChoiceDismissActor;
+  reason?: string | null;
+}
+/**
+ * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ */
+export interface AgentBotOutboxOutput_AgentBotOpenChoice {
+  sequence: number;
+  turnId?: string | null;
+  at: number;
+  choices: AgentBotOutboxOutput_AgentBotChoicePrompt;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentBotOutboxOutput_AgentBotMessage {
@@ -9179,25 +9339,6 @@ export interface AgentBotOutboxOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentBotOutboxOutput_AttachmentKind;
-}
-/**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
- */
-export interface AgentBotOutboxOutput_AgentBotChoicePrompt {
-  id: string;
-  prompt: string;
-  mode: AgentBotOutboxOutput_AgentBotChoiceMode;
-  options: AgentBotOutboxOutput_AgentBotChoiceOption[];
-  allowOther?: boolean;
-  resolution?: AgentBotOutboxOutput_AgentBotChoiceResolution | null;
-}
-/**
- * One selectable option inside a `BotChoicePrompt`.
- */
-export interface AgentBotOutboxOutput_AgentBotChoiceOption {
-  id: string;
-  label: string;
-  description?: string | null;
 }
 export interface AgentChangeMemoryInput_MemoryEvidenceReference {
   sessionId: string;
@@ -9642,6 +9783,54 @@ export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
   name: string;
   digest: string;
   bytes: number;
+}
+/**
+ * Durable record of a Bot choice card being closed without a user decision.
+ */
+export interface AgentDismissBotChoiceOutput_AgentBotChoiceDismissal {
+  at: number;
+  by: AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor;
+  reason?: string | null;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentDismissBotChoiceOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentDismissBotChoiceOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentDismissBotChoiceOutput_AgentBotChoiceMode;
+  options: AgentDismissBotChoiceOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentDismissBotChoiceOutput_AgentBotChoiceResolution | null;
+  dismissed?: AgentDismissBotChoiceOutput_AgentBotChoiceDismissal | null;
+  updatedAt?: number | null;
+  revision?: number;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentDismissBotChoiceOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
@@ -10179,6 +10368,55 @@ export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
   turnId?: string | null;
 }
 /**
+ * In-place inline choice state update (refresh, resolution, or dismissal) carried on the
+ * outbox head without advancing the unread cursor.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choices: AgentMarkBotReadOutput_AgentBotChoicePrompt;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentMarkBotReadOutput_AgentBotChoiceMode;
+  options: AgentMarkBotReadOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentMarkBotReadOutput_AgentBotChoiceResolution | null;
+  dismissed?: AgentMarkBotReadOutput_AgentBotChoiceDismissal | null;
+  updatedAt?: number | null;
+  revision?: number;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+/**
+ * Durable record of a Bot choice card being closed without a user decision.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceDismissal {
+  at: number;
+  by: AgentMarkBotReadOutput_AgentBotChoiceDismissActor;
+  reason?: string | null;
+}
+/**
+ * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ */
+export interface AgentMarkBotReadOutput_AgentBotOpenChoice {
+  sequence: number;
+  turnId?: string | null;
+  at: number;
+  choices: AgentMarkBotReadOutput_AgentBotChoicePrompt;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentMarkBotReadOutput_AgentBotMessage {
@@ -10227,25 +10465,6 @@ export interface AgentMarkBotReadOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentMarkBotReadOutput_AttachmentKind;
-}
-/**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
- */
-export interface AgentMarkBotReadOutput_AgentBotChoicePrompt {
-  id: string;
-  prompt: string;
-  mode: AgentMarkBotReadOutput_AgentBotChoiceMode;
-  options: AgentMarkBotReadOutput_AgentBotChoiceOption[];
-  allowOther?: boolean;
-  resolution?: AgentMarkBotReadOutput_AgentBotChoiceResolution | null;
-}
-/**
- * One selectable option inside a `BotChoicePrompt`.
- */
-export interface AgentMarkBotReadOutput_AgentBotChoiceOption {
-  id: string;
-  label: string;
-  description?: string | null;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   assertion: number;
@@ -10587,6 +10806,36 @@ export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
    * omitted when steered into an already-active Run step.
    */
   turnId?: string | null;
+}
+/**
+ * Durable record of a Bot choice card being closed without a user decision.
+ */
+export interface AgentRespondBotChoiceOutput_AgentBotChoiceDismissal {
+  at: number;
+  by: AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor;
+  reason?: string | null;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentRespondBotChoiceOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentRespondBotChoiceOutput_AgentBotChoiceMode;
+  options: AgentRespondBotChoiceOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentRespondBotChoiceOutput_AgentBotChoiceResolution | null;
+  dismissed?: AgentRespondBotChoiceOutput_AgentBotChoiceDismissal | null;
+  updatedAt?: number | null;
+  revision?: number;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentRespondBotChoiceOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;
@@ -11554,6 +11803,55 @@ export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
   turnId?: string | null;
 }
 /**
+ * In-place inline choice state update (refresh, resolution, or dismissal) carried on the
+ * outbox head without advancing the unread cursor.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choices: AgentWatchBotOutboxOutput_AgentBotChoicePrompt;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentWatchBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentWatchBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolution | null;
+  dismissed?: AgentWatchBotOutboxOutput_AgentBotChoiceDismissal | null;
+  updatedAt?: number | null;
+  revision?: number;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+/**
+ * Durable record of a Bot choice card being closed without a user decision.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceDismissal {
+  at: number;
+  by: AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor;
+  reason?: string | null;
+}
+/**
+ * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotOpenChoice {
+  sequence: number;
+  turnId?: string | null;
+  at: number;
+  choices: AgentWatchBotOutboxOutput_AgentBotChoicePrompt;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentWatchBotOutboxOutput_AgentBotMessage {
@@ -11602,25 +11900,6 @@ export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentWatchBotOutboxOutput_AttachmentKind;
-}
-/**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
- */
-export interface AgentWatchBotOutboxOutput_AgentBotChoicePrompt {
-  id: string;
-  prompt: string;
-  mode: AgentWatchBotOutboxOutput_AgentBotChoiceMode;
-  options: AgentWatchBotOutboxOutput_AgentBotChoiceOption[];
-  allowOther?: boolean;
-  resolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolution | null;
-}
-/**
- * One selectable option inside a `BotChoicePrompt`.
- */
-export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
-  id: string;
-  label: string;
-  description?: string | null;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
   hostCapabilityCeiling?: AgentWatchRolesOutput_HostCapabilities | null;

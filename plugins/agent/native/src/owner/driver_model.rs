@@ -56,7 +56,7 @@ mod original;
 mod recovered;
 mod replay;
 mod replay_admission;
-mod replay_cache;
+pub(super) mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 pub(super) use replay_cache::PromptHandoffs;
 mod summary_repair;
@@ -1119,6 +1119,33 @@ impl DriverModel {
                 append_continuation_cue(view.spec.language, &mut messages).await?;
             }
         }
+        let bot_open_choices_digest = if !summary
+            && !matches!(mode, Preparation::ToolContinuation { .. })
+            && driver.owner.settings.bot
+            && driver.owner.bot.is(&view.spec.session_id)
+        {
+            Box::pin(async {
+                let open_choices = driver
+                    .owner
+                    .bot
+                    .open_choices(&view.spec.session_id)
+                    .await
+                    .map_err(|error| RunError::InvalidInput(error.to_string()))?;
+                if open_choices.is_empty() {
+                    Ok::<_, RunError>(None)
+                } else {
+                    let note = super::bot::format_open_choices_transient_note(&open_choices);
+                    let digest = maka_agent_engine::digest(&note)?;
+                    messages
+                        .append(maka_model::prompt::Message::user(note))
+                        .await?;
+                    Ok(Some(digest))
+                }
+            })
+            .await?
+        } else {
+            None
+        };
         let purpose = if summary {
             ModelPurpose::Summary
         } else {
@@ -1297,12 +1324,14 @@ impl DriverModel {
                     mode,
                     Preparation::Initial | Preparation::ToolContinuation { .. }
                 ) {
+                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some());
                     if let Some(wire) = snapshot
-                        .prepare_chat_wire(
+                        .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
                             &settings,
                             &definitions,
                             prior,
+                            ephemeral_tail_messages,
                             &self.cancellation,
                         )
                         .await?
@@ -1375,6 +1404,7 @@ impl DriverModel {
                 && compaction_request.is_none()
                 && steering_refs.is_empty()
                 && notification_sources.is_empty()
+                && bot_open_choices_digest.is_none()
                 && view.replans.is_empty()
                 && matches!(
                     model.provider.kind,
@@ -1508,13 +1538,17 @@ impl DriverModel {
             };
             let recovery_contract = ContentBlob::json(&recovery_value)?;
             let capture = ContentBlob::json(&source_evidence)?;
-            let projection = ContentBlob::json(&json!({
+            let mut projection_value = json!({
                 "execution": self.execution, "canonicalRevision": source_evidence.current_revision,
                 "input": view.spec.input, "historicalSourceDigest": source_evidence.cut.digest,
                 "steering": steering_refs,
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
-            }))?;
+            });
+            if let Some(digest) = &bot_open_choices_digest {
+                projection_value["botOpenChoicesDigest"] = json!(digest);
+            }
+            let projection = ContentBlob::json(&projection_value)?;
             let mut request_context = model.context.clone();
             if let Some(context) = request_context.as_mut() {
                 context.operation = settings.operation;

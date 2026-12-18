@@ -21,7 +21,7 @@ import { signal } from 'nsh';
 import type { createHost } from './host';
 import { createBotTranscriptCore } from './botTranscriptCore';
 
-export type { BotTranscriptMessage } from './botTranscriptCore';
+export type { BotTranscriptMessage, BotTranscriptOpenChoice } from './botTranscriptCore';
 export {
   botChatHidesRow,
   botTurnEnding,
@@ -52,7 +52,10 @@ export function createBotTranscript(
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
+    openChoices: () => (version(), core.openChoices()),
     applyChoiceResolution: core.applyChoiceResolution,
+    applyChoiceDismissal: core.applyChoiceDismissal,
+    applyChoiceUpdate: core.applyChoiceUpdate,
     close: () => core.close(),
   };
 }

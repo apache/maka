@@ -1051,6 +1051,19 @@ impl Handler for Agent {
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
+            "dismissBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BotChoiceDismiss = decode(input).map_err(HandlerError::from)?;
+                context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .dismiss_bot_choice(input, context.scope())
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
             "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.bot_outbox(&decode(input)?).await?)
             }),
@@ -1069,6 +1082,8 @@ impl Handler for Agent {
                         page.choice_resolution
                             .as_ref()
                             .map(|update| update.revision),
+                        page.choice_updates.last().map(|update| update.revision),
+                        page.open_choices.len(),
                     );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);

@@ -95,6 +95,7 @@ import {
   collectMultiComputerBotWorkers,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
+  countBotOpenChoices,
   hasAnyBotUnread,
   isAnyBotSelected,
   isRemoteRowKey,
@@ -208,6 +209,8 @@ export type WorkspaceBrowserProps = {
   botSession?(): string | null | undefined;
   /** The conversations the Bot created; the running and waiting ones show under its entry. */
   botWorkers?(): readonly AgentSession[];
+  /** Number of currently open Bot action choices awaiting user input on the local Host. */
+  botOpenChoicesCount?(): number;
   /** Waiting (and currently viewed sticky) children eligible to bubble under their parent. */
   bubbledChildren?(): readonly AgentSession[];
   /** Pin a selected bubble row in place until the user navigates away. */
@@ -502,6 +505,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botStates: fleet.catalog.botStates(),
       computerFilter: fleet.computerFilter(),
       excludeRootId: botSelected() ? fleet.activeRootId() : null,
+    });
+  });
+  const botOpenChoiceCount = computed(() => {
+    const fleet = props.fleet;
+    const localState =
+      fleet && fleet.localRootId !== null
+        ? fleet.catalog.botStates().get(fleet.localRootId)
+        : undefined;
+    const localCount =
+      props.botOpenChoicesCount?.() ??
+      (localState?.openChoiceCount ?? 0) +
+        (localState?.workers.filter((w) => !w.archived && w.activity === 'waiting').length ?? 0);
+    if (!fleet) return Math.max(0, localCount);
+    return countBotOpenChoices({
+      localRootId: fleet.localRootId,
+      localOpenChoiceCount: localCount,
+      roots: fleet.roots(),
+      botStates: fleet.catalog.botStates(),
+      computerFilter: fleet.computerFilter(),
     });
   });
   // Running and waiting first-hand work of the Bot across connected computers, waiting first;
@@ -1260,6 +1282,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       sidebarPreferences.isPinned('bot') ||
       botSelected() ||
       botUnread() ||
+      botOpenChoiceCount() > 0 ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
@@ -1528,16 +1551,49 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Maka Bot')}</Text>
-            <If when={botUnread()}>
+            <If
+              when={botOpenChoiceCount() > 0}
+              else={
+                <If when={botUnread()}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: C.accent,
+                      flexShrink: 0,
+                    }}
+                  />
+                </If>
+              }
+            >
               <View
+                accessibilityLabel={tr('{count} waiting on you', { count: botOpenChoiceCount() })}
+                tooltip={textTooltip(() =>
+                  tr('{count} waiting on you', { count: botOpenChoiceCount() }),
+                )}
                 style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor: C.accent,
+                  minWidth: 18,
+                  height: 18,
+                  paddingHorizontal: 5,
+                  borderRadius: 9,
+                  backgroundColor: C.warning,
+                  alignItems: 'center',
+                  justifyContent: 'center',
                   flexShrink: 0,
                 }}
-              />
+              >
+                <Text
+                  style={{
+                    color: C.onAction,
+                    fontSize: 11,
+                    fontWeight: fontWeights.semibold,
+                    lineHeight: 14,
+                  }}
+                >
+                  {String(botOpenChoiceCount())}
+                </Text>
+              </View>
             </If>
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.key}>

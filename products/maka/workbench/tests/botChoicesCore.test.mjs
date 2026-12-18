@@ -25,13 +25,19 @@ import {
   canSubmitChoice,
   createChoiceDraft,
   createChoicePointerClickState,
+  deriveBotActionQueue,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
+  formatChoiceDismissalReason,
   formatChoiceOptionDisplayLabels,
   formatChoiceResolutionSummary,
   handleBotChoiceOptionPress,
+  hasNewBotActionQueueItems,
   initialChoiceFocusIndex,
+  isBotChoiceOpen,
+  isSingleActionChoice,
   mapBotChoiceErrorKey,
+  reconcileChoiceDraft,
   setChoiceNote,
   stepBotChoiceKeyboard,
   toggleChoiceOption,
@@ -86,6 +92,7 @@ test('single choice draft supports selection switch, optional deselect with allo
     sequence: 12,
     choiceId: 'D12',
     selectedOptionIds: [],
+    expectedRevision: 0,
     note: 'Wait until tomorrow morning',
   });
 
@@ -108,6 +115,7 @@ test('multi choice draft toggles independently and ignores note when allowOther 
     sequence: 5,
     choiceId: 'qa_targets',
     selectedOptionIds: ['unit', 'lint'],
+    expectedRevision: 0,
   });
 
   draft = toggleChoiceOption(multiPrompt, draft, 'unit');
@@ -150,6 +158,17 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
       '1. Canary 10% — Bake for 30 minutes first',
       '2. Full rollout',
       'Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>".',
+    ].join('\n'),
+  );
+
+  const revisedText = formatBotChoicePlainText({ ...singlePrompt, revision: 2 }, 12);
+  assert.equal(
+    revisedText,
+    [
+      '[Decision D12] How should we roll out v2? (Single choice)',
+      '1. Canary 10% — Bake for 30 minutes first',
+      '2. Full rollout',
+      'Reply "D12@r2 <number>" (e.g. "D12@r2 1"), "D12@r2 <number> <note>", or "D12@r2 other <note>".',
     ].join('\n'),
   );
 
@@ -814,4 +833,222 @@ test('single-choice double-click submits without allowOther deselect bug, blocks
   const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
   assert.deepEqual(m2.draft.selectedIds, []);
   assert.equal(m2.submit, false);
+});
+
+test('single-option action cards, dismissal blocking, draft reconciliation, and action queue derivation', () => {
+  const oneOption = {
+    id: 'dns_cutover',
+    prompt: 'Update DNS A record in Cloudflare',
+    mode: 'single',
+    allowOther: false,
+    revision: 3,
+    options: [{ id: 'done', label: 'Completed' }],
+  };
+  assert.equal(isBotChoiceOpen(oneOption), true);
+  assert.equal(
+    buildChoiceRespondInput('bot-1', 4, oneOption, { selectedIds: ['done'], note: '' })
+      ?.expectedRevision,
+    3,
+  );
+  assert.equal(isSingleActionChoice(oneOption), true);
+  assert.equal(isSingleActionChoice({ ...oneOption, allowOther: true }), false);
+  assert.equal(isSingleActionChoice(singlePrompt), false);
+
+  const dismissedPrompt = {
+    ...oneOption,
+    dismissed: { at: 1700000001000, by: 'bot', reason: '  DNS already propagated  ' },
+  };
+  assert.equal(isBotChoiceOpen(dismissedPrompt), false);
+  assert.equal(formatChoiceDismissalReason(dismissedPrompt.dismissed), 'DNS already propagated');
+  assert.equal(canSubmitChoice(dismissedPrompt, { selectedIds: ['done'], note: '' }), false);
+  assert.deepEqual(
+    toggleChoiceOption(dismissedPrompt, createChoiceDraft(), 'done'),
+    createChoiceDraft(),
+  );
+  assert.equal(
+    stepBotChoiceKeyboard(dismissedPrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'enter')
+      .handled,
+    false,
+  );
+  assert.equal(
+    handleBotChoiceOptionPress(
+      dismissedPrompt,
+      createChoiceDraft(),
+      createChoicePointerClickState(),
+      'done',
+      1000,
+    ).submit,
+    false,
+  );
+  const plainDismissed = formatBotChoicePlainText(dismissedPrompt, 4);
+  assert.match(plainDismissed, /Closed: DNS already propagated/);
+  assert.doesNotMatch(plainDismissed, /Reply /);
+  assert.equal(mapBotChoiceErrorKey('bot_choice_already_closed'), 'This item is already closed.');
+
+  // In-place update reconciles draft: drops removed options, clamps multi->single, clears disallowed note.
+  const staleDraft = { selectedIds: ['unit', 'removed', 'e2e'], note: 'keep?' };
+  const updatedPrompt = {
+    id: 'qa_targets',
+    prompt: 'Updated target',
+    mode: 'single',
+    allowOther: false,
+    revision: 2,
+    options: [
+      { id: 'unit', label: 'Unit tests' },
+      { id: 'e2e', label: 'E2E' },
+    ],
+  };
+  assert.deepEqual(reconcileChoiceDraft(updatedPrompt, staleDraft), {
+    selectedIds: ['unit'],
+    note: '',
+  });
+
+  // Zero-empty-state action queue derivation combines open choices + waiting workers.
+  const emptyQueue = deriveBotActionQueue([], [{ id: 'w1', title: 'Build', activity: 'working' }]);
+  assert.equal(emptyQueue.isEmpty, true);
+  assert.equal(emptyQueue.totalCount, 0);
+
+  const activeQueue = deriveBotActionQueue(
+    [
+      { sequence: 5, at: 500, choices: oneOption },
+      { sequence: 2, at: 200, choices: singlePrompt },
+      { sequence: 3, at: 300, choices: dismissedPrompt },
+    ],
+    [
+      { id: 'w-run', title: 'Running', activity: 'working' },
+      { id: 'w-wait', title: 'Approval needed', activity: 'waiting' },
+    ],
+  );
+  assert.equal(activeQueue.isEmpty, false);
+  assert.equal(activeQueue.totalCount, 3);
+  assert.deepEqual(
+    activeQueue.openChoices.map((item) => item.sequence),
+    [2, 5],
+  );
+  assert.deepEqual(
+    activeQueue.waitingWorkers.map((w) => w.id),
+    ['w-wait'],
+  );
+  assert.equal(activeQueue.firstSummary, singlePrompt.prompt);
+  assert.equal(
+    hasNewBotActionQueueItems(new Set(activeQueue.itemKeys), activeQueue.itemKeys),
+    false,
+  );
+  assert.equal(
+    hasNewBotActionQueueItems(new Set(['choice:2:deploy_mode']), activeQueue.itemKeys),
+    true,
+  );
+});
+
+test('botTranscriptCore syncs openChoices, in-place choiceUpdates, and monotonic dismissal during in-flight catchUp', async () => {
+  const baseChoice = {
+    id: 'release_gate',
+    prompt: 'Approve v1 release?',
+    mode: 'single',
+    allowOther: false,
+    revision: 0,
+    options: [{ id: 'yes', label: 'Ship' }],
+  };
+  let headState = {
+    isBot: true,
+    sessionId: 'bot-s',
+    through: 1,
+    openChoices: [{ sequence: 1, turnId: 't-1', at: 100, choices: baseChoice }],
+    choiceUpdates: [],
+    messages: [],
+  };
+  let messages = [
+    {
+      sequence: 1,
+      messageId: 'm-1',
+      index: 0,
+      text: '',
+      choices: baseChoice,
+      at: 100,
+      turnId: 't-1',
+    },
+  ];
+  const waiters = [];
+  const pushWatch = () => {
+    const w = waiters.shift();
+    if (w) w({ sessionId: 'bot-s', through: headState.through });
+  };
+  const host = {
+    async query(_ep, _method, input) {
+      if (input.limit === 0) return structuredClone(headState);
+      return {
+        isBot: true,
+        sessionId: 'bot-s',
+        through: headState.through,
+        messages: structuredClone(messages.filter((m) => m.sequence > (input.after ?? 0))),
+      };
+    },
+    async subscribe() {
+      return {
+        next: () => new Promise((resolve) => waiters.push(resolve)),
+        async close() {
+          while (waiters.length) waiters.shift()(null);
+        },
+      };
+    },
+  };
+
+  let ticks = 0;
+  const core = createBotTranscriptCore(
+    host,
+    'bot-s',
+    () => {
+      ticks += 1;
+    },
+    async () => {},
+    () => 'bot-s',
+  );
+  await core.started;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.openChoices().length, 1);
+  assert.equal(core.forTurn('t-1')[0].choices.prompt, 'Approve v1 release?');
+
+  // In-place update arrives via choiceUpdates ring without advancing through.
+  const refreshedChoice = {
+    ...baseChoice,
+    prompt: 'Approve v1.1 release?',
+    revision: 1,
+    updatedAt: 200,
+  };
+  headState = {
+    ...headState,
+    openChoices: [{ sequence: 1, turnId: 't-1', at: 100, choices: refreshedChoice }],
+    choiceUpdates: [{ revision: 1, sequence: 1, turnId: 't-1', choices: refreshedChoice }],
+  };
+  messages[0] = { ...messages[0], choices: refreshedChoice };
+  pushWatch();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.forTurn('t-1')[0].choices.prompt, 'Approve v1.1 release?');
+  assert.equal(core.forTurn('t-1')[0].choices.revision, 1);
+  assert.equal(core.openChoices()[0].choices.prompt, 'Approve v1.1 release?');
+
+  // Dismiss via choiceUpdates clears openChoices and marks historical message dismissed.
+  const dismissedChoice = {
+    ...refreshedChoice,
+    dismissed: { at: 300, by: 'bot', reason: 'Merged automatically' },
+  };
+  headState = {
+    ...headState,
+    openChoices: [],
+    choiceUpdates: [
+      ...headState.choiceUpdates,
+      { revision: 2, sequence: 1, turnId: 't-1', choices: dismissedChoice },
+    ],
+  };
+  messages[0] = { ...messages[0], choices: dismissedChoice };
+  pushWatch();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.openChoices().length, 0);
+  assert.deepEqual(core.forTurn('t-1')[0].choices.dismissed, {
+    at: 300,
+    by: 'bot',
+    reason: 'Merged automatically',
+  });
+  assert.ok(ticks > 0);
+  core.close();
 });
