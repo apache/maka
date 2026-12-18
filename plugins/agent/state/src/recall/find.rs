@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::*;
+use super::{query::STAGES, *};
 use regex::{Regex, RegexBuilder};
 use rusqlite::params;
 
@@ -164,11 +164,12 @@ pub(crate) fn find_index(
         } else {
             " AND d.internal=0"
         };
+        let cut_visible = query::row_visible_at("?2");
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM agent_recall_messages d
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM agent_recall_messages d {STAGES}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-             WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
-               AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
+             WHERE d.namespace_id=?1 AND {cut_visible} AND (d.sequence,d.ordinal)>(?3,?4)
+               AND h.admission_sequence>?5{visible} AND d.role<>'"compaction"'
              ORDER BY d.sequence,d.ordinal LIMIT ?6"#
         ))?;
         let bounds = params![
@@ -284,7 +285,7 @@ pub(crate) fn find_index(
                     )?;
                 }
                 for span in fields {
-                    if span.internal && !input.include_internal {
+                    if !input.include_internal && !span.is_public() {
                         continue;
                     }
                     let text = body.get(span.start..span.end).ok_or_else(|| {
@@ -406,14 +407,16 @@ pub(crate) fn landmarks_selected_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(vec![]);
     };
-    let sql = "WITH prompts AS (
+    let cut_visible = query::row_visible_at("?2");
+    let sql = format!(
+        "WITH prompts AS (
         SELECT d.turn,
                COALESCE(
                    MIN(CASE WHEN d.origin_json IS NULL THEN d.sequence END),
                    MIN(d.sequence)
                ) AS first
-        FROM agent_recall_messages d
-        WHERE d.namespace_id=?1 AND d.sequence<=?2 AND d.internal=0
+        FROM agent_recall_messages d {STAGES}
+        WHERE d.namespace_id=?1 AND {cut_visible} AND d.internal=0
           AND d.role='\"user\"'
           AND (d.origin_json IS NULL
                OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6)))
@@ -433,15 +436,16 @@ pub(crate) fn landmarks_selected_index(
         ORDER BY first,turn LIMIT ?3
     )
     SELECT s.turn, s.first, (
-        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn
-        WHERE d.namespace_id=?1 AND d.turn=s.turn AND d.sequence<=?2 AND d.internal=0
+        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn {STAGES}
+        WHERE d.namespace_id=?1 AND d.turn=s.turn AND {cut_visible} AND d.internal=0
           AND EXISTS(SELECT 1 FROM agent_session_history h
                      WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
                        AND h.admission_sequence>?4)
         ORDER BY d.sequence DESC LIMIT 1
     )
-    FROM sampled s ORDER BY s.first,s.turn";
-    let mut statement = c.prepare_cached(sql)?;
+    FROM sampled s ORDER BY s.first,s.turn"
+    );
+    let mut statement = c.prepare_cached(&sql)?;
     let ranks_json = ranks.map(serde_json::to_string).transpose()?;
     let mut rows = statement.query(params![
         ns_id,
@@ -488,7 +492,16 @@ pub(crate) fn landmarks_selected_index(
             };
             landmark_label(&body)
         };
-        let last_ordinal:i64=c.query_row("SELECT MAX(ordinal) FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0",params![ns_id,turn,last],|r|r.get(0))?;
+        let last_ordinal: i64 = c
+            .prepare_cached(&format!(
+                "SELECT MAX(d.ordinal) FROM agent_recall_messages d {STAGES}
+             WHERE d.namespace_id=?1 AND d.turn=?3 AND d.sequence=?4
+               AND d.internal=0 AND {cut_visible}"
+            ))?
+            .query_row(
+                params![ns_id, number(cut.through_sequence)?, turn, last],
+                |r| r.get(0),
+            )?;
         let mut last_position = RowPosition {
             source_sequence: unsigned(last)?,
             item_index: unsigned(last_ordinal)?,
@@ -587,7 +600,13 @@ impl Query for ReadPositions {
         } else {
             "AND d.internal=0"
         };
-        let mut statement=c.prepare_cached(&format!("SELECT d.sequence,d.ordinal FROM agent_recall_messages d WHERE d.namespace_id=? AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) {visible} ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
+        let cut_visible = query::row_visible_at("?2");
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT d.sequence,d.ordinal FROM agent_recall_messages d {STAGES}
+             WHERE d.namespace_id=?1 AND {cut_visible}
+               AND (d.sequence,d.ordinal){comparison}(?3,?4) {visible}
+             ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?5"
+        ))?;
         let mut rows = statement.query(params![
             ns_id,
             number(cut.through_sequence)?,
@@ -648,9 +667,10 @@ pub(crate) fn landmarks_count_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(0);
     };
+    let cut_visible = query::row_visible_at("?2");
     let count: i64 = c.query_row(
-        "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))
-            OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?5 AND turn=d.turn)) GROUP BY d.turn)",
+        &format!("SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d {STAGES} JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND {cut_visible} AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))
+            OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?5 AND turn=d.turn)) GROUP BY d.turn)"),
         params![
             ns_id,
             number(cut.through_sequence)?,

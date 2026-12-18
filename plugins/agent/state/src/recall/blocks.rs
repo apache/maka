@@ -37,6 +37,12 @@ pub(crate) struct BlockSlot {
     pub(crate) references_json: String,
 }
 
+impl BlockSlot {
+    pub(super) fn raw_bytes(&self) -> usize {
+        self.body.len() + self.fields_json.len() + self.references_json.len()
+    }
+}
+
 struct DecodedBlock {
     slots: Vec<BlockSlot>,
     approx_bytes: usize,
@@ -326,43 +332,98 @@ pub(crate) fn pack_terminated_run(
                 fields_json: row.get(3)?,
                 references_json: row.get(4)?,
             };
-            let size = slot.body.len() + slot.fields_json.len() + slot.references_json.len();
-            if pack.ids.len() >= BLOCK_MAX_MESSAGES || pack.bytes + size > BLOCK_TARGET_RAW_BYTES {
-                count += pack.flush(c, namespace_id, run)?;
+            if pack.full(&slot) {
+                count += pack.flush(c, namespace_id)?;
             }
-            pack.ids.push(cursor);
-            pack.slots.push(slot);
-            pack.bytes += size;
+            pack.push(cursor, run, slot);
         }
         if cursor == before {
             break;
         }
     }
     for pack in &mut packs {
-        count += pack.flush(c, namespace_id, run)?;
+        count += pack.flush(c, namespace_id)?;
     }
     Ok(count)
 }
 
+pub(super) fn pack_replayed_session(
+    c: &Connection,
+    namespace: i64,
+    preserve_dialog_through: i64,
+) -> Result<(), StoreError> {
+    let mut read = c.prepare_cached(
+        r#"WITH ordered AS MATERIALIZED (
+               SELECT d.id,d.run,d.role IN ('"user"','"assistant"','"failure"') AS dialog
+               FROM agent_recall_messages d JOIN agent_runs r ON r.run=d.run
+               WHERE d.namespace_id=?1 AND d.block_id IS NULL AND r.terminal IS NOT NULL
+                 AND (d.id>?2 OR d.role NOT IN ('"user"','"assistant"','"failure"'))
+               ORDER BY dialog DESC,d.run,d.id
+           )
+           SELECT o.id,o.run,o.dialog,maka_content_text(d.body,d.body_encoding),
+                  maka_content_text(d.fields_json,d.fields_encoding),
+                  maka_content_text(d.references_json,d.references_encoding)
+           FROM ordered o CROSS JOIN agent_recall_messages d ON d.id=o.id"#,
+    )?;
+    let mut rows = read.query(params![namespace, preserve_dialog_through])?;
+    let mut pack = Pack::default();
+    let mut previous_dialog = true;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let run: String = row.get(1)?;
+        let dialog: bool = row.get(2)?;
+        let slot = BlockSlot {
+            body: row.get(3)?,
+            fields_json: row.get(4)?,
+            references_json: row.get(5)?,
+        };
+        if dialog != previous_dialog || (!dialog && run != pack.run) || pack.full(&slot) {
+            pack.flush(c, namespace)?;
+        }
+        pack.push(id, &run, slot);
+        previous_dialog = dialog;
+    }
+    pack.flush(c, namespace)?;
+    Ok(())
+}
+
 #[derive(Default)]
-struct Pack {
-    ids: Vec<i64>,
-    slots: Vec<BlockSlot>,
+pub(super) struct Pack<T> {
+    pub(super) run: String,
+    pub(super) ids: Vec<T>,
+    pub(super) slots: Vec<BlockSlot>,
     bytes: usize,
 }
 
-impl Pack {
-    fn flush(&mut self, c: &Connection, namespace_id: i64, run: &str) -> Result<usize, StoreError> {
+impl<T> Pack<T> {
+    pub(super) fn full(&self, slot: &BlockSlot) -> bool {
+        !self.ids.is_empty()
+            && (self.ids.len() == BLOCK_MAX_MESSAGES
+                || self.bytes + slot.raw_bytes() > BLOCK_TARGET_RAW_BYTES)
+    }
+
+    pub(super) fn push(&mut self, id: T, run: &str, slot: BlockSlot) {
+        // Retirement releases runs in ascending order. A shared block's FK must outlive all its rows.
+        if run > self.run.as_str() {
+            self.run.clear();
+            self.run.push_str(run);
+        }
+        self.bytes += slot.raw_bytes();
+        self.ids.push(id);
+        self.slots.push(slot);
+    }
+}
+
+impl Pack<i64> {
+    fn flush(&mut self, c: &Connection, namespace_id: i64) -> Result<usize, StoreError> {
         if self.ids.is_empty() {
             return Ok(0);
         }
         if backfill::pending(c)? {
             backfill::index_missing(c, &self.ids, &self.slots)?;
         }
-        write_block(c, namespace_id, run, &self.ids, &self.slots)?;
-        self.ids.clear();
-        self.slots.clear();
-        self.bytes = 0;
+        write_block(c, namespace_id, &self.run, &self.ids, &self.slots)?;
+        *self = Self::default();
         Ok(1)
     }
 }

@@ -776,35 +776,39 @@ async fn wait_successful_script_check(client: &Client, task_id: &str) {
     .expect("script did not complete its next check");
 }
 
+async fn recall_search_once(client: &Client, term: &str) -> Value {
+    let mut call = client
+        .call(
+            "agent",
+            "recall".into(),
+            json!({"terms": [term]}),
+            Attachments::new(),
+        )
+        .await
+        .unwrap();
+    call.start().await.unwrap();
+    let subscribed = call.receive().await.unwrap();
+    assert!(
+        matches!(subscribed, Reply::Subscribed),
+        "expected Subscribed, got {subscribed:?}"
+    );
+    match call.pull().await.unwrap() {
+        Reply::Item { value } => {
+            let _ = call.cancel().await;
+            value
+        }
+        Reply::Finished { result, cleanup } => {
+            cleanup.expect("recall cleanup");
+            result.unwrap()
+        }
+        other => panic!("unexpected recall pull reply for {term}: {other:?}"),
+    }
+}
+
 async fn recall_search(client: &Client, term: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let mut call = client
-            .call(
-                "agent",
-                "recall".into(),
-                json!({"terms": [term]}),
-                Attachments::new(),
-            )
-            .await
-            .unwrap();
-        call.start().await.unwrap();
-        let subscribed = call.receive().await.unwrap();
-        assert!(
-            matches!(subscribed, Reply::Subscribed),
-            "expected Subscribed, got {subscribed:?}"
-        );
-        let page = match call.pull().await.unwrap() {
-            Reply::Item { value } => {
-                let _ = call.cancel().await;
-                value
-            }
-            Reply::Finished { result, cleanup } => {
-                cleanup.expect("recall cleanup");
-                result.unwrap()
-            }
-            other => panic!("unexpected recall pull reply for {term}: {other:?}"),
-        };
+        let page = recall_search_once(client, term).await;
         let has_hit = page["passages"].as_array().is_some_and(|a| !a.is_empty())
             || page["titles"].as_array().is_some_and(|a| !a.is_empty())
             || page["facts"].as_array().is_some_and(|a| !a.is_empty());
@@ -4304,6 +4308,25 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(authorization["receipt"]["outcome"]["result"]["value"], automatic.status);
         }
 
+        let recall_db = dirs.root.join("runtime-rust.sqlite");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let path = recall_db.clone();
+                let drained = tokio::task::spawn_blocking(move || {
+                    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                    c.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM agent_recall_backfill)
+                             AND NOT EXISTS(SELECT 1 FROM agent_recall_stage_backfill)",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    ).unwrap()
+                }).await.unwrap();
+                if drained {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await.expect("background Recall backfill must drain");
         // Recall sweep.
         let pre_recall = recall_search(&client, &manifest.nonce).await;
         let pre_recall_json = serde_json::to_string(&pre_recall).unwrap();
@@ -5256,6 +5279,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
+        let empty_recall = Box::pin(recall_search_once(&client, "stateDomain")).await;
+        assert_eq!(empty_recall["complete"], true, "{empty_recall}");
+        assert!(empty_recall["gaps"].as_array().is_some_and(Vec::is_empty), "{empty_recall}");
+        assert!(empty_recall["passages"].as_array().is_some_and(Vec::is_empty), "{empty_recall}");
+        for page in [&pre_recall, &post_recall] {
+            for passage in page["passages"].as_array().unwrap() {
+                assert!(!passage["excerpt"].as_str().unwrap().contains("stateDomain"));
+            }
+        }
         assert!(
             post_recall["passages"].as_array().unwrap().iter().any(|passage| {
                 passage["session"]["id"] == manifest.primary_session_id
@@ -5858,6 +5890,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         continue_room_invite(
             &dirs.root, &manifest.room_id, !versions.contains(&102), true, !versions.contains(&103)
         ).await;
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&107),
+            "cold startup must install Recall tool stage intervals",
+        );
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&98),
             "cold startup must retire pending memory candidates",
