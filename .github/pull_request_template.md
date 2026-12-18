@@ -44,7 +44,7 @@ Tool(s) and scope:
 
 ## Checklist
 
-- [ ] Tests cover the change and fail without it
+- [ ] Any added or updated tests follow `docs/testing-architecture.md` (pure-core invariants or real-boundary checks only; no white-box mock tests for coverage)
 - [ ] Format, typecheck, and affected compile/test suites pass locally (PR CI runs fast checks only)
 
 Does this PR entail a breaking change or persisted-data migration?
