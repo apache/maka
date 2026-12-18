@@ -213,6 +213,20 @@ export function groupLatestToolPresentation(
   return undefined;
 }
 
+/** Whether a process group contains any agent/automation messages (used for its leading icon). */
+export function groupHasAgentMessages(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'origin' | 'work'> | undefined,
+): boolean {
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  if (work && work.messages > 0) return true;
+  for (const id of group.rowIds) {
+    const item = row(id);
+    if (item && activityMessage(item.origin)) return true;
+  }
+  return false;
+}
+
 function isActiveCodeModeChild(
   tool: Pick<ToolActivity, 'toolUseId'>,
   call: NonNullable<NonNullable<Row['tool']>['call']>,
@@ -364,6 +378,8 @@ export function resolveActiveGroupTitle(input: {
     id: string,
   ) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough' | 'field' | 'text'> | undefined;
   desktop: boolean;
+  /** Descriptive summary of steps already in this group, preferred over generic "Working…" when idle between steps. */
+  fallbackTitle?: string;
   labels: {
     waitingForUser: string;
     waitingToRetry: string;
@@ -375,7 +391,7 @@ export function resolveActiveGroupTitle(input: {
     activityTitle(call: RunningToolCall): string;
   };
 }): string {
-  const { group, activity, tool, row, desktop, labels } = input;
+  const { group, activity, tool, row, desktop, fallbackTitle, labels } = input;
   if (activity.kind === 'waiting_for_user') return labels.waitingForUser;
   if (activity.kind === 'retrying') return labels.waitingToRetry;
   if (tool) {
@@ -401,7 +417,34 @@ export function resolveActiveGroupTitle(input: {
       : work
         ? work.lastCall
         : lastRow?.tool?.call;
-  return latest ? labels.activityTitle(latest) : labels.working;
+  return latest ? labels.activityTitle(latest) : fallbackTitle || labels.working;
+}
+
+/**
+ * On desktop, suppress a redundant empty/generic "Working…" group header when the
+ * parent TurnSummary row directly above it is already displaying the live working state.
+ */
+export function shouldSuppressRedundantWorkingGroup(input: {
+  desktop: boolean;
+  active: boolean;
+  open: boolean;
+  hasThoughtPeek: boolean;
+  hasLiveTools: boolean;
+  hasRecommendations: boolean;
+  foldable: boolean;
+  title: string;
+  genericWorkingLabel: string;
+}): boolean {
+  return (
+    input.desktop &&
+    input.active &&
+    !input.open &&
+    !input.hasThoughtPeek &&
+    !input.hasLiveTools &&
+    !input.hasRecommendations &&
+    !input.foldable &&
+    input.title === input.genericWorkingLabel
+  );
 }
 
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {

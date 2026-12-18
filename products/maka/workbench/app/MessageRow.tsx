@@ -961,7 +961,7 @@ export function MessageRow({
                         <Disclosure
                           label={summary()}
                           tooltip={summary()}
-                          leading="none"
+                          leading={platform.idiom === 'terminal' ? 'none' : 'blank'}
                           foldable={detailed()}
                           open={expanded() && detailed()}
                           onPress={inputAction(setExpanded, {

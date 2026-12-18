@@ -24,7 +24,9 @@ import {
   activeGroupToolActivity,
   canonicalCallForTool,
   projectProcessGroups,
+  groupHasAgentMessages,
   resolveActiveGroupTitle,
+  shouldSuppressRedundantWorkingGroup,
 } from '../app/processGroups.ts';
 import { runningToolActivityTitle, updateToolActivity } from '../app/toolActivity.ts';
 
@@ -680,4 +682,136 @@ test('tailThought and empty follow advance tail WorkGroup metadataThrough monoto
     metadataThrough: 10,
   };
   assert.equal(advanceWorkMetadataThrough(plainRow, 30), plainRow);
+});
+
+test('groupHasAgentMessages detects agent message groups and avoids duplicate generic Working… header', () => {
+  const agentMsgRow = {
+    key: 'row-agent-msg',
+    field: 'body',
+    role: 'user',
+    text: 'status update',
+    turnId: 'turn-1',
+    sequence: 2,
+    origin: { kind: 'session', execution: { sessionId: 'sess-worker-1' } },
+  };
+  const groupWithMsg = {
+    key: 'group-1',
+    turnKey: 'turn-1',
+    closed: false,
+    rowIds: ['row-agent-msg'],
+    toolIds: [],
+    members: [],
+  };
+  const rowLookup = (id) => (id === 'row-agent-msg' ? agentMsgRow : undefined);
+
+  assert.equal(groupHasAgentMessages(groupWithMsg, rowLookup), true);
+  assert.equal(
+    resolveActiveGroupTitle({
+      group: groupWithMsg,
+      activity: { kind: 'working', detail: '' },
+      tool: undefined,
+      row: rowLookup,
+      desktop: true,
+      fallbackTitle: 'Agent messages',
+      labels: {
+        waitingForUser: 'Waiting for your response',
+        waitingToRetry: 'Waiting to retry',
+        analyzing: 'Analyzing the request',
+        working: 'Working…',
+        preparing: 'Preparing tool',
+        running: 'Running tool',
+        displayText: (text) => text,
+        activityTitle: (call) => call.title ?? 'Tool',
+      },
+    }),
+    'Agent messages',
+  );
+
+  // Empty active group on desktop with only generic "Working…" is suppressed under TurnSummary.
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      desktop: true,
+      active: true,
+      open: false,
+      hasThoughtPeek: false,
+      hasLiveTools: false,
+      hasRecommendations: false,
+      foldable: false,
+      title: 'Working…',
+      genericWorkingLabel: 'Working…',
+    }),
+    true,
+  );
+  // Foldable or non-generic groups remain visible so users can inspect them.
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      desktop: true,
+      active: true,
+      open: false,
+      hasThoughtPeek: false,
+      hasLiveTools: false,
+      hasRecommendations: false,
+      foldable: true,
+      title: 'Agent messages',
+      genericWorkingLabel: 'Working…',
+    }),
+    false,
+  );
+  // Terminal idiom is unaffected.
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      desktop: false,
+      active: true,
+      open: false,
+      hasThoughtPeek: false,
+      hasLiveTools: false,
+      hasRecommendations: false,
+      foldable: false,
+      title: 'Working…',
+      genericWorkingLabel: 'Working…',
+    }),
+    false,
+  );
+
+  // Suppressed -> visible transition: an empty active group starts hidden, then appears as soon as
+  // a live tool arrives, a thought peek appears, a foldable step is recorded, or the group completes.
+  const emptySuppressedState = {
+    desktop: true,
+    active: true,
+    open: false,
+    hasThoughtPeek: false,
+    hasLiveTools: false,
+    hasRecommendations: false,
+    foldable: false,
+    title: 'Working…',
+    genericWorkingLabel: 'Working…',
+  };
+  assert.equal(shouldSuppressRedundantWorkingGroup(emptySuppressedState), true);
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      ...emptySuppressedState,
+      hasLiveTools: true,
+      foldable: true,
+      title: 'Running tool · Read file',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      ...emptySuppressedState,
+      hasThoughtPeek: true,
+      title: 'Analyzing the request',
+    }),
+    false,
+  );
+
+  // Active -> completed transition: once active flips false, the group is never suppressed even if
+  // no live tool ran, and shows its settled title.
+  assert.equal(
+    shouldSuppressRedundantWorkingGroup({
+      ...emptySuppressedState,
+      active: false,
+    }),
+    false,
+  );
 });
