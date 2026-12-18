@@ -24,6 +24,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
+import { headlineText, heroText } from '../scripts/hero-text.mjs';
 
 const dist = new URL('../dist/', import.meta.url);
 const page = (path) => readFileSync(new URL(path, dist), 'utf8');
@@ -67,10 +68,9 @@ const canonicalUrls = [
   'https://maka.apache.org/zh-CN/browser-connector/privacy/',
 ];
 const llmsSources = [
+  'README.md',
   'ARCHITECTURE.md',
-  'platform/event-log/README.md',
   'plugins/README.md',
-  'packages/cli/README.md',
   'SECURITY.md',
   'CONTRIBUTING.md',
 ];
@@ -94,7 +94,7 @@ test('machine-readable entry points describe the published site', () => {
   assert.match(llms, /^# Apache Maka \(Incubating\)$/mu);
   assert.ok(
     llms.includes(
-      'Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.',
+      'Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, terminal, and Web.',
     ),
   );
   for (const url of canonicalUrls) assert.ok(llms.includes(url), url);
@@ -107,7 +107,7 @@ test('machine-readable entry points describe the published site', () => {
     assert.doesNotThrow(() => statSync(new URL(`../../${p}`, import.meta.url)));
 });
 
-test('downloads pages list the latest approved Apache source release', () => {
+test('downloads pages list the latest approved Apache source release and clearly labeled convenience builds', () => {
   for (const locale of locales) {
     const html = page(`${locale}/downloads/index.html`);
     assert.ok(
@@ -128,7 +128,13 @@ test('downloads pages list the latest approved Apache source release', () => {
       ),
       locale,
     );
+    assert.ok(html.includes('https://downloads.apache.org/incubator/maka/KEYS'), locale);
     assert.ok(html.includes('https://archive.apache.org/dist/incubator/maka/'), locale);
+    assert.ok(html.includes('Maka-0.3.0-macos-arm64.dmg'), locale);
+    assert.ok(html.includes('Maka-0.3.0-windows-x64-setup.exe'), locale);
+    assert.ok(html.includes('Maka-0.3.0-linux-x64.tar.gz'), locale);
+    assert.ok(html.includes('npm i -g @maka-agent/cli'), locale);
+    assert.ok(html.includes('https://github.com/apache/maka/releases/tag/nightly'), locale);
   }
 });
 
@@ -147,11 +153,10 @@ test('every page carries a complete link preview', () => {
     for (const key of ['og:title', 'og:description', 'og:url']) {
       assert.ok(meta(html, key), `${path} ${key}`);
     }
-    // The alt includes the positioning line and scene description for accessibility.
     const alt = meta(html, 'og:image:alt');
     assert.equal(meta(html, 'twitter:image:alt'), alt, path);
     const description = meta(page(`${locale}/index.html`), 'description');
-    assert.ok(alt.startsWith(description + ' ') && alt.slice(description.length).trim(), path);
+    assert.ok(alt.startsWith(`${description} `) && alt.slice(description.length).trim(), path);
     assert.equal(meta(html, 'twitter:card'), 'summary_large_image', path);
     assert.equal(meta(html, 'og:locale'), locale === 'en' ? 'en_US' : 'zh_CN', path);
     assert.match(meta(html, 'og:url'), /^https:\/\/maka\.apache\.org\//u, path);
@@ -165,6 +170,17 @@ test('every page carries a complete link preview', () => {
       statSync(new URL(image.slice('https://maka.apache.org/'.length), dist)).size > 0,
       image,
     );
+  }
+});
+
+test('the committed social previews match the current homepage hero copy', () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL('../src/assets/social-preview.json', import.meta.url), 'utf8'),
+  );
+  for (const locale of locales) {
+    const html = page(`${locale}/index.html`);
+    assert.equal(manifest[locale], heroText(html), locale);
+    assert.equal(manifest.headline[locale], headlineText(html), locale);
   }
 });
 
@@ -206,8 +222,6 @@ test('the brand links to the homepage of the current language on every page', ()
     }
   }
 });
-
-
 
 test('both languages link the same documents', () => {
   for (const path of pages) {
