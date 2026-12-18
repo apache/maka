@@ -37,6 +37,7 @@ import {
   completionToken,
   fileInvocation,
   noteInvocation,
+  parseFileCompletionQuery,
   referenceEdit,
   sessionInvocation,
   validSelection,
@@ -181,21 +182,8 @@ export function createComposerCompletion(options: Options) {
   const stopFile = () => {
     if (fileRead) void releaseFile(fileRead).catch(() => {});
   };
-  const fileQuery = (typed: string) => {
-    // `./` names the workspace root; `~` is resolved by the Host.
-    const value = typed === '.' ? '' : typed.replace(/^(\.\/)+/, '');
-    const slash = value === '~' ? value.length : value.lastIndexOf('/');
-    if (slash <= 0) return { query: value, directory: null };
-    const prefix = value.slice(0, slash);
-    if (directoryHint?.prefix === prefix)
-      return { query: value.slice(slash + 1), directory: directoryHint.path };
-    let binary = '';
-    for (const byte of new TextEncoder().encode(prefix)) binary += String.fromCharCode(byte);
-    return {
-      query: value.slice(slash + 1),
-      directory: { bytesBase64: btoa(binary) },
-    };
-  };
+  const fileQuery = (typed: string) =>
+    parseFileCompletionQuery(typed, directoryHint, platform.os === 'windows');
 
   const owns = (read: Read) =>
     alive &&

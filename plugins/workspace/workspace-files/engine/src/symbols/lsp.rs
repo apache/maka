@@ -1039,12 +1039,35 @@ async fn read_rpc_frame<R: tokio::io::AsyncRead + Unpin>(
     serde_json::from_slice(&buf).ok()
 }
 
+fn home_dirs() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    #[cfg(windows)]
+    let candidates = [
+        maka_sandbox::account_home().ok(),
+        env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)];
+    for home in candidates.into_iter().flatten() {
+        if !homes.iter().any(|existing| existing == &home) {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
 fn augmented_search_dirs() -> Vec<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = env::var_os("PATH")
         .map(|paths| env::split_paths(&paths).collect())
         .unwrap_or_default();
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
+    for home in home_dirs() {
         for rel in [".cargo/bin", ".local/bin", "go/bin"] {
             let candidate = home.join(rel);
             if !search_dirs.iter().any(|d| d == &candidate) {
@@ -1104,14 +1127,55 @@ fn executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn normalize_windows_uri_path(path: &Path) -> PathBuf {
+    use std::borrow::Cow;
+    use std::path::{Component, Prefix};
+
+    // Callers join POSIX-separated workspace-relative paths (e.g. `src/lib.rs`)
+    // onto a canonical root that may carry `\\?\` or `\\?\UNC\`. Normalize `/`
+    // to `\` on verbatim disk/UNC prefixes so `policy_path_from_resolved` can
+    // simplify them cleanly.
+    let candidate = if matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
+    ) && path.to_str().is_some_and(|text| text.contains('/'))
+    {
+        Cow::Owned(PathBuf::from(path.to_string_lossy().replace('/', "\\")))
+    } else {
+        Cow::Borrowed(path)
+    };
+    maka_sandbox::policy_path_from_resolved(&candidate)
+        .map(Cow::into_owned)
+        .unwrap_or_else(|_| candidate.into_owned())
+}
+
 fn file_uri(path: &Path) -> String {
+    #[cfg(windows)]
+    let normalized = normalize_windows_uri_path(path);
+    #[cfg(windows)]
+    let path = normalized.as_path();
+    #[cfg(windows)]
+    let is_unc = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::UNC(..))
+    );
+    #[cfg(not(windows))]
+    let is_unc = false;
     let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len() + 16);
     encoded.push_str("file://");
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
-    for byte in raw.bytes() {
+    let body = if is_unc && let Some(unc) = raw.strip_prefix("//") {
+        unc
+    } else {
+        if !raw.starts_with('/') {
+            encoded.push('/');
+        }
+        raw.as_str()
+    };
+    for byte in body.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(byte as char)
@@ -1123,21 +1187,56 @@ fn file_uri(path: &Path) -> String {
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let decoded_bytes = percent_decode(rest);
-    let decoded = String::from_utf8(decoded_bytes).ok()?;
+    let scheme_end = uri.find("://")?;
+    if !uri[..scheme_end].eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = &uri[scheme_end + 3..];
+    // Split authority and path before percent-decoding so `%2F` in path segments
+    // cannot shift the authority boundary.
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return None,
+    };
+    let decoded_path = String::from_utf8(percent_decode(raw_path)).ok()?;
     #[cfg(windows)]
     {
-        let stripped = if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-            &decoded[1..]
-        } else {
-            &decoded
-        };
-        Some(PathBuf::from(stripped))
+        if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+            if let Some(unc) = decoded_path.strip_prefix("//")
+                && !unc.is_empty()
+                && !unc.starts_with('/')
+            {
+                return Some(PathBuf::from(format!(r"\\{}", unc.replace('/', "\\"))));
+            }
+            let stripped = if decoded_path.starts_with('/')
+                && decoded_path
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(u8::is_ascii_alphabetic)
+                && decoded_path.as_bytes().get(2) == Some(&b':')
+            {
+                &decoded_path[1..]
+            } else {
+                &decoded_path
+            };
+            return Some(PathBuf::from(stripped.replace('/', "\\")));
+        }
+        let decoded_host = String::from_utf8(percent_decode(authority)).ok()?;
+        if decoded_host.is_empty() || decoded_host.contains(['/', '\\']) {
+            return None;
+        }
+        Some(PathBuf::from(format!(
+            r"\\{}{}",
+            decoded_host,
+            decoded_path.replace('/', "\\")
+        )))
     }
     #[cfg(not(windows))]
     {
-        Some(PathBuf::from(decoded))
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        Some(PathBuf::from(decoded_path))
     }
 }
 
@@ -1242,4 +1341,88 @@ fn extract_hover_markdown(contents: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_uri_and_uri_to_path_handle_verbatim_unc_and_localhost() {
+        assert_eq!(
+            file_uri(Path::new(r"C:\Users\Alice\my project\lib.rs")),
+            "file:///C:/Users/Alice/my%20project/lib.rs"
+        );
+        assert_eq!(
+            file_uri(Path::new(r"\\?\C:\Users\Alice\my project\lib.rs")),
+            "file:///C:/Users/Alice/my%20project/lib.rs"
+        );
+        assert_eq!(
+            file_uri(Path::new(r"\\server\share\my project\lib.rs")),
+            "file://server/share/my%20project/lib.rs"
+        );
+        assert_eq!(
+            file_uri(Path::new(r"\\?\UNC\server\share\my project\lib.rs")),
+            "file://server/share/my%20project/lib.rs"
+        );
+        assert_eq!(
+            file_uri(&Path::new(r"\\?\UNC\server\share\repo").join("src/lib.rs")),
+            "file://server/share/repo/src/lib.rs"
+        );
+        assert_eq!(
+            file_uri(&Path::new(r"\\?\C:\repo").join("src/lib.rs")),
+            "file:///C:/repo/src/lib.rs"
+        );
+        // Unsimplifiable verbatim/device prefixes must never be misread as UNC hosts.
+        assert!(
+            !file_uri(Path::new(r"\\?\C:\dir.\lib.rs")).starts_with("file://%3F/"),
+            "verbatim fallback must not emit `?` as a UNC authority"
+        );
+        assert!(
+            !file_uri(Path::new(r"\\.\pipe\maka")).starts_with("file://./"),
+            "device namespace must not emit `.` as a UNC authority"
+        );
+
+        assert_eq!(
+            uri_to_path("file:///C:/Users/Alice/my%20project/lib.rs"),
+            Some(PathBuf::from(r"C:\Users\Alice\my project\lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file:///C%3A/Users/Alice/lib.rs"),
+            Some(PathBuf::from(r"C:\Users\Alice\lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file://localhost/C:/Users/Alice/lib.rs"),
+            Some(PathBuf::from(r"C:\Users\Alice\lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file://server/share/my%20project/lib.rs"),
+            Some(PathBuf::from(r"\\server\share\my project\lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file:////server/share/my%20project/lib.rs"),
+            Some(PathBuf::from(r"\\server\share\my project\lib.rs"))
+        );
+        assert_eq!(uri_to_path("file://server%2Fevil/share/lib.rs"), None);
+        assert_eq!(uri_to_path("https://example.com/lib.rs"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_file_uri_and_uri_to_path_handle_localhost_and_reject_remote_host() {
+        assert_eq!(
+            file_uri(Path::new("/home/alice/my project/lib.rs")),
+            "file:///home/alice/my%20project/lib.rs"
+        );
+        assert_eq!(
+            uri_to_path("file:///home/alice/my%20project/lib.rs"),
+            Some(PathBuf::from("/home/alice/my project/lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file://localhost/home/alice/lib.rs"),
+            Some(PathBuf::from("/home/alice/lib.rs"))
+        );
+        assert_eq!(uri_to_path("file://otherhost/home/alice/lib.rs"), None);
+    }
 }

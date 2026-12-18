@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   completionToken,
   fileInvocation,
+  parseFileCompletionQuery,
   referenceEdit,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
@@ -39,4 +40,34 @@ test('quoted file completion leaves the following line intact after a trailing b
       'Open @docs/README.md ' + suffix,
     );
   }
+});
+
+test('parseFileCompletionQuery normalizes Windows backslashes for .\\, ~\\, and nested paths', () => {
+  const decode = (dir) => (dir ? Buffer.from(dir.bytesBase64, 'base64').toString('utf8') : null);
+
+  const rel = parseFileCompletionQuery('.\\src\\main', null, true);
+  assert.equal(rel.query, 'main');
+  assert.equal(decode(rel.directory), 'src');
+
+  const home = parseFileCompletionQuery('~\\Desktop\\proj', null, true);
+  assert.equal(home.query, 'proj');
+  assert.equal(decode(home.directory), '~/Desktop');
+
+  const homeRoot = parseFileCompletionQuery('~\\', null, true);
+  assert.equal(homeRoot.query, '');
+  assert.equal(decode(homeRoot.directory), '~');
+
+  const dotRoot = parseFileCompletionQuery('.\\', null, true);
+  assert.equal(dotRoot.query, '');
+  assert.equal(dotRoot.directory, null);
+
+  const hintPath = { bytesBase64: 'aGludA==' };
+  const hinted = parseFileCompletionQuery('src\\lib', { prefix: 'src', path: hintPath }, true);
+  assert.equal(hinted.query, 'lib');
+  assert.deepEqual(hinted.directory, hintPath);
+
+  // On Unix, backslashes stay literal filename characters.
+  const unixLiteral = parseFileCompletionQuery('src\\main', null, false);
+  assert.equal(unixLiteral.query, 'src\\main');
+  assert.equal(unixLiteral.directory, null);
 });
