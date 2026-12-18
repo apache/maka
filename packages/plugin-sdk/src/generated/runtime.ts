@@ -4702,6 +4702,15 @@ export type AgentDeliveryFact =
        * The model/executor completed; this says nothing about tool business success.
        */
       completed: boolean;
+      interrupted?: boolean;
+    }
+  | {
+      kind: 'transport_fallback';
+      stepId: StepId;
+      attemptId: ModelAttemptId;
+    }
+  | {
+      kind: 'stop_requested';
     }
   | {
       kind: 'part_committed';
@@ -4779,6 +4788,10 @@ export type AgentContentKind = 'text' | 'thinking';
  */
 export type AgentRunBackend = 'model' | 'executor';
 export type AgentRunState = 'admitted' | 'running' | 'waiting_for_user';
+/**
+ * Live recovery state while an active run is retrying after an interruption.
+ */
+export type AgentRunRecovery = 'interrupted' | 'transport_fallback';
 export type AgentDiagnosticPosition =
   | {
       kind: 'latest';
@@ -9506,6 +9519,7 @@ export interface AgentRun {
   runId: RunId;
   turnId: string;
   state: AgentRunState;
+  recovery?: AgentRunRecovery | null;
 }
 export interface AgentPart {
   startSequence: number;

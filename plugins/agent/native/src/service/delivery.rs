@@ -188,6 +188,8 @@ pub(super) fn project(
     turn_id: String,
     external_settlement: Option<ToolSettlement>,
     dispatched: Option<DispatchedTool>,
+    foreground_model: bool,
+    run_stopped: bool,
 ) -> Result<Delivery, String> {
     let run = item.recorded.run;
     let fact = match &item.recorded.fact {
@@ -235,16 +237,42 @@ pub(super) fn project(
             attempt,
             diagnostic,
             ..
-        } => DeliveryFact::StepEnded {
+        } => {
+            if !foreground_model {
+                DeliveryFact::TranscriptChanged
+            } else {
+                DeliveryFact::StepEnded {
+                    step_id: item.scope.step.ok_or("agent_history_step_missing")?,
+                    attempt_id: *attempt,
+                    completed: diagnostic.is_none(),
+                    interrupted: false,
+                }
+            }
+        }
+        Fact::ModelInterrupted { attempt, .. } => {
+            if !foreground_model {
+                DeliveryFact::TranscriptChanged
+            } else {
+                DeliveryFact::StepEnded {
+                    step_id: item.scope.step.ok_or("agent_history_step_missing")?,
+                    attempt_id: *attempt,
+                    completed: false,
+                    interrupted: !run_stopped,
+                }
+            }
+        }
+        Fact::ModelTransportSelected {
+            attempt,
+            phase: maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback,
+        } => DeliveryFact::TransportFallback {
             step_id: item.scope.step.ok_or("agent_history_step_missing")?,
             attempt_id: *attempt,
-            completed: diagnostic.is_none(),
         },
-        Fact::ModelInterrupted { attempt, .. } => DeliveryFact::StepEnded {
-            step_id: item.scope.step.ok_or("agent_history_step_missing")?,
-            attempt_id: *attempt,
-            completed: false,
-        },
+        Fact::StopRequested { .. }
+        | Fact::RiskAdjudicated {
+            scope: maka_agent_facts::durable::RiskActionScope::RunCancellation,
+            ..
+        } => DeliveryFact::StopRequested,
         Fact::ToolDecided {
             tool,
             decision: ToolDecision::Rejected { .. },
@@ -458,7 +486,37 @@ pub(super) async fn watch(
                     } else {
                         None
                     };
-                    events.push(project(&item, turn_id, external_settlement, dispatched)?);
+                    let foreground_model = if matches!(
+                        item.recorded.fact,
+                        Fact::ModelClosed { .. } | Fact::ModelInterrupted { .. }
+                    ) {
+                        let step = item.scope.step.ok_or("agent_history_step_missing")?;
+                        let (request, _) = history
+                            .request_preparation(&cut, run, step)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
+                    } else {
+                        true
+                    };
+                    let run_stopped = if foreground_model
+                        && matches!(item.recorded.fact, Fact::ModelInterrupted { .. })
+                    {
+                        history
+                            .run_stopped_at(&cut, run)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        false
+                    };
+                    events.push(project(
+                        &item,
+                        turn_id,
+                        external_settlement,
+                        dispatched,
+                        foreground_model,
+                        run_stopped,
+                    )?);
                 }
                 after = page.next.unwrap_or(cut.through_sequence);
                 stale = page.next.is_some();
@@ -608,6 +666,8 @@ mod tests {
             "turn-1".into(),
             None,
             Some(("Shell".into(), Some(Text::plain("Run cargo test")))),
+            true,
+            false,
         )
         .expect("project ToolAdmitted with display");
         match dispatched.fact {
@@ -623,7 +683,7 @@ mod tests {
             _ => panic!("expected DeliveryFact::ToolDispatched"),
         }
 
-        let fallback = project(&admitted, "turn-1".into(), None, None)
+        let fallback = project(&admitted, "turn-1".into(), None, None, true, false)
             .expect("project ToolAdmitted without folded call metadata");
         assert!(matches!(fallback.fact, DeliveryFact::TranscriptChanged));
 
@@ -647,11 +707,83 @@ mod tests {
                 },
             },
         );
-        let decision_delivery =
-            project(&decided, "turn-1".into(), None, None).expect("project ToolDecided Approved");
+        let decision_delivery = project(&decided, "turn-1".into(), None, None, true, false)
+            .expect("project ToolDecided Approved");
         assert!(matches!(
             decision_delivery.fact,
             DeliveryFact::TranscriptChanged
+        ));
+    }
+
+    #[test]
+    fn project_recovery_and_stop_facts_respect_foreground_and_stop_state() {
+        use maka_agent_facts::{
+            durable::{BlockerId, RiskActionScope, RiskDecision, StopRequester},
+            model::retry_transport::RetryTransportPhase::Fallback,
+        };
+        let (run, step, attempt) = (RunId::new(), StepId::new(), ModelAttemptId::new());
+        let proj = |seq, fact, fg, stopped| {
+            let mut item = history_item(run, seq, fact);
+            item.scope.step = Some(step);
+            project(&item, "t".into(), None, None, fg, stopped)
+                .unwrap()
+                .fact
+        };
+        let intr = || Fact::ModelInterrupted {
+            attempt,
+            diagnostic: "ws".into(),
+        };
+        assert!(matches!(
+            proj(20, intr(), true, false),
+            DeliveryFact::StepEnded {
+                completed: false,
+                interrupted: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            proj(20, intr(), true, true),
+            DeliveryFact::StepEnded {
+                completed: false,
+                interrupted: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            proj(20, intr(), false, false),
+            DeliveryFact::TranscriptChanged
+        ));
+        assert!(matches!(
+            proj(
+                21,
+                Fact::ModelTransportSelected {
+                    attempt,
+                    phase: Fallback,
+                },
+                true,
+                false,
+            ),
+            DeliveryFact::TransportFallback { step_id, attempt_id }
+                if step_id == step && attempt_id == attempt
+        ));
+        let stop = Fact::StopRequested {
+            diagnostic: "u".into(),
+            requester: StopRequester::User,
+        };
+        let cancel = Fact::RiskAdjudicated {
+            blocker: BlockerId::new(),
+            decision: RiskDecision::CancelBlockedRun {
+                diagnostic: "c".into(),
+            },
+            scope: RiskActionScope::RunCancellation,
+        };
+        assert!(matches!(
+            proj(22, stop, true, false),
+            DeliveryFact::StopRequested
+        ));
+        assert!(matches!(
+            proj(23, cancel, true, false),
+            DeliveryFact::StopRequested
         ));
     }
 }
