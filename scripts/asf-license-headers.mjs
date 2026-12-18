@@ -128,6 +128,7 @@ const coveredExtensions = new Map([
   ['.rs', ['block']],
   ['.sh', ['hash']],
   ['.sql', ['block', 'dash']],
+  ['.strings', ['block']],
   ['.svg', ['html']],
   ['.swift', ['block']],
   ['.toml', ['hash']],
