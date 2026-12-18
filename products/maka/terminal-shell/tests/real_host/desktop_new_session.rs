@@ -2637,6 +2637,11 @@ async fn desktop_system_permission_guidance_uses_native_actions_without_paths() 
     .await;
     desktop.control("Ready local").await;
     desktop.press("Enable Accessibility…").await;
+    desktop.control("Permission request failed").await;
+    desktop.control("Enable Accessibility…").await;
+    assert!(desktop.controls("Open Accessibility settings…").is_empty());
+    desktop.artifact("system-permission-retry");
+    desktop.press("Enable Accessibility…").await;
     desktop.control("Requested accessibility").await;
     desktop.press("Permission still not enabled?").await;
     desktop.press("Show in Finder").await;
