@@ -259,7 +259,6 @@ pub enum BuiltinServerState {
 pub enum BuiltinServerBlockedReason {
     ExternalServer,
     InvalidMembership,
-    CliOverride,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,7 +471,7 @@ pub struct RemoteAccessStatus {
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
     pub cli_overrides: CliOverrides,
-    pub cli_override: bool,
+    pub builtin_status: BuiltinServerStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_server: Option<ExternalServerStatus>,
 }
@@ -1108,7 +1107,7 @@ impl Host {
                 .filter(|notice| now.saturating_sub(notice.at) < 120_000)
                 .cloned(),
             error,
-            cli_override: state.cli_overrides.relays,
+            builtin_status: state.builtin_server.clone(),
             cli_overrides: state.cli_overrides,
             external_server: state.external_server.clone(),
         })

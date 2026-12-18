@@ -1994,6 +1994,55 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
         assert!(custom_headless.web_url.is_none(), "web_enabled=false must omit web_url");
         assert!(custom_headless.server_url.is_some());
 
+        use maka_host_runtime::application::host::{
+            PeerPairingOptions,
+            remote_access::{DirectoryRole, PathSource, RelayAuthUpdate, RemoteAccessUpdate, RemoteRelayUpdate},
+        };
+        let relay = maka_remote_transport::server::RelayServer::bind(
+            Some("127.0.0.1:0".parse().unwrap()), None, None, None, None,
+        ).await.unwrap();
+        let update = |addr| RemoteAccessUpdate {
+            enabled: true,
+            relay_only: true,
+            relays: vec![RemoteRelayUpdate {
+                endpoint: maka_remote_pairing::RelayEndpoint {
+                    url: format!("http://{addr}/"),
+                    quic_port: None,
+                    cert_sha256: None,
+                },
+                ca_der_path: None,
+                auth: RelayAuthUpdate::Keep,
+            }],
+        };
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        Client::update_remote_access(socket_3, epoch_3, update(unused)).await.unwrap();
+        loop {
+            let status = Client::remote_access_status(socket_3, epoch_3, None).await.unwrap();
+            assert_eq!(status.builtin_status.state, BuiltinServerState::Running);
+            if status.paths.iter().any(|p| p.source == PathSource::ManualPublic && p.error.is_some()) {
+                assert!(status.pairing_paths.is_empty());
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let valid = update(relay.http_addr().unwrap());
+        let endpoint = valid.relays[0].endpoint.clone();
+        Client::update_remote_access(socket_3, epoch_3, valid).await.unwrap();
+        loop {
+            let status = Client::remote_access_status(socket_3, epoch_3, None).await.unwrap();
+            assert_eq!(status.directory_role, DirectoryRole::Builtin);
+            if status.server_devices.is_some() && !status.pairing_paths.is_empty() {
+                assert_eq!(status.pairing_paths, [PathSource::ManualPublic]);
+                assert_eq!(status.connected_relays, [endpoint.url.as_str()]);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let pairing = Client::prepare_peer_pairing(socket_3, epoch_3, PeerPairingOptions {
+            host_name: "Desktop".into(), label: None, ttl_secs: None,
+        }).await.unwrap();
+        assert_eq!(pairing.relays, [endpoint]);
+
         drop(client_3);
         stop(host_child_3).await;
 
@@ -2014,6 +2063,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
         drop(occupied);
         drop(client_4);
         stop(host_child_4).await;
+        relay.shutdown().await.unwrap();
     })
     .await
     .expect("builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops timed out");

@@ -920,17 +920,6 @@ impl ApplicationHost {
         .await
     }
 
-    pub async fn fleet_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
-        drop(this);
-        // Pure read-only status query: never mints invites or mutates server state during polling.
-        execute(owner.clone(), async move {
-            serde_json::to_value(owner.fleet.server_status().await?)
-                .map_err(|error| error.to_string())
-        })
-        .await
-    }
-
     pub async fn server_update(
         this: Instance<Self>,
         instance_id: String,
@@ -1311,10 +1300,6 @@ impl ApplicationHost {
         .await
     }
 
-    pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::BuiltinServerStatus).await
-    }
-
     pub async fn update_builtin_server(
         this: Instance<Self>,
         config: JsonValue,
@@ -1329,15 +1314,12 @@ impl ApplicationHost {
         remote_access::builtin_server_invite(this, request).await
     }
 
-    pub async fn join_maka_server(
-        this: Instance<Self>,
-        input: JsonValue,
-    ) -> Result<JsonValue, String> {
+    pub async fn join_maka_server(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
         remote_access::join_maka_server(this, input).await
     }
 
-    pub async fn leave_maka_server(this: Instance<Self>) -> Result<(), String> {
-        remote_access::leave_maka_server(this).await
+    pub async fn leave_maka_server(this: Instance<Self>, role: String) -> Result<(), String> {
+        remote_access::leave_maka_server(this, role).await
     }
 
     pub async fn community_plugins(

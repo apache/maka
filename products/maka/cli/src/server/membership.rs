@@ -144,7 +144,10 @@ impl Membership {
             _ => None,
         };
         ExternalServerStatus {
-            server_url: self.server_url.clone(),
+            server_url: match &self.server_profile {
+                Some(profile) => format!("maka://{}/", profile.control_peer_id),
+                None => self.server_url.clone(),
+            },
             mirror_enabled: !self.no_mirror,
             config_sync_enabled: !self.no_config_sync,
             cert_sha256,
