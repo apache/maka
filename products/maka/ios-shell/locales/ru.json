@@ -962,5 +962,22 @@
   "Notifications": "Уведомления",
   "Turn completed": "Ход завершён",
   "Turn failed": "Сбой хода",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Если Maka работает в фоновом режиме или соединение прервано, уведомления могут не приходить."
+  "You may not receive notifications when Maka is in the background or disconnected.": "Если Maka работает в фоновом режиме или соединение прервано, уведомления могут не приходить.",
+  "Join Room": "Войти в комнату",
+  "Join from": "Войти с компьютера",
+  "Only this Room is shared.": "Общий доступ только к этой комнате.",
+  "Chat only": "Только чат",
+  "Collaboration": "Совместная работа",
+  "Private network only": "Только частная сеть",
+  "Connect a computer to join a Room.": "Подключите компьютер, чтобы войти в комнату.",
+  "Joined Rooms": "Мои комнаты",
+  "Invite other computers": "Пригласить другие компьютеры",
+  "Create and copy link": "Создать и скопировать ссылку",
+  "Single use · 24 hours": "Одноразовая · 24 часа",
+  "Disable link": "Отключить ссылку",
+  "Leave {name}?": "Покинуть «{name}»?",
+  "Leave Room": "Покинуть комнату",
+  "Room owner": "Владелец комнаты",
+  "Guest agent": "Гостевой агент",
+  "Guest": "Гость"
 }

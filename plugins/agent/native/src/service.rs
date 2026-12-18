@@ -494,6 +494,58 @@ impl Handler for Agent {
             "history" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::read(&owner, context.scope(), decode(input)?).await?)
             }),
+            "roomInvites" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_invites(decode(input)?, context.scope()).await?)
+            }),
+            "createRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .create_room_invite(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
+            "revokeRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                owner
+                    .revoke_room_invite(decode(input)?, context.scope())
+                    .await?;
+                encode(true)
+            }),
+            "previewRoomInvite" => json_rpc(&mut args, |owner, input, _| async move {
+                let PreviewRoomInvite { uri } = decode(input)?;
+                encode(owner.network()?.preview(&uri).await?)
+            }),
+            "joinedRooms" => json_rpc(&mut args, |owner, input, context| async move {
+                let JoinedRoomsRead {} = decode(input)?;
+                encode(owner.joined_rooms(context.scope()).await?)
+            }),
+            "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .join_room(
+                            decode(input)?,
+                            crate::RoomJoinSource::JoinRoom,
+                            context.scope(),
+                        )
+                        .await?,
+                )
+            }),
+            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let RoomStateRead { session_id } = decode(input)?;
+                owner.leave_room(&session_id, context.scope()).await?;
+                encode(true)
+            }),
+            "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                let post: PostToRoom = decode(input)?;
+                let member = owner.joined_room(&post.session_id, context.scope()).await?;
+                owner
+                    .send_joined(member, post, &[], operation, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
+            "watchRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.watch_room(decode(input)?, &context).await
+            }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
             }),

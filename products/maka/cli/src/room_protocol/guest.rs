@@ -18,11 +18,17 @@
  */
 
 use super::*;
-use futures_util::future::BoxFuture;
-use maka_agent_api::contract::InviteMode;
+use futures_util::{
+    future::BoxFuture,
+    stream::{self, BoxStream},
+};
+use maka_agent_api::contract::{
+    InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomWatermark,
+};
+use maka_agent_native::RoomJoinSource;
 use maka_agent_state::room::guest::{
-    BeginJoin, Change, Completion, Deny, Home, Joined, JoinedRoom, JoinedState, Resume, Settle,
-    Update,
+    ActiveMembership, BeginJoin, Change, Completion, Deny, Home, Joined, JoinedRoom, JoinedState,
+    Resume, Settle, Update, room_uri,
 };
 use maka_remote_pairing::DeviceIdentity;
 use std::result::Result as StdResult;
@@ -102,20 +108,58 @@ impl GuestRooms {
     }
 
     pub async fn preview(&self, uri: &str) -> Result<String> {
-        let invite = RoomInvite::parse(uri, now_ms())?;
-        let endpoint =
-            PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
-        let result = async {
-            let client = RoomClient(
-                endpoint
-                    .connect_room(&invite.home_peer_id, &invite.routes)
-                    .await?,
-            );
-            client.preview(uri).await
-        }
-        .await;
-        endpoint.close().await;
-        result
+        Ok(self.preview_invite(uri).await?.title)
+    }
+
+    async fn preview_invite(&self, uri: &str) -> Result<RoomInvitePreview> {
+        let invite = RoomInvite::parse(uri, 0)?;
+        let existing = self
+            .guest
+            .data
+            .query(ActiveMembership {
+                peer: invite.home_peer_id.clone(),
+                root: invite.home_root_id.clone(),
+                room: invite.room_id.clone(),
+            })
+            .await?;
+        let (title, session_id, membership_id) = if let Some((id, title)) = existing {
+            (
+                title,
+                Some(room_uri(&invite.home_root_id, &invite.room_id)),
+                Some(id),
+            )
+        } else {
+            if invite.expires_at_ms <= now_ms() {
+                return Err(maka_remote_pairing::PairingError::Expired.into());
+            }
+            let endpoint =
+                PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
+            let result = async {
+                let client = RoomClient(
+                    endpoint
+                        .connect_room(&invite.home_peer_id, &invite.routes)
+                        .await?,
+                );
+                client.preview(uri).await
+            }
+            .await;
+            endpoint.close().await;
+            (result?, None, None)
+        };
+        Ok(RoomInvitePreview {
+            title,
+            host_name: invite.host_name,
+            home_root_id: invite.home_root_id,
+            room_id: invite.room_id,
+            mode: match invite.mode {
+                RoomMode::Collaborate => InviteMode::Collaborate,
+                RoomMode::ChatOnly => InviteMode::ChatOnly,
+            },
+            direct_only: invite.routes.relays.is_empty(),
+            expires_at_ms: invite.expires_at_ms,
+            membership_id,
+            session_id,
+        })
     }
 
     pub async fn join(
@@ -125,6 +169,16 @@ impl GuestRooms {
         local_session_id: Option<String>,
     ) -> Result<String> {
         let invite = RoomInvite::parse(uri, now_ms())?;
+        self.join_invite(invite, uri, name, local_session_id).await
+    }
+
+    async fn join_invite(
+        &self,
+        invite: RoomInvite,
+        uri: &str,
+        name: &str,
+        local_session_id: Option<String>,
+    ) -> Result<String> {
         let home = Home {
             peer_id: invite.home_peer_id,
             root_id: invite.home_root_id,
@@ -149,13 +203,13 @@ impl GuestRooms {
                 at: now_ms() as i64,
             })
             .await?;
-        let (_link, client) = self
-            .guest
-            .link(&join.key_file, &home.peer_id, invite.routes)
-            .await?;
         let id = if let Some(id) = join.membership_id {
             id
         } else {
+            let (_link, client) = self
+                .guest
+                .link(&join.key_file, &home.peer_id, invite.routes)
+                .await?;
             let result = client
                 .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
                 .await;
@@ -187,8 +241,14 @@ impl GuestRooms {
         Ok(self.guest.open(&room).await?.1)
     }
 
-    pub async fn leave(&self, id: &str) -> Result<()> {
+    async fn begin_leave(&self, id: &str) -> Result<()> {
         self.guest.update(id, Change::Leave).await?;
+        self.subscriptions.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    pub async fn leave(&self, id: &str) -> Result<()> {
+        self.begin_leave(id).await?;
         let room = self.joined(id).await?.ok_or("unknown room membership")?;
         if room.state == JoinedState::Revoked {
             return Ok(());
@@ -416,6 +476,33 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
     fn bind(&self, receiver: RoomReceiver) {
         *self.guest.receiver.write().unwrap() = Some(receiver);
     }
+    fn direct_only(&self) -> StdResult<bool, String> {
+        Ok(self
+            .home()
+            .map_err(|e| e.to_string())?
+            .host
+            .room_relays()
+            .is_empty())
+    }
+    fn preview<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, StdResult<RoomInvitePreview, String>> {
+        Box::pin(async move { self.preview_invite(uri).await.map_err(|e| e.to_string()) })
+    }
+    fn watch<'a>(&'a self, id: &'a str) -> BoxStream<'a, StdResult<RoomWatermark, String>> {
+        Box::pin(stream::try_unfold(None, move |view| async move {
+            let mut view = match view {
+                Some(view) => view,
+                None => self
+                    .connection(id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .subscribe(id)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
+            let Watermark { through, revision } = view.next().await.map_err(|e| e.to_string())?;
+            Ok(Some((RoomWatermark { through, revision }, Some(view))))
+        }))
+    }
     fn request<'a>(
         &'a self,
         id: &'a str,
@@ -465,15 +552,33 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         uri: &'a str,
         name: &'a str,
         session: Option<String>,
-    ) -> BoxFuture<'a, StdResult<String, String>> {
+        source: RoomJoinSource,
+    ) -> BoxFuture<'a, StdResult<RoomJoined, String>> {
         Box::pin(async move {
-            self.join(uri, name, session)
+            let invite = RoomInvite::parse(uri, now_ms()).map_err(|e| e.to_string())?;
+            if matches!(source, RoomJoinSource::JoinRoom)
+                && invite.mode == RoomMode::ChatOnly
+                && session.is_some()
+            {
+                return Err("A chat-only Room invite cannot bind an Agent".into());
+            }
+            let session_id = room_uri(&invite.home_root_id, &invite.room_id);
+            let membership_id = self
+                .join_invite(invite, uri, name, session)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            Ok(RoomJoined {
+                session_id,
+                membership_id,
+            })
         })
     }
     fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, StdResult<(), String>> {
-        Box::pin(async move { self.leave(id).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.begin_leave(id).await.map_err(|e| e.to_string())?;
+            self.subscribe(id.to_owned());
+            Ok(())
+        })
     }
     fn issue<'a>(
         &'a self,
@@ -481,7 +586,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         mode: InviteMode,
         max_uses: u32,
         expires: u64,
-    ) -> BoxFuture<'a, StdResult<(String, String), String>> {
+    ) -> BoxFuture<'a, StdResult<RoomInviteCreated, String>> {
         Box::pin(async move {
             let home = self.home().map_err(|e| e.to_string())?;
             let relays = home.host.room_relays();
@@ -519,7 +624,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 .await
                 .map_err(|e| e.to_string())?;
             let ticket = RoomInvite::parse(&uri, now_ms()).map_err(|e| e.to_string())?;
-            Ok((ticket.invite_id, uri))
+            Ok(RoomInviteCreated {
+                invite_id: ticket.invite_id,
+                uri,
+                direct_only: ticket.routes.relays.is_empty(),
+            })
         })
     }
 }

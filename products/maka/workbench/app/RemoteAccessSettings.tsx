@@ -18,7 +18,8 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, effect, platform, signal, type JSX, type InputRef } from 'nsh';
+import { PairingCode } from './PairingCode';
+import { Text, View, effect, platform, signal, type JSX, type InputRef } from 'nsh';
 import { useHost } from './host';
 import { settingsValue } from './settingsOperations';
 import type {
@@ -572,39 +573,6 @@ function Copy(props: Props & { name: string; value: string }) {
   );
 }
 
-function QR(props: { grid: Uint8Array[] | null | undefined }) {
-  const code = () => props.grid;
-  const moduleSize = () => Math.max(2, Math.min(5, Math.floor(320 / ((code()?.length ?? 0) + 8))));
-  return (
-    <If when={code()}>
-      <View style={{ alignItems: 'center', paddingVertical: 8 }}>
-        <Canvas
-          accessibilityElementsHidden
-          style={{
-            width: (code()!.length + 8) * moduleSize(),
-            height: (code()!.length + 8) * moduleSize(),
-          }}
-          draw={(ctx) => {
-            const grid = code();
-            if (!grid) return;
-            const size = moduleSize();
-            const total = (grid.length + 8) * size;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, total, total);
-            ctx.fillStyle = '#111111';
-            for (let y = 0; y < grid.length; y++) {
-              for (let x = 0; x < grid.length; x++) {
-                if (grid[y]![x]) {
-                  ctx.fillRect((x + 4) * size, (y + 4) * size, size, size);
-                }
-              }
-            }
-          }}
-        />
-      </View>
-    </If>
-  );
-}
 function Pairing({ owner, configure }: Props & { configure(): void }) {
   const active = owner.activeInvite;
   const remaining = () => {
@@ -646,7 +614,7 @@ function Pairing({ owner, configure }: Props & { configure(): void }) {
             />
           }
         />
-        <QR grid={active()?.qr} />
+        <PairingCode grid={active()?.qr} />
       </If>
       <If when={owner.sas()}>
         <SettingsRow
@@ -1016,7 +984,7 @@ function InviteDetails({ owner }: Props) {
           }
         />
         <If when={invite()!.role === 'device'}>
-          <QR grid={invite()?.qr} />
+          <PairingCode grid={invite()?.qr} />
           <If when={invite()!.localWebUrl}>
             <SettingsRow
               label={tr('This computer’s browser')}

@@ -419,6 +419,56 @@ impl Statement for Settle {
     }
 }
 
+pub struct ActiveMembership {
+    pub peer: String,
+    pub root: String,
+    pub room: String,
+}
+impl Query for ActiveMembership {
+    type Output = Option<(String, String)>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(db.query_row(
+            "SELECT membership_id,room_title FROM agent_joined_remote_rooms
+             WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state!='revoked' AND state='active'",
+             params![self.peer,self.root,self.room],|row| Ok((row.get(0)?,row.get(1)?))
+        ).optional()?)
+    }
+}
+
+pub struct ActiveRooms {
+    pub local_session: Option<String>,
+}
+
+pub struct ActiveRoom {
+    pub binding: Binding,
+    pub host_name: String,
+    pub mode: String,
+    pub name: String,
+}
+impl Query for ActiveRooms {
+    type Output = Vec<ActiveRoom>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id,
+                    home_name,mode,human_display_name FROM agent_joined_remote_rooms
+             WHERE state!='revoked' AND state='active' AND (?1 IS NULL OR local_session_id=?1)
+             ORDER BY joined_at DESC,membership_id",
+        )?;
+        Ok(stmt
+            .query_map([self.local_session], |row| {
+                Ok(ActiveRoom {
+                    binding: Binding::read(row)?,
+                    host_name: row.get(6)?,
+                    mode: row.get(7)?,
+                    name: row.get(8)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 pub struct Binding {
     pub id: String,
     pub root: String,
@@ -428,9 +478,24 @@ pub struct Binding {
     pub session: Option<String>,
 }
 impl Binding {
-    pub fn uri(&self) -> String {
-        format!("maka://root/{}/session/{}", self.root, self.room)
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            root: row.get(1)?,
+            room: row.get(2)?,
+            title: row.get(3)?,
+            updated: row.get(4)?,
+            session: row.get(5)?,
+        })
     }
+
+    pub fn uri(&self) -> String {
+        room_uri(&self.root, &self.room)
+    }
+}
+
+pub fn room_uri(root: &str, room: &str) -> String {
+    format!("maka://root/{root}/session/{room}")
 }
 
 pub enum Bindings {
@@ -454,7 +519,7 @@ impl Query for Bindings {
                 stmt = db.prepare_cached(
                     "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id
                      FROM agent_joined_remote_rooms
-                    WHERE state='active' AND home_root_id=? AND room_id=? LIMIT 2",
+                    WHERE state!='revoked' AND state='active' AND home_root_id=? AND room_id=? LIMIT 2",
                 )?;
                 stmt.query(params![root, room])?
             }
@@ -476,14 +541,7 @@ impl Query for Bindings {
         };
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(Binding {
-                id: row.get(0)?,
-                root: row.get(1)?,
-                room: row.get(2)?,
-                title: row.get(3)?,
-                updated: row.get(4)?,
-                session: row.get(5)?,
-            });
+            out.push(Binding::read(row)?);
         }
         Ok(out)
     }

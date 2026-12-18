@@ -1639,7 +1639,18 @@ impl Owner {
             && target != self.data_source.state_domain
         {
             if let Some(member) = self.joined(&target, &input.session_id, scope).await? {
-                return self.send_joined(member, input, operation, scope).await;
+                if input.backend.is_some() || input.expected_run_id.is_some() {
+                    return Err("Room posts have no backend or run".into());
+                }
+                let post = PostToRoom {
+                    session_id: member.uri(),
+                    text: input.message,
+                    mentions: input.mentions,
+                    reply_to: input.reply_to,
+                };
+                return self
+                    .send_joined(member, post, &input.attachments, operation, scope)
+                    .await;
             }
             return self.send_remote(input, target, operation, scope).await;
         }
@@ -1727,33 +1738,23 @@ impl Owner {
         scope: &Scope,
     ) -> Result<NativeMutation<SessionManageOutput>, String> {
         if let SessionManageAction::JoinRoom { uri, name } = input.action {
-            let target = input
-                .session_id
-                .or_else(|| scope.identity.agent().map(|e| e.session_id.clone()));
-            if let Some(session) = &target {
-                if scope
-                    .identity
-                    .agent()
-                    .is_some_and(|e| e.session_id == *session)
-                {
-                    self.scoped_session(scope, session).await?;
-                } else {
-                    self.require_interaction_access(scope, session).await?;
-                }
-            }
-            let membership_id = self.network()?.join(&uri, &name, target).await?;
-            let binding = self
-                .message_writer(scope)?
-                .query(maka_agent_state::room::guest::Joined(membership_id.clone()))
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("Missing membership")?;
-            return Ok(NativeMutation::Returned(SessionManageOutput::RoomJoined {
+            let RoomJoined {
+                session_id,
                 membership_id,
-                session_id: format!(
-                    "maka://root/{}/session/{}",
-                    binding.home.root_id, binding.room_id
-                ),
+            } = self
+                .join_room(
+                    JoinRoom {
+                        uri,
+                        name,
+                        session_id: input.session_id,
+                    },
+                    joined_rooms::RoomJoinSource::SessionManage,
+                    scope,
+                )
+                .await?;
+            return Ok(NativeMutation::Returned(SessionManageOutput::RoomJoined {
+                session_id,
+                membership_id,
             }));
         }
         let session_id = input
@@ -1767,68 +1768,36 @@ impl Owner {
                 max_uses,
                 expires_at_ms,
             } => {
-                self.scoped_session(scope, &session_id).await?;
-                if !self
-                    .rooms()?
-                    .exists(&session_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err("Room invites can only be created for Room sessions".into());
-                }
-                if let Some(exec) = scope.identity.agent() {
-                    let members = self
-                        .rooms()?
-                        .watch_members(&session_id)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if !members.iter().any(|m| m == &exec.session_id) {
-                        return Err("Only a member of this Room can create invites".into());
-                    }
-                }
-                let (invite_id, uri) = self
-                    .network()?
-                    .issue(&session_id, mode, max_uses, expires_at_ms)
+                let RoomInviteCreated { invite_id, uri, .. } = self
+                    .create_room_invite(
+                        CreateRoomInvite {
+                            session_id,
+                            mode,
+                            max_uses,
+                            expires_at_ms,
+                        },
+                        scope,
+                    )
                     .await?;
                 Ok(NativeMutation::Returned(
                     SessionManageOutput::RoomInviteCreated { uri, invite_id },
                 ))
             }
             SessionManageAction::RevokeRoomInvite { invite_id } => {
-                self.scoped_session(scope, &session_id).await?;
-                if !self
-                    .rooms()?
-                    .exists(&session_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err("Room invites can only be revoked for Room sessions".into());
-                }
-                if let Some(exec) = scope.identity.agent() {
-                    let members = self
-                        .rooms()?
-                        .watch_members(&session_id)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if !members.iter().any(|m| m == &exec.session_id) {
-                        return Err("Only a member of this Room can revoke invites".into());
-                    }
-                }
-                self.rooms()?
-                    .revoke_invite(invite_id, Some(session_id))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                self.revoke_room_invite(
+                    RevokeRoomInvite {
+                        session_id,
+                        invite_id,
+                    },
+                    scope,
+                )
+                .await?;
                 Ok(NativeMutation::Returned(
                     SessionManageOutput::RoomInviteRevoked,
                 ))
             }
             SessionManageAction::LeaveRoom => {
-                let (root, room) = cross_root::session_target(None, &session_id)?;
-                let member = self
-                    .joined(&root.ok_or("Qualified Room URI required")?, &room, scope)
-                    .await?
-                    .ok_or("Room not joined")?;
-                self.network()?.leave(&member.id).await?;
+                self.leave_room(&session_id, scope).await?;
                 Ok(NativeMutation::Returned(SessionManageOutput::RoomLeft))
             }
             SessionManageAction::Update {

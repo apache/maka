@@ -687,9 +687,12 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_onboarding_uri(&self, uri: String) {
-        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
-            *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
+    pub fn queue_launch_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=")
+            || uri.starts_with("maka://server/v1?")
+            || uri.starts_with("maka://room-invite/v1?")
+        {
+            *self.bridge.pending_uri.lock().expect("launch URI lock") = Some(uri);
         }
     }
 }
@@ -929,8 +932,8 @@ impl Bridge {
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
-                if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
-                    snapshot["pendingPairUri"] = Value::String(uri);
+                if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
+                    snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
             }

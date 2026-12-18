@@ -138,6 +138,7 @@ interface SessionSubscription {
   stopBot: HostWatch;
   headRequest?: { watchRevision?: string };
   botRequest?: object;
+  roomsRequest?: Promise<JoinedRooms>;
 }
 
 interface CatalogHead {
@@ -675,7 +676,10 @@ export async function refreshHostSessions(
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
   const retry = reason === 'retry';
-  if (retry) sub.stopCatalog?.retry();
+  if (retry) {
+    sub.stopCatalog?.retry();
+    void refreshJoinedRooms(rootId);
+  }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.botRequest = request;
@@ -1071,6 +1075,43 @@ export async function listHostDirectoryRoots(
   return page.roots;
 }
 
+type JoinedRooms = ServiceMethods['agent']['joinedRooms']['output'];
+export type JoinedRoom = { rootId: string } & Pick<
+  JoinedRooms['rooms'][number],
+  'sessionId' | 'membershipId' | 'title' | 'hostName'
+>;
+const joinedByHost = signal<
+  Record<string, { generation: number } & (JoinedRooms | { error: string })>
+>({});
+
+export const scopedJoinedRooms = computed(() =>
+  scopedHosts().flatMap(({ rootId, hostName }) => {
+    const group = joinedByHost()[rootId];
+    return group && activeHostInfo(rootId)?.generation === group.generation
+      ? [{ rootId, hostName, ...group }]
+      : [];
+  }),
+);
+
+export async function refreshJoinedRooms(rootId: string) {
+  const sub = activeSubscriptions.get(rootId);
+  if (!sub) return;
+  const request = hostQuery<JoinedRooms>(
+    'agent',
+    'joinedRooms',
+    {},
+    rootId,
+    sub.connectionGeneration,
+  );
+  sub.roomsRequest = request;
+  const group = await request.catch((cause) => ({ error: errorMessage(cause) }));
+  if (activeSubscriptions.get(rootId) === sub && sub.roomsRequest === request)
+    joinedByHost.update((previous) => ({
+      ...previous,
+      [rootId]: { generation: sub.connectionGeneration, ...group },
+    }));
+}
+
 export type RoomState = ServiceMethods['agent']['roomState']['output'];
 export type RoomMember = RoomState['members'][number];
 export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
@@ -1274,6 +1315,7 @@ export function startSessionsStore() {
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(botsByHost, saved);
+    pruneForgottenHosts(joinedByHost, saved);
     for (const {
       host: { rootId, hostName },
       connection: { generation },
@@ -1297,7 +1339,10 @@ export function startSessionsStore() {
       };
       activeSubscriptions.set(rootId, sub);
       watchSessionCatalog(rootId, hostName, sub);
-      untracked(() => void refreshHostSessions(rootId, hostName));
+      untracked(() => {
+        void refreshHostSessions(rootId, hostName);
+        void refreshJoinedRooms(rootId);
+      });
     }
   });
 }

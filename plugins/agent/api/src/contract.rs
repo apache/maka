@@ -75,6 +75,8 @@ mod compaction;
 pub use compaction::*;
 mod system_prompt;
 pub use system_prompt::*;
+mod room_invites;
+pub use room_invites::*;
 mod session_tools;
 pub use session_tools::*;
 
@@ -2708,6 +2710,15 @@ pub fn contract() -> Contract {
                     "history".into(),
                     method::<History, HistoryPage>(MethodMode::Query),
                 ),
+                ("roomInvites".into(), method::<RoomStateRead, RoomInvites>(MethodMode::Query)),
+                ("createRoomInvite".into(), method::<CreateRoomInvite, RoomInviteCreated>(MethodMode::Mutation)),
+                ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
+                ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
+                ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
+                ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
+                ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),

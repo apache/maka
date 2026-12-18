@@ -19,26 +19,36 @@
 
 import { computed, resource, Scroll, signal, Text, token, View } from 'nsh';
 import { AlertDialog, MenuButton, type MenuButtonItem } from 'nsh/base';
-import { roomMemberId } from '../../../../workbench/app/roomMessage';
+import { guestMember, roomMemberId } from '../../../../workbench/app/roomMessage';
+import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
+import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
-import type { createConversationController } from '../../state/chat';
+import { type createConversationController, setDraft } from '../../state/chat';
 import { activeHostInfo } from '../../state/hostPool';
 import { roomReply } from '../../state/roomDraft';
 import {
   hostSessions,
+  refreshJoinedRooms,
+  type JoinedRoom,
   spawnRoomMember,
   type ScopedSession,
   type RoomMember,
   type RoomMemberAttempt,
 } from '../../state/sessions';
 
-import { settingsRpc } from '../../state/settings/rpc';
+import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, InsetGroup } from '../../ui';
-import { memberName, RoomAvatar } from './RoomMessage';
+import { guestLabel, memberName, RoomAvatar } from './RoomMessage';
 import { ConversationSheet } from './ChatSheet';
 
+function removable(member: RoomMember) {
+  return guestMember(member.sessionId)?.[1] !== 'guest_agent';
+}
+
 function activity(member: RoomMember) {
+  const guest = guestLabel(member.sessionId);
+  if (guest) return guest;
   if (member.unavailable) return tr('Unavailable');
   if (member.archived) return tr('Archived');
   if (member.activity === 'waiting' || member.pendingInteractions)
@@ -69,7 +79,8 @@ export function RoomInfoSheet(props: {
       : [];
   const creating = signal(false);
   const issue = signal('');
-  const busy = () => creating() || ctrl.roomBusy();
+  const invitations = settingsWork(rootId);
+  const busy = () => creating() || ctrl.roomBusy() || invitations.busy();
   const disabled = () => busy() || generation() == null || session().archived;
   const members = () => state()?.members ?? [];
   const choices = computed((): MenuButtonItem[] => {
@@ -232,12 +243,18 @@ export function RoomInfoSheet(props: {
                   </Each>
                 </InsetGroup>
               </If>
+              <RoomInvites
+                rootId={rootId}
+                sessionId={session().id}
+                disabled={disabled()}
+                work={invitations}
+              />
               <InsetGroup elevated variant="glass" header={tr('Room members')}>
                 <Each of={members()} key={roomMemberId}>
                   {(member) => (
                     <GroupRow
                       variant="glass"
-                      accessible={false}
+                      accessible={!removable(member())}
                       leading={
                         <RoomAvatar id={roomMemberId(member())} name={memberName(member())} />
                       }
@@ -245,15 +262,17 @@ export function RoomInfoSheet(props: {
                       subtitle={[activity(member()), member().roleName].filter(Boolean).join(' · ')}
                       divider
                       trailing={
-                        <ActionButton
-                          title={tr('Remove')}
-                          accessibilityLabel={tr('Remove {name}', { name: memberName(member()) })}
-                          compact
-                          minHeight={44}
-                          variant="glassDestructive"
-                          disabled={disabled()}
-                          onPress={() => void remove(member()).catch(report)}
-                        />
+                        !removable(member()) ? undefined : (
+                          <ActionButton
+                            title={tr('Remove')}
+                            accessibilityLabel={tr('Remove {name}', { name: memberName(member()) })}
+                            compact
+                            minHeight={44}
+                            variant="glassDestructive"
+                            disabled={disabled()}
+                            onPress={() => void remove(member()).catch(report)}
+                          />
+                        )
                       }
                     />
                   )}
@@ -282,6 +301,178 @@ export function RoomInfoSheet(props: {
             </View>
           )}
         </If>
+      </Scroll>
+    </ConversationSheet>
+  );
+}
+
+function RoomInvites(props: {
+  rootId: string;
+  sessionId: string;
+  disabled: boolean;
+  work: ReturnType<typeof settingsWork>;
+}) {
+  const { rootId, sessionId, work } = props;
+  const expanded = signal(false);
+  const rpc = settingsRpc(rootId, work.writeGeneration);
+  const links = resource(
+    () => expanded() && activeHostInfo(rootId)?.generation,
+    () => rpc.query('agent', 'roomInvites', { sessionId }),
+  );
+  const copy = createTextCopy();
+  const latest = signal<{ inviteId: string; uri: string } | undefined>(undefined);
+  const create = () =>
+    work.run(async () => {
+      const { action: mode } = await AlertDialog.show({
+        presentation: 'actionSheet',
+        title: tr('Create and copy link'),
+        actions: [
+          { id: 'collaborate', label: tr('Collaboration') },
+          { id: 'chat_only', label: tr('Chat only') },
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        ],
+      });
+      if ((mode !== 'collaborate' && mode !== 'chat_only') || !work.canWrite()) return;
+      const invite = await rpc.mutate('agent', 'createRoomInvite', {
+        sessionId,
+        mode,
+        maxUses: 1,
+        expiresAtMs: Date.now() + 86_400_000,
+      });
+      if (!work.canWrite()) return;
+      latest.set(invite);
+      links.refetch();
+      await copy(invite.uri, tr('Copied'));
+    });
+  const revoke = (inviteId: string) =>
+    work.run(async () => {
+      await rpc.mutate('agent', 'revokeRoomInvite', { sessionId, inviteId });
+      if (latest()?.inviteId === inviteId) latest.set(undefined);
+      links.refetch();
+    });
+  return (
+    <InsetGroup
+      elevated
+      variant="glass"
+      footer={expanded() && links()?.directOnly ? tr('Private network only') : undefined}
+    >
+      <GroupRow
+        title={tr('Invite other computers')}
+        variant="glass"
+        chevron={!expanded()}
+        disabled={props.disabled}
+        onPress={() => expanded.update((open) => !open)}
+      />
+      <If when={expanded()}>
+        <If when={work.error() || links.error()}>
+          <BannerNotice tone="destructive" title={work.error() || String(links.error())} />
+        </If>
+        <GroupRow
+          title={tr('Create and copy link')}
+          subtitle={tr('Single use · 24 hours')}
+          tone="primary"
+          disabled={props.disabled || links.loading()}
+          onPress={() => void create()}
+        />
+        <Each of={links()?.invites ?? []} key={(link) => link.inviteId}>
+          {(link) => (
+            <GroupRow
+              variant="glass"
+              accessible={false}
+              title={link().mode === 'chat_only' ? tr('Chat only') : tr('Collaboration')}
+              subtitle={
+                link().uses + '/' + link().maxUses + ' · ' + formatCompactTime(link().expiresAtMs)
+              }
+              trailing={
+                <View style={{ flexDirection: 'row' }}>
+                  <If when={latest()?.inviteId === link().inviteId}>
+                    <ActionButton
+                      compact
+                      minHeight={44}
+                      title={tr('Copy')}
+                      variant="glassQuiet"
+                      onPress={() => void copy(latest()!.uri, tr('Copied'))}
+                    />
+                  </If>
+                  <ActionButton
+                    compact
+                    minHeight={44}
+                    title={tr('Disable link')}
+                    variant="glassDestructive"
+                    disabled={props.disabled}
+                    onPress={() => void revoke(link().inviteId)}
+                  />
+                </View>
+              }
+            />
+          )}
+        </Each>
+      </If>
+    </InsetGroup>
+  );
+}
+
+export function JoinedRoomInfoSheet(props: { room: JoinedRoom; onClose(): void; onLeave(): void }) {
+  const { rootId, sessionId, hostName, title } = props.room;
+  const work = settingsWork(rootId);
+  const rpc = settingsRpc(rootId, work.writeGeneration);
+  const generation = () => activeHostInfo(rootId)?.generation;
+  const state = resource(generation, () => rpc.query('agent', 'roomState', { sessionId }));
+  const leave = () =>
+    work.run(async () => {
+      const { action } = await AlertDialog.show({
+        title: tr('Leave {name}?', { name: title }),
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'leave', label: tr('Leave Room'), role: 'destructive' },
+        ],
+      });
+      if (action !== 'leave' || !work.canWrite()) return;
+      await rpc.mutate('agent', 'leaveRoom', { sessionId });
+      void refreshJoinedRooms(rootId);
+      if (!work.canWrite()) return;
+      setDraft(rootId, sessionId, '');
+      props.onLeave();
+    });
+  return (
+    <ConversationSheet title={tr('Room info')} busy={work.busy()} onClose={props.onClose}>
+      <Scroll style={{ flex: 1 }}>
+        <InsetGroup elevated>
+          <GroupRow title={title} subtitle={hostName} />
+          <If when={state()?.topic}>
+            <GroupRow title={tr('Room topic')} subtitle={state()!.topic} />
+          </If>
+        </InsetGroup>
+        <If when={state.error() || work.error()}>
+          <BannerNotice tone="destructive" title={work.error() || String(state.error())} />
+        </If>
+        <If when={state()}>
+          {(room) => (
+            <InsetGroup elevated header={tr('Room members')}>
+              <Each of={room().members} key={roomMemberId}>
+                {(member, index) => (
+                  <GroupRow
+                    leading={<RoomAvatar id={roomMemberId(member())} name={memberName(member())} />}
+                    title={member().sessionId === 'human' ? hostName : memberName(member())}
+                    subtitle={
+                      guestLabel(member().sessionId) ??
+                      (member().sessionId === 'human' ? tr('Room owner') : tr('Agent'))
+                    }
+                    divider={index() + 1 < room().members.length}
+                  />
+                )}
+              </Each>
+            </InsetGroup>
+          )}
+        </If>
+        <InsetGroup elevated>
+          <GroupRow
+            tone="destructive"
+            title={tr('Leave Room')}
+            disabled={work.busy() || generation() === undefined}
+            onPress={() => void leave()}
+          />
+        </InsetGroup>
       </Scroll>
     </ConversationSheet>
   );

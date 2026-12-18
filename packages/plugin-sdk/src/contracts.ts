@@ -11649,6 +11649,61 @@ export const contracts: {
           },
           resources: {},
         },
+        createRoomInvite: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentCreateRoomInvite',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              mode: {
+                $ref: '#/$defs/AgentRoomInviteMode',
+              },
+              maxUses: {
+                type: 'integer',
+                format: 'uint32',
+                minimum: 1,
+              },
+              expiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'mode', 'maxUses', 'expiresAtMs'],
+            $defs: {
+              AgentRoomInviteMode: {
+                type: 'string',
+                enum: ['collaborate', 'chat_only'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomInviteCreated',
+            type: 'object',
+            properties: {
+              inviteId: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              directOnly: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['inviteId', 'uri', 'directOnly'],
+          },
+          resources: {},
+        },
         declineProjectMcp: {
           mode: 'mutation',
           input: {
@@ -29472,6 +29527,141 @@ export const contracts: {
           },
           resources: {},
         },
+        joinRoom: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentJoinRoom',
+            type: 'object',
+            properties: {
+              uri: {
+                type: 'string',
+                minLength: 1,
+              },
+              name: {
+                type: 'string',
+                minLength: 1,
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['uri', 'name'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomJoined',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              membershipId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'membershipId'],
+          },
+          resources: {},
+        },
+        joinedRooms: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentJoinedRoomsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentJoinedRooms',
+            type: 'object',
+            properties: {
+              rooms: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentJoinedRoomSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['rooms'],
+            $defs: {
+              AgentJoinedRoomSummary: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  membershipId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  hostName: {
+                    type: 'string',
+                  },
+                  homeRootId: {
+                    type: 'string',
+                  },
+                  roomId: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentRoomInviteMode',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  localSessionId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sessionId',
+                  'membershipId',
+                  'title',
+                  'hostName',
+                  'homeRootId',
+                  'roomId',
+                  'mode',
+                  'name',
+                ],
+              },
+              AgentRoomInviteMode: {
+                type: 'string',
+                enum: ['collaborate', 'chat_only'],
+              },
+            },
+          },
+          resources: {},
+        },
+        leaveRoom: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomStateRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'boolean',
+            type: 'boolean',
+          },
+          resources: {},
+        },
         list: {
           mode: 'query',
           input: {
@@ -41610,6 +41800,76 @@ export const contracts: {
           },
           resources: {},
         },
+        previewRoomInvite: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentPreviewRoomInvite',
+            type: 'object',
+            properties: {
+              uri: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['uri'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomInvitePreview',
+            type: 'object',
+            properties: {
+              title: {
+                type: 'string',
+              },
+              hostName: {
+                type: 'string',
+              },
+              homeRootId: {
+                type: 'string',
+              },
+              roomId: {
+                type: 'string',
+              },
+              mode: {
+                $ref: '#/$defs/AgentRoomInviteMode',
+              },
+              expiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              directOnly: {
+                type: 'boolean',
+              },
+              membershipId: {
+                type: ['string', 'null'],
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'title',
+              'hostName',
+              'homeRootId',
+              'roomId',
+              'mode',
+              'expiresAtMs',
+              'directOnly',
+            ],
+            $defs: {
+              AgentRoomInviteMode: {
+                type: 'string',
+                enum: ['collaborate', 'chat_only'],
+              },
+            },
+          },
+          resources: {},
+        },
         previewSpreadsheet: {
           mode: 'query',
           input: {
@@ -50393,6 +50653,32 @@ export const contracts: {
           },
           resources: {},
         },
+        revokeRoomInvite: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRevokeRoomInvite',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              inviteId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'inviteId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'boolean',
+            type: 'boolean',
+          },
+          resources: {},
+        },
         role: {
           mode: 'query',
           input: {
@@ -51438,6 +51724,76 @@ export const contracts: {
           },
           resources: {},
         },
+        roomInvites: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomStateRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomInvites',
+            type: 'object',
+            properties: {
+              invites: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentActiveRoomInvite',
+                },
+              },
+              directOnly: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['invites', 'directOnly'],
+            $defs: {
+              AgentActiveRoomInvite: {
+                type: 'object',
+                properties: {
+                  inviteId: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentRoomInviteMode',
+                  },
+                  maxUses: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 1,
+                  },
+                  uses: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  expiresAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['inviteId', 'mode', 'maxUses', 'uses', 'expiresAtMs'],
+              },
+              AgentRoomInviteMode: {
+                type: 'string',
+                enum: ['collaborate', 'chat_only'],
+              },
+            },
+          },
+          resources: {},
+        },
         roomManage: {
           mode: 'mutation',
           input: {
@@ -52294,6 +52650,385 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        roomPost: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentPostToRoom',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              text: {
+                type: 'string',
+                minLength: 1,
+              },
+              mentions: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              replyTo: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'text'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSendResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'posted',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  messageId: {
+                    type: 'string',
+                  },
+                  deliveries: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomDelivery',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'messageId', 'deliveries'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  reason: {
+                    $ref: '#/$defs/AgentSendRejection',
+                  },
+                  skills: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/SkillInvocationResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'reason'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'started',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                  messageId: {
+                    type: 'string',
+                  },
+                  completion: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentCompletionRegistration',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'runId', 'messageId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'queued',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  messageId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  completion: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentCompletionRegistration',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'messageId', 'revision'],
+              },
+            ],
+            $defs: {
+              RoomDelivery: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'accepted',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      messageId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'messageId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'rejected',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
+                ],
+              },
+              AgentSendRejection: {
+                type: 'string',
+                enum: [
+                  'model_unavailable',
+                  'workspace_unavailable',
+                  'skills_unavailable',
+                  'turn_stopped',
+                  'original_operation_unsettled',
+                ],
+              },
+              SkillInvocationResult: {
+                type: 'object',
+                properties: {
+                  loaded: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/LoadedSkill',
+                    },
+                  },
+                  failed: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SkillInvocationFailure',
+                    },
+                  },
+                  receipts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SkillInvocationReceipt',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['loaded', 'failed', 'receipts'],
+              },
+              LoadedSkill: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name'],
+              },
+              SkillInvocationFailure: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SkillRequestFailure',
+                  },
+                ],
+              },
+              SkillRequestFailure: {
+                type: 'object',
+                properties: {
+                  request: {
+                    type: 'string',
+                  },
+                  reason: {
+                    $ref: '#/$defs/SkillFailureReason',
+                  },
+                },
+                additionalProperties: false,
+                required: ['request', 'reason'],
+              },
+              SkillFailureReason: {
+                type: 'string',
+                enum: [
+                  'invalid_name',
+                  'not_found',
+                  'disabled',
+                  'host_incompatible',
+                  'resolution_failed',
+                ],
+              },
+              SkillInvocationReceipt: {
+                description:
+                  'Boolean wire discriminants are validated here, not retained as mutable\nbusiness fields beside a contradictory enum variant.',
+                anyOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      invocation: {
+                        $ref: '#/$defs/SkillInvocationMode',
+                      },
+                      request: {
+                        type: 'string',
+                      },
+                      success: {
+                        const: true,
+                      },
+                      ref: {
+                        type: 'string',
+                      },
+                      id: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      scope: {
+                        $ref: '#/$defs/SkillScope',
+                      },
+                      source: {
+                        $ref: '#/$defs/SkillSource',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: [
+                      'invocation',
+                      'request',
+                      'success',
+                      'ref',
+                      'id',
+                      'name',
+                      'scope',
+                      'source',
+                    ],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      invocation: {
+                        $ref: '#/$defs/SkillInvocationMode',
+                      },
+                      request: {
+                        type: 'string',
+                      },
+                      success: {
+                        const: false,
+                      },
+                      reason: {
+                        $ref: '#/$defs/SkillFailureReason',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['invocation', 'request', 'success', 'reason'],
+                  },
+                ],
+              },
+              SkillInvocationMode: {
+                type: 'string',
+                enum: ['explicit', 'model_tool'],
+              },
+              SkillScope: {
+                type: 'string',
+                enum: ['project', 'workspace', 'user', 'custom'],
+              },
+              SkillSource: {
+                type: 'string',
+                enum: ['maka', 'agents', 'custom'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              AgentCompletionRegistration: {
+                oneOf: [
+                  {
+                    description:
+                      'The notification watch was persisted; delivery remains best effort.',
+                    type: 'string',
+                    const: 'registered',
                   },
                 ],
               },
@@ -74775,6 +75510,42 @@ export const contracts: {
                 ],
               },
             },
+          },
+          resources: {},
+        },
+        watchRoom: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomStateRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomWatermark',
+            type: 'object',
+            properties: {
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['through', 'revision'],
           },
           resources: {},
         },

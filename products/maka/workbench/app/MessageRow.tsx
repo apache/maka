@@ -48,6 +48,7 @@ import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
+import { isInvitationOnly } from './RoomInviteCard';
 import { UserMessageBody } from './UserMessageBody';
 import {
   durations,
@@ -1099,7 +1100,12 @@ export function MessageRow({
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
-                        width: userPresentation().kind === 'markdown' ? '78%' : undefined,
+                        width:
+                          userPresentation().kind === 'markdown'
+                            ? isInvitationOnly(row().text)
+                              ? 352
+                              : '78%'
+                            : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
                         gap: 8,
