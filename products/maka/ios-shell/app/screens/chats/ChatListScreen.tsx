@@ -48,6 +48,7 @@ import {
   connectedHosts,
   directoryStatus,
   dismissRecoveryNotice,
+  hasOfflineMirror,
   hostListStatus,
   hostRecoveryNotice,
   hostStatusKind,
@@ -817,9 +818,7 @@ export function ChatListScreen(props: {
     );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
-  const offlineMirroredHosts = computed(() =>
-    scopedHosts().filter((host) => host.mirrored && !activeHostInfo(host.rootId)),
-  );
+  const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
   const openBot = async (rootId: string, hostName: string) => {
     try {
       props.onOpenSession(await openHostBot(rootId, hostName));
