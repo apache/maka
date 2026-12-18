@@ -39,6 +39,19 @@ fn is_observation_independent(step: &Step) -> bool {
 fn can_continue_after_context_change(request: &Request) -> bool {
     request.observation.is_none() && request.steps.iter().all(is_observation_independent)
 }
+
+fn dialog_origin_proof<'a>(
+    proof: Option<&'a origin::DocumentOrigin>,
+    current: &crate::BrowserDocument,
+) -> Result<&'a origin::DocumentOrigin, ToolError> {
+    proof
+        .filter(|proof| !proof.is_chrome_error() && proof.document() == current)
+        .ok_or_else(|| {
+            failed(
+                "JavaScript dialog originated from an unverified document; resolve or dismiss it manually",
+            )
+        })
+}
 #[derive(Default)]
 struct Batch {
     executed: usize,
@@ -108,10 +121,8 @@ impl Browsers {
             // to the existing dialog and never transfer it to a replacement page.
             tab.prepare_origin_transport(call.invocation, call.cancellation, call.language)
                 .await?;
-            let proof = tab
-                .origin_proof
-                .as_ref()
-                .ok_or_else(|| failed("Dialog lacks its originating document"))?;
+            let current = tab.document();
+            let proof = dialog_origin_proof(tab.origin_proof.as_ref(), &current)?;
             let access = proof.access();
             call.invocation
                 .authorize_browser(access.clone(), call.cancellation)
@@ -821,5 +832,62 @@ mod tests {
         assert_eq!(reply["observation"], Value::Null);
         assert_eq!(reply["elements"], json!([]));
         assert_eq!(reply["frame"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn dialog_admission_rejects_chrome_error_opaque_proof_and_stale_document_proof() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = json!({
+                    "id": id,
+                    "result": {
+                        "frameTree": {
+                            "frame": {
+                                "id": "main",
+                                "loaderId": "loader-err",
+                                "url": "chrome-error://chromewebdata/"
+                            }
+                        }
+                    }
+                });
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let conn = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
+            &format!("ws://{addr}"),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let cdp = Cdp {
+            connection: std::sync::Arc::new(conn),
+            dialogs: None,
+        };
+        let doc = crate::BrowserDocument {
+            browser_id: "chrome".into(),
+            generation: "gen-1".into(),
+            tab_id: "tab-1".into(),
+            url: "https://restricted.example/app".into(),
+        };
+        let err_proof = origin::resolve_document_origin(&cdp, doc.clone(), None)
+            .await
+            .unwrap();
+        // Even if the tab URL matches, a cached chrome-error Opaque proof must never authorize a JS dialog.
+        assert!(dialog_origin_proof(Some(&err_proof), &doc).is_err());
+        assert!(dialog_origin_proof(None, &doc).is_err());
+        drop(cdp);
+        server.abort();
     }
 }

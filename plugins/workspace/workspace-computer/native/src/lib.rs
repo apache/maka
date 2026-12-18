@@ -175,6 +175,12 @@ impl Computer {
                 basis,
                 surface: native.confirmation.clone(),
             });
+            if native.emergency_stopped() {
+                drop(native);
+                self.sessions
+                    .end(&invocation.session_id, &epoch, sessions::End::Interrupted);
+                return Err(failed("Computer run interrupted"));
+            }
             let mut value = if name == "desktop" {
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
                 let required = maka_computer_use::system_permission::required(&request);
@@ -256,7 +262,7 @@ impl Computer {
                 .as_str()
                 .and_then(|id| epoch.preview.target(id));
             drop(native);
-            if should_interrupt_run(value["stop"]["reason"].as_str()) {
+            if matches!(value["stop"]["reason"].as_str(), Some("emergency")) {
                 self.sessions
                     .end(&invocation.session_id, &epoch, sessions::End::Interrupted);
             }
@@ -443,26 +449,9 @@ impl Drop for Service {
         self.0.tasks.close();
     }
 }
-fn should_interrupt_run(stop_reason: Option<&str>) -> bool {
-    matches!(stop_reason, Some("emergency"))
-}
-
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(message(error))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_interrupt_run;
-
-    #[test]
-    fn only_emergency_stop_interrupts_the_whole_computer_run() {
-        assert!(should_interrupt_run(Some("emergency")));
-        assert!(!should_interrupt_run(Some("user_input")));
-        assert!(!should_interrupt_run(Some("cancelled")));
-        assert!(!should_interrupt_run(None));
-    }
 }

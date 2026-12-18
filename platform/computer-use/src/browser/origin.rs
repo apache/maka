@@ -106,11 +106,19 @@ pub(super) struct DocumentOrigin {
     document: crate::BrowserDocument,
     identity: DocumentIdentity,
     origin: crate::BrowserAttachmentOrigin,
-    context: String,
+    context: Option<String>,
 }
 impl DocumentOrigin {
+    pub(super) fn document(&self) -> &crate::BrowserDocument {
+        &self.document
+    }
+
     pub(super) fn document_identity(&self) -> &DocumentIdentity {
         &self.identity
+    }
+
+    pub(super) fn is_chrome_error(&self) -> bool {
+        is_chrome_error_url(self.identity.url())
     }
 
     pub(super) fn access(&self) -> crate::BrowserAccess {
@@ -172,7 +180,9 @@ fn is_chrome_error_url(url: &str) -> bool {
 }
 
 fn strip_empty_fragment(url: &str) -> &str {
-    url.strip_suffix('#').unwrap_or(url)
+    url.strip_suffix('#')
+        .filter(|prefix| !prefix.contains('#'))
+        .unwrap_or(url)
 }
 
 fn urls_match_document(frame_url: &str, tab_url: &str) -> bool {
@@ -196,7 +206,7 @@ pub(super) async fn resolve_document_origin(
             document,
             identity: before,
             origin: crate::BrowserAttachmentOrigin::Opaque,
-            context: String::new(),
+            context: None,
         });
     }
     if !urls_match_document(before.url(), &document.url) {
@@ -207,10 +217,8 @@ pub(super) async fn resolve_document_origin(
         )));
     }
     let reusable = previous
-        .filter(|proof| {
-            !proof.context.is_empty() && proof.document == document && proof.identity == before
-        })
-        .map(|proof| proof.context.clone());
+        .filter(|proof| proof.document == document && proof.identity == before)
+        .and_then(|proof| proof.context.clone());
     let context = match reusable {
         Some(context) => context,
         None => {
@@ -283,7 +291,7 @@ pub(super) async fn resolve_document_origin(
         document,
         identity: before,
         origin: serialized_origin(&result)?,
-        context,
+        context: Some(context),
     };
     Ok(proof)
 }
@@ -411,6 +419,10 @@ mod tests {
             "https://example.com/page"
         ));
         assert!(!urls_match_document(
+            "https://example.com/page#a#",
+            "https://example.com/page#a"
+        ));
+        assert!(!urls_match_document(
             "https://example.com/page#a",
             "https://example.com/page#b"
         ));
@@ -421,12 +433,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_document_origin_admits_chrome_error_page_as_opaque_and_reports_url_diff() {
+    async fn resolve_document_origin_handles_chrome_error_recovery_and_url_mismatch() {
         use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::Message;
 
-        async fn serve_frame_url(frame_url: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        struct MockFrame {
+            loader: &'static str,
+            url: &'static str,
+            origin: &'static str,
+        }
+
+        async fn serve_frame(
+            state: Arc<Mutex<MockFrame>>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let handle = tokio::spawn(async move {
@@ -436,22 +457,71 @@ mod tests {
                     let req: Value = serde_json::from_str(&text).unwrap();
                     let id = req["id"].as_u64().unwrap();
                     let method = req["method"].as_str().unwrap();
-                    assert_eq!(method, "Page.getFrameTree");
-                    let reply = json!({
-                        "id": id,
-                        "result": {
-                            "frameTree": {
-                                "frame": {
-                                    "id": "main",
-                                    "loaderId": "loader-1",
-                                    "url": frame_url
+                    let (loader, url, origin) = {
+                        let s = state.lock().unwrap();
+                        (s.loader, s.url, s.origin)
+                    };
+                    match method {
+                        "Page.getFrameTree" => {
+                            let reply = json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": {
+                                            "id": "main",
+                                            "loaderId": loader,
+                                            "url": url
+                                        }
+                                    }
                                 }
-                            }
+                            });
+                            ws.send(Message::Text(reply.to_string().into()))
+                                .await
+                                .unwrap();
                         }
-                    });
-                    ws.send(Message::Text(reply.to_string().into()))
-                        .await
-                        .unwrap();
+                        "Runtime.enable" => {
+                            ws.send(Message::Text(
+                                json!({"id": id, "result": {}}).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "Page.createIsolatedWorld" => {
+                            let world_name = req["params"]["worldName"].as_str().unwrap();
+                            let event = json!({
+                                "method": "Runtime.executionContextCreated",
+                                "params": {
+                                    "context": {
+                                        "id": 42,
+                                        "uniqueId": "realm-live",
+                                        "name": world_name,
+                                        "auxData": { "frameId": "main", "isDefault": false }
+                                    }
+                                }
+                            });
+                            ws.send(Message::Text(event.to_string().into()))
+                                .await
+                                .unwrap();
+                            ws.send(Message::Text(
+                                json!({"id": id, "result": {"executionContextId": 42}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "Runtime.evaluate" => {
+                            assert_eq!(req["params"]["uniqueContextId"], "realm-live");
+                            let reply = json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": origin } }
+                            });
+                            ws.send(Message::Text(reply.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    }
                 }
             });
             (format!("ws://{addr}"), handle)
@@ -477,31 +547,58 @@ mod tests {
             }
         }
 
-        let (ws_url, server) = serve_frame_url("chrome-error://chromewebdata/").await;
+        let state = Arc::new(Mutex::new(MockFrame {
+            loader: "loader-err",
+            url: "chrome-error://chromewebdata/",
+            origin: "null",
+        }));
+        let (ws_url, server) = serve_frame(Arc::clone(&state)).await;
         let cdp = connect_cdp(&ws_url).await;
-        let proof = resolve_document_origin(
-            &cdp,
-            doc("https://releases.apache.org/auth?state=abc&code=xyz"),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(proof.origin(), crate::BrowserAttachmentOrigin::Opaque);
-        assert_eq!(
-            proof.document_identity().url(),
-            "chrome-error://chromewebdata/"
-        );
-        drop(cdp);
-        server.abort();
+        let target_doc = doc("https://releases.apache.org/auth?state=abc&code=xyz");
 
-        let (ws_url, server) = serve_frame_url("https://other.example/next").await;
-        let cdp = connect_cdp(&ws_url).await;
+        // 1. Chrome error page is admitted as Opaque while tab metadata retains failed URL.
+        let error_proof = resolve_document_origin(&cdp, target_doc.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(error_proof.origin(), crate::BrowserAttachmentOrigin::Opaque);
+        assert!(error_proof.is_chrome_error());
+
+        // 2. Once the tab recovers to the real site at the same URL, the old Opaque proof
+        //    is rejected and fresh resolution binds the real HTTPS site origin.
+        {
+            let mut s = state.lock().unwrap();
+            s.loader = "loader-live";
+            s.url = "https://releases.apache.org/auth?state=abc&code=xyz";
+            s.origin = "https://releases.apache.org";
+        }
+        assert!(
+            error_proof
+                .check_cdp_current(&cdp, &target_doc)
+                .await
+                .is_err()
+        );
+        let live_proof = resolve_document_origin(&cdp, target_doc.clone(), Some(&error_proof))
+            .await
+            .unwrap();
+        assert!(!live_proof.is_chrome_error());
+        assert_eq!(
+            live_proof.origin(),
+            crate::BrowserAttachmentOrigin::Site("https://releases.apache.org".into())
+        );
+
+        // 3. Genuine mismatch between tab metadata and frame URL reports both URLs.
+        {
+            let mut s = state.lock().unwrap();
+            s.loader = "loader-other";
+            s.url = "https://other.example/next";
+        }
         let err = resolve_document_origin(&cdp, doc("https://releases.apache.org/auth"), None)
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("https://releases.apache.org/auth"), "{err}");
         assert!(err.contains("https://other.example/next"), "{err}");
+
         drop(cdp);
         server.abort();
     }

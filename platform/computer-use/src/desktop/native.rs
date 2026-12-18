@@ -724,6 +724,10 @@ impl Drop for HeldState {
 
 static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl Desktop {
+    pub(super) fn emergency_stopped(&self) -> bool {
+        false
+    }
+
     pub(super) fn run(
         &mut self,
         mut request: DesktopRequest,
@@ -734,7 +738,8 @@ impl Desktop {
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
         let rt = Handle::current();
-        let cancel = cancel.child_token();
+        let external_cancel = cancel;
+        let cancel = external_cancel.child_token();
         let mut results = vec![];
         let mut stop = None;
         let mut unknown = None;
@@ -1087,13 +1092,23 @@ impl Desktop {
         drop(held);
         drop(lock);
         #[cfg(windows)]
-        let stopped = monitor.map(|m| m.close()).transpose();
+        let (stopped, physical_stop) = match monitor {
+            Some((monitor, state)) => (Some(monitor.close()), state.get()),
+            None => (None, None),
+        };
+        #[cfg(not(windows))]
+        let physical_stop: Option<super::PhysicalStop> = None;
         if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
             tracing::warn!("Cursor cleanup failed: {e}")
         }
         releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
         #[cfg(windows)]
-        stopped.map_err(ToolError::CleanupUnconfirmed)?;
+        stopped.transpose().map_err(ToolError::CleanupUnconfirmed)?;
+        let interrupt_stop = super::cancel_stop_reason(
+            physical_stop,
+            external_cancel.is_cancelled(),
+            cancel.is_cancelled(),
+        );
         if let Err(e) = work {
             if let Some(cleanup @ ToolError::CleanupUnconfirmed(_)) = e.downcast_ref::<ToolError>()
             {
@@ -1101,16 +1116,16 @@ impl Desktop {
             }
             error = Some(e.to_string());
             unknown = sent.then_some(results.len());
-            stop.get_or_insert(if cancel.is_cancelled() {
-                "cancelled"
+            stop.get_or_insert(if let Some(reason) = interrupt_stop {
+                reason
             } else if target.is_none() {
                 "window_unavailable"
             } else {
                 "input_failed"
             });
         }
-        if cancel.is_cancelled() {
-            stop = Some("cancelled")
+        if let Some(reason) = interrupt_stop {
+            stop = Some(reason);
         }
         let executed = results.len();
         let mut reply =
@@ -1145,7 +1160,10 @@ impl Desktop {
             if closed {
                 preview.remove(epoch, &key);
                 self.current = None;
-            } else if !matches!(stop, Some("cancelled" | "denied" | "hand_over")) {
+            } else if !matches!(
+                stop,
+                Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
+            ) {
                 preview.register(
                     epoch,
                     key,

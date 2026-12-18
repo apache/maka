@@ -240,6 +240,11 @@ pub(super) struct Desktop {
     next: u64,
     pub(super) cursor: Arc<crate::cursor::Host>,
 }
+impl Desktop {
+    pub(super) fn emergency_stopped(&self) -> bool {
+        self.input.as_ref().is_some_and(DesktopInput::stopped)
+    }
+}
 fn inventory(apps: bool) -> Value {
     if apps {
         let apps = platform_macos::apps::list_running_apps();
