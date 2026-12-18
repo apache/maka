@@ -72,7 +72,7 @@ function styleMaxHeight(style: StyleProp<TextStyle> | undefined): number | undef
 }
 
 /** A source-preserving Markdown composer with native reference tokens. */
-export function SkillInput(props: Props) {
+export function RichInput(props: Props) {
   const native = signal<ComposerInputRef | null>(null);
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);

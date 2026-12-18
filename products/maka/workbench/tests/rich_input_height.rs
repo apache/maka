@@ -27,24 +27,24 @@ use nsh_core::{
 };
 
 #[nsh_core::element::class]
-struct SkillInputHeightTestHost;
+struct RichInputHeightTestHost;
 
 #[nsh_core::element::class]
-impl SkillInputHeightTestHost {
+impl RichInputHeightTestHost {
     #[getter]
     pub fn system_locale(&self) -> String {
         "en".into()
     }
 }
 
-fn start_skill_input_height_app() -> nsh_testing::Headless {
+fn start_rich_input_height_app() -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
-    registry.value("host", || Instance::new(SkillInputHeightTestHost));
+    registry.value("host", || Instance::new(RichInputHeightTestHost));
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: manifest_dir
-            .join("tests/fixtures/skill-input-height.tsx")
+            .join("tests/fixtures/rich-input-height.tsx")
             .canonicalize()
             .unwrap(),
         minify: false,
@@ -83,8 +83,8 @@ fn box_height(app: &nsh_testing::Headless, selector: &str) -> f32 {
 }
 
 #[test]
-fn skill_input_height_tracks_font_scale_resize_and_external_value_updates() {
-    let mut app = start_skill_input_height_app();
+fn rich_input_height_tracks_font_scale_resize_and_external_value_updates() {
+    let mut app = start_rich_input_height_app();
     app.wait_for("id:fixed-shell").unwrap();
 
     app.wait(Duration::from_millis(100)).unwrap();

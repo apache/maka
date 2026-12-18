@@ -19,7 +19,7 @@
 
 import { keymap, mount, signal, Text, View } from 'nsh';
 import { Button } from 'nsh/base';
-import { SkillInput } from '../../app/SkillInput';
+import { RichInput } from '../../app/RichInput';
 import { SkillMessage, userMessagePresentation } from '../../app/SkillMessage';
 import type { ComposerEditor } from '../../app/ComposerEditor';
 import type { Row } from '../../app/history';
@@ -39,7 +39,7 @@ mount(() => {
   keymap.bind('mod+n', () => shortcut.set(true), { when: 'always' });
   return (
     <View style={{ width: 600, gap: 8 }}>
-      <SkillInput
+      <RichInput
         accessibilityLabel="Draft"
         value={draft()}
         readonly={false}
