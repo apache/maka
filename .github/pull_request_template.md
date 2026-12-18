@@ -10,9 +10,14 @@ when an issue is context only. -->
 
 ## Verification
 
-<!-- The checks you actually ran and their results. Name relevant checks
-you did not run. For user-visible changes, attach the lightest evidence
-that demonstrates the behavior (screenshot, recording, or command output). -->
+<!-- PR CI (`PR Check / test`) runs fast, zero-compile checks only—it does
+NOT run formatting, `just typecheck`, or Rust/JS compilation and test suites.
+Before marking Ready for Review, run the relevant checks locally for your
+changed surface (e.g. `just fmt-check`, `just typecheck`, `just test-js`,
+affected `cargo nextest run -p <crate>`) and record the exact commands and
+results below. Name relevant checks you did not run. For user-visible
+changes, attach the lightest evidence that demonstrates the behavior
+(screenshot, recording, or command output). -->
 
 <!--
 Add a section only when it changes how this PR should be reviewed,
@@ -40,7 +45,7 @@ Tool(s) and scope:
 ## Checklist
 
 - [ ] Tests cover the change and fail without it
-- [ ] Format, typecheck and the affected suites pass locally
+- [ ] Format, typecheck, and affected compile/test suites pass locally (PR CI runs fast checks only)
 
 Does this PR entail a breaking change or persisted-data migration?
 
