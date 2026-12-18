@@ -19,13 +19,19 @@
 
 import {
   activityMessage,
+  historyRowKey,
   historyTurnKey,
   compareHistoryOrder,
   stableRowId,
   type Row,
 } from './history.ts';
 import type { HistoryOrder, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ToolActivity } from './toolActivity';
+import {
+  latestToolActivity,
+  runningToolActivityTitle,
+  type RunningToolCall,
+  type ToolActivity,
+} from './toolActivity.ts';
 
 /** Source identity, ordering, failure text and whether text has appeared. */
 export type ProcessRow = Pick<
@@ -39,6 +45,7 @@ export type ProcessRow = Pick<
   | 'tool'
   | 'turnId'
   | 'importedTurn'
+  | 'timestamp'
   | 'timing'
   | 'foldedWork'
   | 'work'
@@ -99,10 +106,23 @@ export type TurnPresentation = {
   /** Whether the turn did anything besides its final answer: steps or text between them. */
   worked: boolean;
 };
+export type ToolRowTiming = { startedAt?: number; finishedAt?: number };
+
+export function isSettledToolResultRow(
+  row: Pick<ProcessRow, 'role' | 'tool' | 'position'>,
+): boolean {
+  if (row.role !== 'tool_result' || !row.tool?.result) return false;
+  if (row.position && row.tool.result.position) {
+    return historyRowKey(row.position) === historyRowKey(row.tool.result.position);
+  }
+  return true;
+}
+
 export type ProcessProjection = {
   entries: ProcessEntry[];
   turns: Map<string, TurnPresentation>;
   rowsById: Map<string, ProcessRow>;
+  toolTiming: Map<string, ToolRowTiming>;
 };
 
 export function turnOutcome(turn: TurnPresentation): string | null {
@@ -191,6 +211,197 @@ export function groupLatestToolPresentation(
   if (work.last.kind === 'tool') return work.last.presentation ?? null;
   if (work.tools > 0) return work.lastToolPresentation ?? null;
   return undefined;
+}
+
+function isActiveCodeModeChild(
+  tool: Pick<ToolActivity, 'toolUseId'>,
+  call: NonNullable<NonNullable<Row['tool']>['call']>,
+  hasResult = false,
+): boolean {
+  return (
+    call.origin === 'code_mode' &&
+    call.pending === true &&
+    !hasResult &&
+    call.ancestorToolUseIds.includes(tool.toolUseId)
+  );
+}
+
+export function canonicalCallForTool(
+  tool: Pick<ToolActivity, 'toolUseId'>,
+  groups: readonly ProcessGroup[],
+  row: (id: string) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
+) {
+  for (let g = groups.length - 1; g >= 0; g -= 1) {
+    const group = groups[g];
+    const workRow = group.workRowId ? row(group.workRowId) : undefined;
+    const work = workRow?.work;
+    const workCall = work?.lastCall;
+    const workMatch =
+      workCall && (work.lastToolUseId === tool.toolUseId || isActiveCodeModeChild(tool, workCall))
+        ? workCall
+        : undefined;
+
+    let stepMatch:
+      | {
+          call: NonNullable<NonNullable<Row['tool']>['call']>;
+          row: Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'>;
+        }
+      | undefined;
+    const rowIds = group.rowIds;
+    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
+      const stepRow = row(rowIds[i]);
+      const candidate = stepRow?.tool;
+      if (!candidate?.call) continue;
+      if (candidate.toolUseId === tool.toolUseId) {
+        stepMatch = { call: candidate.call, row: stepRow };
+        break;
+      }
+      if (!isActiveCodeModeChild(tool, candidate.call, Boolean(candidate.result))) continue;
+      // Ignore cached persisted step rows older than the WorkGroup summary or already
+      // superseded by a settled `work.lastCall` for the same child.
+      if (
+        stepRow.position !== undefined &&
+        workRow &&
+        ((workRow.metadataThrough != null &&
+          stepRow.metadataThrough != null &&
+          stepRow.metadataThrough < workRow.metadataThrough) ||
+          (work?.lastToolUseId === candidate.toolUseId && !workCall?.pending))
+      )
+        continue;
+      stepMatch = { call: candidate.call, row: stepRow };
+      break;
+    }
+
+    if (workMatch && stepMatch) {
+      if (
+        stepMatch.row.position === undefined ||
+        (stepMatch.row.metadataThrough != null &&
+          workRow?.metadataThrough != null &&
+          stepMatch.row.metadataThrough > workRow.metadataThrough)
+      )
+        return stepMatch.call;
+      return workMatch;
+    }
+    if (workMatch) return workMatch;
+    if (stepMatch) return stepMatch.call;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a live ToolActivity belongs to this process group, including outer Code Mode
+ * callers hidden from the rendered `rowIds`/`toolIds` lists once child steps load.
+ */
+export function groupOwnsToolActivity(
+  group: ProcessGroup,
+  toolUseId: string,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): boolean {
+  if (group.toolIds.includes(toolUseId)) return true;
+  if (group.members.some((member) => member.toolUseId === toolUseId)) return true;
+  for (let i = group.rowIds.length - 1; i >= 0; i -= 1) {
+    const call = row(group.rowIds[i])?.tool?.call;
+    if (call?.origin === 'code_mode' && call.ancestorToolUseIds.includes(toolUseId)) return true;
+  }
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  return Boolean(
+    work &&
+      (work.firstToolUseId === toolUseId ||
+        work.lastToolUseId === toolUseId ||
+        work.lastCall?.ancestorToolUseIds.includes(toolUseId)),
+  );
+}
+
+export function activeGroupToolActivity(
+  group: ProcessGroup,
+  active: ToolActivity[],
+  runId: ToolActivity['runId'] | null,
+  turnId: string | null,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): ToolActivity | undefined {
+  return latestToolActivity(
+    active.filter((item) => groupOwnsToolActivity(group, item.toolUseId, row)),
+    runId,
+    turnId,
+  );
+}
+
+function freshPendingGroupCall(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
+  workRow: Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
+) {
+  const work = workRow?.work;
+  const workCall = work?.lastCall;
+  for (let i = group.rowIds.length - 1; i >= 0; i -= 1) {
+    const stepRow = row(group.rowIds[i]);
+    const candidate = stepRow?.tool;
+    if (!candidate?.call?.pending || candidate.result) continue;
+    if (
+      stepRow.position !== undefined &&
+      workRow &&
+      ((workRow.metadataThrough != null &&
+        stepRow.metadataThrough != null &&
+        stepRow.metadataThrough < workRow.metadataThrough) ||
+        (work?.lastToolUseId === candidate.toolUseId && !workCall?.pending))
+    )
+      continue;
+    return candidate.call;
+  }
+  return undefined;
+}
+
+/** Active-state title for a process group's header, shared by desktop and terminal layouts. */
+export function resolveActiveGroupTitle(input: {
+  group: ProcessGroup;
+  activity: {
+    kind: 'working' | 'thinking' | 'response' | 'waiting_for_user' | 'retrying';
+    detail: string;
+    rowId?: string;
+  };
+  tool: ToolActivity | undefined;
+  row: (
+    id: string,
+  ) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough' | 'field' | 'text'> | undefined;
+  desktop: boolean;
+  labels: {
+    waitingForUser: string;
+    waitingToRetry: string;
+    analyzing: string;
+    working: string;
+    preparing: string;
+    running: string;
+    displayText: Parameters<typeof runningToolActivityTitle>[2]['displayText'];
+    activityTitle(call: RunningToolCall): string;
+  };
+}): string {
+  const { group, activity, tool, row, desktop, labels } = input;
+  if (activity.kind === 'waiting_for_user') return labels.waitingForUser;
+  if (activity.kind === 'retrying') return labels.waitingToRetry;
+  if (tool) {
+    return runningToolActivityTitle(tool, canonicalCallForTool(tool, [group], row), labels);
+  }
+  if (activity.kind === 'thinking' && activity.rowId && group.rowIds.includes(activity.rowId)) {
+    return desktop
+      ? labels.analyzing
+      : labels.analyzing + (activity.detail ? ' · ' + activity.detail : '');
+  }
+  if (groupLatestIsThought(group, row)) return labels.analyzing;
+  const lastRow = row(group.rowIds.at(-1) ?? '');
+  const workRow =
+    lastRow && lastRow.position === undefined
+      ? undefined
+      : group.workRowId
+        ? row(group.workRowId)
+        : undefined;
+  const work = workRow?.work;
+  const latest =
+    work && !work.lastCall?.pending
+      ? (freshPendingGroupCall(group, row, workRow) ?? work.lastCall)
+      : work
+        ? work.lastCall
+        : lastRow?.tool?.call;
+  return latest ? labels.activityTitle(latest) : labels.working;
 }
 
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
@@ -287,8 +498,13 @@ export function sameProcessRows(
         (row.order?.itemIndex ?? 0) === (next.order?.itemIndex ?? 0) &&
         Boolean(row.tool) === Boolean(next.tool) &&
         row.tool?.toolUseId === next.tool?.toolUseId &&
+        row.timestamp === next.timestamp &&
         Boolean(row.tool?.call) === Boolean(next.tool?.call) &&
+        row.tool?.call?.pending === next.tool?.call?.pending &&
         Boolean(row.tool?.result) === Boolean(next.tool?.result) &&
+        row.tool?.result?.isError === next.tool?.result?.isError &&
+        row.tool?.result?.settlement === next.tool?.result?.settlement &&
+        row.tool?.result?.details?.durationMs === next.tool?.result?.details?.durationMs &&
         row.finalOutput === next.finalOutput &&
         row.finalAnswer === next.finalAnswer &&
         row.sourceCitation === next.sourceCitation &&
@@ -372,6 +588,7 @@ export function projectProcessGroups(input: {
   const entries: ProcessEntry[] = [];
   const turns = new Map<string, TurnPresentation>();
   const rowsById = new Map<string, ProcessRow>();
+  const toolTiming = new Map<string, ToolRowTiming>();
   const positions: { rowId: string; order: HistoryOrder | undefined }[] = [];
   const canonicalTools = new Set<string>();
   const timingThrough = new Map<string, number | null>();
@@ -406,6 +623,19 @@ export function projectProcessGroups(input: {
       });
     // A paired result refreshes the original call's seat, not a second row.
     if (!rowsById.has(rowId) || !row.tool?.call || row.tool.result) rowsById.set(rowId, row);
+    if (row.tool && row.timestamp != null) {
+      if (isSettledToolResultRow(row)) {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.finishedAt == null || row.timestamp > existing.finishedAt)
+          existing.finishedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      } else if (row.role !== 'tool_result') {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.startedAt == null || row.timestamp < existing.startedAt)
+          existing.startedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      }
+    }
     if (row.tool && (row.position === undefined || row.position.kind === 'live'))
       canonicalTools.add(row.tool.toolUseId);
     const rowTurn = historyTurnKey(row);
@@ -710,5 +940,5 @@ export function projectProcessGroups(input: {
       closed: true,
     });
   }
-  return { entries, turns, rowsById };
+  return { entries, turns, rowsById, toolTiming };
 }

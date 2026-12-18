@@ -495,6 +495,7 @@ fn accepts_encoding(accept: &str, encoding: &str) -> bool {
 async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let eligible = path == WEB_TICKET_PATH
+        || path == "/api/v1/server/update"
         || path == "/api/v1/whoami"
         || path == "/api/v1/directory"
         || path == "/api/v1/invites"
@@ -814,7 +815,8 @@ mod tests {
     use crate::{
         TlsTrust,
         maka_server::{
-            InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig, WebAsset,
+            InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
+            ServerUpdates, WebAsset,
         },
     };
     use maka_remote_pairing::DeviceIdentity;
@@ -941,6 +943,8 @@ mod tests {
 
     #[tokio::test]
     async fn web_gateway_allows_direct_and_proxied_origins_without_cors_reflection() {
+        let staged = Arc::new(tokio::sync::Notify::new());
+        let release = staged.clone();
         let dir = tempfile::tempdir().unwrap();
         let (server, ready) = MakaServer::bind(MakaServerConfig {
             state_dir: dir.path().to_path_buf(),
@@ -950,6 +954,7 @@ mod tests {
             api_http: Some(([127, 0, 0, 1], 0).into()),
             api_https: None,
             advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
             credentials: None,
             publish_pin: false,
             relay_auth_token: None,
@@ -962,6 +967,17 @@ mod tests {
                 ..Default::default()
             },
             web_ui: Some(test_web_ui().0),
+            version: "1.0.0".into(),
+            updates: ServerUpdates::Standalone {
+                check: || Box::pin(async { Ok(Some("1.1.0".into())) }),
+                apply: Ok(Box::new(move |_| {
+                    let release = release.clone();
+                    Box::pin(async move {
+                        release.notified().await;
+                        Ok(Box::pin(async { Ok(()) }) as crate::maka_server::CommitServerUpdate)
+                    })
+                })),
+            },
             allow_insecure_http: false,
         })
         .await
@@ -980,7 +996,7 @@ mod tests {
             .unwrap();
         let root_id = "e".repeat(64);
         let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
-        client
+        let host = client
             .join_host(
                 &invite.token,
                 &DeviceIdentity::generate().unwrap(),
@@ -993,6 +1009,152 @@ mod tests {
         let http = reqwest::Client::new();
         let admin = "a".repeat(64);
         let base = ready.server_url.trim_end_matches('/');
+        let info = http
+            .get(format!("{base}/api/v1/whoami"))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            info["server"],
+            serde_json::json!({"version":"1.0.0","mode":"standalone"})
+        );
+        let url = format!("{base}/api/v1/server/update");
+        let check = || http.post(&url).json(&serde_json::json!({"kind":"check"}));
+        assert_eq!(
+            check().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            check()
+                .bearer_auth(host.host_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let status = check()
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let instance = status["instanceId"].as_str().unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({
+                "instanceId": instance, "version":"1.0.0", "mode":"standalone",
+                "canInstall":true, "availableVersion":"1.1.0", "phase":"idle", "lastError":null
+            })
+        );
+        let apply = |token: &str, id: &str, version: &str| {
+            http.post(&url)
+                .bearer_auth(token)
+                .json(&serde_json::json!({"kind":"apply","instanceId":id,"version":version}))
+        };
+        for (id, version) in [("other", "1.1.0"), (instance, "1.0.1")] {
+            assert_eq!(
+                apply(&admin, id, version).send().await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+        }
+        let control_identity = DeviceIdentity::generate().unwrap();
+        let device_identity = DeviceIdentity::generate().unwrap();
+        for control in [false, true] {
+            let invite = server
+                .inviter()
+                .create_invite(InviteRequest {
+                    role: InviteRole::Device,
+                    label: None,
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control,
+                })
+                .await
+                .unwrap();
+            let device = client
+                .join_device(
+                    &invite.token,
+                    if control {
+                        &control_identity
+                    } else {
+                        &device_identity
+                    },
+                    "Device".into(),
+                )
+                .await
+                .unwrap();
+            let token = &device.device_token;
+            let status = check()
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap();
+            assert_eq!(status["canInstall"], control);
+            let response = apply(token, instance, "1.1.0").send().await.unwrap();
+            if control {
+                assert_eq!(
+                    response.json::<serde_json::Value>().await.unwrap()["phase"],
+                    "updating"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        assert_eq!(
+            apply(&admin, instance, "1.1.0")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        http.post(format!("{base}/api/v1/devices/revoke"))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({"peerId":control_identity.public_key().to_string()}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        staged.notify_one();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let state = http
+                    .post(&url)
+                    .bearer_auth(&admin)
+                    .json(&serde_json::json!({"kind":"status"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap();
+                if state["phase"] != "updating" {
+                    assert_eq!(state["phase"], "failed");
+                    assert!(state["lastError"].is_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         let ticket_url = format!("{base}/api/v1/web/ticket");
         let ws_url = format!("{base}/api/v1/web/ws");
 

@@ -25,7 +25,7 @@ use maka_agent_facts::{
     cells::*,
     durable::{ContentRef, FactId, UnixMillis},
     tool_call::ToolRejection,
-    tool_output::{ImageOutput, ToolContent, ToolOutput, ToolSuccess},
+    tool_output::{ImageOutput, OperationReply, ToolContent, ToolOutput, ToolSuccess},
     tools::{ToolError, ToolExecutor, ToolFuture},
 };
 use maka_code_runtime::{
@@ -111,6 +111,60 @@ pub struct ChildToolOutput {
     pub images: Vec<ImageOutput>,
 }
 
+impl ChildToolOutput {
+    pub fn computer_frame(reply: Box<OperationReply>, image: ImageOutput) -> Self {
+        Self {
+            output: ToolOutput::Operation(reply),
+            images: vec![image],
+        }
+    }
+
+    fn into_cell_value(self, context: &CellContext) -> Result<Value, ToolError> {
+        match &self.output {
+            ToolOutput::Audio(audio) => {
+                context.authorize_media(
+                    &audio.reference,
+                    &audio.mime_type,
+                    maka_agent_facts::artifact::ArtifactKind::Audio,
+                );
+            }
+            ToolOutput::Video(video) => {
+                context.authorize_media(
+                    &video.reference,
+                    &video.mime_type,
+                    maka_agent_facts::artifact::ArtifactKind::Video,
+                );
+            }
+            _ => {}
+        }
+        let operation = matches!(self.output, ToolOutput::Operation(_));
+        let value = self.output.into_code_value().map_err(ToolError::Failed)?;
+        if operation
+            && !self.images.is_empty()
+            && let Some(frame) = value.get("frame").and_then(|frame| frame.get("image"))
+        {
+            let [image]: [ImageOutput; 1] = self
+                .images
+                .try_into()
+                .map_err(|_| ToolError::Failed("Expected one Computer frame image".into()))?;
+            if &serde_json::to_value(&image).expect("image evidence is JSON") != frame {
+                return Err(ToolError::Failed(
+                    "Computer frame does not match the returned image".into(),
+                ));
+            }
+            context.authorize_image(&image);
+            context
+                .emit(CellOutput::Image { image })
+                .map_err(|error| ToolError::Failed(error.message))?;
+        } else {
+            for image in self.images {
+                context.authorize_image(&image);
+            }
+        }
+        Ok(value)
+    }
+}
+
 impl From<ToolOutput> for ChildToolOutput {
     fn from(output: ToolOutput) -> Self {
         let images = match &output {
@@ -138,9 +192,21 @@ struct State {
     starting: Mutex<BTreeSet<CellId>>,
     tasks: TaskTracker,
     physical_changes: watch::Sender<()>,
+    active_nested: std::sync::atomic::AtomicUsize,
     cancellation: CancellationToken,
     execution: Arc<tokio::sync::RwLock<()>>,
     admission: tokio::sync::Mutex<()>,
+}
+impl State {
+    fn is_idle(&self) -> bool {
+        self.starting.lock().unwrap().is_empty()
+            && self
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .all(|c| c.done.borrow().is_some())
+    }
 }
 struct StartingCell {
     state: Arc<State>,
@@ -149,6 +215,28 @@ struct StartingCell {
 impl Drop for StartingCell {
     fn drop(&mut self) {
         self.state.starting.lock().unwrap().remove(&self.cell);
+        self.state.physical_changes.send_replace(());
+    }
+}
+struct ActiveNested {
+    state: Arc<State>,
+}
+impl ActiveNested {
+    fn enter(state: &Arc<State>) -> Self {
+        state
+            .active_nested
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        state.physical_changes.send_replace(());
+        Self {
+            state: state.clone(),
+        }
+    }
+}
+impl Drop for ActiveNested {
+    fn drop(&mut self) {
+        self.state
+            .active_nested
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.state.physical_changes.send_replace(());
     }
 }
@@ -238,6 +326,7 @@ impl CodeCells {
             starting: Mutex::default(),
             tasks: TaskTracker::new(),
             physical_changes: watch::channel(()).0,
+            active_nested: std::sync::atomic::AtomicUsize::new(0),
             cancellation: CancellationToken::new(),
             execution: Arc::default(),
             admission: tokio::sync::Mutex::new(()),
@@ -384,14 +473,35 @@ impl CodeCells {
                 .is_some_and(|live| live.done.borrow().is_none())
     }
     pub fn is_idle(&self) -> bool {
-        self.0.starting.lock().unwrap().is_empty()
-            && self
-                .0
-                .live
-                .lock()
-                .unwrap()
-                .values()
-                .all(|c| c.done.borrow().is_some())
+        self.0.is_idle()
+    }
+    pub fn has_active_nested_tools(&self) -> bool {
+        self.0
+            .active_nested
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    // Coordinator-scoped `active_nested` intentionally bails early without waiting
+    // on an in-flight external nested tool; late completion wakes via `physical_changes()`.
+    pub async fn join_local_teardown(&self) {
+        self.cancel();
+        {
+            let _admission = self.0.admission.lock().await;
+        }
+        let mut changes = self.physical_changes();
+        loop {
+            changes.borrow_and_update();
+            if self.is_idle() || self.has_active_nested_tools() {
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        if self.is_idle() && !self.has_active_nested_tools() {
+            self.0.tasks.close();
+            self.0.tasks.wait().await;
+        }
     }
     pub async fn shutdown(&self) -> Result<(), ToolError> {
         self.cancel();
@@ -774,6 +884,7 @@ async fn run_cell(
     port: Arc<dyn CellPersistence>,
 ) -> Result<(), ToolError> {
     let nested = Arc::new(Nested {
+        state: state.clone(),
         port: port.clone(),
         cell: id,
         catalog,
@@ -930,7 +1041,12 @@ async fn run_cell(
                     let mut omitted_indices = Vec::new();
                     let mut safe_output = Vec::with_capacity(output.len());
                     for (index, item) in output.into_iter().enumerate() {
-                        if matches!(item, CellOutput::Image { .. }) {
+                        if matches!(
+                            item,
+                            CellOutput::Image { .. }
+                                | CellOutput::Audio { .. }
+                                | CellOutput::Video { .. }
+                        ) {
                             omitted_indices.push(index);
                         } else {
                             safe_output.push(item);
@@ -1121,6 +1237,7 @@ async fn publish_notifications(
     Ok(())
 }
 struct Nested {
+    state: Arc<State>,
     port: Arc<dyn CellPersistence>,
     cell: CellId,
     catalog: ToolCatalog,
@@ -1133,6 +1250,7 @@ impl ToolExecutor for Nested {
         self.catalog.names()
     }
     fn invoke(&self, name: String, input: Value, cancel: CancellationToken) -> ToolFuture {
+        let state = self.state.clone();
         let port = self.port.clone();
         let cell = self.cell;
         let catalog = self.catalog.clone();
@@ -1141,15 +1259,26 @@ impl ToolExecutor for Nested {
         let cell_cancel = self.cell_cancel.clone();
         let parallel = catalog.semantics(&name) == Ok(crate::ToolSemantics::Parallel);
         Box::pin(async move {
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             let _gate = if parallel {
                 futures_util::future::Either::Left(gate.read_owned().await)
             } else {
                 futures_util::future::Either::Right(gate.write_owned().await)
             };
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             if let Some(error) = context.failure() {
                 cell_cancel.cancel();
                 return Err(error);
             }
+            let _active = ActiveNested::enter(&state);
             let result = port
                 .invoke(cell, Uuid::new_v4(), name.clone(), input, catalog, cancel)
                 .await;
@@ -1165,13 +1294,7 @@ impl ToolExecutor for Nested {
                 cell_cancel.cancel();
             }
             let returned = result?;
-            for image in &returned.images {
-                context.authorize_image(image);
-            }
-            let value = returned
-                .output
-                .into_code_value()
-                .map_err(ToolError::Failed)?;
+            let value = returned.into_cell_value(&context)?;
             context
                 .stage_loaded(std::collections::BTreeSet::from([name]))
                 .map_err(|_| {
@@ -1272,6 +1395,8 @@ impl CodeCells {
             parts.push(match output {
                 CellOutput::Text { text } => ToolContent::Text(text),
                 CellOutput::Image { image } => ToolContent::Image(image),
+                CellOutput::Audio { audio } => ToolContent::Audio(audio),
+                CellOutput::Video { video } => ToolContent::Video(video),
                 CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
             });
         }
@@ -1287,5 +1412,97 @@ impl CodeCells {
             max_tokens,
         ))
         .reporting_error(is_error)
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use maka_agent_facts::attachment::StorageRef;
+    use maka_plugin_core::{
+        composition::InstanceId,
+        contract::Transport,
+        deployment::DeploymentRef,
+        operation::{
+            OperationCleanup, OperationOutcome, OperationResult, Receipt, RecoveryContract,
+            RecoveryProtocol, RecoveryRef,
+        },
+    };
+
+    fn reply(value: Value) -> Box<OperationReply> {
+        Box::new(OperationReply {
+            reference: RecoveryRef {
+                source: DeploymentRef {
+                    state_domain: "a".repeat(64),
+                    deployment: Uuid::new_v4(),
+                    revision: 1,
+                },
+                namespace: InstanceId(vec![Uuid::new_v4()]),
+                export: "computer".into(),
+                method: "desktop".into(),
+                operation: Uuid::new_v4(),
+                fingerprint: format!("sha256-{}", "b".repeat(64)),
+                contract: RecoveryContract {
+                    name: "maka.workspace.Computer".into(),
+                    version: 1,
+                    transport: Transport::Remote,
+                    digest: format!("sha256-{}", "c".repeat(64)),
+                },
+                recovery: RecoveryProtocol::JournalV1,
+            },
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned {
+                    result: OperationResult::Success { value },
+                },
+                cleanup: OperationCleanup::Confirmed,
+            },
+        })
+    }
+
+    #[test]
+    fn only_computer_frames_emit_and_keep_the_script_value() {
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let image = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: "s".into(),
+                relative_path: "frame.png".into(),
+            },
+        };
+        let value = serde_json::json!({"frame": {"width": 2, "height": 3, "image": image}});
+        for manual in [
+            ChildToolOutput::from(ToolOutput::Image(image.clone())),
+            ChildToolOutput {
+                output: ToolOutput::Json(value.clone()),
+                images: vec![image.clone()],
+            },
+            ChildToolOutput {
+                output: ToolOutput::Operation(reply(serde_json::json!({"executed":1}))),
+                images: vec![image.clone()],
+            },
+            ChildToolOutput::from(ToolOutput::Operation(reply(value.clone()))),
+        ] {
+            manual.into_cell_value(&context).unwrap();
+        }
+        assert!(context.take_output().is_empty());
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let mut different = image.clone();
+        different.mime_type = "image/jpeg".into();
+        let mismatch = ChildToolOutput::computer_frame(reply(value.clone()), different);
+        assert!(matches!(
+            mismatch.into_cell_value(&context),
+            Err(ToolError::Failed(_))
+        ));
+        let frame = ChildToolOutput::computer_frame(reply(value.clone()), image.clone());
+        assert_eq!(frame.clone().into_cell_value(&context).unwrap(), value);
+        assert!(
+            matches!(context.take_output().as_slice(), [CellOutput::Image { image: emitted }] if emitted == &image)
+        );
+        context.set_max_output_bytes(0);
+        assert!(matches!(
+            frame.into_cell_value(&context),
+            Err(ToolError::Failed(_))
+        ));
     }
 }

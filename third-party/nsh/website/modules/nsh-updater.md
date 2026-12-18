@@ -133,11 +133,18 @@ archives' relative URLs resolve next to its own manifest.
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
+}
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
 }
 ```
 
@@ -148,9 +155,22 @@ with an HTTP `Range` request when the server supports it, restarting from the be
 or the asset changed. A dropped connection, a body that stalls for 60 seconds, a truncated response or a `5xx`/`408`/`429` is retried on its own from the bytes already on disk, waiting longer between tries, and fails after five tries in a row that bring no new bytes. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no update was found or `canInstall` is
 false, and when the download fails or does not match.
 
+`signal` cancels the download, as it cancels `fetch`: the promise rejects with an `AbortError` (`error.name`, code
+`ABORT_ERR`) as soon as the signal aborts, also while the server sends nothing or a retry waits, and the partial file is
+deleted, so the next `downloadUpdate` starts from the beginning. A signal that already aborted rejects before any
+request. A download started right after a cancel waits until the cancelled transfer has let go of its file (at most
+the 60-second stall timeout when the server went silent).
+
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// A "Cancel" button beside the progress bar.
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart
@@ -302,6 +322,68 @@ if (found) {
   await restartToPackage().catch(() => {});
 }
 ```
+
+## Extensions
+
+An app whose `nsh.json` declares `"extensions"` (the API it offers its add-ons and the roots that sign them) runs
+extension packages on top of its own code; `nsh/extensions` lists and activates them. These functions keep them up to
+date, with the rules of OTA packages: each extension has its own downloaded, on-trial and installed builds, and a new
+build runs from the app's next start (extensions do not unload).
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+Fetches the extension's manifest (`url`, for an app whose `nsh.json` sets `"extensions": { "source": "runtime" }`) and
+resolves the package it offers when its build is newer than the installed one (any build when it is not installed)
+and this runtime runs it. The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
+resolves `null` when there is none, the app runs no extensions, or it runs where apps do not update (the web,
+`nsh run`), and rejects for an `id` that is no single path segment, without `url`, and as `checkForPackage` does.
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+Downloads the build `checkForExtension` found, resuming and retrying as `downloadPackage` does, and verifies it as the
+app's next start will: signed by a release key one of `extensions.roots` certifies, an extension of this app for an
+API it offers, newer than the installed build, for this runtime. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+when no check found that build, and with `extension refused: …` when the download fails or the package is refused.
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+The extensions installed for the app, by id, as this run found them: loaded (`"running"`, `"trial"` on its first run,
+`"failed"` once activating it threw) or not (`"incompatible"`: built for another API of the app). Empty where apps do
+not update.
 
 ## Calls in progress
 

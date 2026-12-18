@@ -30,19 +30,19 @@ mod store;
 
 pub use client::{
     Attachments, PreparedMutation, ReadResource, RemoteCallHandle, RemoteClientError,
-    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription,
+    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription, ServerConnectFailure,
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{
-    MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDirectory,
-    ServerEnrollment, ServerReadError, sign_device_enrollment_proof,
+    MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDeviceDenial,
+    ServerDirectory, ServerEnrollment, ServerReadError, sign_device_enrollment_proof,
 };
 pub use store::{HostProfile, SavedHosts};
 
 pub use maka_remote_pairing::{
-    DeviceIdentity, PairingNameError, directory::*, validate_pairing_name,
+    DeviceIdentity, PairingNameError, RelayEndpoint, directory::*, validate_pairing_name,
 };
 pub use maka_remote_transport::{PathSummary, SLEEP_WATCH_TICK, TlsTrust, sleep_resume_detected};

@@ -5,7 +5,7 @@
 //! Benchmarks are `#[ignore]`d tests, run in release one at a time (in
 //! parallel they skew each other): `cargo test --release -p nsh-engine
 //! --test engine bench_components -- --ignored --nocapture
-//! --test-threads=1` (or `bench_gallery_scroll`).
+//! --test-threads=1` (or `bench_gallery_scroll`, `bench_local_pump`).
 
 use crossbeam_channel::Sender;
 use nsh_core::MountBatch;
@@ -19,7 +19,9 @@ mod compiled;
 mod component_bench;
 mod components;
 mod counter;
+mod desktop_files;
 mod errors;
+mod extensions;
 mod external_wake;
 mod fetch;
 mod first_poll;
@@ -43,6 +45,7 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod menu_hold;
 mod native;
 mod net;
 mod notifications;
@@ -51,6 +54,9 @@ mod package;
 mod parity;
 mod platform;
 mod process;
+mod pump_bench;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rich_editor_paste;
 mod runtime;
 mod rust_animation;
 mod rust_app;

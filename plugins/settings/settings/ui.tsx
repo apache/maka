@@ -39,6 +39,7 @@ import {
 import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
+import { trayMenuPreferences } from '../../../products/maka/workbench/app/trayMenuPreferences';
 import {
   dictationPreferences,
   supportsDictation,
@@ -47,6 +48,8 @@ import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
+import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
+import { createMemorySettings } from '../../../products/maka/workbench/app/memorySettingsState';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
 import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
@@ -135,7 +138,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const runtime = context.runtime;
   const host = createHost(context.application);
   const operations = createSettingsOperations(host);
-  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
+  const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
+  const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
   const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
@@ -144,7 +148,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
-        ? defaultRoute
+        ? connectionsRoute
         : isOwnMarketplace(restored.route)
           ? pluginsRoute
           : restored.route
@@ -164,6 +168,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           credential: null,
           discovery: 'idle',
           confirmation: null,
+          selectedExternal: null,
           initialModel: null,
         }
       : restored?.connections;
@@ -198,8 +203,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    (revision) => imageGeneration.syncRevision(revision),
+    (revision) => {
+      imageGeneration.syncRevision(revision);
+      storage.syncPreferencesRevision(revision);
+    },
   );
+  const openTrayMenu = signal(false);
   const general = createGeneralSettings(
     host,
     operations,
@@ -208,11 +217,15 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (locale) => runtime.setLocale(locale),
     (observed) => decisionModel.observePreferences(observed),
   );
+  const memory = createMemorySettings(host, operations, active('memory'));
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
-  const storage = createStorageSettings(host, operations, active('storage'));
+  const storage = createStorageSettings(host, operations, active('storage'), (revision) => {
+    decisionModel.syncPreferencesRevision(revision);
+    imageGeneration.syncRevision(revision);
+  });
   const plugins = createPluginSettings(
     host,
     operations,
@@ -234,7 +247,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    (revision) => decisionModel.syncPreferencesRevision(revision),
+    (revision) => {
+      decisionModel.syncPreferencesRevision(revision);
+      storage.syncPreferencesRevision(revision);
+    },
   );
   let lastCatalogSignature: string | null = null;
   effect(() => {
@@ -274,7 +290,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ]),
     back() {
       if (decisionModel.editing()) return decisionModel.back();
-      if (externalAgents.confirmation()) return externalAgents.back();
+      if (externalAgents.confirmation() || externalAgents.removeTarget() || externalAgents.editor())
+        return externalAgents.back();
       return connections.back();
     },
     refresh() {
@@ -342,6 +359,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   operations.onRecovered(async (original, value) => {
     if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
       await general.recovered(value);
+    else if (original.endpoint === 'agent' && original.method === 'changeMemory')
+      await memory.recovered(value);
     else if (original.endpoint === 'agent' && ['saveRole', 'deleteRole'].includes(original.method))
       await roles.recovered(value);
     else if (original.endpoint === 'web') await webSearch.load();
@@ -362,6 +381,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     } else if (original.method === 'updateAssistantPreferences') {
       general.reset();
+      await memory.refresh();
       await decisionModel.loadPreferences();
       await imageGeneration.load();
     } else if (original.method === 'updateNetwork') network.reset();
@@ -424,30 +444,29 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
-          let restoreOpen = restored !== null && input.opened();
           effect(() => {
-            if (!input.opened()) return;
+            if (!input.opened()) {
+              openTrayMenu.set(false);
+              return;
+            }
             untracked(() => {
-              if (input.page) {
-                if (input.page === 'external-agents') {
-                  route.set(defaultRoute);
-                  decisionModel.close();
-                  if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
-                  connections.leave(() => {
-                    connections.connectionQuery.set('');
-                    connections.reset();
-                  });
-                } else {
-                  route.set({ instance: context.instance, id: input.page });
-                }
-                restoreOpen = false;
-              } else if (restoreOpen) restoreOpen = false;
-              else {
+              if (input.page === 'external-agents') {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
+                connections.leave(() => {
+                  connections.connectionQuery.set('');
+                  connections.reset();
+                });
+              } else if (input.page === 'tray-menu') {
                 route.set(defaultRoute);
-                if (input.model) {
-                  decisionModel.close();
-                  connections.openModel(input.model);
-                }
+                openTrayMenu.set(true);
+              } else if (input.page) {
+                route.set({ instance: context.instance, id: input.page });
+              } else if (input.model) {
+                route.set(connectionsRoute);
+                decisionModel.close();
+                connections.openModel(input.model);
               }
             });
           });
@@ -469,24 +488,37 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       general: {
         kind: 'settings',
         search: () => [
-          ...settingsItems('general').filter((item) => {
-            if (item.id === 'app-icon') return supportsAppIcon;
-            if (item.id === 'interface-scale')
-              return uiScale.supported || platform.idiom === 'terminal';
-            if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-            if (
-              item.id === 'dictation' ||
-              item.id === 'enable-dictation' ||
-              item.id === 'microphone'
-            )
-              return supportsDictation();
-            if (['appearance', 'theme', 'text-size', 'text-weight'].includes(item.id))
-              return appearance.supported;
-            if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
-              return composerToolbar.supported;
-            return true;
-          }),
-          ...promptTemplates.templates().map((template) => ({
+          ...settingsItems('general')
+            .filter((item) => {
+              if (item.id === 'app-icon') return supportsAppIcon;
+              if (item.id === 'tray-icon' || item.id === 'tray-menu')
+                return trayMenuPreferences.supported;
+              if (item.id === 'interface-scale')
+                return uiScale.supported || platform.idiom === 'terminal';
+              if (item.id === 'bash-tool-shell') return platform.os === 'windows';
+              if (
+                item.id === 'dictation' ||
+                item.id === 'enable-dictation' ||
+                item.id === 'microphone'
+              )
+                return supportsDictation();
+              if (
+                ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
+                  item.id,
+                )
+              )
+                return appearance.supported;
+              if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
+                return composerToolbar.supported;
+              return true;
+            })
+            .map((item) => {
+              if (platform.os === 'macos') return item;
+              if (item.id === 'tray-icon') return { ...item, title: tr('System tray icon') };
+              if (item.id === 'tray-menu') return { ...item, title: tr('System tray menu') };
+              return item;
+            }),
+          ...promptTemplates.templates(host.rootId).map((template) => ({
             id: `prompt-template:${template.id}`,
             title: template.title ? `/${template.name} · ${template.title}` : `/${template.name}`,
             keywords: [
@@ -525,6 +557,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (request.kind === 'root') {
                 openPromptTemplates.set(false);
                 general.openLocalEditor({ request, kind: 'promptTemplates' });
+              }
+            });
+          });
+          effect(() => {
+            if (!openTrayMenu() || adding() || !active('general')()) return;
+            const request = general.action();
+            untracked(() => {
+              if (request.kind === 'trayMenu') {
+                openTrayMenu.set(false);
+                return;
+              }
+              if (request.kind === 'root') {
+                openTrayMenu.set(false);
+                general.openLocalEditor({ request, kind: 'trayMenu' });
               }
             });
           });
@@ -593,6 +639,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back,
               leave: (next) => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 return adding() ? form.leave(next) : general.leave(next);
               },
               revealTarget(id) {
@@ -600,10 +647,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
+                openTrayMenu.set(id === 'tray-menu');
                 return id;
               },
               returnToRoot: () => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },
@@ -677,6 +726,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               ),
               title: () => {
                 if (decisionModel.editing()) return tr('Decision model');
+                const acpEditor = externalAgents.editor();
+                if (acpEditor)
+                  return acpEditor.mode === 'add' ? tr('Add ACP agent') : tr('Edit ACP agent');
                 const editor = connections.editor();
                 const model = connections.model();
                 switch (connections.page()) {
@@ -701,20 +753,26 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                !decisionModel.editing() && connections.page() === 'connections'
+                !decisionModel.editing() &&
+                !externalAgents.editor() &&
+                connections.page() === 'connections'
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading() || connections.openingProvider() !== null,
                     }
                   : null,
-              nested: () => decisionModel.editing() || connections.page() !== 'connections',
+              nested: () =>
+                decisionModel.editing() ||
+                !!externalAgents.editor() ||
+                connections.page() !== 'connections',
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
               returnToRoot: () => {
                 openExt.set(false);
                 decisionModel.close();
+                externalAgents.closeEditor();
                 connections.reset();
               },
               leave: (next) => {
@@ -736,6 +794,25 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             ),
           );
         },
+      },
+      memory: {
+        kind: 'settings',
+        search: () => settingsItems('memory'),
+        render: (props) =>
+          mountPage(
+            'memory',
+            memory,
+            props,
+            {
+              title: () => tr('Memory'),
+              nested: () => false,
+              navigation: memory.navigation,
+              back: memory.back,
+              leave: memory.leave,
+              busy: operations.navigationBusy,
+            },
+            () => <MemorySettings owner={memory} />,
+          ),
       },
       roles: {
         kind: 'settings',
@@ -926,12 +1003,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               <StorageSettings
                 owner={storage}
                 runtime={runtime}
-                onOpenStageUri={(uri) => {
-                  if (openStageFromSettings) return openStageFromSettings(uri);
-                  const opened = runtime.openStageUri(uri);
-                  if (opened) closeSettings?.();
-                  return opened;
-                }}
+                onOpenStageUri={openStageFromSettings ?? undefined}
               />
             ),
           ),

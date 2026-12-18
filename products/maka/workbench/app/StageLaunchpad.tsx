@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type {
   AgentFileEntry,
@@ -57,6 +57,7 @@ import {
   fontWeights,
   sectionHeaderTextStyle,
   menuDetailTextStyle,
+  PILL,
 } from './ui';
 import { orderWorktrees } from './WorktreePicker';
 import type { WorkspaceFileTarget } from './workspaceFileState';
@@ -316,7 +317,7 @@ export function StageLaunchpad(props: {
             ? tr('Terminal')
             : item.instance.package?.id === 'maka.agent.workspace-files' &&
                 item.id === 'agent-terminals'
-              ? tr('Agent terminals')
+              ? tr('Agent commands')
               : item.declaration.kind === 'stage'
                 ? displayText(item.declaration.title)
                 : item.id;
@@ -335,16 +336,20 @@ export function StageLaunchpad(props: {
     }
     if (props.sessionId === null) return [];
     return [
-      {
-        id: 'terminal',
-        icon: 'terminal' as const,
-        label: tr('Terminal'),
-        action: props.openTerminals,
-      },
+      ...(platform.os === 'web'
+        ? []
+        : [
+            {
+              id: 'terminal',
+              icon: 'terminal' as const,
+              label: tr('Terminal'),
+              action: props.openTerminals,
+            },
+          ]),
       {
         id: 'agent-terminals',
         icon: 'app' as const,
-        label: tr('Agent terminals'),
+        label: tr('Agent commands'),
         action: props.openAgentTerminals,
       },
       {
@@ -380,7 +385,7 @@ export function StageLaunchpad(props: {
           <View
             style={{
               height: 36,
-              borderRadius: 16,
+              borderRadius: radius(16),
               backgroundColor: C.card,
               paddingHorizontal: 12,
               flexDirection: 'row',
@@ -437,7 +442,7 @@ export function StageLaunchpad(props: {
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: 12,
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}

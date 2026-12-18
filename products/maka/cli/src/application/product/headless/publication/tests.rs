@@ -649,3 +649,55 @@ async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
     let _ = serve_task.await;
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn bundled_initial_selection_matches_service_contracts_and_rejects_drift() {
+    let (packages, authoring) = super::super::super::load_product().unwrap();
+    let release = super::super::super::bundle_fingerprint().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root_path = dunce::canonicalize(workspace.path()).unwrap();
+    let (sources, baseline) = super::super::super::baseline::generate(
+        super::super::super::baseline::Environment {
+            workspace: root_path,
+            home: None,
+            helper: super::super::super::baseline::helper().unwrap(),
+            locale: "en".into(),
+        },
+        Uuid::new_v4(),
+        BTreeMap::new(),
+        &packages,
+        &authoring,
+        &release,
+    )
+    .await
+    .unwrap();
+    let prepared = PreparedApplication::new(
+        sources.host.clone(),
+        vec![],
+        packages.into_values().chain([baseline]).collect(),
+    )
+    .unwrap();
+
+    let mut selection = super::super::initial_selection(sources.endpoints.clone(), prepared.plan())
+        .expect("bundled product endpoints must already match their consumer service contracts");
+    assert!(
+        refresh_from_plan(&mut selection, prepared.plan())
+            .unwrap()
+            .is_empty(),
+        "reopening a fresh product Host must not widen any endpoint grant"
+    );
+
+    let mut drifted = sources.endpoints;
+    let notes = drifted.get_mut("notes").expect("bundled notes endpoint");
+    assert!(notes.grant.methods.remove("applyPatch"));
+    let error = super::super::initial_selection(drifted, prepared.plan())
+        .err()
+        .expect(
+            "drifted product endpoint must fail initial_selection instead of widening on restart",
+        )
+        .to_string();
+    assert!(
+        error.contains("/publication/endpoints/notes/grant/methods"),
+        "{error}"
+    );
+}

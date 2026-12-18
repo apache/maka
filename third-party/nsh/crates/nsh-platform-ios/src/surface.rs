@@ -43,7 +43,7 @@ use objc2_ui_kit::{
 };
 
 use crate::{
-    image::AssetBase,
+    image::{AssetBase, Trim},
     mount::{Mounter, SharedMounter},
     text::CoreTextEngine,
 };
@@ -196,6 +196,9 @@ pub(crate) struct RootViewIvars {
     fonts: RefCell<Vec<Vec<u8>>>,
     /// Keyboard notification registrations.
     observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// The running app's image caches, which the process's memory observer
+    /// trims too ([`crate::system::observe_memory`]).
+    images: crate::system::SurfaceImages,
     /// Links that came before the engine started ([`Surface::url_scheme`]).
     url_schemes: RefCell<Vec<String>>,
     /// Whether scroll views make their content's views only near their
@@ -451,6 +454,7 @@ impl RootView {
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
             observers: RefCell::new(Vec::new()),
+            images: Default::default(),
             url_schemes: RefCell::new(Vec::new()),
             content_culling: Cell::new(content_culling),
             #[cfg(feature = "dev")]
@@ -631,6 +635,7 @@ impl RootView {
             pixel_ratio: scale as f32,
             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
             os: nsh_engine::Os::Ios,
+            liquid_glass: crate::visual::has_glass(),
             os_version: os_version(self.mtm()),
             idiom: match UIDevice::currentDevice(self.mtm()).userInterfaceIdiom() {
                 UIUserInterfaceIdiom::Pad => Idiom::Pad,
@@ -685,8 +690,9 @@ impl RootView {
         let Some(running) = running.as_ref() else {
             return;
         };
-        let env = self.environment();
-        if self.ivars().environment.get() != Some(env) {
+        let previous = self.ivars().environment.get();
+        let env = published_environment(self.environment(), previous);
+        if previous != Some(env) {
             self.ivars().environment.set(Some(env));
             running.engine.control().set_environment(env);
         }
@@ -817,6 +823,14 @@ impl RootView {
                     target.keyboard().clear();
                 }
                 view.publish_environment();
+                // Nothing of the surface shows until it comes back: its
+                // decoded images no view holds only add to what the
+                // system weighs when it ends background apps. The app's
+                // own background (every surface's) is the process's memory
+                // observer's to trim, before the caches all surfaces share.
+                if state == Lifecycle::Background && of_scene {
+                    view.trim_images(Trim::Background);
+                }
             }
         });
         // SAFETY: immutable UIKit constants.
@@ -844,6 +858,14 @@ impl RootView {
                     &block,
                 )
             });
+        }
+    }
+
+    /// Lets go of the images the surface keeps only to show them faster
+    /// ([`crate::image::ImageCaches::trim`]); what its views show stays.
+    fn trim_images(&self, trim: Trim) {
+        if let Some(caches) = self.ivars().images.borrow().as_ref() {
+            caches.trim(trim);
         }
     }
 
@@ -1204,7 +1226,7 @@ impl RootView {
         let mut installed = Mounter::new(
             mtm,
             root,
-            engine.control(),
+            &engine,
             mounter.clone(),
             asset_base,
             access,
@@ -1214,8 +1236,7 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
-        // The app's downloaded images go through its disk cache.
-        installed.set_image_cache(engine.image_cache());
+        *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
@@ -1233,6 +1254,7 @@ impl RootView {
 
     /// Stops the engine and removes all native views.
     fn stop(&self) {
+        self.ivars().images.borrow_mut().take();
         let running = self.ivars().running.borrow_mut().take();
         if let Some(Running { engine, mounter }) = running {
             drop(engine);
@@ -1380,6 +1402,7 @@ impl Surface {
         let view = RootView::new(mtm, frame, app.into(), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
+        crate::system::observe_memory(&view.ivars().images);
         RootView::observe_time_zone(&view);
         RootView::observe_locale(&view);
         RootView::observe_network(&view);
@@ -1699,8 +1722,9 @@ fn bottom_overlap(bounds: CGRect, frame: CGRect) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use objc2_core_foundation::CGPoint;
+
+    use super::*;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
@@ -1797,5 +1821,49 @@ mod tests {
         let late_completion = resize.settle(|| docked_guide_inset(iphone, stale_guide, 20.0));
         assert_eq!(resize.inset(), 0.0);
         assert_eq!(late_completion, Keyboard::Hidden);
+    }
+}
+
+/// UIKit samples both appearances for background snapshots. An asynchronous
+/// restyle can land after UIKit has already switched back, so keep the last
+/// foreground color scheme while backgrounded.
+fn published_environment(mut env: Environment, previous: Option<Environment>) -> Environment {
+    if env.lifecycle == Lifecycle::Background
+        && let Some(previous) = previous
+    {
+        env.color_scheme = previous.color_scheme;
+    }
+    env
+}
+
+#[cfg(test)]
+mod background_color_tests {
+    use super::*;
+
+    #[test]
+    fn background_snapshot_retains_previous_color_scheme_until_foreground() {
+        let light_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        };
+        let dark_bg = Environment {
+            lifecycle: Lifecycle::Background,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_bg, Some(light_active)).color_scheme,
+            ColorScheme::Light
+        );
+        let dark_active = Environment {
+            lifecycle: Lifecycle::Active,
+            color_scheme: ColorScheme::Dark,
+            ..Environment::default()
+        };
+        assert_eq!(
+            published_environment(dark_active, Some(light_active)).color_scheme,
+            ColorScheme::Dark
+        );
     }
 }

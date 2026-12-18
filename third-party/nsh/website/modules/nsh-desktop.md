@@ -197,24 +197,29 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y? }`) places macOS's traffic lights in a hidden title bar (omitting `y` keeps them vertically centered in `height`); it has no effect on Windows (caption buttons stay at the top right) or Linux (GTK follows the desktop's button layout). |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y? }`) places macOS's traffic lights in a hidden title bar (omitting `y` keeps them vertically centered in `height`); on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
 | | `focusable` | It takes the keyboard focus. |
-| | `activate` | It activates the app and takes the focus when it opens or shows. |
+| | `activate` | It activates the app and takes the focus when it opens or shows. On macOS a popup takes the focus without activating the app, as Spotlight does. |
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
-| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar) or `"desktopIcon"` (macOS's desktop icon level, on every space; on Windows, the bottom of the z-order). |
+| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS desktop icon level on every space or the bottom of the z-order on Windows), or `"screenSaver"` (above popup menus on macOS). |
 | | `taskbar` | It has a taskbar button (Windows). |
-| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. |
+| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (every `"popup"`, and `"panel"` or `"overlay"` with `activate: false`, their default) shows over another app's full screen space; a `"normal"` window or a `"dialog"` stays on the desktop's spaces. |
 | | `pointerEvents` | `"auto"`; `"none"`: clicks pass through it to what is below; or `"box-none"`: its root is like a view's `box-none`, so it takes clicks on its views and passes the rest through, as for a small panel in a larger transparent window ([below](#clicks-through-the-empty-areas)). `"none"` and `"box-none"` need the `windows` capability's `overlay`. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
-| | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11's Mica and Acrylic). |
+| | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
 | | `shadow` | The system's shadow around it. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
+
+For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
+[`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows). macOS uses `NSScreenSaverWindowLevel`
+(1000). On Windows it uses the same topmost level as `"aboveDock"`. An `"overlay"` defaults to `"aboveDock"` and
+passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
 An attribute a platform's windows do not have is kept and has no effect there: the window manager on Linux places and stacks windows itself, so positions, levels and `taskbar` are its.
 
@@ -318,7 +323,7 @@ The Rust column names the methods of `WindowRef`.
 | `close()` | `close()` | Closes it, whatever `closeOnPress` says, destroying its tree and disposing its owner (`<Window>`: `onOpenChange` with `reason: "close"`). Other windows are untouched; the app quits only when the last window closes under its [quit mode](#quitting). |
 | `minimize()`, `restore()` | `minimize()`, `restore()` | Minimizes it, or brings it back in the mode it had: a maximized window minimized comes back maximized. |
 | `setMode(mode)` | `set_mode(mode)` | Puts it in `"normal"`, `"maximized"` or `"fullScreen"`; asking for the mode it is in changes nothing. A hidden window stays hidden: its `state()` reads the mode, which it takes when it shows. |
-| `setBounds({ origin?, size?, animated? })` | `set_bounds(WindowFrame { .. })` | Moves and sizes it, in points; omitted fields keep their values. `origin` (`x`, `y`) is its top left corner from the primary display's top left, `y` growing down; a `height` without a `y` keeps the top edge where it is. On macOS and Windows `size` includes the window's decorations; on Linux it sets GTK's default window size. `animated: true` enables macOS's resize animation. Widths and heights take positive finite numbers, `x` and `y` finite ones; other values keep the field's. |
+| `setBounds({ origin?, size?, animated? })` | `set_bounds(WindowFrame { .. })` | Moves and sizes it, in points; omitted fields keep their values. `origin` (`x`, `y`) is its top left corner from the primary display's top left, `y` growing down; a `height` without a `y` keeps the top edge where it is. On macOS and Windows `size` includes the window's decorations; on Linux it sets GTK's default window size. `animated: true` enables macOS's resize animation, and the content follows the frame while it animates. Widths and heights take positive finite numbers, `x` and `y` finite ones; other values keep the field's. |
 | `setPlacement(placement)` | `set_placement(placement)` | Restores a placement saved from `state().placement`: restored to its bounds, then maximized or in full screen when its mode says so (a hidden window stays hidden and takes the mode when it shows). The bounds are first fitted on the displays there are now: they stay when the window's title bar can still be grabbed on a display, otherwise they are centered on the primary display, no larger than it. |
 | `center({ display? })` | `center(display)` | Centers it on `display`, its own without one. |
 | `requestAttention({ critical? })` | `request_attention(critical)` | Asks for the user's attention: the Dock's icon bounces, the taskbar button flashes; `critical` until the user activates the app. |
@@ -618,7 +623,7 @@ NSH takes opened files only for an app that declares file types.
 | --- | --- |
 | macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`. A second launch with files hands them to the running app |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
 | Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
@@ -629,6 +634,46 @@ keeps its activity (`singleTask`). The paths point to temporary cache copies, wh
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
+
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
+on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
+chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
+`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
+
+```tsx
+import { openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { writeFile } from "fs/promises";
+
+const path = await pickSavePath({
+  fileName: "Report.md",
+  filters: [{ name: "Markdown", extensions: ["md"] }],
+});
+if (path) {
+  await writeFile(path, markdown);
+  await revealPath(path);
+}
+```
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
+or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
+not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
+the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
+so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
+count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
+itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
+web.
+
+| Option of `pickSavePath` | Description |
+| --- | --- |
+| `fileName` | The file name suggested (`"Untitled.md"`). |
+| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
+| `title` | The dialog's title. |
+| `buttonLabel` | The label of the button that confirms (`"Export"`). |
+| `directory` | The absolute folder the dialog starts in. |
 
 ### Single instance
 
@@ -987,7 +1032,7 @@ type MenuItem =
 | `disabled` | `true` grays the item out (default `false`). |
 | `checked` | Set (to `true` or `false`) for an item with a check mark. |
 | `icon` | The image beside its label, as `<Image>`'s `src` takes it (an imported file or a URL). Fitted to the menu's icon size; see the TypeScript declaration for platform notes. For an SF Symbol name in iOS header menus, use `symbol` instead. |
-| `symbol` | An SF Symbol name beside its label in iOS header menus; ignored elsewhere (including macOS). Takes the place of `icon` when both are set. |
+| `symbol` | An SF Symbol name beside its label in iOS header menus and in macOS menus (an unknown name shows `icon`, if any); ignored elsewhere. Takes the place of `icon` when both are set. |
 | `destructive` | `true` marks a destructive action: iOS draws it red (`UIMenuElementAttributesDestructive`). The desktops ignore it. |
 | `submenu` | Makes the item a submenu (it needs a `label`). With `inline: true`, an inline section: on iOS, `UIMenuOptions.displayInline` with `label` as the section title; on the desktops, its items between separators, its label not shown. |
 | `inline` | An inline section when `submenu` is set (see `submenu`). |

@@ -12,21 +12,38 @@ unsafe extern "C" {
         font_len: usize,
         numeric: *const u8,
         numeric_len: usize,
+        features: *const u8,
+        features_len: usize,
         text: *const u8,
         text_len: usize,
     ) -> f64;
+    #[link_name = "measure_text_batch"]
+    fn js_measure_text_batch(
+        styles_buf: *const u8,
+        styles_buf_len: usize,
+        styles_meta: *const u32,
+        style_count: usize,
+        texts_buf: *const u8,
+        texts_buf_len: usize,
+        items_meta: *const u32,
+        item_count: usize,
+        out: *mut f32,
+    );
     #[link_name = "text_cluster_boxes"]
     fn js_text_cluster_boxes(
         font: *const u8,
         font_len: usize,
         numeric: *const u8,
         numeric_len: usize,
+        features: *const u8,
+        features_len: usize,
         spacing: f32,
         text: *const u8,
         text_len: usize,
         ranges: *const u32,
         out: *mut f32,
         count: usize,
+        rtl: u32,
     );
     #[link_name = "font_ascent"]
     fn js_font_ascent(font: *const u8, font_len: usize) -> f64;
@@ -70,6 +87,15 @@ unsafe extern "C" {
     fn js_read_asset(uri: *const u8, uri_len: usize) -> u32;
     #[link_name = "asset_url"]
     fn js_asset_url(uri: *const u8, uri_len: usize, buf: *mut u8, cap: usize) -> usize;
+    #[link_name = "parse_url"]
+    fn js_parse_url(
+        input: *const u8,
+        input_len: usize,
+        base: *const u8,
+        base_len: usize,
+        buf: *mut u8,
+        cap: usize,
+    ) -> usize;
     #[link_name = "fetch_start"]
     fn js_fetch_start(
         id: u32,
@@ -94,8 +120,10 @@ unsafe extern "C" {
     fn js_fetch_pause(id: u32, paused: u32);
     #[link_name = "fetch_cancel"]
     fn js_fetch_cancel(id: u32);
+    #[cfg(feature = "browser-core")]
     #[link_name = "filesystem_start"]
     fn js_filesystem_start(id: u32, p: *const u8, l: usize, bp: *const u8, bl: usize);
+    #[cfg(feature = "browser-core")]
     #[link_name = "filesystem_cancel"]
     fn js_filesystem_cancel(id: u32);
     #[link_name = "websocket_start"]
@@ -141,9 +169,9 @@ pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
     unsafe { js_measure_text(font.as_ptr(), font.len(), text.as_ptr(), text.len()) as f32 }
 }
 
-/// The width of `text` in CSS `font` with `font-variant-numeric:
-/// numeric`, in points, as the DOM draws it.
-pub(crate) fn measure_numeric_text(font: &str, numeric: &str, text: &str) -> f32 {
+/// The width of `text` with CSS `font`, `font-variant-numeric` and
+/// `font-feature-settings`, in points, as the DOM draws it.
+pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, text: &str) -> f32 {
     // SAFETY: the slices are valid for the call; JS only reads them.
     unsafe {
         js_measure_numeric_text(
@@ -151,18 +179,57 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, text: &str) -> f32
             font.len(),
             numeric.as_ptr(),
             numeric.len(),
+            features.as_ptr(),
+            features.len(),
             text.as_ptr(),
             text.len(),
         ) as f32
     }
 }
 
+/// Widths of many `(style, text)` entries in one DOM layout pass
+/// (`measureBatch` in `nsh.js`), avoiding one forced reflow per token.
+///
+/// `styles_meta` holds 6 `u32`s per style (`[font_off, font_len, numeric_off,
+/// numeric_len, features_off, features_len]` into `styles_buf`), and
+/// `items_meta` holds 3 `u32`s per item (`[style_idx, text_off, text_len]`
+/// into `texts_buf`).
+pub(crate) fn measure_text_batch(
+    styles_buf: &[u8],
+    styles_meta: &[u32],
+    texts_buf: &[u8],
+    items_meta: &[u32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(styles_meta.len() % 6, 0);
+    debug_assert_eq!(items_meta.len(), out.len() * 3);
+    if out.is_empty() {
+        return;
+    }
+    // SAFETY: all slices stay valid for the synchronous call; JS only reads
+    // the inputs and writes `out.len()` floats into `out`.
+    unsafe {
+        js_measure_text_batch(
+            styles_buf.as_ptr(),
+            styles_buf.len(),
+            styles_meta.as_ptr(),
+            styles_meta.len() / 6,
+            texts_buf.as_ptr(),
+            texts_buf.len(),
+            items_meta.as_ptr(),
+            out.len(),
+            out.as_mut_ptr(),
+        );
+    }
+}
+
 /// Visual cluster bounds measured in the full DOM run, in logical order.
 pub(crate) fn text_cluster_boxes(
     font: &str,
-    numeric: &str,
+    (numeric, features): (&str, &str),
     spacing: f32,
     text: &str,
+    rtl: bool,
     ranges: &[[u32; 2]],
     out: &mut [[f32; 2]],
 ) {
@@ -175,12 +242,15 @@ pub(crate) fn text_cluster_boxes(
             font.len(),
             numeric.as_ptr(),
             numeric.len(),
+            features.as_ptr(),
+            features.len(),
             spacing,
             text.as_ptr(),
             text.len(),
             ranges.as_ptr().cast(),
             out.as_mut_ptr().cast(),
             ranges.len(),
+            u32::from(rtl),
         )
     }
 }
@@ -303,6 +373,52 @@ pub(crate) fn asset_url(uri: &str) -> String {
         if len <= buf.len() {
             buf.truncate(len);
             return String::from_utf8(buf).unwrap_or_default();
+        }
+        // It did not fit: JS wrote nothing and said how long it is.
+        buf.resize(len, 0);
+    }
+}
+
+/// Parses `input` (resolved against `base` when `Some`) with the browser's
+/// `URL` parser, returning its serialized `href`, or the browser's error
+/// message when invalid.
+pub(crate) fn parse_url(input: &str, base: Option<&str>) -> Result<String, String> {
+    let (base_ptr, base_len) = match base {
+        Some("") => return Err("invalid base URL".into()),
+        Some(base) => (base.as_ptr(), base.len()),
+        None => (std::ptr::null(), 0),
+    };
+    let mut buf = vec![
+        0u8;
+        input
+            .len()
+            .saturating_add(base_len)
+            .saturating_add(33)
+            .max(256)
+    ];
+    loop {
+        // SAFETY: `input` and `base` (when `base_len > 0`) are valid slices
+        // for the call; JS writes at most `buf.len()` bytes into `buf`,
+        // prefixed by a status byte (`0` = ok, `1` = error message).
+        let len = unsafe {
+            js_parse_url(
+                input.as_ptr(),
+                input.len(),
+                base_ptr,
+                base_len,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if len == 0 {
+            return Err("invalid URL".into());
+        }
+        if len <= buf.len() {
+            let tag = buf[0];
+            let text = std::str::from_utf8(&buf[1..len])
+                .map(str::to_owned)
+                .unwrap_or_else(|_| "invalid URL".into());
+            return if tag == 0 { Ok(text) } else { Err(text) };
         }
         // It did not fit: JS wrote nothing and said how long it is.
         buf.resize(len, 0);
@@ -466,6 +582,7 @@ pub(crate) fn websocket_cancel(id: u32) {
 }
 
 /// Begins a browser OPFS operation.
+#[cfg(feature = "browser-core")]
 pub(crate) fn filesystem_start(id: u32, request: &str, bytes: &[u8]) {
     // SAFETY: JS copies both slices during this call.
     unsafe {
@@ -479,6 +596,7 @@ pub(crate) fn filesystem_start(id: u32, request: &str, bytes: &[u8]) {
     }
 }
 /// Detaches an operation when its engine future is dropped.
+#[cfg(feature = "browser-core")]
 pub(crate) fn filesystem_cancel(id: u32) {
     // SAFETY: only an opaque integer crosses the boundary.
     unsafe { js_filesystem_cancel(id) }

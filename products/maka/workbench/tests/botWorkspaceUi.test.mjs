@@ -1,0 +1,143 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  resolveConversationHeaderWorkspace,
+  resolveSessionWorkspaceCommands,
+  shouldShowCurrentWorkspaceScope,
+} from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
+import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+
+test('Bot header hides workspace label, files button/menu, and stage toggle', () => {
+  const openFiles = () => {};
+  const opener = () => {};
+  const stage = { open: false, toggle: () => {} };
+
+  assert.deepEqual(
+    resolveConversationHeaderWorkspace({
+      isBotHeader: true,
+      isTerminal: false,
+      empty: false,
+      workspace: '/Users/alice',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    }),
+    {
+      workspace: undefined,
+      files: undefined,
+      filesOpener: undefined,
+      stage: undefined,
+    },
+  );
+
+  assert.deepEqual(
+    resolveConversationHeaderWorkspace({
+      isBotHeader: false,
+      isTerminal: false,
+      empty: false,
+      workspace: '/Users/alice/project',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    }),
+    {
+      workspace: '/Users/alice/project',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    },
+  );
+
+  assert.equal(
+    resolveConversationHeaderWorkspace({
+      isBotHeader: false,
+      isTerminal: true,
+      empty: false,
+      workspace: '/Users/alice/project',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    }).stage,
+    undefined,
+  );
+});
+
+test('Bot session hides composer workspace picker, unavailable banner, and workspace/files commands', () => {
+  assert.deepEqual(
+    resolveSessionWorkspaceCommands({
+      isBotSession: true,
+      hasHandle: true,
+      hasWorkspace: true,
+      workspaceUnavailable: true,
+    }),
+    {
+      hideComposerWorkspace: true,
+      showWorkspaceUnavailableBanner: false,
+      allowWorkspaceCommand: false,
+      allowFilesCommand: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveSessionWorkspaceCommands({
+      isBotSession: false,
+      hasHandle: true,
+      hasWorkspace: true,
+      workspaceUnavailable: true,
+    }),
+    {
+      hideComposerWorkspace: false,
+      showWorkspaceUnavailableBanner: true,
+      allowWorkspaceCommand: true,
+      allowFilesCommand: true,
+    },
+  );
+});
+
+test('Sidebar scope picker omits Current workspace when Bot is selected', () => {
+  assert.equal(shouldShowCurrentWorkspaceScope('bot-1', true), false);
+  assert.equal(shouldShowCurrentWorkspaceScope(null, false), false);
+  assert.equal(shouldShowCurrentWorkspaceScope('session-1', false), true);
+});
+
+test('workspace_unavailable send failure instructs Bot users to check home or restart Bot', () => {
+  const receipt = {
+    kind: 'recorded',
+    outcome: {
+      kind: 'returned',
+      result: {
+        kind: 'success',
+        value: { kind: 'rejected', reason: 'workspace_unavailable' },
+      },
+    },
+  };
+  const botFailure = sendReceiptFailure(receipt, { isBot: true });
+  assert.equal(botFailure?.retryable, true);
+  assert.equal(
+    botFailure?.detail.key,
+    'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.',
+  );
+
+  const regularFailure = sendReceiptFailure(receipt, { isBot: false });
+  assert.equal(regularFailure?.retryable, true);
+  assert.equal(regularFailure?.detail.key, 'Not sent. Choose a workspace, then retry.');
+});

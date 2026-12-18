@@ -19,24 +19,30 @@
 
 //! Platform-independent deterministic keyboard remapping state machine.
 
+#[cfg(any(target_os = "macos", test))]
+use super::{CompiledRuleSet, KEY_COUNT, KeyAction};
 use super::{
-    CompiledRuleSet, KEY_COUNT, KEY_LEFT_COMMAND, KEY_LEFT_CONTROL, KEY_LEFT_OPTION,
-    KEY_LEFT_SHIFT, KEY_RIGHT_COMMAND, KEY_RIGHT_CONTROL, KEY_RIGHT_OPTION, KEY_RIGHT_SHIFT,
-    KeyAction, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT,
+    KEY_LEFT_COMMAND, KEY_LEFT_CONTROL, KEY_LEFT_OPTION, KEY_LEFT_SHIFT, KEY_RIGHT_COMMAND,
+    KEY_RIGHT_CONTROL, KEY_RIGHT_OPTION, KEY_RIGHT_SHIFT, MOD_COMMAND, MOD_CONTROL, MOD_OPTION,
+    MOD_SHIFT,
 };
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SIDE_LEFT_SHIFT: u8 = 1 << 0;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SIDE_RIGHT_SHIFT: u8 = 1 << 1;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SIDE_LEFT_CONTROL: u8 = 1 << 2;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SIDE_RIGHT_CONTROL: u8 = 1 << 3;
 pub(crate) const SIDE_LEFT_OPTION: u8 = 1 << 4;
 pub(crate) const SIDE_RIGHT_OPTION: u8 = 1 << 5;
 pub(crate) const SIDE_LEFT_COMMAND: u8 = 1 << 6;
 pub(crate) const SIDE_RIGHT_COMMAND: u8 = 1 << 7;
 
-const MOD_SIDE_COUNT: usize = 8;
+pub(crate) const MOD_SIDE_COUNT: usize = 8;
 
-const SIDE_TO_KEY: [u16; MOD_SIDE_COUNT] = [
+pub(crate) const SIDE_TO_KEY: [u16; MOD_SIDE_COUNT] = [
     KEY_LEFT_SHIFT,
     KEY_RIGHT_SHIFT,
     KEY_LEFT_CONTROL,
@@ -47,7 +53,7 @@ const SIDE_TO_KEY: [u16; MOD_SIDE_COUNT] = [
     KEY_RIGHT_COMMAND,
 ];
 
-const SIDE_TO_GENERIC_BIT: [u8; MOD_SIDE_COUNT] = [
+pub(crate) const SIDE_TO_GENERIC_BIT: [u8; MOD_SIDE_COUNT] = [
     MOD_SHIFT,
     MOD_SHIFT,
     MOD_CONTROL,
@@ -60,6 +66,7 @@ const SIDE_TO_GENERIC_BIT: [u8; MOD_SIDE_COUNT] = [
 
 const GENERIC_TO_DEFAULT_SIDE: [usize; 4] = [0, 2, 4, 6];
 
+#[cfg(any(target_os = "macos", test))]
 const FAMILY_SIDE_MASKS: [u8; 4] = [
     SIDE_LEFT_SHIFT | SIDE_RIGHT_SHIFT,
     SIDE_LEFT_CONTROL | SIDE_RIGHT_CONTROL,
@@ -95,12 +102,14 @@ pub(crate) fn default_sides_for_generic(generic: u8) -> u8 {
     sides
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhysicalModifiers {
     pub(crate) sides: u8,
     pub(crate) generic: u8,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl PhysicalModifiers {
     pub(crate) const fn new(sides: u8, generic: u8) -> Self {
         Self {
@@ -126,12 +135,14 @@ impl PhysicalModifiers {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EffectiveModifiers {
     pub(crate) generic: u8,
     pub(crate) sides: u8,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputEvent {
     KeyDown {
@@ -153,6 +164,7 @@ pub(crate) enum InputEvent {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputEvent {
     KeyDown {
@@ -171,6 +183,7 @@ pub(crate) enum OutputEvent {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EngineDecision {
     PassThrough,
@@ -178,6 +191,7 @@ pub(crate) enum EngineDecision {
     Replace(Vec<OutputEvent>),
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActiveKeyState {
     MappedKey {
@@ -196,6 +210,7 @@ enum ActiveKeyState {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct KeyMappingEngine {
     compiled: CompiledRuleSet,
     active: [Option<ActiveKeyState>; KEY_COUNT],
@@ -204,6 +219,7 @@ pub(crate) struct KeyMappingEngine {
     tracked_physical_sides: u8,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Default for KeyMappingEngine {
     fn default() -> Self {
         Self {
@@ -216,6 +232,7 @@ impl Default for KeyMappingEngine {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl KeyMappingEngine {
     pub(crate) fn rule_count(&self) -> usize {
         self.compiled.len()

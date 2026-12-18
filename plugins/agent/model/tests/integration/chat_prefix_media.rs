@@ -63,6 +63,7 @@ fn resources() -> ModelPreparationResources {
 
 fn chat_encoding() -> WireEncoding {
     let provider = ProviderConfig {
+        remote: None,
         image_input: None,
         adapter: None,
         connection_id: None,
@@ -75,6 +76,8 @@ fn chat_encoding() -> WireEncoding {
         network: Default::default(),
         body_overlay: None,
         request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
     };
     WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap()
 }
@@ -373,4 +376,260 @@ async fn chat_wire_prefix_commits_deferred_media_when_closed_by_tool_notificatio
             .expect("closing notification commits trailing image");
     assert_eq!(prefix.messages(), messages.len());
     assert_wire_matches_reference(&encoding, &res, recipes, &wire, "closing-notification").await;
+}
+
+#[tokio::test]
+async fn chat_wire_ephemeral_tail_after_deferred_tool_image_does_not_drop_image_on_reuse() {
+    let encoding = chat_encoding();
+    let res = resources();
+    let img_a = large_image_b64(11);
+
+    // Step 1: Tool(image) leaves deferred media open; trailing notification is marked ephemeral
+    // and flushes the deferred image during encoding. The cutoff must retain the earlier
+    // open_deferred boundary so Tool(image) is not committed without its image.
+    let step1_messages = vec![
+        Message::System {
+            content: "You are a visual inspector.".into(),
+            provider_options: None,
+        },
+        Message::user("Inspect this screenshot."),
+        assistant_calls(&["img1"]),
+        tool_image("img1", &img_a),
+        Message::notification("ephemeral-note", "transient tail notice"),
+    ];
+    let step1_recipes = Arc::new(GeneratedMessages::new(&step1_messages));
+    let (prefix, step1_wire) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step1_recipes.clone(),
+        res.clone(),
+        None,
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("step 1 prefix should succeed");
+    assert_wire_matches_reference(
+        &encoding,
+        &res,
+        step1_recipes,
+        &step1_wire,
+        "step1-ephemeral",
+    )
+    .await;
+
+    // Step 2: drop the ephemeral notification and reuse `prefix` with an assistant follow-up.
+    // The reused wire output must stay identical to a cold encoding (image must not be lost).
+    let step2_messages = vec![
+        Message::System {
+            content: "You are a visual inspector.".into(),
+            provider_options: None,
+        },
+        Message::user("Inspect this screenshot."),
+        assistant_calls(&["img1"]),
+        tool_image("img1", &img_a),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Looks good.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+    ];
+    let step2_recipes = Arc::new(GeneratedMessages::new(&step2_messages));
+    let (next_prefix, step2_wire) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step2_recipes.clone(),
+        res.clone(),
+        Some(prefix),
+        0,
+    )
+    .await
+    .unwrap()
+    .expect("step 2 reuse should succeed");
+    assert_eq!(next_prefix.reused_messages(), 3);
+    assert_wire_matches_reference(&encoding, &res, step2_recipes, &step2_wire, "step2-reuse").await;
+}
+
+#[tokio::test]
+async fn anthropic_ephemeral_tail_metadata_and_cursor_handle_transient_messages() {
+    let provider = ProviderConfig {
+        remote: None,
+        image_input: None,
+        adapter: None,
+        connection_id: None,
+        capabilities: Default::default(),
+        kind: ProviderKind::Anthropic,
+        model: "claude-fixture".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        auth: ProviderAuth::ApiKey("test".into()),
+        headers: Default::default(),
+        network: Default::default(),
+        body_overlay: None,
+        request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+    };
+    let encoding = WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap();
+    let res = resources();
+
+    let messages_with_transient = vec![
+        Message::System {
+            content: "You are a helpful assistant.".into(),
+            provider_options: None,
+        },
+        Message::user("Review the pending deployment."),
+        Message::user("[Transient step suffix]\n- pending_review: item-1"),
+    ];
+    let recipes = Arc::new(GeneratedMessages::new(&messages_with_transient));
+    let (prefix, wire) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        recipes.clone(),
+        res.clone(),
+        None,
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("anthropic prefix with ephemeral tail should succeed");
+    assert_eq!(prefix.messages(), 2);
+
+    // Wire identity and prefix identities match cold reference encoding.
+    let reference = encoding
+        .prepare_source(recipes.clone(), res.clone())
+        .await
+        .unwrap();
+    assert_eq!(wire.identity, reference.identity);
+    for count in 0..=recipes.len() {
+        assert_eq!(
+            wire.source.prefix_identity(count).await.unwrap(),
+            reference.source.prefix_identity(count).await.unwrap(),
+            "anthropic prefix_identity mismatch at count={count}"
+        );
+    }
+
+    // AnthropicMetadata cursor must traverse the ephemeral tail without out-of-bounds panic.
+    let mut meta_cursor = wire
+        .source
+        .open_metadata(0)
+        .expect("anthropic metadata cursor");
+    let mut meta_messages = Vec::new();
+    while let Some(record) = meta_cursor.next().await.unwrap() {
+        meta_messages.push(record.message_index);
+    }
+    assert!(
+        meta_messages.contains(&2),
+        "expected ephemeral message index 2 in AnthropicMetadata cursor, got {meta_messages:?}"
+    );
+
+    // Regular wire cursor must emit both payload and Anthropic metadata for the ephemeral item.
+    let mut cursor = wire.source.open(0);
+    let mut saw_ephemeral_metadata = false;
+    let mut ephemeral_bytes = Vec::new();
+    while let Some(chunk) = cursor.next().await.unwrap() {
+        if chunk.message_index == 2 {
+            if chunk.item_start && chunk.metadata.is_some() {
+                saw_ephemeral_metadata = true;
+            }
+            ephemeral_bytes.extend_from_slice(&chunk.bytes);
+        }
+    }
+    assert!(
+        saw_ephemeral_metadata,
+        "regular Anthropic cursor must attach metadata on ephemeral item_start"
+    );
+    assert!(
+        String::from_utf8_lossy(&ephemeral_bytes).contains("pending_review"),
+        "expected ephemeral tail payload on wire"
+    );
+
+    // Follow-up step without transient tail reuses the committed 2-message prefix.
+    let continuation_messages = vec![
+        Message::System {
+            content: "You are a helpful assistant.".into(),
+            provider_options: None,
+        },
+        Message::user("Review the pending deployment."),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checking status.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+    ];
+    let cont_recipes = Arc::new(GeneratedMessages::new(&continuation_messages));
+    let (next_prefix, _next_wire) =
+        ChatWirePrefix::prepare_with_ephemeral_tail(&encoding, cont_recipes, res, Some(prefix), 0)
+            .await
+            .unwrap()
+            .expect("continuation should reuse committed Anthropic prefix");
+    assert_eq!(next_prefix.reused_messages(), 2);
+    assert_eq!(next_prefix.messages(), 3);
+}
+
+#[tokio::test]
+async fn openai_chat_ephemeral_tail_matches_reference_and_reuses_committed_prefix() {
+    let encoding = chat_encoding();
+    let res = resources();
+
+    let messages_with_transient = vec![
+        Message::System {
+            content: "You are a helpful assistant.".into(),
+            provider_options: None,
+        },
+        Message::user("Prepare release checklist."),
+        Message::user("[Transient step suffix]\n- pending_review: item-1"),
+    ];
+    let recipes = Arc::new(GeneratedMessages::new(&messages_with_transient));
+    let (prefix, wire) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        recipes.clone(),
+        res.clone(),
+        None,
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("chat prefix with ephemeral tail should succeed");
+    assert_eq!(prefix.messages(), 2);
+
+    let reference = encoding
+        .prepare_source(recipes.clone(), res.clone())
+        .await
+        .unwrap();
+    assert_eq!(wire.identity, reference.identity);
+    let (actual_items, _) = collect_wire_items(wire.source.as_ref()).await;
+    let (ref_items, _) = collect_wire_items(reference.source.as_ref()).await;
+    assert_eq!(actual_items, ref_items);
+    for count in 0..=recipes.len() {
+        assert_eq!(
+            wire.source.prefix_identity(count).await.unwrap(),
+            reference.source.prefix_identity(count).await.unwrap(),
+            "chat prefix_identity mismatch at count={count}"
+        );
+    }
+
+    // Subsequent step without the ephemeral tail reuses the 2 committed messages directly.
+    let continuation = vec![
+        Message::System {
+            content: "You are a helpful assistant.".into(),
+            provider_options: None,
+        },
+        Message::user("Prepare release checklist."),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checklist ready.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+    ];
+    let cont_recipes = Arc::new(GeneratedMessages::new(&continuation));
+    let (next_prefix, _next_wire) =
+        ChatWirePrefix::prepare_with_ephemeral_tail(&encoding, cont_recipes, res, Some(prefix), 0)
+            .await
+            .unwrap()
+            .expect("continuation should reuse committed chat prefix");
+    assert_eq!(next_prefix.reused_messages(), 2);
+    assert_eq!(next_prefix.messages(), 3);
 }

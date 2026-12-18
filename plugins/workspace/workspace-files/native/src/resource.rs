@@ -54,6 +54,13 @@ pub(super) async fn routed_read(
             bytes: STANDARD.decode(data).map_err(failed)?,
             mime_type,
         },
+        ReadOutput::Audio { mime_type, data } => {
+            let bytes = STANDARD.decode(data).map_err(failed)?;
+            if bytes.len() > maka_workspace_api::files::MAX_CROSS_SESSION_AUDIO_READ_BYTES {
+                return Err(failed("Cross-session audio exceeds the 20 MiB Read limit"));
+            }
+            Output::Audio { bytes, mime_type }
+        }
     })
 }
 
@@ -64,6 +71,7 @@ pub async fn read_attachment(
     session_id: String,
     mut attachment_id: String,
     mut request: ReadRequest,
+    allow_direct_ref: bool,
     stop: &CancellationToken,
 ) -> Result<Output, ToolError> {
     let scope = SessionScope {
@@ -85,7 +93,15 @@ pub async fn read_attachment(
             })
             .map_err(failed)?;
     }
-    attachments::read(&artifacts, scope, attachment_id, request, stop).await
+    attachments::read(
+        &artifacts,
+        scope,
+        attachment_id,
+        request,
+        allow_direct_ref,
+        stop,
+    )
+    .await
 }
 
 /// Read a tool result after the calling endpoint has authorized the Session.

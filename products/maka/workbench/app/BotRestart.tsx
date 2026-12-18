@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { cleanup, inputAction, signal, Text } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text } from 'nsh';
 import { tr } from './locale';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { Button, C, quietFocusStyle, stateLayer, textTooltip, toolbarControlStyle } from './ui';
+import { Button, C, headerControlStyle, quietFocusStyle, stateLayer, textTooltip } from './ui';
 import { errorText, renderText } from './text';
 
 /**
@@ -62,7 +62,11 @@ export function BotRestart(props: { restart(): Promise<void> }) {
         accessibilityLabel={tr('Start Baka over')}
         tooltip={textTooltip(() => tr('Start Baka over'))}
         onPress={inputAction(() => asking.set(true), null)}
-        style={{ ...toolbarControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        style={{
+          ...headerControlStyle(),
+          ...(platform.idiom === 'terminal' ? {} : { width: 28, paddingHorizontal: 0 }),
+          alignItems: 'center',
+        }}
         focusStyle={quietFocusStyle()}
       >
         <Icon name="refresh" color={C.secondary} />

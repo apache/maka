@@ -168,7 +168,7 @@ pub(crate) fn load_run(
     let query = if all {
         "SELECT body, body_encoding FROM agent_cells WHERE run=?1"
     } else {
-        "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body, v.body_encoding FROM agent_tools t JOIN agent_cells v ON v.run=t.run AND v.owner_attempt=json_extract(t.body,'$.key.attempt') AND v.owner_call=json_extract(t.body,'$.key.call') WHERE t.run=?1 AND t.pending=1 AND json_extract(t.body,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
+        "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body, v.body_encoding FROM (SELECT run, jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=1) t JOIN agent_cells v ON v.run=t.run AND v.owner_attempt=json_extract(t.doc,'$.key.attempt') AND v.owner_call=json_extract(t.doc,'$.key.call') WHERE json_extract(t.doc,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
     };
     let mut stmt = c.prepare_cached(query)?;
     let mut rows = if all {
@@ -696,56 +696,6 @@ pub(crate) fn read_cell(c: &Connection, run: RunId, cell: CellId) -> Result<Cell
         return Err(invalid("Cell belongs to another owner"));
     }
     Ok(view)
-}
-
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<bool, StoreError> {
-    let view = read_cell(c, execution.run_id, cell)?;
-    let original: Vec<u8> = c.query_row(
-        "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
-        [execution.run_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&original)?;
-    let canonical = ExecutionIdentity {
-        session_id: spec.session_id,
-        turn_id: spec.turn_id,
-        run_id: execution.run_id,
-    };
-    if execution != &canonical {
-        return Err(invalid(
-            "Cell source execution differs from its canonical Run",
-        ));
-    }
-    let child = view
-        .children
-        .get(&operation)
-        .ok_or_else(|| invalid("Cell source child was not prepared"))?;
-    if child.reference.as_ref() != Some(reference) {
-        return Err(invalid(
-            "Cell source does not match original admitted operation",
-        ));
-    }
-    Ok(matches!(view.status, CellStatus::Running) && child.admitted && !child.known())
-}
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, cell, operation, execution, reference)? {
-        return Err(invalid(
-            "Cell source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("cell:{cell}:{operation}"))
 }
 
 pub(super) fn merge_loaded(

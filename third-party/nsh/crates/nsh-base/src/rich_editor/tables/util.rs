@@ -132,11 +132,36 @@ pub fn col_count(pos: &ResolvedPos) -> Option<usize> {
     find_cell(pos).map(|rect| rect.left)
 }
 
+/// The cell next to the one `pos` points at, along `axis` toward `dir`,
+/// using a precomputed `map` for `pos`'s table.
+pub(crate) fn next_cell_in(
+    map: &TableMap,
+    pos: &ResolvedPos,
+    axis: Axis,
+    dir: i32,
+) -> Option<ResolvedPos> {
+    let depth = pos.depth.checked_sub(1)?;
+    let start = pos.start(depth);
+    let moved = map.next_cell(pos.pos - start, axis, dir)?;
+    resolve(pos.doc(), start + moved)
+}
+
+/// The cell next to the one `pos` points at, along `axis` toward `dir`,
+/// sharing `state`'s cached table map.
+pub(crate) fn next_cell_in_state(
+    state: &EditorState,
+    pos: &ResolvedPos,
+    axis: Axis,
+    dir: i32,
+) -> Option<ResolvedPos> {
+    let (table, _) = table_of(pos);
+    next_cell_in(&state.table_map(&table), pos, axis, dir)
+}
+
 /// The cell next to the one `pos` points at, along `axis` toward `dir`.
 pub fn next_cell(pos: &ResolvedPos, axis: Axis, dir: i32) -> Option<ResolvedPos> {
-    let (table, start) = table_of(pos);
-    let moved = TableMap::get(&table).next_cell(pos.pos - start, axis, dir)?;
-    resolve(pos.doc(), start + moved)
+    let (table, _) = table_of(pos);
+    next_cell_in(&TableMap::get(&table), pos, axis, dir)
 }
 
 /// A cell's attributes with `n` columns fewer from its column `pos` on.

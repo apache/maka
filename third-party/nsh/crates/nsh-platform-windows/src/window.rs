@@ -106,6 +106,8 @@ pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
 /// bar, its borders), which [`root_proc`] passes on: beyond the surface's
 /// view, where its overlays' popups show ([`crate::popup`]).
 const WM_NSH_ROOT_PRESS: u32 = WM_APP + 14;
+/// The worker published this surface's shader device. No payload crosses the window.
+pub(crate) const WM_NSH_SHADER_READY: u32 = WM_APP + 15;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -127,8 +129,8 @@ struct WindowData {
     tracking: Cell<crate::chrome::Tracking>,
     /// Buttons held (capture is released when none is).
     buttons: Cell<u8>,
-    /// The last press, for double-click counting: time (ms), point, count.
-    last_press: Cell<(u32, (i32, i32), u32)>,
+    /// The last mouse press, for double-click counting.
+    last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
@@ -151,6 +153,10 @@ struct WindowData {
     /// ([`crate::window_state::set_mode`]): Windows changes a window's mode
     /// by showing it.
     held_mode: Cell<Option<nsh_core::desktop::WindowMode>>,
+    /// The placement a hidden window was asked for, applied again once it
+    /// shows: Windows can keep a hidden placement's visible borders out of
+    /// the rectangle it gives the window.
+    held_placement: Cell<Option<nsh_core::desktop::WindowPlacement>>,
     /// What it holds of the app's window API ([`crate::shell`]).
     shell: crate::shell::Shell,
     /// The embedding app's root window an embedded surface's window
@@ -261,7 +267,7 @@ pub(crate) fn create(
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -269,6 +275,7 @@ pub(crate) fn create(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        held_placement: Cell::new(None),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
         window: None,
@@ -382,7 +389,7 @@ pub(crate) fn create_app_window(
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -390,6 +397,7 @@ pub(crate) fn create_app_window(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        held_placement: Cell::new(None),
         shell,
         root: Cell::new(None),
         window: Some(id),
@@ -532,6 +540,18 @@ pub(crate) fn hold_mode(hwnd: HWND, mode: Option<nsh_core::desktop::WindowMode>)
     if let Some(data) = data(hwnd) {
         data.held_mode.set(mode);
     }
+}
+
+/// Sets (or forgets) the placement `hwnd` takes again when it shows.
+pub(crate) fn hold_placement(hwnd: HWND, placement: Option<nsh_core::desktop::WindowPlacement>) {
+    if let Some(data) = data(hwnd) {
+        data.held_placement.set(placement);
+    }
+}
+
+/// The placement `hwnd` takes again when it shows, if one is held.
+pub(crate) fn held_placement(hwnd: HWND) -> Option<nsh_core::desktop::WindowPlacement> {
+    data(hwnd).and_then(|d| d.held_placement.get())
 }
 
 /// Reports the state of top-level window `hwnd` to its app, after a change
@@ -724,6 +744,12 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
                 SW_SHOWNOACTIVATE
             },
         );
+    }
+    if let Some(placement) = data(hwnd).and_then(|d| d.held_placement.get()) {
+        crate::window_state::set_placement(hwnd, placement);
+    }
+    // SAFETY: a plain call on a live window.
+    unsafe {
         let _ = UpdateWindow(hwnd);
     }
     crate::shell::shown(hwnd);
@@ -755,6 +781,12 @@ pub(crate) fn run_in_background() {
 /// Whether the app runs in the background ([`run_in_background`]).
 pub(crate) fn in_background() -> bool {
     BACKGROUND.get()
+}
+
+/// Restores the thread-local background mode flag in unit tests.
+#[cfg(test)]
+pub(crate) fn set_in_background(bg: bool) -> bool {
+    BACKGROUND.replace(bg)
 }
 
 /// The window last focused by `set_foreground` in background mode, without
@@ -794,7 +826,8 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
-        crate::text_input::window_focus(&surface, true);
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus(&surface, window, true);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -828,6 +861,74 @@ fn lost_key(hwnd: HWND, main: HWND) {
     if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
     {
         set_foreground(main);
+    } else if let Some(surface) = surface_of(hwnd) {
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus(&surface, window, false);
+    }
+}
+
+/// Gives `hwnd` Win32 keyboard focus on a direct pointer press, unless the app
+/// runs in background mode or the window is non-focusable.
+pub(crate) fn take_keyboard(hwnd: HWND) {
+    if hwnd.is_invalid() || in_background() || shell(hwnd).is_some_and(|s| !s.attrs().focusable) {
+        return;
+    }
+    // SAFETY: plain calls on a live window of this thread.
+    unsafe {
+        if GetFocus() != hwnd {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+/// Pure decision helper for [`reclaim_keyboard`]: true when Win32 focus should
+/// be reclaimed to `hwnd` without stealing foreground activation from another
+/// app, window, or same-thread sibling control in embedded mode.
+fn should_reclaim_keyboard(
+    valid_hwnd: bool,
+    background: bool,
+    focusable: bool,
+    already_focused: bool,
+    focus_is_invalid: bool,
+    in_foreground_window: bool,
+    child_has_focus: bool,
+) -> bool {
+    valid_hwnd
+        && !background
+        && focusable
+        && !already_focused
+        && ((focus_is_invalid && in_foreground_window) || child_has_focus)
+}
+
+/// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
+/// a child HWND (such as an embedded WebView2) inside the same active top-level
+/// window, without stealing foreground activation from another window, app, or
+/// same-thread sibling control.
+pub(crate) fn reclaim_keyboard(hwnd: HWND) {
+    let valid_hwnd = !hwnd.is_invalid();
+    let background = in_background();
+    let focusable = shell(hwnd).is_none_or(|s| s.attrs().focusable);
+    if !valid_hwnd || background || !focusable {
+        return;
+    }
+    // SAFETY: plain queries/calls on a live window of this thread.
+    unsafe {
+        let focus = GetFocus();
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let foreground = GetForegroundWindow();
+        let in_foreground_window = !root.is_invalid() && foreground == root;
+        let child_has_focus = !focus.is_invalid() && IsChild(hwnd, focus).as_bool();
+        if should_reclaim_keyboard(
+            valid_hwnd,
+            background,
+            focusable,
+            focus == hwnd,
+            focus.is_invalid(),
+            in_foreground_window,
+            child_has_focus,
+        ) {
+            let _ = SetFocus(Some(hwnd));
+        }
     }
 }
 
@@ -939,6 +1040,26 @@ pub(crate) fn wake(hwnd: isize) {
                 LPARAM(0),
             )
         };
+    }
+}
+
+/// Wakes a shader device's owning window independently of the engine queue.
+/// A sent notification does not use a posted-message slot.
+pub(crate) fn wake_shader(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: a pointer-free notification to the owning process. A send from
+    // the worker returns immediately. An inline no-device completion can enter
+    // the window procedure here, so the sent form only arms a one-shot timer.
+    unsafe {
+        if let Err(error) = PostMessageW(Some(hwnd), WM_NSH_SHADER_READY, WPARAM(0), LPARAM(0))
+            && error.code() == windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA.to_hresult()
+            && let Err(error) = SendNotifyMessageW(hwnd, WM_NSH_SHADER_READY, WPARAM(1), LPARAM(0))
+        {
+            log::debug!("shader: cannot notify the window of its device: {error}");
+        }
     }
 }
 
@@ -1079,10 +1200,11 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar. A shown window's
-/// frame is redrawn when it changes: DWM keeps the caption it painted
-/// until the frame changes, while its text and buttons already follow.
-pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
+/// Darkens (or not) a top-level window's title bar, and says whether that
+/// changed it. A shown window's frame is redrawn when it changes: DWM
+/// keeps the caption it painted until the frame changes, while its text
+/// and buttons already follow.
+pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
     let value: i32 = dark.into();
     let mut current: i32 = 0;
     // SAFETY: BOOL-sized attribute values; plain calls on a live window.
@@ -1101,7 +1223,8 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         )
         .is_ok();
-        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+        let changed = set && (!known || (current != 0) != dark);
+        if changed && known && IsWindowVisible(hwnd).as_bool() {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1112,6 +1235,7 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        changed
     }
 }
 
@@ -1135,7 +1259,7 @@ pub(crate) fn run_loop() -> i32 {
 /// [`WM_NSH_KEYDOWN`] / [`WM_NSH_SYSKEYDOWN`]) describes: its virtual key,
 /// the scan code and extended bit (`crate::keyboard` makes the physical
 /// key of them), the message's previous-key-state bit as an auto-repeat,
-/// and whether it came as a system (Alt) key.
+/// whether it came as a system (Alt) key, and the message's time.
 fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
     let bits = lparam.0 as usize;
     let down = matches!(
@@ -1153,6 +1277,8 @@ fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
         // A `WM_KEY*` message from the queue went through the caller's
         // `TranslateMessage`; its private, captured form did not.
         translated: matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP),
+        // SAFETY: a plain query; the message being dispatched is this one.
+        time: Some(unsafe { GetMessageTime() } as u32),
     }
 }
 
@@ -1466,6 +1592,42 @@ fn users_pointer(msg: u32) -> bool {
     )
 }
 
+/// Whether an attached agent's pointer holds a button down
+/// ([`crate::synth::agent_holds`]): its press must not be moved or
+/// cancelled by the user's mouse in between.
+///
+/// The user's own press ends that hold and is heard: a hold the agent never
+/// let go of must not keep the mouse from the app.
+fn agent_holds(msg: u32) -> bool {
+    #[cfg(feature = "dev")]
+    {
+        if !crate::synth::agent_holds() {
+            return false;
+        }
+        let press = matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_XBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDBLCLK
+                | WM_MBUTTONDBLCLK
+                | WM_XBUTTONDBLCLK
+                | WM_POINTERDOWN
+        );
+        if press {
+            crate::synth::release_agent();
+        }
+        !press
+    }
+    #[cfg(not(feature = "dev"))]
+    {
+        let _ = msg;
+        false
+    }
+}
+
 /// Handles `msg` for `surface`; `None` for default handling.
 fn handle(
     surface: &Rc<Surface>,
@@ -1475,7 +1637,27 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    if surface.testing() && users_pointer(msg) {
+    // The shaders' device opened, or the GPU views' render thread has
+    // events or frames ([`crate::gpu_view::ready`]).
+    if msg == WM_NSH_SHADER_READY {
+        if wparam.0 == 0 {
+            surface.shader_ready();
+            crate::gpu_view::ready(surface);
+        } else {
+            // A sent message can interrupt a call holding a view's state.
+            // A one-shot thread timer returns to the ordinary message loop
+            // without needing a free slot in the posted-message queue.
+            let weak = Rc::downgrade(surface);
+            crate::input::after_ms(0, move || {
+                if let Some(surface) = weak.upgrade() {
+                    surface.shader_ready();
+                    crate::gpu_view::ready(&surface);
+                }
+            });
+        }
+        return Some(LRESULT(0));
+    }
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     if let Some(observer) = data.modifier_observer.get() {
@@ -1553,17 +1735,38 @@ fn handle(
                 crate::popup::size_move(surface, false);
                 crate::popup::window_moved(surface);
             }
-            // A press on its frame, or another app took the foreground (a
-            // press on it, Alt+Tab): beyond its root view and the popups,
-            // as the system's menus close.
+            // A press on its frame, switching to another window, or another app
+            // taking the foreground: beyond its root view and the popups, as
+            // the system's menus close. Top-level windows already receive
+            // `WM_ACTIVATE(WA_INACTIVE)` on app switch; `WM_ACTIVATEAPP` is
+            // kept only for embedded surfaces whose `root_proc` forwards it.
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 crate::popup::press_beyond(surface, hwnd)
             }
-            WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
+            WM_ACTIVATE
+                if (wparam.0 & 0xFFFF) == 0
+                    && !crate::popup::is_popup_of_host(surface, hwnd, HWND(lparam.0 as _)) =>
+            {
+                crate::popup::press_beyond(surface, hwnd)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 && !data.top_level && data.window.is_none() => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
             // Its popups are owned by it and go with it.
             WM_DESTROY => crate::popup::clear(surface, hwnd),
             _ => {}
         }
+    }
+    match msg {
+        WM_CANCELMODE | WM_DESTROY => crate::popup_menu::cancel_for_owner(hwnd),
+        WM_ACTIVATE
+            if !activation_active(wparam)
+                && !crate::popup_menu::is_menu_window(HWND(lparam.0 as _)) =>
+        {
+            crate::popup_menu::cancel_for_owner(hwnd);
+        }
+        WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup_menu::cancel(),
+        _ => {}
     }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
@@ -1629,7 +1832,7 @@ fn handle(
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
         }
         WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP
-        | WM_NCLBUTTONDBLCLK => {
+        | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK => {
             return crate::chrome::nc_mouse(surface, hwnd, msg, wparam, lparam);
         }
         WM_NCACTIVATE if data.top_level || data.window.is_some() => {
@@ -1695,7 +1898,7 @@ fn handle(
         }
         WM_DPICHANGED if surface.terminal_active.get().is_none() => {
             // In full screen it keeps covering its monitor.
-            if !is_full_screen(hwnd) {
+            if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.
@@ -1743,6 +1946,10 @@ fn handle(
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
             return Some(LRESULT(0));
         }
+        WM_TIMER if wparam.0 == crate::surface::RETRY_TIMER => {
+            surface.retry_timer_fired();
+            return Some(LRESULT(0));
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
@@ -1754,14 +1961,13 @@ fn handle(
                 unsafe { SetCapture(hwnd) };
             }
             data.buttons.set(data.buttons.get() | (1 << button));
-            let clicks = count_clicks(data, lparam);
+            let clicks = count_clicks(data, button, lparam);
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
             // is clicked: it takes the keyboard itself.
             if !crate::input::raw_at(surface, x, y) {
-                // SAFETY: plain call.
-                let _ = unsafe { SetFocus(Some(hwnd)) };
+                take_keyboard(hwnd);
             }
             let held = held_buttons(wparam);
             crate::input::pointer(
@@ -1882,10 +2088,10 @@ fn handle(
         }
         WM_ACTIVATE => surface.activation_changed(activation_active(wparam)),
         WM_SETFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, true)
+            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), true)
         }
         WM_KILLFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, false)
+            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), false)
         }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -1970,7 +2176,6 @@ fn window_api(
             let attrs = shell.attrs();
             let scale = dpi(hwnd) as f32 / 96.0;
             let (l, t, r, b) = frame_extents(hwnd);
-            crate::chrome::nc_max_size(hwnd, info);
             let (min, max) = crate::shell::track_sizes(&attrs, scale, (l + r, t + b));
             match min {
                 Some((x, y)) => info.ptMinTrackSize = POINT { x, y },
@@ -1987,6 +2192,12 @@ fn window_api(
                 info.ptMaxTrackSize = POINT { x, y };
             }
             Some(Some(LRESULT(0)))
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
+            let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            crate::chrome::fit_maximized_frame(hwnd, pos);
+            None
         }
         WM_SIZING => {
             let attrs = shell.attrs();
@@ -2012,10 +2223,10 @@ fn window_api(
                 };
                 Some(LRESULT(1))
             });
-            if attrs.frameless()
+            if attrs.custom_caption()
                 && let Some(id) = data.window
             {
-                crate::app_window::prepare_resize(surface, id, *rect);
+                crate::app_window::prepare_resize(surface, id, *rect, attrs.frameless());
             }
             result
         }
@@ -2184,6 +2395,11 @@ fn touch_or_pen(
         WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
         _ => PointerKind::Move,
     };
+    let x = p.x as f32 / scale;
+    let y = p.y as f32 / scale;
+    if msg == WM_POINTERDOWN && !crate::input::raw_at(surface, x, y) {
+        take_keyboard(hwnd);
+    }
     let time = surface.clock();
     let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
     crate::input::set_pen_sample(id + 2, Some(sample));
@@ -2191,8 +2407,8 @@ fn touch_or_pen(
         surface,
         PointerEvent {
             kind,
-            x: p.x as f32 / scale,
-            y: p.y as f32 / scale,
+            x,
+            y,
             button: 0,
             buttons: 0,
             pointer: id + 2,
@@ -2359,7 +2575,46 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
     }
 }
 
-fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
+#[derive(Clone, Copy)]
+pub(crate) struct MousePress {
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    count: u32,
+}
+
+fn next_press(
+    last: Option<MousePress>,
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    max_ms: u32,
+    max_offset: (i32, i32),
+) -> MousePress {
+    let count = last
+        .filter(|last| {
+            button == last.button
+                && time.wrapping_sub(last.time) <= max_ms
+                && (point.0 - last.point.0).abs() <= max_offset.0
+                && (point.1 - last.point.1).abs() <= max_offset.1
+        })
+        .map_or(1, |last| last.count + 1);
+    MousePress {
+        button,
+        time,
+        point,
+        count,
+    }
+}
+
+fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
+    count_clicks_in(&data.last_press, button, (lo(lparam.0), hi(lparam.0)))
+}
+
+/// Counts a press of `button` at `p`, in device pixels of the window whose
+/// presses `last` follows, as the system counts a double click: same button,
+/// within the double-click time and box of the last press.
+fn count_clicks_in(last: &Cell<Option<MousePress>>, button: u8, p: (i32, i32)) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2369,16 +2624,9 @@ fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     };
-    let p = (lo(lparam.0), hi(lparam.0));
-    let (last, lp, count) = data.last_press.get();
-    let near = (p.0 - lp.0).abs() <= max_x / 2 && (p.1 - lp.1).abs() <= max_y / 2;
-    let clicks = if near && time.wrapping_sub(last) <= max_ms {
-        count + 1
-    } else {
-        1
-    };
-    data.last_press.set((time, p, clicks));
-    clicks
+    let press = next_press(last.get(), button, time, p, max_ms, (max_x / 2, max_y / 2));
+    last.set(Some(press));
+    press.count
 }
 
 /// The mouse buttons a mouse message's `wparam` holds (`MK_LBUTTON`,
@@ -2568,6 +2816,9 @@ pub(crate) struct PopupInput<'a> {
     /// A mouse button went down in the popup and has not come up: losing
     /// the capture cancels the press.
     pub(crate) pressed: &'a Cell<bool>,
+    /// The popup's last press, counting its clicks when its window keeps
+    /// none of its own (not one of this thread's NSH windows).
+    pub(crate) last_press: &'a Cell<Option<MousePress>>,
 }
 
 /// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
@@ -2586,7 +2837,7 @@ pub(crate) fn popup_message(
         Graphics::Gdi::MapWindowPoints,
         UI::Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
     };
-    if surface.testing() && users_pointer(msg) {
+    if users_pointer(msg) && (surface.testing() || agent_holds(msg)) {
         return None;
     }
     let PopupInput {
@@ -2594,6 +2845,7 @@ pub(crate) fn popup_message(
         owner: main,
         root,
         pressed,
+        last_press,
     } = float;
     // A window of the app's own: its input is picked in its root view.
     let _root = (root != ROOT_ID)
@@ -2603,14 +2855,19 @@ pub(crate) fn popup_message(
         ROOT_ID => surface.scale(),
         _ => dpi(main) as f32 / 96.0,
     };
-    let at = |l: LPARAM| {
+    // The point in its window's device pixels.
+    let at_px = |l: LPARAM| {
         let mut p = [POINT {
             x: lo(l.0),
             y: hi(l.0),
         }];
         // SAFETY: a plain call with a local buffer.
         unsafe { MapWindowPoints(Some(hwnd), Some(main), &mut p) };
-        (p[0].x as f32 / scale, p[0].y as f32 / scale)
+        (p[0].x, p[0].y)
+    };
+    let at = |l: LPARAM| {
+        let (x, y) = at_px(l);
+        (x as f32 / scale, y as f32 / scale)
     };
     // SAFETY: a plain query.
     let captured = || unsafe { GetCapture() } == hwnd;
@@ -2660,7 +2917,8 @@ pub(crate) fn popup_message(
             }
             Some(LRESULT(0))
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
                 return Some(LRESULT(0));
             }
@@ -2670,15 +2928,27 @@ pub(crate) fn popup_message(
             }
             pressed.set(true);
             let (x, y) = at(lparam);
+            if !crate::input::raw_at(surface, x, y) {
+                take_keyboard(main);
+            }
+            let button = button_of(msg, wparam);
+            // Counted with its window's presses, in its window's pixels: a
+            // double click that starts on the window and ends over the
+            // overlay is one double click, as the user sees it.
+            let px = at_px(lparam);
+            let clicks = match data(main) {
+                Some(owner) => count_clicks_in(&owner.last_press, button, px),
+                None => count_clicks_in(last_press, button, px),
+            };
             crate::input::pointer(
                 surface,
                 mouse_event(
                     PointerKind::Down,
                     x,
                     y,
-                    button_of(msg, wparam),
+                    button,
                     held_buttons(wparam),
-                    1,
+                    clicks,
                     surface,
                 ),
             );
@@ -3556,6 +3826,26 @@ mod tests {
     }
 
     #[test]
+    fn click_count_only_continues_for_the_same_button_within_the_interval() {
+        let left = button_of(WM_LBUTTONDOWN, WPARAM(0));
+        for (msg, elapsed, expected) in [
+            (WM_MBUTTONDOWN, 1, 1),
+            (WM_RBUTTONDOWN, 1, 1),
+            (WM_LBUTTONDOWN, 500, 2),
+            (WM_LBUTTONDOWN, 501, 1),
+        ] {
+            let press = |last, button, time| next_press(last, button, time, (0, 0), 500, (2, 2));
+            let first = press(None, button_of(msg, WPARAM(0)), 0);
+            let second = press(Some(first), left, elapsed);
+            assert_eq!(
+                (first.count, second.count),
+                (1, expected),
+                "{msg:#x}, {elapsed} ms"
+            );
+        }
+    }
+
+    #[test]
     fn a_rechecked_move_keeps_the_buttons_held() {
         // Dragging with the left button across a drag region: the views
         // hear the move with the button still down.
@@ -3742,5 +4032,239 @@ mod tests {
         // Both ref-counted guards keep `WindowData` alive safely after destroy.
         let _ = shell_ref.attrs();
         let _ = tracking_ref.get();
+    }
+
+    #[test]
+    fn popup_message_counts_double_clicks() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let hwnd = create(&surface, "NSH popup dblclk", (160, 120), None, false).unwrap();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        let button = crate::view::NshView::new(77, nsh_core::ViewKind::View);
+        button.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        button
+            .state_mut()
+            .events
+            .set(nsh_core::EventKind::Press, true);
+        button.insert_before(&surface.root, None);
+
+        let pressed = Cell::new(false);
+        let last_press = Cell::new(None);
+        let lparam = LPARAM((20 << 16) | 20);
+        let send = |msg, wparam| {
+            popup_message(
+                &surface,
+                PopupInput {
+                    hwnd,
+                    owner: hwnd,
+                    root: ROOT_ID,
+                    pressed: &pressed,
+                    last_press: &last_press,
+                },
+                msg,
+                wparam,
+                lparam,
+            )
+        };
+        assert!(send(WM_LBUTTONDOWN, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+        assert!(send(WM_LBUTTONDBLCLK, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+
+        let clicks: Vec<u32> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, payload)| match (id, kind, payload) {
+                (77, nsh_core::EventKind::Press, nsh_core::EventPayload::Press(p)) => {
+                    Some(p.clicks)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![1, 2]);
+        // SAFETY: destroys the test's own window synchronously.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
+        // Out-of-process WebView2 holds focus inside our foreground top-level window
+        // (`GetFocus()` returns NULL on our thread, while `GetForegroundWindow() == root`).
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, true, true, false
+        ));
+        // Same-thread child HWND holds focus inside `hwnd`.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, false, true
+        ));
+        // Same-thread sibling control under the same foreground parent (embedded mode):
+        // `GetFocus()` is non-null and not a child of `hwnd`, so never steal focus.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, false, true, false
+        ));
+        // Already focused on `hwnd`: no redundant `SetFocus`.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, true, false, true, false
+        ));
+        // Another app or another window is foreground and no child of `hwnd` has focus:
+        // never steal foreground activation.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, true, false, false
+        ));
+        // Background test/agent mode and non-focusable overlay windows never call `SetFocus`.
+        assert!(!should_reclaim_keyboard(
+            true, true, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, false, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            false, false, true, false, true, true, true
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
+    fn reclaim_keyboard_does_not_steal_focus_from_embedded_sibling_control() {
+        let surface = Surface::new(Default::default());
+        let parent = create(&surface, "NSH embedded parent", (240, 160), None, false).unwrap();
+        let embedded_surface = Surface::new(Default::default());
+        let embedded = create(
+            &embedded_surface,
+            "NSH embedded child",
+            (100, 100),
+            Some(parent),
+            false,
+        )
+        .unwrap();
+        // SAFETY: creates a sibling EDIT control under `parent` on this thread.
+        let sibling = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                110,
+                0,
+                100,
+                30,
+                Some(parent),
+                None,
+                Some(instance()),
+                None,
+            )
+            .unwrap()
+        };
+        // SAFETY: shows `parent` and focuses the sibling control on this thread.
+        unsafe {
+            let _ = ShowWindow(parent, SW_SHOW);
+            let _ = SetForegroundWindow(parent);
+            let _ = SetFocus(Some(sibling));
+            assert_eq!(GetFocus(), sibling);
+        }
+        reclaim_keyboard(embedded);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            sibling,
+            "embedded NSH surface must not steal focus from a same-thread sibling control"
+        );
+        // SAFETY: destroys the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(sibling);
+            let _ = DestroyWindow(embedded);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn wm_activate_dismisses_popups_once_and_checks_host_ownership() {
+        use nsh_core::desktop::DesktopCommand;
+        use windows::Win32::UI::WindowsAndMessaging::WA_INACTIVE;
+
+        let _ = crate::popup::take_press_beyond_for_test();
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let host_overlay = crate::view::NshView::new(78, nsh_core::ViewKind::View);
+        host_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        host_overlay.state_mut().props.beyond_root = true;
+        host_overlay.insert_before(&surface.root, None);
+
+        let second_root = crate::view::NshView::new(79, nsh_core::ViewKind::Modal);
+        second_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            second_root.id(),
+            Some(&second_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let second_hwnd = crate::app_window::hwnd_of(&surface, second_root.id()).unwrap();
+        // SAFETY: shows the secondary AppWindow without stealing focus.
+        unsafe {
+            let _ = ShowWindow(second_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let second_overlay = crate::view::NshView::new(80, nsh_core::ViewKind::View);
+        second_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        second_overlay.state_mut().props.beyond_root = true;
+        second_overlay.insert_before(&second_root, None);
+
+        crate::popup::sync(&surface);
+        let host_popup = crate::popup::exposed(&surface, 78)
+            .expect("host popup opened")
+            .hwnd;
+        let second_popup = crate::popup::exposed(&surface, 80)
+            .expect("second popup opened")
+            .hwnd;
+        let _ = crate::popup::take_press_beyond_for_test();
+
+        // SAFETY: sends activation messages directly to this test's own windows.
+        unsafe {
+            // Deactivating toward this window's own popup must NOT dismiss it.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(host_popup.0 as isize)),
+            );
+            assert!(crate::popup::take_press_beyond_for_test().is_empty());
+
+            // Deactivating toward another window's popup MUST dismiss this window's popup.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(second_popup.0 as isize)),
+            );
+            assert_eq!(crate::popup::take_press_beyond_for_test(), vec![ROOT_ID]);
+
+            // App switch sends both `WM_ACTIVATE(WA_INACTIVE, 0)` and `WM_ACTIVATEAPP(0)`:
+            // top-level windows must fire `press_beyond` only once.
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATEAPP,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                crate::popup::take_press_beyond_for_test(),
+                vec![second_root.id()]
+            );
+        }
+
+        crate::popup::clear(&surface, second_hwnd);
+        crate::popup::clear(&surface, app.hwnd());
+        app.stop();
+        // SAFETY: destroys the test's own host window synchronously.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 }

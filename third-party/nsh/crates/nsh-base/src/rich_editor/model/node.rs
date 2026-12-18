@@ -562,17 +562,6 @@ impl Node {
         if self.is_text() || self.0.content.child_count() == 0 {
             return self.check();
         }
-        self.ty().check_content(&self.0.content)?;
-        self.ty().check_attrs(&self.0.attrs)?;
-        let mut copy: Vec<Mark> = Vec::new();
-        for mark in &self.0.marks {
-            mark.ty.check_attrs(&mark.attrs)?;
-            copy = mark.add_to_set(&copy);
-        }
-        if !Mark::same_set(&copy, &self.0.marks) {
-            // The full check words the error.
-            return self.check();
-        }
         // The children kept at the start and the end were checked in
         // `valid`; those between them are checked against the old ones
         // between, index by index.
@@ -590,7 +579,21 @@ impl Node {
         {
             tail += 1;
         }
-        for i in head..new_len - tail {
+        let changed = head..new_len - tail;
+        if !self.content_valid_after(valid, changed.clone()) {
+            // The full check words the error.
+            return self.check();
+        }
+        self.ty().check_attrs(&self.0.attrs)?;
+        let mut copy: Vec<Mark> = Vec::new();
+        for mark in &self.0.marks {
+            mark.ty.check_attrs(&mark.attrs)?;
+            copy = mark.add_to_set(&copy);
+        }
+        if !Mark::same_set(&copy, &self.0.marks) {
+            return self.check();
+        }
+        for i in changed {
             let child = new.child(i);
             match (i < old_len - tail).then(|| old.child(i)) {
                 Some(before) if before.ty() == child.ty() => child.check_changed(before)?,
@@ -598,6 +601,30 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Whether this node's content is valid for its type, given `valid`, a
+    /// valid node whose children match this one's outside `changed`.
+    /// A kept child's marks were allowed in `valid`, so only the changed
+    /// children's marks are checked (for the same parent type). The content
+    /// expression reads only the children's types: when each changed child
+    /// has the type of the old child at its index, the type sequence is
+    /// `valid`'s, which matched, and the automaton is not run again.
+    fn content_valid_after(&self, valid: &Node, mut changed: std::ops::Range<usize>) -> bool {
+        let ty = self.ty();
+        let (new, old) = (&self.0.content, &valid.0.content);
+        if ty != valid.ty() {
+            return ty.valid_content(new);
+        }
+        if !changed
+            .clone()
+            .all(|i| ty.allows_marks(new.child(i).marks()))
+        {
+            return false;
+        }
+        let same_types = new.child_count() == old.child_count()
+            && changed.all(|i| new.child(i).ty() == old.child(i).ty());
+        same_types || ty.valid_sequence(new)
     }
 
     /// ProseMirror's JSON: `{type, attrs?, content?, marks?, text?}`.
@@ -901,6 +928,81 @@ mod tests {
             assert!(bad.check().is_err());
             assert!(bad.check_changed(&valid).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn check_changed_checks_marks_when_types_are_unchanged() {
+        let s = schema();
+        let valid = doc(
+            &s,
+            vec![
+                p(&s, vec![t(&s, "a")]),
+                n(&s, "code_block", vec![t(&s, "code")]),
+            ],
+        );
+        valid.check().unwrap();
+        // The code block's only child is still a text, and the document's
+        // children still a paragraph and a code block: the type sequences
+        // are unchanged, but code blocks allow no marks.
+        let code = valid
+            .child(1)
+            .copy(Fragment::from(tm(&s, "code", &["strong"])));
+        let bad = doc(&s, vec![valid.child(0).clone(), code]);
+        assert!(bad.check().is_err());
+        let err = bad.check_changed(&valid).unwrap_err();
+        assert_eq!(err, bad.check().unwrap_err(), "the full check's error");
+        // A mark the paragraph allows, in place: fine.
+        let em = valid.child(0).copy(Fragment::from(tm(&s, "a", &["em"])));
+        let good = doc(&s, vec![em, valid.child(1).clone()]);
+        assert!(good.check_changed(&valid).is_ok());
+    }
+
+    /// Times resolving positions in and checking an edit of a document of
+    /// 2,000 paragraphs. Run with
+    /// `cargo test -p nsh-base --release bench_resolve_and_check_large_doc -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn bench_resolve_and_check_large_doc() {
+        use std::{hint::black_box, time::Instant};
+
+        let s = schema();
+        let blocks: Vec<Node> = (0..2_000)
+            .map(|i| p(&s, vec![t(&s, &format!("paragraph number {i}"))]))
+            .collect();
+        let valid = doc(&s, blocks);
+        valid.check().unwrap();
+        let size = valid.content().size();
+
+        let rounds = 100_000;
+        let start = Instant::now();
+        for i in 0..rounds {
+            let pos = (i * 7919) % (size + 1);
+            black_box(valid.resolve(black_box(pos)).unwrap());
+        }
+        let resolve = start.elapsed();
+
+        // One paragraph's text changed, the rest shared.
+        let index = 1_000;
+        let edited = valid.child(index).copy(Fragment::from(t(&s, "edited")));
+        let changed = valid.copy(valid.content().replace_child(index, edited));
+        let rounds_check = 1_000;
+        let start = Instant::now();
+        for _ in 0..rounds_check {
+            black_box(changed.check_changed(black_box(&valid))).unwrap();
+        }
+        let check = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..rounds_check {
+            black_box(changed.check()).unwrap();
+        }
+        let full = start.elapsed();
+
+        println!(
+            "resolve: {:?}/op; check_changed: {:?}/op; check: {:?}/op",
+            resolve / rounds as u32,
+            check / rounds_check,
+            full / rounds_check,
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@
 
 mod cell_selection;
 pub mod commands;
+mod copypaste;
 mod editing;
 mod fix;
 mod map;
@@ -51,6 +52,7 @@ pub use self::{
         table_at,
     },
 };
+pub(crate) use self::{map::column_widths_in, util::next_cell_in};
 use crate::rich_editor::model::{NodeType, Schema};
 
 /// The part a node type plays in a table: its spec's `extra.tableRole`.

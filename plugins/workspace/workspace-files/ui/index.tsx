@@ -37,6 +37,7 @@ import { SearchCapture } from './SearchCapture';
 import {
   bindStageShortcuts,
   ResourcePane,
+  StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
@@ -49,6 +50,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
     canPrompt: () => input()?.prompt !== undefined,
+    selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
@@ -56,16 +58,16 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
+    stageSessionId: resources.sessionId,
+    selectionConversation: resources.selectionConversation,
+    confirmLeaveSession: resources.confirmLeaveSession,
+    editingSelection() {
+      const tab = resources.activeTab();
+      return tab?.kind === 'file' && !!tab.model.selectionQuestion?.editing();
+    },
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,
-    close() {
-      const current = resources.scope();
-      if (current)
-        resources.close({
-          sessionId: current.kind === 'session' ? current.sessionId : null,
-          instance: resources.instance(),
-        });
-    },
+    close: resources.closePreview,
     focused: resources.focused,
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
     activeContext: resources.activeStageContext,
@@ -78,6 +80,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     selectWorktree: resources.selectWorktree,
     sources: resources.sources,
     openImage: resources.openImage,
+    openAttachment: resources.openAttachment,
     openAgentTerminal: resources.openAgentTerminal,
     openLink: resources.openLink,
     attachOpener: resources.attachOpener,
@@ -122,16 +125,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   );
                 }}
               </Each>
-              <Each of={resources.overlays()} key={(entry) => entry.id}>
-                {(entry) => {
-                  const current = entry();
-                  return current.render(() => {
-                    resources.overlays.set(
-                      resources.overlays().filter((item) => item.id !== current.id),
-                    );
-                  });
-                }}
-              </Each>
+              <StageOverlays resources={resources} />
             </HostProvider>
           );
         },

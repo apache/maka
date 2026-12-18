@@ -35,8 +35,8 @@ mod sql;
 mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
-    migrate_memory_admissions, read as read_queue, rebuild_queue_projections, release_steering,
-    stop_completions, stop_queue,
+    migrate_memory_admissions, read as read_queue, rebuild as rebuild_session,
+    rebuild_queue_projections, release_steering, stop_completions, stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
 
@@ -212,6 +212,40 @@ impl InterruptHandoff {
 pub struct QueueStore {
     data: DataWriter,
 }
+pub fn retract_pending_in_transaction(
+    c: &rusqlite::Connection,
+    session: &str,
+    message: &str,
+    request: RequestId,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        sql::resolve(c, session, message)?,
+        MessageResolution::Pending
+    ) {
+        return Ok(false);
+    }
+    let current = sql::read(c, session, None)?;
+    if !current
+        .entries
+        .iter()
+        .any(|entry| entry.request.id == request)
+    {
+        return Ok(false);
+    }
+    let command = QueueCommand {
+        id: sql::derived_id(
+            b"schedule-delete-retract",
+            &[session.as_bytes(), request.0.as_bytes()],
+        ),
+        at,
+        expected_revision: current.revision,
+        edit: QueueEdit::Retract { request },
+    };
+    let (_, changed) = sql::write(c, session, command, Vec::new(), None)?;
+    Ok(changed)
+}
+
 impl QueueStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }
@@ -251,6 +285,16 @@ impl QueueStore {
     }
     pub async fn read(&self, session: String) -> Result<Queue, StoreError> {
         self.data.query(Read(session)).await
+    }
+    pub async fn admittable_followup(
+        &self,
+        owner: RunOwner,
+        session: String,
+        completion_owner: String,
+    ) -> Result<Option<(u64, QueueEntry)>, StoreError> {
+        self.data
+            .query(ReadAdmittableFollowup(owner, session, completion_owner))
+            .await
     }
     pub async fn entry(
         &self,
@@ -487,6 +531,63 @@ impl PreparedEnqueue {
         }
         self.execute_with_command(c, command)
     }
+
+    /// Execute a Bot inline choice response inside its atomic settlement transaction,
+    /// refreshing queue revision and active Run head (falling back to Followup if the
+    /// target Run stopped or completed). Returns `(prepared, steered)`.
+    pub fn execute_for_bot_choice(
+        &self,
+        c: &Connection,
+    ) -> Result<(Prepared<QueueCommit>, bool), StoreError> {
+        let mut command = self.command.clone();
+        let steered = if matches!(command.edit, QueueEdit::Enqueue { .. }) {
+            sql::refresh_bot_choice_enqueue(c, &self.session, &mut command)?
+        } else {
+            false
+        };
+        let effective_followup = match self.followup.as_ref() {
+            Some(Followup::Queued(run)) if sql::run_is_stopped(c, *run)? => None,
+            other => other,
+        };
+        let at = command.at;
+        let (value, changed) = sql::write(
+            c,
+            &self.session,
+            command,
+            self.contents.clone(),
+            effective_followup,
+        )?;
+        let mut notification = Notification::NONE;
+        if changed {
+            notification = Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_topic(CommitTopic::Queue);
+        }
+        if changed && let Some(&Followup::Interrupt { run, stop }) = effective_followup {
+            let stopped = crate::store::StopRun {
+                run,
+                change: Change {
+                    id: stop,
+                    at,
+                    fact: Fact::StopRequested {
+                        diagnostic: "steering_interrupt".into(),
+                        requester: StopRequester::Internal,
+                    },
+                },
+                retract_pending: false,
+            }
+            .execute(c)?;
+            notification = notification.combine(stopped.notification);
+        }
+        Ok((
+            Prepared {
+                value,
+                changed,
+                notification,
+            },
+            steered,
+        ))
+    }
 }
 
 impl Statement for PreparedEnqueue {
@@ -531,6 +632,14 @@ impl Statement for Rebuild {
         PreparedEnqueue::isolated_rejection(error)
     }
 }
+struct ReadAdmittableFollowup(RunOwner, String, String);
+impl Query for ReadAdmittableFollowup {
+    type Output = Option<(u64, QueueEntry)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::admittable_followup(c, &self.0, &self.1, &self.2)
+    }
+}
+
 struct ReadRevision(String);
 impl Query for ReadRevision {
     type Output = u64;

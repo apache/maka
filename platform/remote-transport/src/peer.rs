@@ -72,6 +72,7 @@ pub const HOST_ALPN: &[u8] = b"maka/host/v1";
 // A negotiated pre-redeem metadata query; the v1 ticket and redemption wire stay unchanged.
 pub(crate) const PAIRING_INFO_ALPN: &[u8] = b"maka/host/v1/pairing-info";
 pub(crate) const PEER_ACCESS_REVOKED_CODE: u32 = 1;
+pub(crate) const LOCAL_ACCESS_BLOCKED_CODE: u32 = 2;
 
 pub struct Relay {
     config: RelayConfig,
@@ -95,8 +96,18 @@ impl Relay {
             (Some(pin), None) => TlsTrust::LeafSha256(pin),
             (Some(_), Some(_)) => return Err("choose either a relay leaf pin or a relay CA".into()),
         };
-        if url.scheme() != "https" && (trust != TlsTrust::System || auth_token.is_some()) {
-            return Err("relay TLS trust and Bearer authentication require https://".into());
+        let loopback_http = url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+        if url.scheme() != "https" && trust != TlsTrust::System {
+            return Err("relay TLS trust requires https://".into());
+        }
+        if url.scheme() != "https" && auth_token.is_some() && !loopback_http {
+            return Err("relay Bearer authentication requires https://".into());
         }
         let mut config = RelayConfig::new(
             RelayUrl::from(url),
@@ -204,12 +215,40 @@ impl PeerEndpoint {
         self.endpoint.network_change().await;
     }
 
-    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
-        let dial = self.connect_via(
+    async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        self.connect_via(
             host_key,
             self.routes.keys().cloned().map(TransportAddr::Relay),
             ConnectOptions::default(),
-        );
+        )
+        .await
+    }
+
+    pub async fn connect_shared(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let mut home = self.endpoint.home_relay_status();
+        let mut statuses = home.get();
+        let dial = self.dial(host_key);
+        tokio::pin!(dial);
+        loop {
+            // iroh only exposes home relay failures. Keep the configured routes and
+            // credentials intact: other links can already be using those routes.
+            if self.routes.keys().all(|url| {
+                statuses
+                    .iter()
+                    .any(|status| status.url() == url && relay_auth_denied(status))
+            }) {
+                return Err(Box::new(RelayAuthRejected));
+            }
+            tokio::select! {
+                biased;
+                result = &mut dial => return result,
+                update = home.updated() => statuses = update?,
+            }
+        }
+    }
+
+    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let dial = self.dial(host_key);
         let mut home = self.endpoint.home_relay_status();
         let mut rejected = BTreeMap::new();
         let no_home = self.check_relays_without_home();
@@ -328,6 +367,11 @@ impl PeerEndpoint {
                         source: ConnectingError::ConnectionError { source, .. },
                         ..
                     } if is_peer_access_revoked(source) => Box::new(PeerAccessRevoked),
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    } if is_local_access_blocked(source) => Box::new(LocalAccessBlocked),
                     _ => Box::new(cause),
                 }
             })?;
@@ -548,6 +592,13 @@ impl PeerConnection {
             .is_some_and(is_peer_access_revoked)
     }
 
+    pub fn local_access_blocked(&self) -> bool {
+        self.conn
+            .close_reason()
+            .as_ref()
+            .is_some_and(is_local_access_blocked)
+    }
+
     pub async fn closed(&self) -> iroh::endpoint::ConnectionError {
         self.conn.closed().await
     }
@@ -563,6 +614,24 @@ impl std::fmt::Display for PeerAccessRevoked {
 }
 
 impl std::error::Error for PeerAccessRevoked {}
+
+#[derive(Debug)]
+pub struct LocalAccessBlocked;
+
+impl std::fmt::Display for LocalAccessBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Host disabled access for this device")
+    }
+}
+
+impl std::error::Error for LocalAccessBlocked {}
+
+fn is_local_access_blocked(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(close) if u64::from(close.error_code) == u64::from(LOCAL_ACCESS_BLOCKED_CODE)
+    )
+}
 
 fn is_peer_access_revoked(error: &ConnectionError) -> bool {
     let ConnectionError::ApplicationClosed(close) = error else {

@@ -65,7 +65,7 @@ pub(crate) async fn search(
         }
         request.after = page.next_after;
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistorySearchPage::Ready {
         through: cut.through_sequence,
         matches: page
@@ -100,24 +100,40 @@ pub(crate) async fn landmarks(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
+    let bot_turn_labels = owner
+        .bot_turn_landmark_labels(&input.session_id, &scope.cancellation)
+        .await?;
+    let extra_turns: Vec<&str> = bot_turn_labels.keys().map(String::as_str).collect();
     let landmarks = tree
-        .landmarks(64, scope.cancellation.clone())
+        .landmarks(64, &extra_turns, scope.cancellation.clone())
         .await
         .map_err(|error| error.to_string())?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryLandmarks {
         through: cut.through_sequence,
         landmarks: landmarks
             .into_iter()
-            .map(|landmark| ui::HistoryLandmark {
-                turn_id: landmark.turn_id,
-                imported_turn: landmark.imported_turn,
-                position: landmark.position,
-                order: landmark.order,
-                last_position: landmark.last_position,
-                last_order: landmark.last_order,
-                label: landmark.label,
-                origin: landmark.origin,
+            .map(|landmark| {
+                let label = if landmark.origin.is_some() {
+                    landmark
+                        .turn_id
+                        .as_deref()
+                        .and_then(|turn_id| bot_turn_labels.get(turn_id))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    landmark.label
+                };
+                ui::HistoryLandmark {
+                    turn_id: landmark.turn_id,
+                    imported_turn: landmark.imported_turn,
+                    position: landmark.position,
+                    order: landmark.order,
+                    last_position: landmark.last_position,
+                    last_order: landmark.last_order,
+                    label,
+                    origin: landmark.origin,
+                }
             })
             .collect(),
     })

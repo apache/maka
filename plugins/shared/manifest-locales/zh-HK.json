@@ -26,6 +26,11 @@
   "pkg.maka.applications.description": "在 Windows 和 macOS 的快速啟動器中尋找、開啟和管理已安裝的應用程式。",
   "pkg.maka.calculator.description": "在快速啟動器中計算和換算單位，並複製結果。",
   "pkg.maka.calculator.displayName": "計數機",
+  "pkg.maka.channel.discord.description": "透過 Gateway v10 WebSocket 連接 Discord 機械人，支援私訊、伺服器 @Bot 與發送者配對審批。",
+  "pkg.maka.channel.feishu.description": "透過長連接接入飛書 / Lark 機器人，支援訊息收發與發送者配對審批。",
+  "pkg.maka.channel.slack.description": "透過 Socket Mode 連接 Slack 應用程式，支援訊息收發與發送者配對審批。",
+  "pkg.maka.channel.telegram.description": "透過 Telegram Bot API 長輪詢連接機械人，支援訊息收發與發送者配對審批。",
+  "pkg.maka.channel.telegram.displayName": "Telegram 機械人",
   "pkg.maka.channel.wechat.description": "透過 WeChat iLink 掃碼登入連接微信帳戶，支援訊息收發與發送者配對審批。",
   "pkg.maka.composer.description": "透過技能、檔案、圖片和工作階段控制項撰寫訊息。",
   "pkg.maka.conversations.description": "瀏覽對話、閱讀歷史記錄並協調工作階段任務。",
@@ -41,5 +46,6 @@
   "title.Network": "網絡",
   "title.Plugins": "插件",
   "title.Remote Access": "遙距存取",
-  "title.Start a conversation in another folder": "在其他檔案夾中開始對話"
+  "title.Start a conversation in another folder": "在其他檔案夾中開始對話",
+  "pkg.maka.channel.dingtalk.description": "透過 Stream 模式連接釘釘機械人，支援訊息收發與發送者配對審批。"
 }

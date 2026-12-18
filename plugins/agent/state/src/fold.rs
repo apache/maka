@@ -145,6 +145,24 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub fn has_provider_failure_evidence(&self) -> bool {
+        self.source_failure.is_some()
+            || self.closed.as_ref().is_some_and(|closed| {
+                closed.outcome == maka_agent_facts::accounting::Outcome::Error
+            })
+    }
+
+    pub fn recovery_allows_fallback(&self) -> bool {
+        match &self.recovery {
+            Some(AttemptRecovery::FrozenRetrySafe { .. }) => !self.semantic && !self.has_tools,
+            Some(
+                AttemptRecovery::ProjectPrefixSafe { .. }
+                | AttemptRecovery::ContinueFromHistory { .. },
+            ) => self.has_provider_failure_evidence(),
+            _ => false,
+        }
+    }
+
     fn prepared(step: StepId) -> Self {
         Self {
             cleanup: OperationCleanup::Unconfirmed,
@@ -474,7 +492,20 @@ impl RunView {
         })
     }
 
-    pub fn recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
+    pub fn is_unadmitted_external_effect_blocker(&self, reason: &BlockerKind) -> bool {
+        matches!(
+            reason,
+            BlockerKind::ExternalEffectUnknown { task, operation }
+                if self
+                    .external
+                    .as_ref()
+                    .filter(|current| current.task == *task)
+                    .and_then(|current| current.effects.get(operation))
+                    .is_some_and(|effect| !effect.admitted)
+        )
+    }
+
+    fn recorded_recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
         self.blockers.iter().filter_map(|(id, blocker)| {
             (self.replans.contains_key(id)
                 || (blocker.decision.is_none()
@@ -485,6 +516,11 @@ impl RunView {
                     )))
             .then_some(&blocker.reason)
         })
+    }
+
+    pub fn recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
+        self.recorded_recovery_failures()
+            .filter(|reason| !self.is_unadmitted_external_effect_blocker(reason))
     }
 
     pub fn recovery_failure(&self) -> Option<&BlockerKind> {
@@ -1162,6 +1198,16 @@ impl RunView {
                                 "continuation must wait for its scheduled retry",
                             )?;
                         }
+                        if matches!(
+                            failed.recovery,
+                            Some(AttemptRecovery::ProjectPrefixSafe { .. })
+                        ) && let Some(retry) = &failed.retry
+                        {
+                            require(
+                                recorded.at >= retry.due_at,
+                                "prefix recovery must wait for its scheduled retry",
+                            )?;
+                        }
                         if let Some(AttemptRecovery::ProjectPrefixSafe {
                             not_before: Some(bound),
                             ..
@@ -1255,35 +1301,34 @@ impl RunView {
                 require(
                     current.admission.is_some()
                         && current.retry.is_none()
-                        && !current.semantic
-                        && !current.has_tools
-                        && matches!(
-                            current.recovery,
-                            Some(AttemptRecovery::FrozenRetrySafe { .. })
-                        )
+                        && current.recovery_allows_fallback()
                         && (current.closed.is_some() || current.interrupted.is_some())
                         && (!current.closed.as_ref().is_some_and(|closed| {
                             closed.outcome == maka_agent_facts::accounting::Outcome::Unknown
                         }) || current.source_failure.is_some()),
                     "transport fallback lacks original safe failed Main evidence",
                 )?;
-                // Retries before the one-way fallback are all Primary, so an exhausted
-                // streak implies this Run-wide count, which historical Runs also meet.
                 require(
-                    self.retry_pending == Some(*attempt)
-                        && self.retries >= self.spec.budget.retries,
-                    "transport fallback requires exhausted original Primary retry budget",
+                    self.retry_pending == Some(*attempt),
+                    "transport fallback requires the pending failed Main attempt",
                 )?;
                 require(
                     self.replans.is_empty()
                         && self.tools.values().all(|tool| tool.accepted.is_some())
-                        && self.attempts.values().all(|attempt| {
-                            attempt.closed.is_some() || attempt.interrupted.is_some()
+                        && self.attempts.iter().all(|(id, attempt)| {
+                            Some(*id) == self.proactive_summary
+                                || attempt.closed.is_some()
+                                || attempt.interrupted.is_some()
                         }),
                     "transport fallback requires the original closed fresh frontier",
                 )?;
                 self.effects_accounted(None)?;
-                self.retry_safe()?;
+                if matches!(
+                    current.recovery,
+                    Some(AttemptRecovery::FrozenRetrySafe { .. })
+                ) {
+                    self.retry_safe()?;
+                }
                 self.retry_phase = *phase;
                 self.retry_streak = RetryStreak::FallbackTransitionPending { attempt: *attempt };
             }
@@ -2204,11 +2249,11 @@ impl RunView {
                     self.retry_pending == Some(*attempt),
                     "retry does not belong to the pending failed attempt",
                 )?;
-                if !matches!(
-                    current.recovery,
-                    Some(AttemptRecovery::ContinueFromHistory { .. })
-                ) {
-                    self.retry_safe()?;
+                match &current.recovery {
+                    Some(AttemptRecovery::ContinueFromHistory { .. }) => {}
+                    Some(AttemptRecovery::ProjectPrefixSafe { .. })
+                        if current.has_provider_failure_evidence() => {}
+                    _ => self.retry_safe()?,
                 }
                 require(
                     *phase == RetryTransportPhase::Primary
@@ -2237,6 +2282,10 @@ impl RunView {
                     }
                     | AttemptRecovery::ContinueFromHistory {
                         not_before: Some(not_before),
+                    }
+                    | AttemptRecovery::ProjectPrefixSafe {
+                        not_before: Some(not_before),
+                        ..
                     },
                 ) = &current.recovery
                 {
@@ -2427,8 +2476,8 @@ impl RunView {
                 )?;
                 // An unsuccessful Run may close logically while original receipts
                 // and cleanup remain outstanding and observable in its history.
-                let recovery_failed =
-                    *terminal == Terminal::Failed && self.recovery_failure().is_some();
+                let recovery_failed = *terminal == Terminal::Failed
+                    && self.recorded_recovery_failures().next().is_some();
                 let legacy_cancelled = *terminal == Terminal::Cancelled && self.cancelled_by_risk;
                 require(
                     recovery_failed || self.external_terminal_allowed(terminal),

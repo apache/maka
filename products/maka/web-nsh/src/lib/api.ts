@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import type { ServerUpdateRequest, ServerUpdateStatus } from '../../../workbench/app/ServerUpdates';
 import type {
   MirrorReader,
   MirrorReply,
@@ -25,6 +26,7 @@ import type {
 export type CallerRole = 'admin' | 'control' | 'device';
 
 export interface WhoAmI {
+  server?: { version: string; mode: 'standalone' | 'builtin' | 'development' };
   role: CallerRole;
   peerId?: string;
   displayName?: string;
@@ -65,6 +67,7 @@ export interface DirectorySnapshot {
 
 export interface IssuedInvite {
   serverUrl: string;
+  serverUrls?: string[];
   token: string;
   certSha256?: string | null;
   role: 'host' | 'device' | 'any';
@@ -213,6 +216,13 @@ export class MakaServerApi {
 
   whoami(): Promise<WhoAmI> {
     return this.request<WhoAmI>('/api/v1/whoami');
+  }
+
+  serverUpdate(request: ServerUpdateRequest): Promise<ServerUpdateStatus> {
+    return this.request<ServerUpdateStatus>('/api/v1/server/update', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   directory(): Promise<DirectorySnapshot> {

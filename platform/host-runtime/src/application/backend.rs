@@ -25,12 +25,14 @@ use futures_util::future::BoxFuture;
 use maka_plugin_core::{package::EntryDeclaration, runtime::Published};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 /// Instance-scoped Host context passed into script activation so plugins can
 /// run background tasks, subscriptions, and clean shutdown loops.
 pub struct HostInstanceContext {
     pub services: NativeServices,
     pub state: Result<Storage>,
+    pub shutdown: CancellationToken,
 }
 
 pub type Exports = BTreeMap<String, Published<Arc<dyn Handler>>>;

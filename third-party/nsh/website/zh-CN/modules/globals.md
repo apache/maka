@@ -77,10 +77,7 @@ function requestAnimationFrame(callback: (time: number) => void): number;
 function cancelAnimationFrame(id: number): void;
 ```
 
-Rust：`set_timeout(delay, f)` 和 `set_interval(period, f)` 返回一个 `Spawned` 句柄，调用其 `cancel()` 即清除；`timer(delay).await` 在任务中等待；`request_animation_frame(f)` / `next_frame().await` 给出下一帧的时间；它们都随创建它们的组件一起结束。定时器的行为与浏览器一致：缺省、负数或非有限的延迟视为 0，返回的 id 是正整数，清除不存在的 id 不会报错。`handler` 必须是函数（不会执行字符串形式的代码）。嵌套定时器不会被钳制到 4 ms。
-
-> [!WARNING]
-> `setTimeout` / `setInterval` 声明了额外的 `...args`，但目前并不会传给 handler。请改用闭包：`setTimeout(() => save(id), 100)`。
+Rust：`set_timeout(delay, f)` 和 `set_interval(period, f)` 返回一个 `Spawned` 句柄，调用其 `cancel()` 即清除；`timer(delay).await` 在任务中等待；`request_animation_frame(f)` / `next_frame().await` 给出下一帧的时间；它们都随创建它们的组件一起结束。定时器的行为与浏览器一致：延迟之后的额外参数 `...args` 会传给 `handler`（间隔定时器每次都传），缺省、负数或非有限的延迟视为 0，返回的 id 是正整数，清除不存在的 id 不会报错。`handler` 必须是函数（不会执行字符串形式的代码）。嵌套定时器不会被钳制到 4 ms。
 
 `requestAnimationFrame` 的回调在引擎产出下一帧时执行一次，同一帧的回调拿到相同的 `performance.now()` 时间。回调里再次请求的帧会在下一帧调用，所以常见的循环写法可以正常工作：
 
@@ -700,12 +697,12 @@ new Intl.RelativeTimeFormat("tr").format(-5, "minute");                      // 
 
 不传 `locales` 时使用应用显示的区域：设备的区域格式（iOS 的 `NSLocale.currentLocale`、Android 的 `Locale.getDefault()`；`nsh test` 和 Web 上为 `en-US`），或者 `setLocale`（`nsh/i18n`）设置的区域。
 
-- **数字**：`decimal`、`percent`、`currency`（`currencyDisplay` 为 `symbol`、`narrowSymbol`、`code`）和 `unit`（常用单位：长度、质量、时长、数据大小、温度、速度）样式；`minimumIntegerDigits`、`minimum` / `maximumFractionDigits`、`minimum` / `maximumSignificantDigits`、`roundingPriority`、`trailingZeroDisplay`、`useGrouping`、`signDisplay`；`standard`、`scientific`、`engineering` 和 `compact` 记数法（`compactDisplay` 为 `short` / `long`）。舍入方式是四舍五入（远离零），按数字的书写形式进行（`1.005` 舍入为 `1.01`，与浏览器一致）。`format` 也精确地接受 BigInt 和十进制字符串。`formatToParts` 和 `resolvedOptions` 与浏览器一致。
+- **数字**：`decimal`、`percent`、`currency`（`currencyDisplay` 为 `symbol`、`narrowSymbol`、`code`）和 `unit`（常用单位：长度、质量、时长、数据大小、温度、速度，单位名和复数形式随语言：`1小时`、`2 Stunden`、`5 часов`）样式；`minimumIntegerDigits`、`minimum` / `maximumFractionDigits`、`minimum` / `maximumSignificantDigits`、`roundingPriority`、`trailingZeroDisplay`、`useGrouping`、`signDisplay`；`standard`、`scientific`、`engineering` 和 `compact` 记数法（`compactDisplay` 为 `short` / `long`）。舍入方式是四舍五入（远离零），按数字的书写形式进行（`1.005` 舍入为 `1.01`，与浏览器一致）。`format` 也精确地接受 BigInt 和十进制字符串。`formatToParts` 和 `resolvedOptions` 与浏览器一致。
 - **日期**：`weekday`、`year`、`month`（`numeric`、`2-digit`、`short`、`long`、`narrow`）、`day`、`hour`、`minute`、`second`、`fractionalSecondDigits`、`hour12` / `hourCycle`、`timeZoneName` 以及 `dateStyle` / `timeStyle`，使用公历。`timeZone` 支持本地时间的时区（默认的 `resolvedOptions().timeZone` 就是它：设备上即 `localeSettings().timeZone`，浏览器中为浏览器的时区）、`UTC`、偏移量（`"+08:00"`）以及 `nsh.json` 的 `timeZones` 列出的时区（[时区](../docs/i18n.md#时区)）；其他时区名会抛出 `RangeError`。
 - **列表**：`type` 为 `conjunction`（默认，`苹果、橙子和梨`）、`disjunction`（`茶或咖啡`）或 `unit`（`10 米`），`style` 为 `long`（默认）、`short` 或 `narrow`；`format` 和 `formatToParts` 接受字符串数组，`resolvedOptions` 报告解析后的区域、`type` 和 `style`。分隔符来自语言本身（CLDR 的列表模式），所以土耳其语写作 `Ali, Ayşe ve Mehmet`，日语写作 `Ali、Ayşe、Mehmet`。
 - **相对时间**：`format`、`formatToParts` 和 `resolvedOptions`，单位为 `second`、`minute`、`hour`、`day`、`week`、`month`、`quarter` 和 `year`（也接受复数形式），`style` 为 `long`、`short` 或 `narrow`。`numeric: "always"` 写出数量（"3 minutes ago"、"in 2 days"）；`numeric: "auto"` 在语言有对应名称时写出名称（"yesterday"、"tomorrow"、"now"），否则写出数量。数字使用该语言自己的格式，复数也遵循该语言。未知的单位、`style` 或 `numeric` 值，以及非有限数值，都会抛出 `RangeError`。
-- **区域**：运行时自带英语（`en-US` 及其地区变体：`en-GB`、`en-IN` 等）的数据；其他语言的数据随应用提供，即 `nsh.json` 中 `locales` 列出的语言，没有它时为应用翻译所包含的语言（[I18n](../docs/i18n.md#数字和日期)）。Native Shell 有德语、法语、西班牙语、意大利语、葡萄牙语、荷兰语、俄语、瑞典语、波兰语、土耳其语、印尼语、越南语、泰语、印地语、中文、日语和韩语的数据，以及它们的地区变体（`de-CH`、`es-MX`、`pt-PT`、`zh-TW` 等），这是一张常用数据的表，而不是完整的 CLDR，所以细节可能与浏览器的输出不同。没有数据的区域会依次回退到下一个请求的区域、设备的区域、`en-US`；俄语、瑞典语、波兰语、土耳其语、印尼语、越南语、泰语和印地语的日期没有月份名（月份写成数字，星期用英语）。数字始终是拉丁数字。
-- **不支持**：`Intl.Collator`（`String.prototype.localeCompare` 是 QuickJS 自带的，不区分区域）、`PluralRules`、`DisplayNames`、`Segmenter` 和 `Intl.Locale`；`currencySign: "accounting"` 和 `currencyDisplay: "name"` 分别按 `standard` 和 `code` 格式化。
+- **区域**：运行时自带英语（`en-US` 及其地区变体：`en-GB`、`en-IN` 等）的数据；其他语言的数据随应用提供，即 `nsh.json` 中 `locales` 列出的语言，没有它时为应用翻译所包含的语言（[I18n](../docs/i18n.md#数字和日期)）。Native Shell 有德语、法语、西班牙语、波斯语、意大利语、葡萄牙语、荷兰语、俄语、瑞典语、波兰语、土耳其语、印尼语、越南语、泰语、印地语、中文、日语和韩语的数据，以及它们的地区变体（`de-CH`、`es-MX`、`pt-PT`、`zh-TW`、`fa-AF` 等），这是一张常用数据的表，而不是完整的 CLDR，所以细节可能与浏览器的输出不同。没有数据的区域会依次回退到下一个请求的区域、设备的区域、`en-US`。数字用拉丁数字，波斯语除外：它用自己的数字（`۱۲۳`），`resolvedOptions().numberingSystem` 对它报告 `arabext`。达里语（`fa-AF`）与波斯语共用数字和分隔符，月份名是自己的。标签的 `-u-nu-` 扩展选择数字系统，与浏览器一致：`fa-u-nu-latn` 写作 `1,234.56`，`en-US-u-nu-arab` 写作 `١٬٢٣٤٫٥٦`，用于数字、日期和相对时间，并使用该语言的分隔符和符号；`resolvedOptions().numberingSystem` 报告该系统，`locale` 报告带有它的标签。CLDR 给出数字的 78 个系统都会生效；CLDR 用规则拼写的系统（`-u-nu-roman`）会被忽略。
+- **不支持**：`Intl.Collator`（`String.prototype.localeCompare` 是 QuickJS 自带的，不区分区域）、`PluralRules`、`DisplayNames`、`Segmenter` 和 `Intl.Locale`；`currencySign: "accounting"` 和 `currencyDisplay: "name"` 分别按 `standard` 和 `code` 格式化；`NumberFormat` 的 `numberingSystem` 选项（标签的扩展会生效）。
 
 ## 性能
 

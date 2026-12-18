@@ -148,6 +148,9 @@ pub trait DriverPorts: Send + Sync {
         target: maka_agent_facts::configuration::ModelSelection,
         candidate: Option<maka_agent_facts::context::SummaryOrigin>,
     ) -> BoxFuture<'a, Result<(), RunError>>;
+    fn external_activation(&self) -> Option<&str> {
+        None
+    }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>>;
     fn cells(&self) -> Option<Arc<dyn CellPorts>>;
     /// Whether this activation runs Direct Mode model tool execution where
@@ -235,6 +238,12 @@ pub trait DriverPorts: Send + Sync {
         &self,
         reference: RecoveryRef,
     ) -> BoxFuture<'_, Result<OperationReply, RunError>>;
+    fn classify_recovered_operation(
+        &self,
+        _reply: &OperationReply,
+    ) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
+        None
+    }
     /// Requests cancellation; actual original receipts/cleanup remain independently observable.
     fn cancel_live(&self, run: RunId);
     /// Cancel only this original model source and await its real worker/cleanup acknowledgement.
@@ -387,4 +396,12 @@ pub trait CellPorts: Send + Sync {
         view: &'a RunView,
         cell: &'a maka_agent_facts::cells::CellView,
     ) -> BoxFuture<'a, Result<CellObservation, RunError>>;
+}
+
+pub trait HistoricalCellPort: Send + Sync {
+    fn observe_interruption<'a>(
+        &'a self,
+        view: &'a RunView,
+        cell: &'a maka_agent_facts::cells::CellView,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_facts::cells::CellInterruption>, RunError>>;
 }

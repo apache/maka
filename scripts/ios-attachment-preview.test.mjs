@@ -1,0 +1,380 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { compileFunction } from 'node:vm';
+import { transformSync } from 'esbuild';
+
+const file = new URL('../products/maka/ios-shell/app/state/attachmentPreview.ts', import.meta.url);
+const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' });
+const run = compileFunction(code, ['module', 'require', 'crypto']);
+const request = (id) => ({ location: { kind: 'remote', source: { kind: 'artifact', id } } });
+
+function signal(value) {
+  const read = () => value;
+  read.set = (next) => {
+    value = next;
+  };
+  read.update = (fn) => read.set(fn(value));
+  return read;
+}
+
+test('Quick Look ignores a rejection after unmount', async (t) => {
+  const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
+  const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
+  const pending = Promise.withResolvers();
+  const dispose = t.mock.fn();
+  const warn = t.mock.fn();
+  let unmount;
+  const modules = {
+    nsh: {
+      signal,
+      effect: (fn) => fn(),
+      cleanup: (fn) => {
+        unmount = fn;
+      },
+    },
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require', 'console'])(mod, (name) => modules[name], { warn });
+  const { action, quickLook } = mod.exports.createPreviewActions(
+    () => 'blob:report',
+    () => ({ present: () => pending.promise, dispose }),
+  );
+  const presenting = quickLook('blob:report');
+  assert.equal(action(), 'preview');
+  unmount();
+  assert.equal(dispose.mock.callCount(), 1);
+  const changes = t.mock.method(action, 'set');
+  pending.reject(new Error('Could not present Quick Look'));
+  await presenting;
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(changes.mock.callCount(), 0);
+});
+
+function chat(t, bytes, intercept) {
+  const cleanups = [];
+  const effects = [];
+  let epoch = 1;
+  let active = true;
+  const data = Buffer.alloc(bytes, 7);
+  const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+  const reads = [];
+  const modules = {
+    nsh: {
+      signal,
+      effect: (fn) => {
+        effects.push(fn);
+        fn();
+      },
+      untracked: (fn) => fn(),
+      cleanup: (fn) => cleanups.push(fn),
+      Image: { getSize: async () => ({ width: 100, height: 80 }) },
+    },
+    './chat': {},
+    './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
+    '../bridge': {
+      async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
+        assert.equal(generation, epoch);
+        assert.equal(endpoint, 'agent');
+        assert.equal(method, 'attachmentImage');
+        reads.push([source.id, offset]);
+        const page = {
+          kind: 'ready',
+          source,
+          offset,
+          digest,
+          mimeType: 'image/png',
+          totalBytes: bytes,
+          data: data.subarray(offset, offset + 32768).toString('base64'),
+        };
+        await intercept?.(page);
+        return page;
+      },
+    },
+  };
+  const mod = { exports: {} };
+  run(mod, (name) => modules[name], crypto);
+  const preview = mod.exports.createAttachmentPreview(
+    'root',
+    'chat',
+    () => active,
+    () => epoch,
+  );
+  const refresh = effects.pop();
+  t.after(cleanups.pop());
+  function transition(row, rowFirst, shown) {
+    if (shown === undefined) epoch++;
+    else active = shown;
+    if (rowFirst) row.refresh();
+    refresh();
+    if (!rowFirst) row.refresh();
+  }
+  function mount(id) {
+    const image = preview.inlineImage(() => id);
+    const render = effects.pop();
+    let release = cleanups.pop();
+    return {
+      image,
+      unmount: () => release?.(),
+      refresh() {
+        release?.();
+        render();
+        release = cleanups.pop();
+      },
+    };
+  }
+  return { preview, mount, reads, data, transition };
+}
+
+test('rows and a tap share one verified paged read across recycling', async (t) => {
+  const gate = Promise.withResolvers();
+  const { preview, mount, reads, data } = chat(t, 65537, () => gate.promise);
+  const first = mount('shot');
+  const second = mount('shot');
+  const opened = preview.open(request('shot'));
+  first.unmount();
+  gate.resolve();
+  await opened;
+  assert.equal(first.image(), undefined);
+  const url = second.image().url;
+  assert.equal(preview.state().url, url);
+  second.unmount();
+  assert.deepEqual(Buffer.from(await preview.replyImage().blob.arrayBuffer()), data);
+  preview.close();
+  const again = mount('shot');
+  await setImmediate();
+  assert.equal(again.image().url, url);
+  assert.deepEqual(reads, [
+    ['shot', 0],
+    ['shot', 32768],
+    ['shot', 65536],
+  ]);
+});
+
+test('a full cache defers a mounted row until the last owner releases the bytes', async (t) => {
+  const { preview, mount, reads } = chat(t, 25 * 1024 * 1024);
+  const first = mount('first');
+  const waiting = mount('waiting');
+  await preview.open(request('first'));
+  await setImmediate();
+  const url = first.image().url;
+  assert.equal(waiting.image(), undefined);
+  first.unmount();
+  await setImmediate();
+  assert.equal(preview.state().url, url);
+  assert.equal(waiting.image(), undefined);
+  assert.ok(reads.every(([id, offset]) => id === 'first' || offset === 0));
+  preview.close();
+  await setImmediate();
+  assert.ok(waiting.image());
+  await assert.rejects(fetch(url));
+});
+
+test('a corrupt final page cannot populate either the row or preview cache', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { preview, mount, reads } = chat(t, 32769, (page) => {
+    if (page.offset) page.data = 'AA==';
+  });
+  const row = mount('bad');
+  await preview.open(request('bad'));
+  assert.match(warn.mock.calls[0].arguments[1].message, /digest mismatch/);
+  assert.equal(preview.state().kind, 'failed');
+  assert.equal(preview.replyImage(), undefined);
+  assert.equal(row.image(), undefined);
+  assert.deepEqual(reads, [
+    ['bad', 0],
+    ['bad', 32768],
+  ]);
+});
+
+for (const rowFirst of [true, false]) {
+  const order = rowFirst ? 'row first' : 'chat first';
+  test(`reconnecting discards late pages without replacing the new preview (${order})`, async (t) => {
+    const gate = Promise.withResolvers();
+    let count = 0;
+    const { preview, mount, transition, reads } = chat(t, 32769, () => {
+      if (++count === 1) return gate.promise;
+    });
+    const row = mount('shot');
+    const stale = preview.open(request('shot'));
+    transition(row, rowFirst);
+    await setImmediate();
+    const url = row.image().url;
+    await preview.open(request('shot'));
+    gate.resolve();
+    await stale;
+    assert.equal(row.image().url, url);
+    assert.equal(preview.state().url, url);
+    assert.equal(preview.replyImage().generation, 2);
+    assert.equal(reads.length, 3);
+  });
+
+  test(`a cached row reloads on reconnect and reactivation (${order})`, async (t) => {
+    const { preview, mount, transition, reads } = chat(t, 1);
+    const row = mount('shot');
+    await setImmediate();
+    const original = row.image().url;
+    transition(row, rowFirst);
+    await setImmediate();
+    const fresh = row.image().url;
+    assert.notEqual(fresh, original);
+    await assert.rejects(fetch(original));
+    await preview.open(request('shot'));
+    assert.equal(preview.state().url, fresh);
+    transition(row, rowFirst, false);
+    await setImmediate();
+    assert.equal(row.image(), undefined);
+    assert.equal(preview.state(), null);
+    await assert.rejects(fetch(fresh));
+    assert.equal(reads.length, 2);
+    transition(row, rowFirst, true);
+    await setImmediate();
+    assert.notEqual(row.image().url, fresh);
+    assert.equal(reads.length, 3);
+  });
+}
+
+test('a tap can displace a mounted thumbnail and unmount wakes it again', async (t) => {
+  const { preview, mount } = chat(t, 25 * 1024 * 1024);
+  const first = mount('first');
+  await setImmediate();
+  assert.ok(first.image());
+  const other = mount('other');
+  await preview.open(request('other'));
+  assert.equal(first.image(), undefined);
+  assert.equal(other.image().url, preview.state().url);
+  preview.close();
+  other.unmount();
+  await setImmediate();
+  assert.ok(first.image());
+});
+
+test('recycling during a suspended Host call drops obsolete rows instead of queuing more reads', async (t) => {
+  const gate = Promise.withResolvers();
+  const { mount, reads } = chat(t, 32769, () => gate.promise);
+  mount('old').unmount();
+  mount('skipped').unmount();
+  const visible = mount('visible');
+  assert.deepEqual(reads, [['old', 0]]);
+  gate.resolve();
+  await setImmediate();
+  assert.ok(visible.image());
+  assert.deepEqual(reads, [
+    ['old', 0],
+    ['visible', 0],
+    ['visible', 32768],
+  ]);
+});
+
+test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
+  const source = new URL('./attachments.ts', file);
+  const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
+  const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
+  const encoded = Promise.withResolvers();
+  const media = {
+    name: 'ScreenRecording_01-02-2026 12-34-56_1.mp4',
+    video: true,
+    load: async () => ({ duration: 3, thumbnail: null }),
+    encode: async () => {
+      throw Object.assign(new Error('too large'), { code: 'too_large' });
+    },
+    dispose: t.mock.fn(),
+  };
+  const picks = [media, { ...media, encode: () => encoded.promise }];
+  const uploaded = { id: 'movie-id', name: media.name, mimeType: clip.type, bytes: clip.size };
+  const image = new File(['png'], '3.png', { type: 'image/png' });
+  const photo = { id: 'photo-id', name: image.name, mimeType: image.type, bytes: image.size };
+  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
+    const record = name === image.name ? photo : uploaded;
+    assert.equal(name, record.name);
+    assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
+    return { kind: 'uploaded', attachment: { ...record, sessionId } };
+  });
+  const modules = {
+    nsh: {
+      signal,
+      host: { on() {} },
+      lifecycle: () => 'active',
+      cleanup() {},
+      effect: (fn) => fn(),
+      reduceMotion: () => true,
+      Picker: {
+        pickFiles: async () => [
+          {
+            file: null,
+            name: 'clip.mov',
+            type: 'video/quicktime',
+            size: 17 * 1024 ** 2,
+            status: 'tooLarge',
+          },
+          { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
+        ],
+      },
+    },
+    'maka/host': {
+      iosAttachments: {
+        scanAvailable: async () => false,
+        pickMedia: async () => [picks.shift()],
+        upload,
+      },
+    },
+    '../locale': { tr: (s) => s },
+    './hostPool': { showToast() {} },
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
+  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
+  const composer = createAttachmentComposer(
+    'host',
+    'chat',
+    () => true,
+    () => 1,
+    () => false,
+    () => undefined,
+  );
+  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+  await composer.pick('files');
+  await upload.mock.calls[0].result;
+  assert.equal(snapshot(), null);
+  assert.equal(composer.items()[0].reason, 'too_large');
+  composer.remove(composer.items()[0].key);
+  assert.deepEqual(snapshot(), [photo]);
+
+  await composer.pick('photos');
+  await setImmediate();
+  assert.equal(snapshot(), null);
+  assert.equal(composer.items()[1].reason, 'too_large');
+  assert.equal(media.dispose.mock.callCount(), 1);
+  assert.equal(upload.mock.callCount(), 1);
+  const key = composer.items()[1].key;
+  composer.recover(key);
+  await setImmediate();
+  assert.equal(snapshot(), null);
+  encoded.resolve(clip);
+  await setImmediate();
+  await upload.mock.calls[1].result;
+  assert.deepEqual(snapshot(), [photo, uploaded]);
+  composer.remove(key);
+  composer.remove(composer.items()[0].key);
+});

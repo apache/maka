@@ -24,6 +24,7 @@ import {
   keyboardFrame,
   safeAreaInsets,
   Scroll,
+  type ScrollRef,
   signal,
   Text,
   token,
@@ -41,6 +42,7 @@ import {
 import {
   hostQuery,
   watchHost,
+  onWatchAvailability,
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
@@ -68,6 +70,7 @@ let reviewSequence = 0;
 
 export function ReviewDetailScreen(props: {
   item: InboxItem;
+  active: () => boolean;
   onBack: () => void;
   onOpenConversation: (
     rootId: string,
@@ -111,20 +114,22 @@ export function ReviewDetailScreen(props: {
     const generation = connectionGeneration();
     if (generation === undefined) return;
     untracked(() => void refreshAuthoritativeRecord());
-    cleanup(
-      watchHost<AgentDeliveryPage>(
-        rootId,
-        generation,
-        'review:' + ++reviewSequence,
-        'watch',
-        { sessionId, after: 0 },
-        (page) => {
-          if (page.kind === 'interactions' && !liveRecord()?.outcome)
-            void refreshAuthoritativeRecord();
-        },
-        (cause) => console.warn('Could not watch review', cause),
-      ),
+    const input = { sessionId, after: 0 };
+    const stop = watchHost<AgentDeliveryPage>(
+      rootId,
+      generation,
+      'review:' + ++reviewSequence,
+      'watch',
+      input,
+      (page) => {
+        if (page.kind === 'events') input.after = page.nextAfter;
+        if (page.kind === 'interactions' && !liveRecord()?.outcome)
+          void refreshAuthoritativeRecord();
+      },
+      (cause) => console.warn('Could not watch review', cause),
     );
+    onWatchAvailability(stop.setAvailable, props.active);
+    cleanup(stop);
   });
   cleanup(() => {
     disposed = true;
@@ -146,8 +151,8 @@ export function ReviewDetailScreen(props: {
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
     if (isResolvedRemotely() || busy() || (questions() && !draft.canSubmit())) return;
-    const result = await respondInboxItem(props.item, payload);
-    if (result) {
+    const result = await respondInboxItem(props.item, payload, props.active);
+    if (result && props.active()) {
       const request = req();
       if (request?.kind === 'question' || request?.kind === 'form') {
         props.onBack();
@@ -190,12 +195,14 @@ export function ReviewDetailScreen(props: {
 
   function ReviewContent() {
     const insets = safeAreaInsets();
+    const detailsRef = signal<ScrollRef | undefined>(undefined);
     const actionsHeight = signal(0);
     const keyboardHeight = () => keyboardFrame().height;
     const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(ref) => detailsRef.set(ref)}
           testID="review-details"
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
@@ -331,6 +338,11 @@ export function ReviewDetailScreen(props: {
         <If when={showActions()}>
           <View
             testID="review-actions"
+            ios={{
+              scrollEdgeElement: detailsRef()
+                ? { scrollView: detailsRef()!, edge: 'bottom' }
+                : undefined,
+            }}
             onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
               ...glassSurfaceStyle(20),

@@ -19,7 +19,7 @@ use objc2_core_foundation::{
     CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext};
-use objc2_core_text::{CTFont, CTRun, kCTFontAttributeName};
+use objc2_core_text::{CTFont, CTRun, kCTBaselineOffsetAttributeName, kCTFontAttributeName};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSInteger, NSObject,
     NSObjectProtocol, NSRange, NSSet, NSString,
@@ -89,12 +89,18 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
             }
+            // The lines of a shifted run go with its glyphs.
+            let shift = attributes
+                .get(kCTBaselineOffsetAttributeName)
+                .and_then(|n| n.downcast::<CFNumber>().ok())
+                .and_then(|n| n.as_cgfloat())
+                .unwrap_or(0.0);
             let Some((left, width)) = run_visual_span(run, whole, &mut positions) else {
                 continue;
             };
             let x = line.origin.x + left;
             if let Some(color) = strike {
-                let y = line.origin.y + font.x_height() / 2.0;
+                let y = line.origin.y + shift + font.x_height() / 2.0;
                 stroke_decoration(cx, &color, style, x, y, width, thickness);
             }
             if let Some(color) = under {
@@ -109,7 +115,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                     &color,
                     style,
                     x,
-                    line.origin.y - below,
+                    line.origin.y + shift - below,
                     width,
                     thickness,
                 );
@@ -624,12 +630,12 @@ impl TextView {
         transition.running()
     }
 
-    /// One frame of the text's color transition at `now` (ms): draws the
-    /// text again in its next color, from the lines already laid out.
-    /// True while it runs.
+    /// One display frame of the text's color transition at `now` (ms):
+    /// draws the text again in its next color, from the lines already laid
+    /// out. True while it runs.
     pub(crate) fn step_color(&self, now: f64) -> bool {
         let mut transition = self.ivars().transition.borrow_mut();
-        if transition.step(now) {
+        if transition.step_frame(now) {
             self.setNeedsDisplay();
         }
         transition.running()

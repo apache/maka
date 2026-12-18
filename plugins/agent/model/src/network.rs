@@ -394,11 +394,37 @@ fn transient_io(kind: std::io::ErrorKind) -> bool {
     )
 }
 
+fn transient_h2(error: &h2::Error) -> bool {
+    if let Some(io) = error.get_io() {
+        return transient_io(io.kind());
+    }
+    error.is_remote()
+        && matches!(
+            error.reason(),
+            Some(
+                h2::Reason::NO_ERROR
+                    | h2::Reason::INTERNAL_ERROR
+                    | h2::Reason::REFUSED_STREAM
+                    | h2::Reason::CANCEL
+                    | h2::Reason::ENHANCE_YOUR_CALM
+            )
+        )
+}
+
 fn transport_cause(mut error: &(dyn std::error::Error + 'static)) -> (bool, String) {
     let mut transient = false;
     loop {
         if let Some(error) = error.downcast_ref::<hyper::Error>() {
-            transient |= error.is_closed() || error.is_incomplete_message();
+            transient |= error.is_closed() || error.is_incomplete_message() || error.is_timeout();
+        }
+        // h2::Error does not implement Error::source(), so inspect its inner I/O
+        // and peer reset/GOAWAY causes directly before the chain terminates.
+        if let Some(h2_error) = error.downcast_ref::<h2::Error>() {
+            transient |= transient_h2(h2_error);
+            if let Some(inner) = h2_error.get_io().and_then(std::io::Error::get_ref) {
+                error = inner;
+                continue;
+            }
         }
         let next = if let Some(io) = error.downcast_ref::<std::io::Error>() {
             transient |= transient_io(io.kind());
@@ -456,5 +482,286 @@ pub(super) fn failure(error: reqwest::Error) -> Error {
         ))
     } else {
         Error::Adapter(format!("model HTTP request failed: {detail}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const FRAME_DATA: u8 = 0x00;
+    const FRAME_HEADERS: u8 = 0x01;
+    const FRAME_RST_STREAM: u8 = 0x03;
+    const FRAME_SETTINGS: u8 = 0x04;
+    const FRAME_PING: u8 = 0x06;
+    const FLAG_END_STREAM: u8 = 0x01;
+    const FLAG_ACK: u8 = 0x01;
+    const FLAG_END_HEADERS: u8 = 0x04;
+
+    async fn read_h2_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+        let mut header = [0u8; 9];
+        if stream.read_exact(&mut header).await.is_err() {
+            return None;
+        }
+        let len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | (header[2] as usize);
+        let kind = header[3];
+        let flags = header[4];
+        let stream_id = u32::from_be_bytes([header[5] & 0x7f, header[6], header[7], header[8]]);
+        let mut payload = vec![0u8; len];
+        if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+            return None;
+        }
+        Some((kind, flags, stream_id, payload))
+    }
+
+    async fn write_h2_frame(
+        stream: &mut TcpStream,
+        kind: u8,
+        flags: u8,
+        stream_id: u32,
+        payload: &[u8],
+    ) {
+        let len = payload.len();
+        let mut header = [0u8; 9];
+        header[0] = ((len >> 16) & 0xff) as u8;
+        header[1] = ((len >> 8) & 0xff) as u8;
+        header[2] = (len & 0xff) as u8;
+        header[3] = kind;
+        header[4] = flags;
+        header[5..9].copy_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        stream.write_all(&header).await.unwrap();
+        if !payload.is_empty() {
+            stream.write_all(payload).await.unwrap();
+        }
+    }
+
+    async fn accept_h2_stream_and_open_200(stream: &mut TcpStream) -> u32 {
+        let mut preface = [0u8; 24];
+        stream.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, H2_PREFACE);
+        write_h2_frame(stream, FRAME_SETTINGS, 0, 0, &[]).await;
+        loop {
+            let (kind, flags, stream_id, _payload) = read_h2_frame(stream).await.unwrap();
+            match kind {
+                FRAME_SETTINGS if flags & FLAG_ACK == 0 => {
+                    write_h2_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await;
+                }
+                FRAME_HEADERS => {
+                    // HPACK static indexed header :status: 200 (0x88); leave stream open.
+                    write_h2_frame(stream, FRAME_HEADERS, FLAG_END_HEADERS, stream_id, &[0x88])
+                        .await;
+                    return stream_id;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_keepalive_detects_silent_peer_after_client_drop_and_maps_to_network_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _stream_id = accept_h2_stream_and_open_200(&mut stream).await;
+            std::future::pending::<()>().await;
+        });
+
+        let connections = maka_network::ConnectionTasks::default();
+        let client = connections
+            .client_builder(maka_network::Policy::default().client_builder())
+            .http2_prior_knowledge()
+            .http2_keep_alive_interval(Duration::from_millis(40))
+            .http2_keep_alive_timeout(Duration::from_millis(60))
+            .build()
+            .unwrap();
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get(format!("http://{addr}/v1/responses")).send(),
+        )
+        .await
+        .expect("headers timeout")
+        .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        drop(client);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .expect("silent H2 peer must time out via keepalive PING after client drop")
+            .expect_err("silent H2 peer must fail");
+        assert!(matches!(
+            failure(err),
+            Error::Provider(ref pf)
+                if pf.reason() == ProviderFailureReason::Network && pf.replay_safe()
+        ));
+        drop(response);
+        connections.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http2_keepalive_ping_ack_keeps_slow_stream_alive_after_client_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let server_pings = pings.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let stream_id = accept_h2_stream_and_open_200(&mut stream).await;
+            while let Some((kind, flags, _sid, payload)) = read_h2_frame(&mut stream).await {
+                if kind == FRAME_PING && flags & FLAG_ACK == 0 {
+                    write_h2_frame(&mut stream, FRAME_PING, FLAG_ACK, 0, &payload).await;
+                    if server_pings.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        write_h2_frame(&mut stream, FRAME_DATA, FLAG_END_STREAM, stream_id, b"ok")
+                            .await;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let connections = maka_network::ConnectionTasks::default();
+        let client = connections
+            .client_builder(maka_network::Policy::default().client_builder())
+            .http2_prior_knowledge()
+            .http2_keep_alive_interval(Duration::from_millis(40))
+            .http2_keep_alive_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get(format!("http://{addr}/v1/responses")).send(),
+        )
+        .await
+        .expect("headers timeout")
+        .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        drop(client);
+
+        let body = tokio::time::timeout(Duration::from_secs(2), response.text())
+            .await
+            .expect("H2 PING ACK stream timed out")
+            .expect("H2 PING ACK keeps stream alive");
+        assert_eq!(body, "ok");
+        assert!(
+            pings.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 H2 PING frames, got {}",
+            pings.load(Ordering::SeqCst)
+        );
+        connections.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http2_peer_reset_classification_distinguishes_transient_and_protocol_errors() {
+        for (reason_code, expect_retryable) in [
+            (u32::from(h2::Reason::INTERNAL_ERROR), true),
+            (u32::from(h2::Reason::PROTOCOL_ERROR), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let stream_id = accept_h2_stream_and_open_200(&mut stream).await;
+                write_h2_frame(
+                    &mut stream,
+                    FRAME_RST_STREAM,
+                    0,
+                    stream_id,
+                    &reason_code.to_be_bytes(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+
+            let connections = maka_network::ConnectionTasks::default();
+            let client = connections
+                .client_builder(maka_network::Policy::default().client_builder())
+                .http2_prior_knowledge()
+                .build()
+                .unwrap();
+            let mut response = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.get(format!("http://{addr}/v1/responses")).send(),
+            )
+            .await
+            .expect("headers timeout")
+            .unwrap();
+            drop(client);
+
+            let err = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+                .await
+                .expect("reset timeout")
+                .expect_err("peer RST_STREAM must fail");
+            let classified = failure(err);
+            assert_eq!(
+                matches!(
+                    classified,
+                    Error::Provider(ref pf) if pf.reason() == ProviderFailureReason::Network
+                ),
+                expect_retryable,
+                "reason_code={reason_code}, classified={classified:?}"
+            );
+            drop(response);
+            connections.close().await;
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_local_upload_failure_is_not_misclassified_as_transient_network_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; 24];
+            stream.read_exact(&mut preface).await.unwrap();
+            write_h2_frame(&mut stream, FRAME_SETTINGS, 0, 0, &[]).await;
+            while let Some((kind, flags, _sid, _payload)) = read_h2_frame(&mut stream).await {
+                if kind == FRAME_SETTINGS && flags & FLAG_ACK == 0 {
+                    write_h2_frame(&mut stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await;
+                }
+            }
+        });
+
+        let connections = maka_network::ConnectionTasks::default();
+        let client = connections
+            .client_builder(maka_network::Policy::default().client_builder())
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let failing_body = reqwest::Body::wrap_stream(futures_util::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local attachment read failed",
+            ))
+        }));
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .post(format!("http://{addr}/v1/responses"))
+                .body(failing_body)
+                .send(),
+        )
+        .await
+        .expect("upload failure timeout")
+        .expect_err("local upload failure must error");
+        assert!(
+            matches!(failure(err), Error::Adapter(_)),
+            "local upload reset must remain non-retryable"
+        );
+        drop(client);
+        connections.close().await;
+        server.abort();
     }
 }

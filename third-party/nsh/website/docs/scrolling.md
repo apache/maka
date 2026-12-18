@@ -16,6 +16,8 @@ Use a scroll view for content of a known, moderate size: a settings page, a form
 
 A scroll view is the viewport; its children are the content. The viewport needs a size from its parent (usually `flex: 1`, `.flex_1()`), and the content is laid out at the viewport's width (vertical) or height (horizontal) and as long as it needs to be.
 
+On native desktops, Home and End jump directly to the top or bottom of a vertical document when the destination is more than three viewports away. Shorter moves animate when motion is enabled.
+
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
@@ -257,7 +259,7 @@ Lists take the same snapping props, which makes them the better choice for a lon
 | `onScrollDragEnd` | `.on_scroll_drag_end(..)` | `{ offset }` | The user lifted the finger. |
 | `onMomentumStart` | `.on_momentum_start(..)` | `{ offset }` | The glide after a fling started. |
 | `onMomentumEnd` | `.on_momentum_end(..)` | `{ offset }` | The glide ended (also when a new drag catches it). |
-| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | A user scroll came to rest: after the glide, or at the end of a drag without one. |
+| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (not on iOS, where UIKit reports no end for them). |
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
 
@@ -419,7 +421,7 @@ let reload = move || {
 scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 ```
 
-On iOS the control is UIRefreshControl; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
+On iOS the control is UIRefreshControl; on Android it is Material's swipe-to-refresh indicator, a spinner on a disc that comes down over the content while the content stays in place; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
 
 ### An indicator of your own
 

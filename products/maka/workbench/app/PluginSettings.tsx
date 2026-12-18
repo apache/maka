@@ -27,8 +27,8 @@ import type {
   SettingValue,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
-import { desktopLeaseHost } from './desktopLeaseHost';
-import { C, captionTextStyle, fontWeights, ink, PILL, radius } from './ui';
+import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
+import { C, captionTextStyle, fontWeights } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { entryLabel, groupEnabledState } from './pluginGrouping';
 import {
@@ -64,9 +64,8 @@ import {
   SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
+  SettingsTabs,
   SettingsTextArea,
-  settingsColumnStyle,
-  settingsInset,
 } from './SettingsPage';
 
 const terminal = platform.idiom === 'terminal';
@@ -96,44 +95,15 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
         when={owner.selected()}
         else={
           <View style={{ flex: 1, minHeight: 0 }}>
-            <View
-              style={{
-                ...settingsColumnStyle(),
-                paddingBottom: terminal ? 16 : 4,
-              }}
-            >
-              <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    gap: terminal ? 4 : 2,
-                    ...(terminal
-                      ? {}
-                      : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
-                  }}
-                >
-                  <Each<readonly [PluginSettingsTab, string]>
-                    of={[
-                      ['installed', tr('Installed')],
-                      ['marketplace', tr('Marketplace')],
-                    ]}
-                    key={([id]) => id}
-                  >
-                    {(item) => {
-                      const active = () => owner.tab() === item()[0];
-                      return (
-                        <SettingsButton
-                          label={item()[1]}
-                          selected={active()}
-                          tone={active() ? undefined : 'quiet'}
-                          onPress={() => owner.setTab(item()[0])}
-                        />
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </View>
+            <SettingsTabs<PluginSettingsTab>
+              items={[
+                { key: 'installed', label: tr('Installed') },
+                { key: 'marketplace', label: tr('Marketplace') },
+              ]}
+              value={owner.tab()}
+              accessibilityLabel={tr('Plugins')}
+              onChange={owner.setTab}
+            />
             <If
               when={owner.tab() === 'marketplace'}
               else={
@@ -339,6 +309,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
     const items: { instance: ManagedInstance; cap: DesktopCapability; key: string }[] = [];
     for (const member of members()) {
       for (const cap of member.desktopCapabilities ?? []) {
+        if (!desktopCapabilitySupported(cap)) continue;
         items.push({
           instance: member,
           cap,

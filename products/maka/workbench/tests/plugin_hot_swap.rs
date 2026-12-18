@@ -173,3 +173,25 @@ fn prepare_reload_rejection_preserves_active_plugin_without_destroying_it() {
     app.wait_for("text:summary:reloads=0:roots=1:stages=1")
         .unwrap();
 }
+
+#[test]
+fn startup_preload_activates_only_boot_chain_and_never_scoped_remote_roots() {
+    let mut app = hot_swap_app();
+    app.wait_for("text:root:1").unwrap();
+
+    app.press("role:button[Mount Scoped Remote]").unwrap();
+    app.wait_for("text:scoped:ready=yes:loads=0:active=")
+        .unwrap();
+
+    app.press("role:button[Mount Preload Boot]").unwrap();
+    app.wait_for("text:boot:ready=yes:loads=3:active=comp,conv,root")
+        .unwrap();
+
+    // Re-check scoped after boot completes its full async load+activate chain so any delayed
+    // preload request from scoped.adopt() would already have incremented loads/activations.
+    assert_eq!(
+        app.screen()
+            .matches("text:scoped:ready=yes:loads=0:active="),
+        Ok(true),
+    );
+}

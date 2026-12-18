@@ -90,13 +90,13 @@ function Card(props: { block(): NonNullable<ReturnType<typeof readThemeBlock>> }
       <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
         {props.block().name ?? lookLabel(look().base)}
       </Text>
-      <If when={width() >= sideBySide} else={<Specimen look={look} compact />}>
+      <If when={width() >= sideBySide} else={<Specimen look={look} />}>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Specimen look={look} compact dark={false} />
+            <Specimen look={look} dark={false} />
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Specimen look={look} compact dark />
+            <Specimen look={look} dark />
           </View>
         </View>
       </If>

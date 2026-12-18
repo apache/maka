@@ -290,6 +290,13 @@ microphone and the system's speech recognizer, whose transcript reaches the app.
 `"audio": true` lets the app make sound ([`Sound` and `AudioPlayer`](../modules/nsh.md#sound)). A remote source also
 needs a `network` grant for its host.
 
+### `mediaLibrary`
+
+`"mediaLibrary": true` lets image, video and sound sources name Android MediaStore items (`content://media/…`), such as
+the photos and videos a gallery app lists. Android still checks the app's own media permission (`READ_MEDIA_*`) for
+each item, so this grants nothing the system has not. Other `content://` providers stay refused: they can expose other
+apps' files. An app without `capabilities` can already load these items.
+
 ### `notifications`
 
 `"notifications": true` lets the app show system notifications and set its icon's badge
@@ -335,7 +342,7 @@ for every kind but overlays, or an object that narrows it:
 | Key | Type | Description |
 |---|---|---|
 | `kinds` | `string[]` | The kinds it may open: `"normal"`, `"dialog"`, `"panel"`, `"popup"`, `"overlay"`. Missing: every kind but `"overlay"`. |
-| `levels` | `string[]` | The levels its windows may float at: `"normal"`, `"floating"`, `"aboveDock"`, `"desktopIcon"`. Missing: every level. |
+| `levels` | `string[]` | The levels its windows may use. An empty or omitted list grants `"normal"`, `"floating"`, `"aboveDock"` and `"desktopIcon"`. Grant `"screenSaver"` by listing it explicitly. |
 | `max` | `number` | How many windows of its own may be open at once, the first window included. Missing: any number. |
 | `overlay` | `boolean` | Overlays and click-through windows (`pointerEvents: "none"` or `"box-none"`). Never granted unless declared, also for an app without `"capabilities"`. |
 

@@ -52,6 +52,7 @@ use nsh_core::{
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
         modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion,
+        transition_payload,
     },
 };
 use rustc_hash::FxHashMap;
@@ -105,6 +106,32 @@ fn set_frame(view: &NshView, frame: Bounds<Points>) {
     let changed = std::mem::replace(&mut view.state_mut().frame, frame) != frame;
     if changed {
         view.moved();
+    }
+}
+
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
     }
 }
 
@@ -247,7 +274,7 @@ fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
         let previous = dc.GetTarget().ok();
         dc.SetTarget(&list);
         dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd()).as_ref());
+        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd(), scale).as_ref());
         dc.BeginDraw();
         dc.SetTransform(&Matrix3x2::identity());
         let drawn = match DrawCx::new(&gfx, scale, dark, surface.now()) {
@@ -398,12 +425,17 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self, surface: &Surface) {
-        let (w, h) = {
-            let f = self.view.state().frame;
-            (f.size.width.0, f.size.height.0)
+        let ((w, h), opaque) = {
+            let st = self.view.state();
+            (
+                (st.frame.size.width.0, st.frame.size.height.0),
+                st.background().0 & 0xff == 0xff,
+            )
         };
         // `contentBackground={false}`: none, so what is under the stack shows through.
-        let (w, h) = if self.config.content_background {
+        // An opaque background on the screen itself hides screens below it without
+        // covering the screen's own background or borders.
+        let (w, h) = if self.config.content_background && !opaque {
             (w, h)
         } else {
             (0.0, 0.0)
@@ -598,9 +630,9 @@ impl Motion {
     /// upper side, the views at rest.
     fn add_overlay(&mut self, surface: &Surface, shader: &nsh_core::NavShader) {
         // Without a GPU device it keeps its own motion.
-        if surface.shader_renderer().is_none() {
+        let Some(renderer) = surface.shader_renderer() else {
             return;
-        }
+        };
         let rest = |v: &NshView| {
             set_shift(v, (0.0, 0.0));
             set_fade(v, 1.0);
@@ -657,16 +689,13 @@ impl Motion {
         ) else {
             return;
         };
-        let Some(item) = crate::shader::NavItem::new(
-            surface,
+        let item = Rc::new(crate::shader::NavItem::new(
+            renderer,
             &shader.layer,
             (lower, top),
             shader.duration,
             reverse,
-        ) else {
-            return;
-        };
-        let item = Rc::new(item);
+        ));
         let frame = host.state().frame;
         let layer = layer_view();
         set_frame(
@@ -840,6 +869,7 @@ impl Nav {
 
     fn end(&mut self, surface: &Surface, motion: Motion) {
         Self::apply(surface, &motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Push { stack, dim, .. } => {
                 if let Some(dim) = dim {
@@ -921,6 +951,7 @@ impl Nav {
         mut motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         Self::apply(surface, &motion, 0.0);
         if let Some(shader) = shader {
             motion.add_overlay(surface, shader);
@@ -1027,6 +1058,11 @@ impl Nav {
         // does not (`"none"`: at once).
         let own = screen_motion(animation, reduce_motion(surface));
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1136,7 +1172,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1600,6 +1640,9 @@ pub(crate) fn device_lost(surface: &Rc<Surface>) {
 
 /// `NavShader`: how page or dialog `id` comes and goes through a shader.
 pub(crate) fn nav_shader(surface: &Rc<Surface>, id: NodeId, shader: Option<nsh_core::NavShader>) {
+    if shader.is_some() {
+        let _ = surface.shader_renderer();
+    }
     let mut nav = surface.nav.borrow_mut();
     // A new page or dialog may take a deleted one's id: its shader stays.
     nav.deleted.retain(|&d| d != id);
@@ -1650,26 +1693,40 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     m.closed = false;
     m.reported = Reported::default();
     // Escape asks the modal to close: the keyboard is the window's.
-    crate::native::take_keyboard(surface);
+    crate::native::take_keyboard(surface, window);
     let host = modal_host(surface, &nav.modals[&id].config);
     view.insert_before(host.as_ref().unwrap_or(&surface.root), None);
     if let Some(m) = nav.modals.get_mut(&id) {
         m.host = host;
     }
     nav.order.push(id);
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     // Animated in at the end of the batch, with the options it brings
     // (until then it does not show).
     if nav.modals[&id].config.animation != ModalAnimation::None {
         set_fade(view, 0.0);
     }
-    nav.presenting.push(id);
 }
 
 /// Where the keyboard focus may go (Tab): the newest modal, else the whole
 /// surface.
 pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     surface.nav.borrow().focus_scope(surface)
+}
+
+/// The newest modal presented in window `window` (`ROOT_ID`: the main
+/// one): what the window's accessibility tree is limited to while it is
+/// open, as its keyboard focus is.
+pub(crate) fn modal_of(surface: &Surface, window: NodeId) -> Option<NshView> {
+    let host = if window == ROOT_ID {
+        None
+    } else {
+        Some(crate::app_window::root_view(surface, window)?.id())
+    };
+    let nav = surface.nav.try_borrow().ok()?;
+    let id = nav.newest(host)?;
+    nav.modals.get(&id)?.view.clone()
 }
 
 /// Whether `view` is within the active modal scope of the window it is in

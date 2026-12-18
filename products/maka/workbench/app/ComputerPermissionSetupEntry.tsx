@@ -19,7 +19,6 @@
 import { mount, View, Text, signal, host as shell } from 'nsh';
 import { Window } from 'nsh/desktop';
 import type { LanguagePreference } from '../../../../packages/plugin-sdk/src/index.js';
-import { TITLE_BAR_HEIGHT } from './chrome';
 import { createHost, HostProvider, uiHost } from './host';
 import { initializeAppearance } from './appearance';
 import { applyLanguagePreference, tr } from './locale';
@@ -125,25 +124,19 @@ function ComputerPermissionSetupEntry() {
   if (!owner?.sessionId || !owner.requestId)
     throw new Error('Missing system permission request identity.');
   return (
-    <Window
-      id="main"
-      title={tr('permissionSetup.title')}
-      titleBar={{ style: 'hidden', height: TITLE_BAR_HEIGHT }}
-    >
+    <Window id="main" title={tr('permissionSetup.title')} titleBar={{ style: 'hidden', height: 0 }}>
       <HostProvider value={host}>
-        <View class="flex-1 min-h-0" style={{ backgroundColor: C.background }}>
-          <ComputerPermissionSetup
-            client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
-            request={owner.request}
-            presentation="window"
-            remote={owner.remote}
-            remoteComputer={owner.computer ?? undefined}
-            nativeApplicationDrag={params.nativeApplicationDrag === true}
-            onClose={async () => {
-              await shell.call('computerPermissions.close');
-            }}
-          />
-        </View>
+        <ComputerPermissionSetup
+          client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
+          request={owner.request}
+          presentation="window"
+          remote={owner.remote}
+          remoteComputer={owner.computer ?? undefined}
+          nativeApplicationDrag={params.nativeApplicationDrag === true}
+          onClose={async () => {
+            await shell.call('computerPermissions.close');
+          }}
+        />
       </HostProvider>
     </Window>
   );

@@ -17,10 +17,44 @@
  * under the License.
  */
 
+/// <reference path="./share.d.ts" />
+/// <reference path="./speech.d.ts" />
+
 import 'maka/host';
+import 'nsh';
+
+declare module 'nsh' {
+  interface InputRef {
+    command(name: 'appendParagraph', text: string): void;
+  }
+}
 
 declare module 'maka/host' {
+  export interface MediaPick {
+    readonly video: boolean;
+    readonly name: string;
+    load(): Promise<{ name: string } | { duration: number; thumbnail: string | null }>;
+    encode(): Promise<Blob>;
+    shareOriginal(): Promise<void>;
+    dispose(): void;
+  }
   export const iosAttachments: {
+    pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
+    playback(
+      blobUrl: string,
+      mimeType: string,
+    ): Promise<{ readonly path: string; dispose(): void }>;
+    documentPreview(
+      mimeType: string,
+      name: string,
+    ): {
+      present(blobUrl: string): Promise<void>;
+      dispose(): void;
+    } | null;
+    share(blobUrl: string, name: string): Promise<void>;
+    scanAvailable(): Promise<boolean>;
+    scanDocument(): Promise<File | null>;
+    cancelScan(): void;
     upload(
       rootId: string,
       generation: number,
@@ -31,5 +65,6 @@ declare module 'maka/host' {
     ): Promise<import('./state/attachments').UploadResult>;
     cancel(attemptId: string): void;
     cancelBeforeConfirm(attemptId: string): void;
+    exportText(format: 'md' | 'txt', text: string): Promise<boolean>;
   };
 }

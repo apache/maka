@@ -18,9 +18,19 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, platform, signal } from 'nsh';
+import { Canvas, Text, View, effect, platform, signal } from 'nsh';
+import { useHost } from './host';
+import { settingsValue } from './settingsOperations';
+import type {
+  RemoteModelSharingPolicy,
+  SettingsAssistantPreferences,
+  SettingsPreferencesUpdated,
+} from '../../../../packages/plugin-sdk/src/generated/runtime';
+import { ServerUpdates } from './ServerUpdates';
+import { HostUpdates } from './HostUpdates';
 import { SettingsSkeleton } from './Loading';
-import { messageDateTime, tr } from './locale';
+import { messageDateTime } from './localDayClock';
+import { tr } from './locale';
 import {
   RowLine,
   SettingsBody,
@@ -42,7 +52,123 @@ import {
   type RemoteAccessSettingsOwner,
   type ServerScope,
 } from './remoteAccessSettingsState';
-import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
+import { C, captionTextStyle, fontWeights, fontSizes, radius } from './ui';
+
+function normalizeSharingPolicy(
+  raw: RemoteModelSharingPolicy | null | undefined,
+): Required<RemoteModelSharingPolicy> {
+  return {
+    enabled: Boolean(raw?.enabled),
+    allowCoLocated: raw?.allowCoLocated ?? true,
+    shareExternalAgents: raw?.shareExternalAgents ?? true,
+  };
+}
+
+function RemoteModelSharingSection() {
+  const host = useHost();
+  const loading = signal(true);
+  const saving = signal(false);
+  const error = signal<string | null>(null);
+  const revision = signal<number | null>(null);
+  const policy = signal<Required<RemoteModelSharingPolicy>>(normalizeSharingPolicy(undefined));
+  let alive = true;
+  const load = async () => {
+    try {
+      const prefs = (await host.query(
+        'settings',
+        'assistantPreferences',
+        {},
+      )) as SettingsAssistantPreferences;
+      if (!alive) return;
+      revision.set(prefs.revision);
+      policy.set(normalizeSharingPolicy(prefs.remoteModelSharing));
+      error.set(null);
+    } catch (reason) {
+      if (alive) error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (alive) loading.set(false);
+    }
+  };
+  effect(() => {
+    alive = true;
+    void load();
+    return () => {
+      alive = false;
+    };
+  });
+  const update = async (patch: Partial<Required<RemoteModelSharingPolicy>>) => {
+    if (saving()) return;
+    saving.set(true);
+    error.set(null);
+    try {
+      if (revision() === null) await load();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const rev = revision();
+        if (rev === null) return;
+        const next: Required<RemoteModelSharingPolicy> = { ...policy(), ...patch };
+        const { reply } = await host.settingsMutation('settings', 'updateAssistantPreferences', {
+          expectedRevision: rev,
+          mutation: { kind: 'remote_model_sharing', value: next },
+        });
+        const res = settingsValue(reply) as SettingsPreferencesUpdated;
+        if (!alive) return;
+        if (res.kind === 'committed') {
+          revision.set(res.revision);
+          policy.set(next);
+          return;
+        }
+        if (res.kind === 'revision_conflict') {
+          await load();
+          continue;
+        }
+        error.set(tr('Could not update model sharing settings.'));
+        return;
+      }
+      error.set(tr('Could not update model sharing settings.'));
+    } catch (reason) {
+      if (alive) error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (alive) saving.set(false);
+    }
+  };
+  return (
+    <SettingsSection
+      title={tr('Model & external agent sharing')}
+      note={tr(
+        'Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.',
+      )}
+    >
+      <If when={error()}>{(msg) => <SettingsProblem message={msg()} />}</If>
+      <SettingsSwitch
+        label={tr('Share models with peer computers')}
+        description={tr(
+          'Let enrolled Maka Server computers use this computer’s model connections without copying credentials.',
+        )}
+        checked={Boolean(policy().enabled)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ enabled: !policy().enabled })}
+      />
+      <SettingsSwitch
+        label={tr('Share external agents')}
+        description={tr(
+          'Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.',
+        )}
+        checked={Boolean(policy().shareExternalAgents)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ shareExternalAgents: !policy().shareExternalAgents })}
+      />
+      <SettingsSwitch
+        label={tr('Share with co-located local peers (WSL)')}
+        description={tr(
+          'Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.',
+        )}
+        checked={Boolean(policy().allowCoLocated)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ allowCoLocated: !policy().allowCoLocated })}
+      />
+    </SettingsSection>
+  );
+}
 
 type Props = { owner: RemoteAccessSettingsOwner };
 const shortPeerId = (id: string) => (id.length > 12 ? id.slice(0, 8) + '…' + id.slice(-4) : id);
@@ -59,6 +185,16 @@ export function RemoteAccessSettings({ owner }: Props) {
       }
     >
       <RemoteAccessForm owner={owner} />
+      <If when={owner.updateSelection()}>
+        {(selection) => (
+          <HostUpdates
+            name={selection().computer.displayName}
+            rootId={selection().computer.rootId}
+            send={(request) => owner.hostUpdate(selection(), request)}
+            close={() => owner.updateSelection.set(null)}
+          />
+        )}
+      </If>
       <If when={owner.confirming() && !owner.discarding.asking()}>
         <SettingsConfirm
           title={tr('Revoke access for {device}?', {
@@ -240,6 +376,8 @@ function RemoteAccessForm({ owner }: Props) {
           </SettingsSection>
         </SettingsAnchor>
 
+        <RemoteModelSharingSection />
+
         <If when={mode() === 'builtin'}>
           <BuiltinServerSection owner={owner} />
           <If when={owner.builtinStatus()?.state === 'running'}>
@@ -250,8 +388,56 @@ function RemoteAccessForm({ owner }: Props) {
         <If when={mode() === 'join'}>
           <JoinServerSection owner={owner} />
           <If when={owner.fleetServer()?.serverUrl}>
+            <ExternalServerUpdates owner={owner} />
             <ServerMembersSection owner={owner} scope="external" />
           </If>
+        </If>
+
+        <If when={live().serverDevices}>
+          {(roster) => (
+            <SettingsSection
+              title={tr('Server devices')}
+              note={tr('Changes apply only to this computer.')}
+            >
+              <If when={roster().error}>
+                <SettingsRow
+                  label={tr('Error')}
+                  description={roster().error ?? undefined}
+                  tone="danger"
+                />
+              </If>
+              <If when={roster().devices.length === 0}>
+                <SettingsRow label={tr('No devices enrolled.')} tone="muted" />
+              </If>
+              <Each of={roster().devices} key={(device) => device.peerId}>
+                {(device) => (
+                  <SettingsSwitch
+                    label={device().name}
+                    status={
+                      device().allowedOnHost && !device().grantApplied
+                        ? tr('Waiting for Server sync…')
+                        : undefined
+                    }
+                    accessibilityLabel={tr('Allow access to this computer for {device}', {
+                      device: device().name,
+                    })}
+                    checked={device().allowedOnHost}
+                    disabled={owner.anyBusy() || !!owner.loadError()}
+                    onPress={() =>
+                      void owner.setServerDeviceAccess(
+                        roster().rosterId,
+                        device().peerId,
+                        !device().allowedOnHost,
+                      )
+                    }
+                  />
+                )}
+              </Each>
+            </SettingsSection>
+          )}
+        </If>
+        <If when={owner.actionError() && !owner.confirming()}>
+          <SettingsProblem message={owner.actionError()} />
         </If>
 
         <SettingsSection title={tr('Direct P2P & manual connection')}>
@@ -398,10 +584,6 @@ function RemoteAccessForm({ owner }: Props) {
                 )}
               </Each>
             </If>
-            <If when={owner.actionError() && !owner.confirming()}>
-              <SettingsRow label={tr('Error')} description={owner.actionError()} tone="danger" />
-            </If>
-
             <If when={mode() === 'off'}>
               <Pairing owner={owner} />
             </If>
@@ -624,13 +806,50 @@ function BuiltinServerSection({ owner }: Props) {
               />
             </If>
             <If when={form()!.bindMode !== 'localOnly'}>
+              <If
+                when={live()!.state === 'running' && (live()!.reachableAddresses?.length ?? 0) > 0}
+              >
+                <SettingsRow
+                  label={tr('Reachable addresses')}
+                  detail={
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        marginTop: 2,
+                      }}
+                    >
+                      <Each of={live()!.reachableAddresses ?? []} key={(a) => a.url}>
+                        {(addr) => (
+                          <Text
+                            style={{
+                              ...captionTextStyle,
+                              color: C.secondary,
+                              backgroundColor: C.cardRaised,
+                              borderRadius: radius(6),
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {`${addr().kind === 'lan' ? tr('LAN') : addr().kind === 'vpn' ? tr('VPN') : addr().kind === 'public' ? tr('Public') : tr('Custom')} · ${addr().host}`}
+                          </Text>
+                        )}
+                      </Each>
+                    </View>
+                  }
+                />
+              </If>
               <SettingsInput
-                label={tr('Advertise hostname or IP (optional)')}
-                description={tr('Public hostname or IP shared in invite links and relay routes.')}
-                placeholder="mac.tailnet.ts.net"
-                value={form()!.advertiseHost}
+                label={tr('Additional addresses (optional)')}
+                description={tr(
+                  'Extra VPN IPs or domains bundled into invitations and certificates.',
+                )}
+                placeholder="100.64.0.10, maka.example.com"
+                value={form()!.extraHosts}
                 disabled={disabled()}
-                change={(advertiseHost) => owner.setBuiltinAdvertiseHost(advertiseHost)}
+                change={(extraHosts) => owner.setBuiltinExtraHosts(extraHosts)}
               />
             </If>
 
@@ -965,18 +1184,7 @@ function BuiltinServerSection({ owner }: Props) {
                   }
                   change={(quicPort) => owner.editBuiltin({ quicPort })}
                 />
-                <If when={form()!.tlsMode === 'auto'}>
-                  <SettingsInput
-                    label={tr('Extra TLS SANs')}
-                    description={tr(
-                      'Comma-separated extra DNS names or IP addresses embedded in the self-signed certificate.',
-                    )}
-                    placeholder="mac.local, 100.64.0.10"
-                    value={form()!.tlsSans}
-                    disabled={disabled()}
-                    change={(tlsSans) => owner.editBuiltin({ tlsSans })}
-                  />
-                </If>
+
                 <SettingsSelect
                   label={tr('Relay auth token')}
                   description={tr('Optional Bearer token required by HTTPS relay clients.')}
@@ -1189,7 +1397,7 @@ function JoinServerSection({ owner }: Props) {
         </If>
         <SettingsInput
           label={tr('Computer name (optional)')}
-          placeholder="MacBook Pro"
+          placeholder={owner.status()?.localComputerName}
           value={owner.joinDisplayName()}
           disabled={owner.joinBusy()}
           change={owner.setJoinDisplayName}
@@ -1254,18 +1462,48 @@ function JoinServerSection({ owner }: Props) {
   );
 }
 
+function ExternalServerUpdates({ owner }: Props) {
+  const connection = signal<string | null>(null);
+  effect(() => {
+    const directory = owner.directoryFor('external');
+    if (directory) connection.set(directory.instanceId);
+  });
+  return (
+    <Each of={connection() ? [connection()!] : []} key={(id) => id}>
+      {(id) => (
+        <ServerUpdates
+          send={(request) => owner.serverUpdate(id(), request)}
+          classify={(cause) => {
+            const message = cause instanceof Error ? cause.message : cause;
+            if (message === 'This Server version does not support remote updates.')
+              return 'unsupported';
+            return message === 'Maka Server HTTP request failed' ||
+              message === 'Maka Server temporarily unavailable'
+              ? 'disconnected'
+              : 'failed';
+          }}
+        />
+      )}
+    </Each>
+  );
+}
+
 function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) {
   const dir = () => owner.directoryFor(scope);
   const dirError = () => owner.directoryErrorFor(scope);
   const canRevoke = () => owner.canRevokeServerMembers(scope);
+  const selfHostPeerId = () => owner.status()?.peerId ?? '';
   const selfPeerId = () => owner.fleetServer()?.devicePeerId ?? '';
-  const hostNameFor = (rootId: string) =>
-    dir()?.hosts.find((h) => h.rootId === rootId)?.displayName ?? null;
+  const hostNameFor = (rootId: string) => {
+    const match = dir()?.hosts.find((h) => h.rootId === rootId);
+    if (!match) return null;
+    return match.displayName.trim() || shortPeerId(match.rootId);
+  };
 
   return (
-    <If when={dir() || dirError()}>
-      <SettingsSection title={tr('Computers & devices on this server')}>
-        <If when={dirError()}>
+    <>
+      <If when={dirError()}>
+        <SettingsSection title={tr('Computers & devices on this server')}>
           <SettingsRow
             label={tr('Error')}
             description={dirError()!}
@@ -1278,54 +1516,101 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               />
             }
           />
-        </If>
-        <If when={dir()}>
+        </SettingsSection>
+      </If>
+      <If when={dir()}>
+        <SettingsSection title={tr('Host computers')}>
           <If when={dir()!.hosts.length === 0}>
-            <SettingsRow label={tr('No computers enrolled yet.')} />
+            <SettingsRow label={tr('No computers enrolled yet.')} tone="muted" />
           </If>
           <Each of={dir()!.hosts} key={(item) => item.rootId}>
-            {(item) => (
-              <SettingsRow
-                label={item().displayName}
-                description={[
-                  item().online ? tr('Online') : tr('Offline'),
-                  shortPeerId(item().rootId),
-                ].join(' · ')}
-                trailing={
-                  <If when={canRevoke()}>
-                    <SettingsButton
-                      label={tr('Revoke')}
-                      tone="danger"
-                      disabled={owner.serverRevokeBusy()}
-                      onPress={() =>
-                        owner.requestServerRevoke({
-                          kind: 'host',
-                          scope,
-                          instanceId: dir()!.instanceId,
-                          rootId: item().rootId,
-                          displayName: item().displayName,
-                        })
-                      }
-                    />
-                  </If>
-                }
-              />
-            )}
+            {(item) => {
+              const isSelfHost = () =>
+                Boolean(selfHostPeerId()) && item().peerId === selfHostPeerId();
+              const warning = () => {
+                if (!item().online) return;
+                if (!item().version) return tr('Unknown version. Update this Host manually.');
+                if (item().contractMismatch)
+                  return tr('Agent API differs. Check for updates on both devices.');
+              };
+              return (
+                <SettingsRow
+                  label={item().displayName}
+                  description={[
+                    item().online ? tr('Online') : tr('Offline'),
+                    item().online && item().version
+                      ? tr('Version {version}', { version: item().version! })
+                      : null,
+                    isSelfHost() ? tr('This computer') : shortPeerId(item().rootId),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  detail={
+                    <If when={warning()}>
+                      {(message) => (
+                        <Text style={{ ...captionTextStyle, color: C.warning }}>{message()}</Text>
+                      )}
+                    </If>
+                  }
+                  trailing={
+                    <>
+                      <If when={!isSelfHost() && item().online && item().updateSupported}>
+                        <SettingsButton
+                          label={tr('Updates')}
+                          accessibilityLabel={tr('Update {name}', { name: item().displayName })}
+                          onPress={() =>
+                            owner.updateSelection.set({
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              computer: item(),
+                            })
+                          }
+                        />
+                      </If>
+                      <If when={canRevoke()}>
+                        <SettingsButton
+                          label={tr('Revoke')}
+                          tone="danger"
+                          disabled={owner.serverRevokeBusy()}
+                          onPress={() =>
+                            owner.requestServerRevoke({
+                              kind: 'host',
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              rootId: item().rootId,
+                              displayName: item().displayName,
+                            })
+                          }
+                        />
+                      </If>
+                    </>
+                  }
+                />
+              );
+            }}
           </Each>
+        </SettingsSection>
+        <SettingsSection title={tr('Client devices')}>
+          <If when={dir()!.devices.length === 0}>
+            <SettingsRow label={tr('No devices enrolled.')} tone="muted" />
+          </If>
           <Each of={dir()!.devices} key={(item) => item.peerId}>
             {(item) => {
-              const isSelf = () => item().peerId === selfPeerId();
+              const isSelf = () => Boolean(selfPeerId()) && item().peerId === selfPeerId();
+              const linkedHost = () => {
+                const rootId = item().hostRootId;
+                return rootId ? hostNameFor(rootId) : null;
+              };
               return (
                 <SettingsRow
                   label={item().displayName}
                   description={[
                     item().role === 'control' ? tr('Control') : tr('Device'),
-                    isSelf()
-                      ? tr('This computer')
-                      : item().hostRootId && hostNameFor(item().hostRootId!)
-                        ? hostNameFor(item().hostRootId!)!
-                        : shortPeerId(item().peerId),
-                  ].join(' · ')}
+                    isSelf() ? tr('This computer') : shortPeerId(item().peerId),
+                    linkedHost() ? tr('Linked to Host: {name}', { name: linkedHost()! }) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                   trailing={
                     <If when={canRevoke() && !isSelf()}>
                       <SettingsButton
@@ -1348,9 +1633,9 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               );
             }}
           </Each>
-        </If>
-      </SettingsSection>
-    </If>
+        </SettingsSection>
+      </If>
+    </>
   );
 }
 

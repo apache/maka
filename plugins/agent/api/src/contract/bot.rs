@@ -26,8 +26,8 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBotOpen")]
 pub struct BotOpen {
-    /// Where the Bot Session is created on first use. Absent: the Host's default
-    /// filesystem root (home directory when available), so opening the Bot never needs another conversation.
+    /// Deprecated wire field retained for client compatibility; ignored on Bot creation
+    /// because the Bot workspace is always fixed to the user's home directory.
     #[serde(default)]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(default)]
@@ -88,6 +88,101 @@ fn default_limit() -> u32 {
     100
 }
 
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// One attachment delivered by the Bot inside a `SendUser` message.
+/// Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotAttachment")]
+pub struct BotAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: maka_agent_facts::attachment::AttachmentKind,
+}
+
+/// Selection cardinality for an inline Bot decision prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentBotChoiceMode")]
+pub enum BotChoiceMode {
+    #[default]
+    Single,
+    Multi,
+}
+
+/// One selectable option inside a `BotChoicePrompt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoiceOption")]
+pub struct BotChoiceOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Who dismissed an open Bot choice card without submitting a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentBotChoiceDismissActor")]
+pub enum BotChoiceDismissActor {
+    Bot,
+    User,
+}
+
+/// Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoiceResolution")]
+pub struct BotChoiceResolution {
+    pub selected_option_ids: Vec<String>,
+    pub selected_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub resolved_at: i64,
+    /// Stable user message id enqueued for this decision (always present for both Followup and Steering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Turn id created for this decision when delivered as a standalone Followup/new Turn;
+    /// omitted when steered into an already-active Run step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Present when this card was closed without a user decision (optional reason stored in `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_by: Option<BotChoiceDismissActor>,
+}
+
+impl BotChoiceResolution {
+    pub fn is_dismissed(&self) -> bool {
+        self.dismissed_by.is_some()
+    }
+}
+
+/// Non-blocking structured decision prompt attached to a Bot outbox message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoicePrompt")]
+pub struct BotChoicePrompt {
+    pub id: String,
+    pub prompt: String,
+    pub mode: BotChoiceMode,
+    pub options: Vec<BotChoiceOption>,
+    #[serde(default)]
+    pub allow_other: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<BotChoiceResolution>,
+}
+
+impl BotChoicePrompt {
+    pub fn is_open(&self) -> bool {
+        self.resolution.is_none()
+    }
+}
+
 /// One message the Bot deliberately sent to its user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -103,6 +198,12 @@ pub struct BotMessage {
     /// Position of this message within its `SendUser` call.
     pub index: u32,
     pub text: String,
+    /// Optional attachments delivered alongside or instead of text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BotAttachment>,
+    /// Optional non-blocking inline choice card attached to this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<BotChoicePrompt>,
     /// Milliseconds since the Unix epoch when the message was recorded.
     pub at: i64,
     /// The Turn whose work sent this message, so clients can show it as that
@@ -131,6 +232,19 @@ pub struct BotDiscoveryLink {
     pub discovery: DiscoveryPublication,
 }
 
+/// Most recent inline choice resolution written in place without advancing the unread cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoiceResolutionUpdate")]
+pub struct BotChoiceResolutionUpdate {
+    pub revision: u64,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub choice_id: String,
+    pub resolution: BotChoiceResolution,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBotOutbox")]
@@ -145,6 +259,16 @@ pub struct BotOutbox {
     /// Updates existing messages without advancing the unread cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_link: Option<BotDiscoveryLink>,
+    /// Updates an existing message's inline choice resolution without advancing the unread cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_resolution: Option<BotChoiceResolutionUpdate>,
+    /// Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+    /// resolutions (including dismissals) so watch coalescing applies multiple cards losslessly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+    /// Currently open choice cards (unresolved), ordered by sequence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_choices: Vec<BotOpenChoice>,
     #[schemars(length(max = 100))]
     pub messages: Vec<BotMessage>,
     /// Durable, monotonic acknowledgement of messages actually shown to the user.
@@ -164,4 +288,105 @@ pub struct BotMarkRead {
     pub session_id: String,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub through: u64,
+}
+
+/// Submit the user's decision for a Bot inline choice card.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoiceRespond")]
+pub struct BotChoiceRespond {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+    pub sequence: u64,
+    #[schemars(length(min = 1))]
+    pub choice_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Atomic settlement outcome for `agent.respondBotChoice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBotChoiceRespondResult")]
+pub enum BotChoiceRespondResult {
+    /// Choice resolution and user decision message were committed atomically.
+    Resolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+        message_id: String,
+        choice_resolution_revision: u64,
+    },
+    /// Choice was already resolved earlier; no duplicate user message was sent.
+    AlreadyResolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_resolution_revision: Option<u64>,
+    },
+    /// Underlying message dispatch could not be accepted; card stays unresolved for retry.
+    Rejected { reason: SendRejection },
+}
+
+/// Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotOpenChoice")]
+pub struct BotOpenChoice {
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub at: i64,
+    pub choices: BotChoicePrompt,
+}
+
+/// Close an open Bot choice card on behalf of the user without waking the Bot.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotChoiceDismiss")]
+pub struct BotChoiceDismiss {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+    pub sequence: u64,
+    #[schemars(length(min = 1))]
+    pub choice_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Atomic settlement outcome for `agent.dismissBotChoice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBotChoiceDismissResult")]
+pub enum BotChoiceDismissResult {
+    /// Choice card was dismissed and removed from open_choices.
+    Dismissed {
+        sequence: u64,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+        choice_resolution_revision: u64,
+    },
+    /// Choice card was already resolved or dismissed earlier.
+    AlreadyResolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_resolution_revision: Option<u64>,
+    },
 }

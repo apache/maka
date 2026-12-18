@@ -39,7 +39,10 @@ pub struct PopoverProps {
     pub close_on_escape: Prop<bool>,
     /// A press outside it closes it (default true). On phones and tablets
     /// the press only closes it (a transparent backdrop takes it); on the
-    /// desktops it goes on to what is under the pointer.
+    /// desktops it goes on to what is under the pointer, but for a
+    /// secondary click, which only closes it. Set false, a press outside
+    /// leaves it open (`onCancel` hears it) and a secondary click there
+    /// opens the menu it asks for as well.
     #[prop(default = true)]
     pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup: the box its content is in, placed by the
@@ -204,7 +207,11 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                 let backdrop = (!desktop).then(|| {
                     overlay()
                         .inset_0()
+                        // The pointer's alone: no stop of Tab, and nothing for
+                        // assistive technologies (an unnamed button), which close
+                        // the popover with Escape, back or its own controls.
                         .focusable(false)
+                        .accessibility_elements_hidden(true)
                         .pointer_events(move || {
                             if open.get() && props.close_on_press_outside.get() {
                                 PointerEvents::Auto
@@ -215,19 +222,17 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                         .on_press(move || cancel(OpenChangeReason::PressOutside, true))
                         .into_element()
                 });
-                let popup = overlay()
+                let popup = presence
+                    .part(overlay())
                     .anchor_or_trigger(props.anchor, &anchor)
                     .placement(props.placement)
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
-                    .element_ref(&presence.popup())
-                    .app_class(move || presence.class())
-                    .state_inline_style(move || presence.style())
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })
-                    .stays_open_on_press_outside(move || !props.close_on_press_outside.get())
+                    .pass_secondary_press(move || !props.close_on_press_outside.get())
                     .on_press_outside(move |_: &Point<Points>| {
                         // Touch screens: the backdrop took it.
                         if desktop {

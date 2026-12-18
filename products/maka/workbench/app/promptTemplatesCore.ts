@@ -232,6 +232,24 @@ export function matchSlashCommands<TCommand extends SlashCommandCandidate>(
   return scored.map((entry) => entry.command);
 }
 
+export function mergePromptTemplates(
+  primary: readonly PromptTemplate[],
+  fallback: readonly PromptTemplate[],
+): PromptTemplate[] {
+  if (fallback.length === 0) return [...primary];
+  if (primary.length === 0) return [...fallback];
+  const seen = new Set(primary.map((template) => normalizePromptTemplateName(template.name)));
+  const merged = [...primary];
+  for (const template of fallback) {
+    const key = normalizePromptTemplateName(template.name);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(template);
+    }
+  }
+  return merged;
+}
+
 export function matchPromptTemplates(
   templates: readonly PromptTemplate[],
   rawQuery: string,

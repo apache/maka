@@ -141,4 +141,5 @@ pub enum CompletionStatus {
 pub enum ReadOutput {
     Page { value: serde_json::Value },
     Image { mime_type: String, data: String },
+    Audio { mime_type: String, data: String },
 }

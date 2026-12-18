@@ -498,6 +498,10 @@ fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     }
 }
 impl Live {
+    fn cell_unobserved(&self, id: CellId) -> bool {
+        !self.cells_observed.contains(&id) && !self.work.contains(&WorkKey::Cell(id))
+    }
+
     pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
         self.work.contains(&WorkKey::Tool(key.clone()))
             || self.work.contains(&WorkKey::Dispatch(key.clone()))
@@ -551,24 +555,57 @@ impl Live {
         })
     }
 }
+fn cell_acknowledged(view: &RunView, reason: &BlockerKind) -> bool {
+    view.cancelled_by_risk
+        || view.blockers.values().any(|b| {
+            b.decision
+                .as_ref()
+                .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
+                || (&b.reason == reason && b.decision.is_some())
+        })
+}
+
+pub(crate) fn after_recovery_failure(view: &RunView, live: &Live, fenced: bool) -> Action {
+    for cell in view.cells.values() {
+        if !matches!(cell.owner, CellOwner::External { run, .. } if run == view.run) {
+            continue;
+        }
+        if !fenced
+            && matches!(
+                cell.status,
+                CellStatus::Completed {
+                    accepted: false,
+                    ..
+                }
+            )
+            && !cell.has_unsettled_effects()
+        {
+            return Action::AcceptCellFinal(cell.id);
+        }
+        if matches!(cell.status, CellStatus::Running)
+            && live.cell_unobserved(cell.id)
+            && !(fenced
+                && cell_acknowledged(
+                    view,
+                    &BlockerKind::CodeCellRecoveryUnavailable {
+                        cell: cell.id.to_string(),
+                    },
+                ))
+        {
+            return Action::ObserveCell(cell.id);
+        }
+    }
+    Action::Terminate(Terminal::Failed)
+}
+
 fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
     for cell in view.cells.values() {
         let running = matches!(cell.status, CellStatus::Running);
         let reason = BlockerKind::CodeCellRecoveryUnavailable {
             cell: cell.id.as_uuid().to_string(),
         };
-        let acknowledged = view.cancelled_by_risk
-            || view.blockers.values().any(|b| {
-                b.decision
-                    .as_ref()
-                    .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
-                    || (b.reason == reason && b.decision.is_some())
-            });
-        if running
-            && !(fenced && acknowledged)
-            && !live.cells_observed.contains(&cell.id)
-            && !live.work.contains(&WorkKey::Cell(cell.id))
-        {
+        let acknowledged = cell_acknowledged(view, &reason);
+        if running && !(fenced && acknowledged) && live.cell_unobserved(cell.id) {
             return Some(Action::ObserveCell(cell.id));
         }
         if running && live.work.contains(&WorkKey::Cell(cell.id)) {
@@ -902,6 +939,11 @@ fn fence_state(view: &RunView, now: UnixMillis, complete_at_budget: bool) -> (bo
     (finish, interrupted_fence, fenced)
 }
 
+pub(crate) fn interruption_fenced(view: &RunView, at: UnixMillis) -> bool {
+    let (_, interrupted, _) = fence_state(view, at, false);
+    interrupted
+}
+
 /// Additional plain tool acceptances eligible to batch behind `first` in the
 /// same `Action::Accept` publish. Restricted to the normal non-recovery,
 /// non-fenced path, and stops (`break`) at the first following unaccepted tool
@@ -1212,6 +1254,7 @@ fn next_action(
                                     .recovery_cell(cell)
                                     .is_some_and(|cell| cell.settled_for_cancellation())
                         )
+                        && !view.is_unadmitted_external_effect_blocker(&blocker.reason)
                 }) {
                     return Action::Idle;
                 }
@@ -1798,70 +1841,9 @@ fn next_action(
                 })
             }
         }
-        Some(
-            AttemptRecovery::FrozenRetrySafe { .. } | AttemptRecovery::ContinueFromHistory { .. },
-        ) => {
-            let resume = matches!(
-                attempt.recovery,
-                Some(AttemptRecovery::ContinueFromHistory { .. })
-            );
-            if resume
-                && model.is_some_and(|m| {
-                    m.request.as_ref().is_some_and(|r| {
-                        r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
-                    })
-                })
-            {
-                return Action::Terminate(Terminal::Failed);
-            }
-            if !resume && attempt.semantic {
-                return Action::Terminate(Terminal::Failed);
-            }
-            if attempt.retry.is_none() {
-                let phase = if model.is_some_and(|model| {
-                    model.request.as_ref().is_some_and(|request| {
-                        request.accounting.purpose
-                            == maka_agent_facts::context::ModelPurpose::Summary
-                    })
-                }) {
-                    maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
-                } else {
-                    view.retry_phase
-                };
-                return if view.can_charge_retry(id) {
-                    Action::ChargeRetry(id, phase)
-                } else if !resume && phase == maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
-                    && model.is_some_and(|model| {
-                        model.request.as_ref().is_some_and(|request| request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main)
-                            && model.fallback_available
-                            && matches!(model.failure.as_ref().map(|evidence| &evidence.failure),
-                                Some(maka_model::ModelError::Provider(failure)) if failure.retryable() && failure.replay_safe())
-                    })
-                    && !attempt.has_tools
-                {
-                    if attempt.admission.is_none() || attempt.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed {
-                        Action::SelectTransport(id, maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback)
-                    } else {
-                        wait(view, WaitReason::Model { attempt: id }, None, now)
-                    }
-                } else {
-                    Action::Terminate(Terminal::Failed)
-                };
-            }
-            let due = attempt.retry.as_ref().expect("charged retry").due_at;
-            if now < due {
-                wait(view, WaitReason::Retry { attempt: id }, Some(due), now)
-            } else if attempt.admission.is_some()
-                && attempt.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed
-            {
-                wait(view, WaitReason::Model { attempt: id }, None, now)
-            } else if resume {
-                Action::Prepare(Preparation::ResumeFromHistory)
-            } else {
-                Action::Attempt(attempt.step)
-            }
-        }
-        Some(AttemptRecovery::ProjectPrefixSafe { prefix, not_before }) => {
+        Some(AttemptRecovery::ProjectPrefixSafe { prefix, not_before })
+            if !attempt.has_provider_failure_evidence() =>
+        {
             if let Some(due) = not_before.filter(|due| *due > now) {
                 return wait(
                     view,
@@ -1875,17 +1857,136 @@ fn next_action(
                 proof: prefix.clone(),
             })
         }
-        _ if attempt.source_failure.is_some()
-            || attempt.closed.as_ref().is_some_and(|closed| {
-                closed.outcome == maka_agent_facts::accounting::Outcome::Error
-            }) =>
-        {
-            Action::Terminate(Terminal::Failed)
+        Some(
+            AttemptRecovery::FrozenRetrySafe { .. }
+            | AttemptRecovery::ContinueFromHistory { .. }
+            | AttemptRecovery::ProjectPrefixSafe { .. },
+        ) => {
+            if matches!(
+                attempt.recovery,
+                Some(AttemptRecovery::ContinueFromHistory { .. })
+            ) && model.is_some_and(|m| {
+                m.request.as_ref().is_some_and(|r| {
+                    r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
+                })
+            }) {
+                return Action::Terminate(Terminal::Failed);
+            }
+            if matches!(
+                attempt.recovery,
+                Some(AttemptRecovery::FrozenRetrySafe { .. })
+            ) && attempt.semantic
+            {
+                return Action::Terminate(Terminal::Failed);
+            }
+            if attempt.retry.is_none() {
+                return select_retry_or_fallback(view, id, attempt, model, now);
+            }
+            let due = attempt.retry.as_ref().expect("charged retry").due_at;
+            if now < due {
+                wait(view, WaitReason::Retry { attempt: id }, Some(due), now)
+            } else if attempt.admission.is_some()
+                && attempt.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed
+            {
+                wait(view, WaitReason::Model { attempt: id }, None, now)
+            } else {
+                match &attempt.recovery {
+                    Some(AttemptRecovery::ContinueFromHistory { .. }) => {
+                        Action::Prepare(Preparation::ResumeFromHistory)
+                    }
+                    Some(AttemptRecovery::ProjectPrefixSafe { prefix, .. }) => {
+                        Action::Prepare(Preparation::Prefix {
+                            attempt: id,
+                            proof: prefix.clone(),
+                        })
+                    }
+                    _ => Action::Attempt(attempt.step),
+                }
+            }
         }
+        _ if attempt.has_provider_failure_evidence() => Action::Terminate(Terminal::Failed),
         _ => Action::Block(BlockerKind::UnsupportedProtocol {
             protocol: "adapter supplied no safe interrupted-attempt recovery evidence".into(),
             version: 1,
         }),
+    }
+}
+
+fn fallback_provider_failure<'a>(
+    view: &RunView,
+    id: ModelAttemptId,
+    attempt: &maka_agent_state::fold::Attempt,
+    model: Option<&'a ModelLevel>,
+    phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+) -> Option<&'a maka_model::ProviderFailure> {
+    if phase != maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
+        || view.retry_pending != Some(id)
+        || attempt.admission.is_none()
+        || !attempt.recovery_allows_fallback()
+        || (attempt
+            .closed
+            .as_ref()
+            .is_some_and(|closed| closed.outcome == maka_agent_facts::accounting::Outcome::Unknown)
+            && attempt.source_failure.is_none())
+        || !view.replans.is_empty()
+        || !view.attempts.iter().all(|(other, a)| {
+            Some(*other) == view.proactive_summary || a.closed.is_some() || a.interrupted.is_some()
+        })
+    {
+        return None;
+    }
+    let model = model.filter(|m| {
+        m.fallback_available
+            && m.request.as_ref().is_some_and(|r| {
+                r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
+            })
+    })?;
+    let Some(maka_model::ModelError::Provider(failure)) =
+        model.failure.as_ref().map(|e| &e.failure)
+    else {
+        return None;
+    };
+    attempt
+        .recovery
+        .as_ref()
+        .filter(|rec| failure.supports_transport_fallback(rec))
+        .map(|_| failure)
+}
+
+fn select_retry_or_fallback(
+    view: &RunView,
+    id: ModelAttemptId,
+    attempt: &maka_agent_state::fold::Attempt,
+    model: Option<&ModelLevel>,
+    now: UnixMillis,
+) -> Action {
+    let phase = if model.is_some_and(|m| {
+        m.request.as_ref().is_some_and(|r| {
+            r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
+        })
+    }) {
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
+    } else {
+        view.retry_phase
+    };
+    if fallback_provider_failure(view, id, attempt, model, phase)
+        .is_some_and(|f| f.reason().is_immediate_transport_failure() || !view.can_charge_retry(id))
+    {
+        return if attempt.admission.is_none()
+            || attempt.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
+        {
+            Action::SelectTransport(
+                id,
+                maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback,
+            )
+        } else {
+            wait(view, WaitReason::Model { attempt: id }, None, now)
+        };
+    }
+    if view.can_charge_retry(id) {
+        Action::ChargeRetry(id, phase)
+    } else {
+        Action::Terminate(Terminal::Failed)
     }
 }
 
@@ -1910,4 +2011,813 @@ fn external(view: &RunView, live: &Live, _now: UnixMillis, _fenced: bool) -> Act
         return Action::ObserveExternal(task.task, descriptor);
     }
     Action::Block(BlockerKind::ExternalTaskUnobservable { descriptor })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DriverExit, Engine, RunError,
+        ports::{
+            AdmittedModelInput, CellPorts, DispatchOutcome, DriverPorts, ExternalPorts,
+            ExternalPublicationPorts, ModelConnection, OriginalLookup, PreparedDecision,
+            PreparedStep, RecoveryEvidence, ToolValidation,
+        },
+    };
+    use futures_util::future::BoxFuture;
+    use maka_agent_facts::{
+        durable::{
+            ExecutionIdentity, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StopRequester,
+            Trigger,
+        },
+        external_effects::{
+            ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+            StoredExternalEffectDescriptor,
+        },
+        input::{DeliveredMessage, MessageInput, RunInput},
+        message::{MessageDisposition, Placement, RootSourceMessage},
+        tool_call::ToolOrigin,
+        tools::ToolDefinition,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store, fold::Tool};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_plugin_core::operation::{OperationCleanup, OperationReply, RecoveryRef};
+    use serde_json::json;
+    use std::{collections::BTreeMap, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    struct NoopPorts;
+
+    impl DriverPorts for NoopPorts {
+        fn handoff_checkpoint<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _baseline: ContentBlob,
+            _target: maka_agent_facts::configuration::ModelSelection,
+            _candidate: Option<maka_agent_facts::context::SummaryOrigin>,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no handoff expected")
+        }
+        fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
+            None
+        }
+        fn cells(&self) -> Option<Arc<dyn CellPorts>> {
+            None
+        }
+        fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>> {
+            None
+        }
+        fn now(&self) -> UnixMillis {
+            UnixMillis(2_000)
+        }
+        fn prepare_step(
+            self: Arc<Self>,
+            _view: RunView,
+            _preparation: Preparation,
+        ) -> BoxFuture<'static, Result<PreparedStep, RunError>> {
+            unreachable!("no step preparation expected")
+        }
+        fn assess_recovery<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _request: RequestSpec,
+        ) -> BoxFuture<'a, Result<RecoveryEvidence, RunError>> {
+            unreachable!("no model recovery expected")
+        }
+        fn validate_transport_selection<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no transport validation expected")
+        }
+        fn start_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _input: AdmittedModelInput,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model start expected")
+        }
+        fn observe_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _descriptor: ContentRef,
+            _after_index: u64,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model observation expected")
+        }
+        fn decide_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<PreparedDecision, RunError>> {
+            unreachable!("no tool decision expected")
+        }
+        fn validate_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<ToolValidation, RunError>> {
+            unreachable!("no tool validation expected")
+        }
+        fn lookup_original(
+            &self,
+            _run: RunId,
+            _key: ToolKey,
+        ) -> BoxFuture<'_, Result<OriginalLookup, RunError>> {
+            unreachable!("no original lookup expected")
+        }
+        fn dispatch_tool(
+            &self,
+            _run: RunId,
+            _tool: Tool,
+        ) -> BoxFuture<'_, Result<DispatchOutcome, RunError>> {
+            unreachable!("no tool dispatch expected")
+        }
+        fn observe_operation(
+            &self,
+            _reference: RecoveryRef,
+        ) -> BoxFuture<'_, Result<OperationReply, RunError>> {
+            unreachable!("no operation observation expected")
+        }
+        fn cancel_live(&self, _run: RunId) {}
+        fn cancel_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+        ) -> BoxFuture<'_, Result<(), RunError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn seed_stopped_external_run(
+        root: &RootStore,
+        store: &Store,
+        owner: &RunOwner,
+        session: &str,
+        admitted: bool,
+        with_missing_return_call: bool,
+    ) -> (RunId, ExternalTaskId, Option<(Uuid, CellId)>) {
+        root.create_session(
+            session,
+            &format!("fp-{session}"),
+            &json!({"title": session, "labels": [], "pinned": false}),
+            1_000,
+        )
+        .await
+        .expect("create session");
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let text = MessageInput::from("stopped external turn".to_owned());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: text.content_digest().expect("digest"),
+                content: text.clone(),
+                origin: None,
+            },
+            unprepared_content: text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .expect("input blob");
+        let turn_id = Uuid::new_v4().to_string();
+        let spec: RunSpec = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": session,
+            "owner": owner,
+            "turnId": turn_id,
+            "origin": RunOrigin::Local,
+            "trigger": Trigger::Message { message_id: format!("m-{}", Uuid::new_v4()) },
+            "workspace": "/tmp",
+            "permissionBasis": {
+                "boundaryRevision": 1,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 1 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "descriptor": empty.reference()
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": empty.reference(),
+            "toolSelection": empty.reference(),
+            "input": input.reference(),
+            "budget": { "retries": 0 }
+        }))
+        .expect("spec");
+
+        let run = RunId::new();
+        let head = store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(1_000),
+                vec![input, empty.clone()],
+            ))
+            .await
+            .expect("admit run")
+            .head;
+        let claim = store.claim(run).await.expect("claim");
+        let task = ExternalTaskId::new();
+        let activation = Uuid::new_v4().to_string();
+        let task_desc = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let head = store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_desc.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis(1_010),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(1_020)),
+                ],
+                vec![task_desc],
+            )
+            .await
+            .expect("admit task")
+            .head;
+
+        let tool_def = ToolDefinition {
+            name: "Shell".into(),
+            description: "shell".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+        let make_desc = |op: Uuid| {
+            let key = ExternalEffectKey {
+                task,
+                operation: op,
+            };
+            let descriptor = ExternalEffectDescriptor {
+                schema_version: SCHEMA_VERSION,
+                protocol: "maka.external-host-effect".into(),
+                execution: ExecutionIdentity {
+                    session_id: session.into(),
+                    turn_id: turn_id.clone(),
+                    run_id: run,
+                },
+                key,
+                origin: ToolOrigin::External {
+                    task,
+                    operation: op,
+                    package_id: "maka.agent.agent".into(),
+                    entry_id: "external".into(),
+                    activation: activation.clone(),
+                },
+                operation_id: format!("external:{task}:{op}"),
+                name: tool_def.name.clone(),
+                input: json!({}),
+                definition: tool_def.clone(),
+                catalog_digest: empty.reference().digest.clone(),
+                resources: vec![],
+            };
+            let stored = StoredExternalEffectDescriptor::with_definition_ref(
+                &descriptor,
+                def_blob.reference().clone(),
+            );
+            (key, ContentBlob::json(&stored).expect("desc blob"))
+        };
+
+        let (key, desc_blob) = make_desc(Uuid::new_v4());
+        let mut blobs = vec![def_blob.clone(), desc_blob.clone()];
+        let mut changes = vec![Change::new(
+            Fact::ExternalEffect {
+                event: ExternalEffectEvent::Prepared {
+                    key,
+                    descriptor: desc_blob.reference().clone(),
+                },
+            },
+            UnixMillis(1_030),
+        )];
+        if admitted {
+            changes.push(Change::new(
+                Fact::ExternalEffect {
+                    event: ExternalEffectEvent::Admitted {
+                        key,
+                        approval: None,
+                    },
+                },
+                UnixMillis(1_035),
+            ));
+        }
+        let missing = if with_missing_return_call {
+            let (call_key, call_desc) = make_desc(Uuid::new_v4());
+            let cell = CellId::for_external(run, call_key);
+            blobs.push(call_desc.clone());
+            changes.extend([
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Prepared {
+                            key: call_key,
+                            descriptor: call_desc.reference().clone(),
+                        },
+                    },
+                    UnixMillis(1_036),
+                ),
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Admitted {
+                            key: call_key,
+                            approval: None,
+                        },
+                    },
+                    UnixMillis(1_037),
+                ),
+            ]);
+            Some((call_key.operation, cell))
+        } else {
+            None
+        };
+        changes.push(Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::ExternalEffectUnknown {
+                    task,
+                    operation: key.operation,
+                },
+            },
+            UnixMillis(1_040),
+        ));
+
+        changes.extend([
+            Change::new(
+                Fact::StopRequested {
+                    diagnostic: "native_interrupted".into(),
+                    requester: StopRequester::User,
+                },
+                UnixMillis(1_050),
+            ),
+            Change::new(
+                Fact::ExternalTaskCleanupObserved {
+                    task,
+                    cleanup: OperationCleanup::Confirmed,
+                },
+                UnixMillis(1_060),
+            ),
+        ]);
+        store
+            .append(&claim, head, changes, blobs)
+            .await
+            .expect("seed stopped external run");
+        (run, task, missing)
+    }
+
+    #[tokio::test]
+    async fn engine_drive_converges_stopped_external_run_past_unadmitted_blocker_and_blocks_admitted()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(root_owner, &migrations)
+            .await
+            .expect("open root");
+        let data = root.data_writer().expect("data writer");
+        let store = Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("store");
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .expect("owner");
+        let ports: Arc<dyn DriverPorts> = Arc::new(NoopPorts);
+        let engine = Engine::new(store.clone());
+
+        let (unadmitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_unadmitted", false, false)
+                .await;
+        let unadmitted_before = store.frontier(unadmitted_run).await.expect("frontier");
+        assert!(unadmitted_before.recovery_failure().is_none());
+        let unadmitted_claim = store.claim(unadmitted_run).await.expect("claim");
+        let exit = engine
+            .drive(unadmitted_claim, ports.clone(), CancellationToken::new())
+            .await
+            .expect("drive must terminate unadmitted historical blocker as Cancelled");
+        assert!(matches!(
+            exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Cancelled,
+            } if run == unadmitted_run
+        ));
+        assert_eq!(
+            store
+                .frontier(unadmitted_run)
+                .await
+                .expect("persisted frontier")
+                .terminal,
+            Some(Terminal::Cancelled)
+        );
+
+        let (admitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_admitted", true, false).await;
+        let admitted_before = store.frontier(admitted_run).await.expect("frontier");
+        assert!(admitted_before.recovery_failure().is_some());
+        assert!(matches!(
+            next(
+                &admitted_before,
+                &Live::default(),
+                UnixMillis(2_000),
+                None,
+                false,
+            ),
+            Action::Idle
+        ));
+        let admitted_claim = store.claim(admitted_run).await.expect("claim");
+        let admitted_exit = engine
+            .drive(admitted_claim, ports, CancellationToken::new())
+            .await
+            .expect("admitted recovery failure terminates as Failed, never Cancelled");
+        assert!(matches!(
+            admitted_exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Failed,
+            } if run == admitted_run
+        ));
+        let admitted_after = store
+            .frontier(admitted_run)
+            .await
+            .expect("admitted frontier");
+        assert_eq!(admitted_after.terminal, Some(Terminal::Failed));
+        assert!(admitted_after.blocks_followup());
+        assert!(admitted_after.blocks_continuation());
+
+        let (interrupt_ok_run, _, missing_ok) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_ok", false, true).await;
+        let view_ok = store.frontier(interrupt_ok_run).await.expect("frontier");
+        let missing_ok: BTreeMap<_, _> = missing_ok.into_iter().collect();
+        assert!(view_ok.can_interrupt_host_calls(&missing_ok));
+
+        let (interrupt_blocked_run, _, missing_blocked) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_blocked", true, true)
+                .await;
+        let view_blocked = store
+            .frontier(interrupt_blocked_run)
+            .await
+            .expect("frontier");
+        let missing_blocked: BTreeMap<_, _> = missing_blocked.into_iter().collect();
+        assert!(!view_blocked.can_interrupt_host_calls(&missing_blocked));
+    }
+
+    #[test]
+    fn ws_fallback_decision_matrix() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            context::ModelFailureProtocol,
+            durable::{AttemptRecovery as Rec, Fact::*, RecordedFact},
+            input::{MessageInput, RunInput},
+            model::{
+                ModelPart, TextKind,
+                retry_transport::RetryTransportPhase::{self, Fallback, Primary},
+            },
+        };
+        use maka_agent_state::fold::{ModelClosure, RetryStreak};
+        use maka_model::{ModelError, ProviderFailure, ProviderFailureReason as Reason};
+        use maka_plugin_core::operation::OperationCleanup::Confirmed;
+
+        struct S(RunView, ContentRef, i64);
+        impl S {
+            fn new(retries: u32) -> Self {
+                let src = ContentBlob::new(Vec::new()).reference().clone();
+                let (d, n, b, j) = (
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    serde_json::to_string(&src).unwrap(),
+                );
+                let spec: RunSpec = serde_json::from_str(&format!(
+                    r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"ws","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":{retries}}}}}"#,
+                )).unwrap();
+                let mut s = Self(RunView::admitted(RunId::new(), spec).unwrap(), src, 1);
+                s.put(RunAdmitted { spec: s.1.clone() });
+                s
+            }
+            fn ok(&mut self, fact: Fact) -> bool {
+                self.2 += 1;
+                let (run, rev, at) = (self.0.run, self.0.revision + 1, UnixMillis(self.2));
+                self.0
+                    .apply(&RecordedFact {
+                        schema_version: SCHEMA_VERSION,
+                        id: FactId::new(),
+                        run,
+                        revision: rev,
+                        at,
+                        fact,
+                    })
+                    .is_ok()
+            }
+            fn put(&mut self, fact: Fact) {
+                assert!(self.ok(fact));
+            }
+            fn admit(&mut self, step: StepId) -> ModelAttemptId {
+                let a = ModelAttemptId::new();
+                self.put(ModelAttemptPrepared { attempt: a, step });
+                self.put(ModelAttemptAdmitted {
+                    attempt: a,
+                    upstream: json!({}),
+                });
+                a
+            }
+            fn step(&mut self) -> (StepId, ModelAttemptId) {
+                let step = StepId::new();
+                self.put(StepPrepared {
+                    step,
+                    request: self.1.clone(),
+                    adjudications: vec![],
+                });
+                (step, self.admit(step))
+            }
+            fn end(&mut self, a: ModelAttemptId, end: Fact, rec: Option<Rec>) {
+                self.put(end);
+                if let Some(recovery) = rec {
+                    self.put(AttemptRecoveryRecorded {
+                        attempt: a,
+                        recovery,
+                    });
+                }
+                self.put(ModelCleanupObserved {
+                    attempt: a,
+                    cleanup: Confirmed,
+                });
+            }
+            fn fail(&mut self, a: ModelAttemptId, thinking: bool, rec: Rec) {
+                if thinking {
+                    let part = ModelPart::Text {
+                        text_kind: TextKind::Thinking,
+                        text: "".into(),
+                        provider_options: None,
+                    };
+                    self.put(ModelObserved {
+                        attempt: a,
+                        index: 0,
+                        part,
+                        continuation: None,
+                    });
+                }
+                self.put(ModelSourceFailureCaptured {
+                    attempt: a,
+                    failure: self.1.clone(),
+                });
+                self.end(
+                    a,
+                    ModelInterrupted {
+                        attempt: a,
+                        diagnostic: "ws".into(),
+                    },
+                    Some(rec),
+                );
+            }
+            fn charge(&mut self, attempt: ModelAttemptId, phase: RetryTransportPhase) -> i64 {
+                let due = self.2 + 250;
+                self.put(RetryCharged {
+                    attempt,
+                    phase,
+                    due_at: UnixMillis(due),
+                    diagnostic: "r".into(),
+                });
+                due
+            }
+            fn act(
+                &self,
+                at: i64,
+                step: StepId,
+                fail: Option<ProviderFailure>,
+                fb: bool,
+            ) -> &'static str {
+                let (j, d) = (serde_json::to_string(&self.1).unwrap(), &self.1.digest);
+                let req = serde_json::from_str(&format!(
+                    r#"{{"schemaVersion":{SCHEMA_VERSION},"step":"{step}","composition":{{"surface":{j},"dynamicContext":[],"toolCatalogDigest":"{d}"}},"sourceCapture":{j},"sourceDigest":"{d}","effectiveSourceDigest":"{d}","provenance":{j},"adjudications":[],"steering":[],"request":{j},"protocol":"maka.agent.native.model/v1","protocolVersion":1,"recoveryContract":{j},"requestContents":[{j}],"accounting":{{"binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"modelId":"m","purpose":"main"}}}}"#,
+                )).unwrap();
+                let lvl = ModelLevel {
+                    handoff: None,
+                    request: Some(req),
+                    baseline: None,
+                    fallback_available: fb,
+                    codex: false,
+                    input: RunInput::Message {
+                        content: MessageInput::from("hi"),
+                        request_fingerprint: None,
+                        source_messages: vec![],
+                    },
+                    compaction: CompactionLevel::Fresh {
+                        prepare: false,
+                        adopt: false,
+                    },
+                    failure: fail.map(|f| ModelFailureProtocol {
+                        failure: ModelError::Provider(f),
+                        transport: None,
+                    }),
+                };
+                match next(&self.0, &Live::default(), UnixMillis(at), Some(&lvl), false) {
+                    Action::SelectTransport(_, Fallback) => "fb",
+                    Action::ChargeRetry(_, Primary) => "c:p",
+                    Action::ChargeRetry(_, Fallback) => "c:f",
+                    Action::Wait(WaitReason::Retry { .. }, Some(_)) => "wait",
+                    Action::Prepare(Preparation::Prefix { .. }) => "pfx",
+                    Action::Prepare(Preparation::ResumeFromHistory) => "hist",
+                    Action::Terminate(Terminal::Failed) => "fail",
+                    _ => "other",
+                }
+            }
+        }
+
+        let err = |r, rep, ret| ProviderFailure::new(r, "e", rep, None).with_retained_output(ret);
+        let closed = |attempt, outcome, d: Option<&str>| ModelClosed {
+            attempt,
+            outcome,
+            diagnostic: d.map(str::to_owned),
+            usage: Default::default(),
+            protocol: json!({}),
+        };
+        let pfx = ContentBlob::new(b"p".to_vec()).reference().clone();
+        let rec_pfx = || Rec::ProjectPrefixSafe {
+            prefix: pfx.clone(),
+            not_before: None,
+        };
+        let rec_frz = Rec::FrozenRetrySafe { not_before: None };
+
+        let (mut h, f) = (S::new(9), err(Reason::StreamTruncated, false, true));
+        let (st, a) = h.step();
+        h.fail(a, true, rec_pfx());
+        assert_eq!(h.act(h.2 + 1, st, Some(f.clone()), true), "fb");
+        h.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        assert_eq!(h.act(h.2 + 1, st, Some(f.clone()), true), "c:f");
+        let due = h.charge(a, Fallback);
+        assert_eq!(h.act(due - 1, st, Some(f.clone()), true), "wait");
+        assert_eq!(h.act(due, st, Some(f), true), "pfx");
+
+        let (mut c, f) = (S::new(9), err(Reason::StreamTruncated, false, false));
+        let (st, a) = c.step();
+        c.fail(a, false, Rec::ContinueFromHistory { not_before: None });
+        assert_eq!(c.act(c.2 + 1, st, Some(f.clone()), true), "fb");
+        c.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        let due = c.charge(a, Fallback);
+        assert_eq!(c.act(due, st, Some(f), true), "hist");
+
+        let mut j = S::new(9);
+        let (s1, a1) = j.step();
+        j.end(
+            a1,
+            closed(a1, Outcome::Error, Some("429")),
+            Some(rec_frz.clone()),
+        );
+        assert_eq!(
+            j.act(j.2 + 1, s1, Some(err(Reason::RateLimit, true, false)), true),
+            "c:p"
+        );
+        j.2 = j.charge(a1, Primary);
+        let ok1 = j.admit(s1);
+        j.end(ok1, closed(ok1, Outcome::Success, None), None);
+        assert_eq!(
+            (j.0.retry_streak, j.0.retry_phase),
+            (RetryStreak::default(), Primary)
+        );
+        let (s2, a2) = j.step();
+        j.fail(a2, false, rec_frz.clone());
+        assert_eq!(
+            j.act(
+                j.2 + 1,
+                s2,
+                Some(err(Reason::StreamTruncated, true, false)),
+                true
+            ),
+            "fb"
+        );
+        j.put(ModelTransportSelected {
+            attempt: a2,
+            phase: Fallback,
+        });
+        j.2 = j.charge(a2, Fallback);
+        let ok2 = j.admit(s2);
+        j.end(ok2, closed(ok2, Outcome::Success, None), None);
+        assert_eq!(
+            (j.0.retry_streak, j.0.retry_phase),
+            (RetryStreak::default(), Fallback)
+        );
+
+        let (mut b, f) = (S::new(2), err(Reason::StreamTruncated, false, true));
+        for round in 0..3 {
+            let (st, a) = b.step();
+            b.fail(a, true, rec_pfx());
+            assert_eq!(
+                b.act(b.2 + 1, st, Some(f.clone()), false),
+                if round < 2 { "c:p" } else { "fail" }
+            );
+            if round < 2 {
+                b.2 = b.charge(a, Primary);
+            }
+        }
+
+        let mut s = S::new(0);
+        let (st, a) = s.step();
+        s.end(
+            a,
+            closed(a, Outcome::Aborted, Some(ModelClosure::STEERED_DIAGNOSTIC)),
+            Some(rec_pfx()),
+        );
+        assert_eq!(s.act(s.2 + 1, st, None, true), "pfx");
+        assert!(!s.ok(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback
+        }));
+        let due = UnixMillis(s.2 + 10);
+        assert!(!s.ok(RetryCharged {
+            attempt: a,
+            phase: Primary,
+            due_at: due,
+            diagnostic: "n".into()
+        }));
+
+        let mut p = S::new(9);
+        let (st, a) = p.step();
+        let sum = ModelAttemptId::new();
+        p.put(ProactiveSummaryPrepared {
+            step: StepId::new(),
+            attempt: sum,
+            request: p.1.clone(),
+        });
+        p.put(ModelAttemptAdmitted {
+            attempt: sum,
+            upstream: json!({}),
+        });
+        p.fail(a, false, rec_frz);
+        assert_eq!(
+            p.act(
+                p.2 + 1,
+                st,
+                Some(err(Reason::StreamTruncated, true, false)),
+                true
+            ),
+            "fb"
+        );
+        p.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        assert_eq!(p.0.retry_phase, Fallback);
+    }
 }

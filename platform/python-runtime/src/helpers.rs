@@ -30,7 +30,7 @@ pub(crate) fn invoke(
         crate::protocol::validate_json(value)?;
     }
     let fields: &[&str] = match name {
-        "text" | "notify" | "audio" | "generated_image" => &["value"],
+        "text" | "notify" | "audio" | "video" | "generated_image" => &["value"],
         "image" => &["value", "detail"],
         "store" => &["key", "value"],
         "load" => &["key"],
@@ -81,12 +81,67 @@ pub(crate) fn invoke(
                 )?;
             }
         }
-        "audio" => media(
-            context,
-            "audio",
-            args[0].get("audio_url").unwrap_or(&args[0]),
-            Value::Null,
-        )?,
+        "audio" => {
+            let value = &args[0];
+            if value.get("ref").is_some_and(|v| !v.is_null()) {
+                emit(
+                    context,
+                    json!({"kind":"audio","audio":{"mimeType":value.get("mimeType"),"ref":value.get("ref")}}),
+                )?;
+            } else {
+                media(
+                    context,
+                    "audio",
+                    value.get("audio_url").unwrap_or(value),
+                    Value::Null,
+                )?;
+            }
+        }
+        "video" => {
+            let value = &args[0];
+            if value.get("ref").is_some_and(|v| !v.is_null()) {
+                emit(
+                    context,
+                    json!({"kind":"video","video":{"mimeType":value.get("mimeType"),"ref":value.get("ref")}}),
+                )?;
+            } else {
+                let target = value.get("video_url").unwrap_or(value);
+                let content = if let Some(url) = target.as_str() {
+                    let (mime, data) = url
+                        .strip_prefix("data:")
+                        .and_then(|value| value.split_once(";base64,"))
+                        .ok_or_else(|| error("expected a base64 video data URL"))?;
+                    if !mime.starts_with("video/")
+                        || !data
+                            .trim_end_matches('=')
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+                        || data.len() - data.trim_end_matches('=').len() > 2
+                    {
+                        return Err(error("expected a base64 video data URL"));
+                    }
+                    json!({"type":"resource","uri":"maka://inline-video","mimeType":mime,"blob":data})
+                } else if target.get("type").and_then(Value::as_str) == Some("resource")
+                    && target
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mime| mime.starts_with("video/"))
+                    && target.get("blob").and_then(Value::as_str).is_some()
+                {
+                    json!({
+                        "type":"resource",
+                        "uri":target.get("uri").and_then(Value::as_str).unwrap_or("maka://inline-video"),
+                        "mimeType":target.get("mimeType"),
+                        "blob":target.get("blob")
+                    })
+                } else {
+                    return Err(error(
+                        "expected a Host video ref, MCP video resource block, or base64 video data URL",
+                    ));
+                };
+                emit(context, json!({"kind":"media","content":content}))?;
+            }
+        }
         "generated_image" => {
             let value = &args[0];
             if value.get("ref").is_some_and(|v| !v.is_null()) {

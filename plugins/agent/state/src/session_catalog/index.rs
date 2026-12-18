@@ -93,6 +93,7 @@ pub(crate) fn index_batch(
         c.prepare_cached("UPDATE agent_catalog_runs SET late_sequence=max(late_sequence,?) WHERE run=? AND terminal_sequence>0 AND terminal_sequence<?")?
             .execute(params![late_seq, run_str, late_seq])?;
     }
+    let mut refresh_sort = false;
     for (fact, sequence) in items {
         if let Some((message, preview)) = fact_message(spec, fact) {
             c.prepare_cached("INSERT INTO agent_catalog_messages(owner,session,sequence,message,at,preview) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,session,sequence) DO NOTHING")?
@@ -105,6 +106,14 @@ pub(crate) fn index_batch(
                     preview
                 ])?;
         }
+        if matches!(fact.fact, Fact::RunAdmitted { .. })
+            && (historical || matches!(spec.trigger, Trigger::Message { .. }))
+        {
+            refresh_sort = true;
+        }
+    }
+    if refresh_sort {
+        refresh_activity_at(c, owner, &spec.session_id)?;
     }
     Ok(())
 }
@@ -147,6 +156,96 @@ pub(crate) fn index_fact(
     if let Some((message, preview)) = message {
         c.prepare_cached("INSERT INTO agent_catalog_messages(owner,session,sequence,message,at,preview) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,session,sequence) DO NOTHING")?
             .execute(params![owner, spec.session_id, sequence, message, fact.at.0, preview])?;
+    }
+    if matches!(fact.fact, Fact::RunAdmitted { .. })
+        && (historical || matches!(spec.trigger, Trigger::Message { .. }))
+    {
+        refresh_activity_at(c, &owner, &spec.session_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_activity_at(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let activity_at: i64 = c
+        .prepare_cached(
+            "SELECT max(
+                COALESCE((
+                    SELECT m.at
+                    FROM agent_catalog_runs admitted
+                    JOIN agent_catalog_messages m
+                      ON m.owner = admitted.owner
+                     AND m.session = admitted.session
+                     AND m.sequence = admitted.admission_sequence
+                    WHERE admitted.owner = ?1
+                      AND admitted.session = ?2
+                      AND admitted.admission_sequence > COALESCE((
+                          SELECT MAX(marker.sequence)
+                          FROM agent_namespaces ns
+                          JOIN agent_session_history marker INDEXED BY agent_session_history_historical
+                            ON marker.namespace_id = ns.id AND marker.historical = 1
+                          WHERE ns.owner = ?1 AND ns.session = ?2
+                      ), 0)
+                    ORDER BY admitted.admission_sequence DESC
+                    LIMIT 1
+                ), 0),
+                COALESCE((
+                    SELECT m.at
+                    FROM agent_room_messages m
+                    WHERE m.owner = ?1
+                      AND m.session = ?2
+                      AND EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner = ?1 AND r.session = ?2)
+                    ORDER BY m.sequence DESC
+                    LIMIT 1
+                ), 0),
+                COALESCE((
+                    SELECT CAST(json_extract(sc.summary_json, '$.summary.updatedAt') AS INTEGER)
+                    FROM agent_namespaces ns
+                    JOIN agent_session_history src
+                      ON src.namespace_id = ns.id
+                     AND src.sequence = (
+                         SELECT MAX(marker.sequence)
+                         FROM agent_session_history marker INDEXED BY agent_session_history_historical
+                         WHERE marker.namespace_id = ns.id AND marker.historical = 1
+                     )
+                    JOIN agent_history_snapshot_adoptions sa ON sa.run = src.run
+                    JOIN agent_history_snapshot_catalog sc ON sc.snapshot = sa.snapshot
+                    WHERE ns.owner = ?1 AND ns.session = ?2
+                ), 0)
+            )",
+        )?
+        .query_row(params![owner, session], |r| r.get(0))?;
+    if activity_at > 0 {
+        c.prepare_cached(
+            "INSERT INTO agent_catalog_sessions(owner,session,last_sequence,terminal_sequence,activity_at)
+             VALUES(?1,?2,0,0,?3)
+             ON CONFLICT(owner,session) DO UPDATE SET activity_at=excluded.activity_at",
+        )?
+        .execute(params![owner, session, activity_at])?;
+    } else {
+        c.prepare_cached(
+            "UPDATE agent_catalog_sessions SET activity_at=0 WHERE owner=?1 AND session=?2",
+        )?
+        .execute(params![owner, session])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_snapshot_activity(c: &Connection, snapshot: &str) -> Result<(), StoreError> {
+    let targets: Vec<(String, String)> = c
+        .prepare_cached(
+            "SELECT DISTINCT r.owner, r.session
+             FROM agent_history_snapshot_adoptions a
+             JOIN agent_run_specs r ON r.run = a.run
+             WHERE a.snapshot = ?1",
+        )?
+        .query_map([snapshot], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (owner, session) in targets {
+        refresh_activity_at(c, &owner, &session)?;
     }
     Ok(())
 }
@@ -328,7 +427,7 @@ fn check_source(
         c.query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
             params![ns_id, sqlite_integer(source.through_sequence)?],
-            |r| r.get::<_, String>(0),
+            |r| crate::session_history::read_prefix_digest(r, 0),
         )
         .optional()?
         .ok_or_else(|| invalid("lineage canonical source cut unavailable"))?
@@ -391,44 +490,17 @@ pub(super) fn control(
             actual: revision.to_string(),
         });
     }
-    let event = match &command.edit {
-        ControlEdit::MarkRead { message_id } => {
-            let tail = query::records_in_snapshot(c, catalog, &[session.to_owned()])
-                .map_err(|error| {
-                    error.into_store("snapshot catalog index is unavailable; cold rebuild required")
-                })?
-                .into_iter()
-                .next()
-                .and_then(|record| record.last_message)
-                .map(|message| message.tail_message_id);
-            if tail.as_deref() != Some(message_id) {
-                return Err(invalid(
-                    "read marker must name the current durable message tail",
-                ));
-            }
-            let through_sequence: i64 = c.query_row(
-                "SELECT last_sequence FROM agent_catalog_sessions WHERE owner=? AND session=?",
-                params![owner, session],
-                |r| r.get(0),
-            )?;
-            Event::ReadThrough {
-                message_id: message_id.clone(),
-                through_sequence: unsigned_integer(through_sequence)?,
-            }
-        }
-        ControlEdit::EstablishLineage {
-            lineage: requested,
-            source,
-        } => {
-            check_source(c, catalog, session, requested, source)?;
-            if lineage.is_some() {
-                return Err(StoreError::EventConflict);
-            }
-            Event::LineageEstablished {
-                lineage: requested.clone(),
-                source: source.clone(),
-            }
-        }
+    let ControlEdit::EstablishLineage {
+        lineage: requested,
+        source,
+    } = &command.edit;
+    check_source(c, catalog, session, requested, source)?;
+    if lineage.is_some() {
+        return Err(StoreError::EventConflict);
+    }
+    let event = Event::LineageEstablished {
+        lineage: requested.clone(),
+        source: source.clone(),
     };
     let next = revision
         .checked_add(1)
@@ -437,6 +509,131 @@ pub(super) fn control(
     c.execute("INSERT INTO agent_catalog_events(owner,session,revision,id,at,schema_version,command_json,event_json) VALUES(?,?,?,?,?,?,?,?)",params![owner,session,sqlite_integer(next)?,command.id.to_string(),command.at.0,CATALOG_SCHEMA_VERSION,encoded,serde_json::to_string(&event)?])?;
     fold_event(c, &owner, session, next, &event)?;
     Ok((next, true))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkReadCommand<'a> {
+    id: FactId,
+    at: UnixMillis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_message_id: Option<&'a str>,
+}
+
+pub(super) fn mark_read(
+    c: &Connection,
+    catalog: &SessionCatalog,
+    session: &str,
+    id: FactId,
+    at: UnixMillis,
+    expected_message_id: Option<&str>,
+) -> Result<Option<(Record, bool)>, StoreError> {
+    catalog.check_session(session)?;
+    if at.0 < 0 {
+        return Err(invalid("invalid catalog decision timestamp"));
+    }
+    let owner = catalog.owner_key()?;
+    let encoded = serde_json::to_string(&MarkReadCommand {
+        id,
+        at,
+        expected_message_id,
+    })?;
+    let previous: Option<(u32, String)> = c
+        .query_row(
+            "SELECT schema_version,command_json FROM agent_catalog_events WHERE owner=? AND session=? AND id=?",
+            params![owner, session, id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((version, original)) = previous {
+        if version != CATALOG_SCHEMA_VERSION {
+            return Err(invalid("unsupported catalog decision schema"));
+        }
+        if original != encoded {
+            return Err(StoreError::EventConflict);
+        }
+        return Ok(catalog
+            .record_in_tx(c, session)?
+            .map(|record| (record, false)));
+    }
+    let Some(record) = catalog.record_in_tx(c, session)? else {
+        return Ok(None);
+    };
+    let tail = record
+        .last_message
+        .as_ref()
+        .map(|message| message.tail_message_id.as_str());
+    let resolved_message_id = match expected_message_id {
+        Some(expected) => {
+            if tail != Some(expected)
+                || (!record.read_state.has_unread
+                    && !record.status.late_evidence
+                    && record.read_state.last_read_message_id.as_deref() == Some(expected))
+            {
+                return Ok(Some((record, false)));
+            }
+            expected.to_owned()
+        }
+        None => {
+            let Some(tail) = tail else {
+                return Ok(Some((record, false)));
+            };
+            if !record.read_state.has_unread && !record.status.late_evidence {
+                return Ok(Some((record, false)));
+            }
+            tail.to_owned()
+        }
+    };
+    let revision: i64 = c
+        .query_row(
+            "SELECT revision FROM agent_catalog_controls WHERE owner=? AND session=?",
+            params![owner, session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let revision = unsigned_integer(revision)?;
+    let canonical_revision: i64 = c.query_row(
+        "SELECT COALESCE(MAX(revision),0) FROM agent_catalog_events WHERE owner=? AND session=?",
+        params![owner, session],
+        |r| r.get(0),
+    )?;
+    if unsigned_integer(canonical_revision)? != revision {
+        return Err(invalid(
+            "catalog decision index absent; explicit rebuild required",
+        ));
+    }
+    let through_sequence: i64 = c.query_row(
+        "SELECT last_sequence FROM agent_catalog_sessions WHERE owner=? AND session=?",
+        params![owner, session],
+        |r| r.get(0),
+    )?;
+    let event = Event::ReadThrough {
+        message_id: resolved_message_id,
+        through_sequence: unsigned_integer(through_sequence)?,
+    };
+    let next = revision
+        .checked_add(1)
+        .filter(|r| *r <= 9_007_199_254_740_991)
+        .ok_or_else(|| invalid("catalog decision revision exhausted"))?;
+    c.execute(
+        "INSERT INTO agent_catalog_events(owner,session,revision,id,at,schema_version,command_json,event_json) VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            owner,
+            session,
+            sqlite_integer(next)?,
+            id.to_string(),
+            at.0,
+            CATALOG_SCHEMA_VERSION,
+            encoded,
+            serde_json::to_string(&event)?
+        ],
+    )?;
+    fold_event(c, &owner, session, next, &event)?;
+    let updated = catalog
+        .record_in_tx(c, session)?
+        .ok_or(StoreError::SessionNotFound)?;
+    Ok(Some((updated, true)))
 }
 
 pub(super) fn rebuild(
@@ -502,9 +699,10 @@ pub(super) fn rebuild(
         }
     }
     c.execute(
-        "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) SELECT owner,session,MAX(sequence) FROM agent_room_messages WHERE owner=? AND session=? GROUP BY owner,session",
+        "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) SELECT owner,session,MAX(sequence) FROM agent_room_messages WHERE owner=? AND session=? GROUP BY owner,session ON CONFLICT(owner,session) DO UPDATE SET last_sequence=max(last_sequence,excluded.last_sequence)",
         params![owner, session],
     )?;
+    refresh_activity_at(c, &owner, session)?;
     let mut revision = 0;
     loop {
         let events:Vec<(i64,u32,String)> = c.prepare_cached("SELECT revision,schema_version,event_json FROM agent_catalog_events WHERE owner=? AND session=? AND revision>? ORDER BY revision LIMIT 128")?.query_map(params![owner,session,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?;

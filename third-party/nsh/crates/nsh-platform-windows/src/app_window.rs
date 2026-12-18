@@ -122,6 +122,10 @@ pub(crate) struct AppWindow {
     /// A release arrived while a frame was being drawn and will run once the
     /// frame exits if the window is still hidden or minimized.
     pending_release: Cell<bool>,
+    /// Consecutive recoverable swap-chain/draw retry attempts for this window.
+    retry_count: Cell<u8>,
+    /// True while a retry (`WM_NSH_PAINT` or `RETRY_TIMER`) is armed.
+    retry_armed: Cell<bool>,
     /// What changed since its last frame: the next frame draws only that.
     damage: crate::surface::Damage,
     /// It was sized and placed as the app opened it ([`place`]): until
@@ -179,6 +183,48 @@ pub(crate) fn ids(surface: &Surface) -> Vec<NodeId> {
 /// The native window showing dialog root `id`.
 pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
+}
+
+/// The window F11 takes to full screen or back: the one the key went to
+/// (the window of the surface's input root, or the main window `host` for
+/// the surface's own root), if it can ([`full_screen_eligible`]). Never
+/// another window: F11 in a dialog toggles neither its parent nor a
+/// sibling.
+pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> {
+    let id = surface.input_root().id();
+    let hwnd = if id == ROOT_ID {
+        host
+    } else {
+        hwnd_of(surface, id)?
+    };
+    full_screen_eligible(hwnd).then_some(hwnd)
+}
+
+/// Whether F11 or the menu's full screen item
+/// ([`MenuRole::ToggleFullScreen`](nsh_core::desktop::MenuRole)) may take
+/// `hwnd` to full screen: an enabled, shown top-level
+/// window the app lets be resized and maximized (not a dialog, a panel or
+/// a popup, unless the app made it maximizable, nor a window a modal one
+/// disabled). One already in full screen and still shown may always go
+/// back.
+pub(crate) fn full_screen_eligible(hwnd: HWND) -> bool {
+    // SAFETY: plain queries; a window that is gone is neither.
+    let shown = unsafe {
+        IsWindowEnabled(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !shown {
+        return false;
+    }
+    if crate::window::is_full_screen(hwnd) {
+        return true;
+    }
+    crate::window_state::top_level(hwnd)
+        && crate::window::shell(hwnd).is_none_or(|shell| {
+            let attrs = shell.attrs();
+            attrs.resizable && attrs.maximizable && attrs.focusable
+        })
 }
 
 /// Every native window the app currently has open on `surface`.
@@ -401,6 +447,7 @@ pub(crate) fn command(
                 .chrome
                 .app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
         ),
+        DesktopCommand::ClosePopupMenu => crate::chrome::close_app_popup(surface),
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
@@ -430,7 +477,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed = resolved.transparent
-        || resolved.backdrop != Backdrop::None
+        || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
     let hwnd = match crate::window::create_app_window(
@@ -481,6 +528,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         invalid: Cell::new(false),
         painting: Cell::new(false),
         pending_release: Cell::new(false),
+        retry_count: Cell::new(0),
+        retry_armed: Cell::new(false),
         damage: crate::surface::Damage::new_full(id),
         positioned: Cell::new(false),
         reported: Cell::new(None),
@@ -733,6 +782,14 @@ fn request_paint(window: &AppWindow) {
     if !crate::window::is_paintable(window.hwnd) {
         return;
     }
+    crate::surface::refill_retry_budget(&window.retry_count, &window.retry_armed);
+    request_paint_keep_budget(window);
+}
+
+fn request_paint_keep_budget(window: &AppWindow) {
+    if !crate::window::is_paintable(window.hwnd) {
+        return;
+    }
     if !window.invalid.replace(true) {
         crate::window::invalidate(window.hwnd);
     }
@@ -768,7 +825,9 @@ pub(crate) fn sync_visibility(surface: &Surface) {
             continue;
         }
         let paintable = crate::window::is_paintable(w.hwnd);
-        let may_have_swap = w.painting.get() || w.swap.try_borrow().map_or(true, |s| s.is_some());
+        let may_have_swap = w.painting.get()
+            || w.retry_armed.get()
+            || w.swap.try_borrow().map_or(true, |s| s.is_some());
         if !paintable && may_have_swap {
             to_release.push(w.clone());
         } else if paintable && !may_have_swap {
@@ -804,9 +863,42 @@ fn release_surface(window: &AppWindow) {
     if let Some(web) = window.web.borrow().upgrade() {
         web.release_surfaces();
     }
+    crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
+    crate::render::clear_subtree_motion_caches(&window.view);
     window.prepared_size.set(None);
     window.damage.whole();
     window.invalid.set(false);
+}
+
+/// Drops swap chains and compositions for secondary app windows after a device
+/// loss and invalidates every paintable window other than `origin_hwnd` (whose
+/// active frame schedules its own bounded retry).
+pub(crate) fn device_lost(surface: &Surface, origin_hwnd: Option<HWND>) {
+    let windows: Vec<Rc<AppWindow>> = surface
+        .windows
+        .try_borrow()
+        .map(|w| w.clone())
+        .unwrap_or_default();
+    for window in windows {
+        if let Ok(mut swap) = window.swap.try_borrow_mut() {
+            *swap = None;
+        }
+        if let Some(c) = window.composition.as_ref() {
+            c.device_lost();
+        }
+        if let Some(web) = window.web.borrow().upgrade() {
+            web.device_lost();
+        }
+        if origin_hwnd == Some(window.hwnd) || crate::surface::retry_exhausted(&window.retry_count)
+        {
+            // The window that failed retries on its own schedule; one out of
+            // retry budget is drawn whole with the next real damage only.
+            window.damage.whole();
+        } else {
+            window.damage.whole();
+            request_paint_keep_budget(&window);
+        }
+    }
 }
 
 /// Asks for every window of the app's own to be drawn again (the theme
@@ -844,7 +936,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
     let clear = window.composition.is_some()
-        && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
+        && attrs.is_some_and(|a| {
+            a.transparent || crate::shell::system_backdrop(a.backdrop) != Backdrop::None
+        });
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {
@@ -920,7 +1014,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
 }
 
 /// Prepare the newly exposed pixels before the window bounds grow.
-pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
+pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, frameless: bool) {
     let Some(window) = get(surface, id) else {
         return;
     };
@@ -932,7 +1026,15 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
     if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
         return;
     }
-    // A normal frameless window's proposed outer rectangle is its client area.
+    if !frameless {
+        // WM_SIZING proposes the outer rectangle. Match the client size
+        // that WM_SIZE will report for the window's current frame.
+        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
+        rect.left += left;
+        rect.top += top;
+        rect.right -= right;
+        rect.bottom -= bottom;
+    }
     let pixels = rect_pixels(rect);
     let current = window.pixels.get();
     if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
@@ -958,18 +1060,28 @@ impl Drop for PaintingGuard<'_> {
     }
 }
 
+/// Fires when [`crate::surface::RETRY_TIMER`] elapses on an app window.
+fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
+    crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
+    if crate::window::is_paintable(window.hwnd) {
+        paint(surface, window);
+    } else {
+        window.retry_count.set(0);
+        window.invalid.set(false);
+    }
+}
+
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if window.painting.get() {
         return;
     }
     window.invalid.set(false);
-    let deferred = {
+    crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
+    let mut result = {
         window.painting.set(true);
         let _guard = PaintingGuard(&window.painting);
         let web = window.web.borrow().upgrade();
-        // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
-        // `invalid` stays set (no second `WM_PAINT` meanwhile).
         crate::render::window_frame(
             surface,
             crate::render::WindowFrame {
@@ -992,12 +1104,39 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
         surface.visibility_changed();
         return;
     }
-    if deferred && crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
-        window.invalid.set(true);
-    }
     // Overlays shown beyond it changed with the rest of its tree: their popup
-    // windows draw them.
-    crate::popup::paint(surface);
+    // windows draw them before finalizing retry bookkeeping.
+    if result != crate::render::FrameResult::Retry
+        && crate::popup::paint(surface, Some(window.hwnd))
+    {
+        result = crate::render::FrameResult::Retry;
+    }
+    match result {
+        crate::render::FrameResult::Done => {
+            crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
+        }
+        crate::render::FrameResult::Deferred => {
+            crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
+            if crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
+                window.invalid.set(true);
+            }
+        }
+        crate::render::FrameResult::Retry => {
+            if crate::window::is_paintable(window.hwnd)
+                && !crate::surface::schedule_retry(
+                    window.hwnd,
+                    &window.retry_count,
+                    &window.retry_armed,
+                    &window.invalid,
+                )
+            {
+                log::warn!("swap-chain retry budget exhausted for app window");
+            }
+        }
+        crate::render::FrameResult::Failed => {
+            crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
+        }
+    }
 }
 
 /// The windows of the app's own whose anchored overlays may show in popup
@@ -1296,7 +1435,7 @@ pub(crate) fn handle(
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
-            if !crate::window::is_full_screen(hwnd) {
+            if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.
@@ -1338,6 +1477,7 @@ pub(crate) fn handle(
                 match wparam.0 {
                     SHOW_TIMER => first_show(surface, window),
                     STATE_TIMER => report_now(surface, window),
+                    crate::surface::RETRY_TIMER => retry_timer_fired(surface, window),
                     _ => return Some(None),
                 }
             }
@@ -1443,12 +1583,14 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     unsafe {
         let _ = KillTimer(Some(window.hwnd), SHOW_TIMER);
         let _ = KillTimer(Some(window.hwnd), STATE_TIMER);
+        let _ = KillTimer(Some(window.hwnd), crate::surface::RETRY_TIMER);
     }
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:
-    // no view of it holds the keyboard focus any more.
+    // no view of it holds the keyboard focus or queued text input any more.
     crate::keyboard::forget_window(surface, window.id);
+    crate::text_input::forget_window(surface, window.id);
     window.view.clear_invalidate();
     // What it hosts does not go with its native window: web views close,
     // components' windows go back to the main window, hidden.
@@ -1519,6 +1661,8 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
             damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -1551,6 +1695,51 @@ mod tests {
         );
     }
 
+    fn make_test_window(surface: &Rc<Surface>, id: NodeId) -> (HWND, NshView) {
+        let view = NshView::new(id, ViewKind::Modal);
+        view.set_invalidate(Rc::new(|_| {}));
+        let attributes = WindowAttributes::default();
+        let hwnd = crate::window::create_app_window(
+            surface,
+            id,
+            WindowKind::Normal,
+            &attributes,
+            None,
+            false,
+        )
+        .unwrap();
+        surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            id,
+            name: String::new(),
+            hwnd,
+            view: view.clone(),
+            owner: None,
+            modal: false,
+            composition: None,
+            web: RefCell::default(),
+            placed: RefCell::default(),
+            composed: RefCell::default(),
+            swap: RefCell::new(None),
+            target_scale: Cell::new(0.0),
+            pixels: Cell::new((0, 0)),
+            scale: Cell::new(1.0),
+            prepared_size: Cell::new(None),
+            invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
+            damage: crate::surface::Damage::new_full(id),
+            positioned: Cell::new(true),
+            reported: Cell::new(None),
+            show_state: Cell::new(ShowState::Waiting { focus: false }),
+            closed: Cell::new(false),
+            hidden: Cell::new(false),
+            state: Cell::new(None),
+        }));
+        (hwnd, view)
+    }
+
     #[test]
     fn only_the_window_of_the_focused_field_takes_the_ime() {
         use nsh_core::InputConfig;
@@ -1578,54 +1767,11 @@ mod tests {
             }
         };
 
-        let make_window = |surface: &Rc<Surface>, id: NodeId| -> (HWND, NshView) {
-            let view = NshView::new(id, ViewKind::Modal);
-            view.set_invalidate(Rc::new(|_| {}));
-            let attributes = WindowAttributes::default();
-            let hwnd = crate::window::create_app_window(
-                surface,
-                id,
-                WindowKind::Normal,
-                &attributes,
-                None,
-                false,
-            )
-            .unwrap();
-            surface.windows.borrow_mut().push(Rc::new(AppWindow {
-                id,
-                name: String::new(),
-                hwnd,
-                view: view.clone(),
-                owner: None,
-                modal: false,
-                composition: None,
-                web: RefCell::default(),
-                placed: RefCell::default(),
-                composed: RefCell::default(),
-                swap: RefCell::new(None),
-                target_scale: Cell::new(0.0),
-                pixels: Cell::new((0, 0)),
-                scale: Cell::new(1.0),
-                prepared_size: Cell::new(None),
-                invalid: Cell::new(false),
-                painting: Cell::new(false),
-                pending_release: Cell::new(false),
-                damage: crate::surface::Damage::new_full(id),
-                positioned: Cell::new(true),
-                reported: Cell::new(None),
-                show_state: Cell::new(ShowState::Waiting { focus: false }),
-                closed: Cell::new(false),
-                hidden: Cell::new(false),
-                state: Cell::new(None),
-            }));
-            (hwnd, view)
-        };
-
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
         let host = surface.hwnd();
-        let (hwnd_a, root_a) = make_window(surface, 7);
-        let (hwnd_b, root_b) = make_window(surface, 8);
+        let (hwnd_a, root_a) = make_test_window(surface, 7);
+        let (hwnd_b, root_b) = make_test_window(surface, 8);
 
         let input_a = NshView::new(10, ViewKind::Input);
         input_a.insert_before(&root_a, None);
@@ -1663,8 +1809,10 @@ mod tests {
         assert!(!has_ime(hwnd_b));
         assert!(!has_ime(host));
 
-        let (hwnd_c, _root_c) = make_window(surface, 9);
-        crate::text_input::window_focus(surface, true);
+        // A newly created window detaches IME on its first WM_SETFOCUS when no
+        // field is focused.
+        let (hwnd_c, _root_c) = make_test_window(surface, 9);
+        crate::text_input::window_focus(surface, 9, true);
         assert!(!has_ime(hwnd_c), "new unfocused window C must detach IME");
 
         crate::text_input::stopped(surface);
@@ -1673,6 +1821,213 @@ mod tests {
             let _ = DestroyWindow(hwnd_a);
             let _ = DestroyWindow(hwnd_b);
             let _ = DestroyWindow(hwnd_c);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn notify_composition_targets_focused_app_window_instead_of_hidden_host() {
+        use nsh_core::{EventKind, InputConfig, MountItem, ViewStyle};
+        use windows::Win32::UI::{
+            Input::{
+                Ime::{CPS_CANCEL, CPS_COMPLETE},
+                KeyboardAndMouse::{VK_ESCAPE, VK_RETURN},
+            },
+            WindowsAndMessaging::DestroyWindow,
+        };
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        let (hwnd_a, root_a) = make_test_window(surface, 20);
+        let (hwnd_b, root_b) = make_test_window(surface, 21);
+
+        let input_a = NshView::new(30, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+
+        let input_b = NshView::new(31, ViewKind::Input);
+        input_b.insert_before(&root_b, None);
+        crate::text_input::create(surface, &input_b);
+
+        let root_input = NshView::new(32, ViewKind::Input);
+        root_input.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &root_input);
+
+        // Non-composing focus switch must not call ImmNotifyIME.
+        crate::text_input::focus(&input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::focus(&input_b);
+        });
+        assert!(log.is_empty(), "non-composing blur should not notify IME");
+
+        // Commit / cancel with synchronous WM_IME_ENDCOMPOSITION dispatch.
+        crate::text_input::focus(&input_a);
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::commit_composition(&input_a);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
+        assert!(!crate::text_input::composing_focused(surface));
+
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        crate::text_input::value(&input_a, "draft", 1);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::commit_composition(&input_a);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
+        assert!(!crate::text_input::composing_focused(surface));
+
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
+            assert!(crate::text_input::key(surface, &key_event(VK_RETURN.0)));
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
+        assert!(!crate::text_input::composing_focused(surface));
+
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
+            assert!(crate::text_input::key(surface, &key_event(VK_ESCAPE.0)));
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
+        assert!(!crate::text_input::composing_focused(surface));
+
+        let pointer_down = crate::view::ItemPointer {
+            kind: crate::input::PointerKind::Down,
+            x: 4.0,
+            y: 4.0,
+            clicks: 1,
+            modifiers: Default::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::pointer(surface, &input_a, &pointer_down);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
+
+        // Moving focus from window A to window B notifies window A once (not the hidden host).
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::focus(&input_b);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
+
+        // Turning a focused composing field secure cancels on its window before detaching IME.
+        crate::text_input::focus(&input_a);
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::config(
+                surface,
+                &input_a,
+                &InputConfig {
+                    secure: true,
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
+
+        // Silent drop on a still-mounted field cancels once with no re-entrancy or JS events.
+        crate::text_input::config(surface, &input_a, &InputConfig::default());
+        {
+            let mut state = input_a.state_mut();
+            state.events.set(EventKind::ChangeText, true);
+            state.events.set(EventKind::CompositionChange, true);
+        }
+        crate::text_input::focus(&input_a);
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        surface.take_events();
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::removed(surface, &input_a);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
+        assert!(
+            surface.take_events().is_empty(),
+            "drop_quietly must not emit events during synchronous WM_IME_ENDCOMPOSITION"
+        );
+
+        // Even if the field is already unparented before removed() runs, Editor::shown_in keeps
+        // hwnd_a and synchronous WM_IME_ENDCOMPOSITION must not re-enter drop_quietly().
+        crate::text_input::focus(&input_a);
+        crate::text_input::start_ime_composition_for_test(surface, &input_a);
+        surface.take_events();
+        input_a.unparent();
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::removed(surface, &input_a);
+        });
+        assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
+        assert!(surface.take_events().is_empty());
+
+        // MountItem::ViewStyle { hidden: true } commits via move_focus BEFORE marking hidden,
+        // so synchronous WM_IME_ENDCOMPOSITION is not hijacked into drop_quietly(CPS_CANCEL).
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(
+                surface,
+                &MountItem::Create {
+                    id: 33,
+                    kind: ViewKind::Input,
+                },
+            );
+        }
+        let mounted_input = surface.view(33).unwrap();
+        mounted_input.insert_before(&root_a, None);
+        crate::text_input::focus(&mounted_input);
+        crate::text_input::start_ime_composition_for_test(surface, &mounted_input);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    surface,
+                    &MountItem::ViewStyle {
+                        id: 33,
+                        style: Box::new(ViewStyle {
+                            hidden: true,
+                            ..Default::default()
+                        }),
+                    },
+                );
+            }
+            crate::keyboard::release_hidden_focus(surface);
+        });
+        assert_eq!(
+            log,
+            vec![(hwnd_a, CPS_COMPLETE)],
+            "hiding a composing field must commit once without re-entering drop_quietly"
+        );
+        assert!(mounted_input.state().style.hidden);
+
+        // Embedded fields under surface.root (no AppWindow) still notify the host HWND.
+        crate::text_input::focus(&root_input);
+        crate::text_input::start_ime_composition_for_test(surface, &root_input);
+        let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            crate::text_input::commit_composition(&root_input);
+        });
+        assert_eq!(log, vec![(host, CPS_COMPLETE)]);
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
         }
         surface.windows.borrow_mut().clear();
     }
@@ -1828,6 +2183,8 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
             damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -1884,6 +2241,8 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
             damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -1995,6 +2354,87 @@ mod tests {
         }
         m.end_batch(surface);
         hwnd_of(surface, id).unwrap()
+    }
+
+    /// F11 toggles the window the key went to, and only it: the main
+    /// window while another of the app's is open, that other window, and
+    /// in a dialog nothing (the key goes on to the app), not the dialog's
+    /// disabled parent nor a sibling.
+    #[test]
+    fn f11_toggles_the_window_the_key_went_to() {
+        check_f11(false);
+    }
+
+    /// The same with a menu whose full screen item has F11 too: it does not
+    /// take the key the window's shortcut left to the app.
+    #[test]
+    fn f11_in_a_dialog_is_not_the_menus_either() {
+        check_f11(true);
+    }
+
+    fn check_f11(menu: bool) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        crate::app::install_shortcuts(&app);
+        let surface = app.surface();
+        if menu {
+            use nsh_core::desktop::{Key, MenuRole, Shortcut};
+            set_menu(
+                surface,
+                "View",
+                MenuRole::ToggleFullScreen,
+                Shortcut::key(Key::F(11)),
+            );
+        }
+        let host = app.hwnd();
+        let other = open_test_window(surface, 7, None);
+        let parent = open_test_window(surface, 8, None);
+        let dialog = open_test_window(surface, 9, Some(8));
+        for hwnd in [host, other, parent, dialog] {
+            // SAFETY: the test's own windows.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let f11 = || crate::input::KeyEvent {
+            vk: 0x7A,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let full = |hwnds: &[HWND]| -> Vec<bool> {
+            hwnds
+                .iter()
+                .map(|&h| crate::window::is_full_screen(h))
+                .collect()
+        };
+        let all = [host, other, parent, dialog];
+        // In the main window (the surface's own root).
+        let main_in = (crate::input::key(surface, f11()), full(&all));
+        let main_out = (crate::input::key(surface, f11()), full(&all));
+        // In another of the app's windows.
+        let (other_in, other_out) = {
+            let _input = enter(surface, 7).unwrap();
+            let other_in = (crate::input::key(surface, f11()), full(&all));
+            (other_in, (crate::input::key(surface, f11()), full(&all)))
+        };
+        // In a dialog, which cannot go full screen.
+        let in_dialog = {
+            let _input = enter(surface, 9).unwrap();
+            let target = full_screen_target(surface, host);
+            // Unhandled: it goes on to the app.
+            (target, crate::input::key(surface, f11()), full(&all))
+        };
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(host) };
+        assert_eq!(main_in, (true, vec![true, false, false, false]));
+        assert_eq!(main_out, (true, vec![false; 4]));
+        assert_eq!(other_in, (true, vec![false, true, false, false]));
+        assert_eq!(other_out, (true, vec![false; 4]));
+        assert_eq!(in_dialog, (None, false, vec![false; 4]));
     }
 
     #[test]
@@ -2112,6 +2552,31 @@ mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    /// A settings change reads the system again: `pixelRatio()` stays the
+    /// scale of the window the app shows, not the hidden host window's
+    /// (#5849).
+    #[test]
+    fn a_settings_change_keeps_the_app_windows_pixel_ratio() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = open_test_window(surface, 7, None);
+        let window = get(surface, 7).unwrap();
+        let host = crate::window::dpi(app.hwnd()) as f32 / 96.0;
+        let scale = host * 1.5;
+        window
+            .reported
+            .set(Some(Size::new(Points(800.0), Points(600.0))));
+        window.scale.set(scale);
+        surface.window_environment();
+        assert_eq!(surface.environment.get().pixel_ratio, scale);
+        crate::system::host_environment_changed(surface);
+        let after = surface.environment.get().pixel_ratio;
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert_eq!(after, scale, "the host window's scale is {host}");
     }
 
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
@@ -2401,34 +2866,48 @@ mod tests {
     /// The application menu of `surface`: a File menu whose one item is
     /// Close, with Ctrl+W.
     fn set_file_menu(surface: &Rc<Surface>) {
+        use nsh_core::desktop::{Key, MenuRole, Shortcut};
+        let ctrl_w = Shortcut {
+            ctrl: true,
+            ..Shortcut::key(Key::Char('w'))
+        };
+        set_menu(surface, "File", MenuRole::Close, ctrl_w);
+    }
+
+    /// The application menu of `surface`: a menu `label` whose one item has
+    /// `role` and `shortcut`.
+    fn set_menu(
+        surface: &Rc<Surface>,
+        label: &str,
+        role: nsh_core::desktop::MenuRole,
+        shortcut: nsh_core::desktop::Shortcut,
+    ) {
         use nsh_core::{
-            desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+            desktop::{MenuAction, MenuItem},
             keymap::When,
         };
-        let close = MenuItem::Action(MenuAction {
+        let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(Shortcut {
-                ctrl: true,
-                ..Shortcut::key(Key::Char('w'))
-            }),
+            shortcut: Some(shortcut),
             enabled: true,
             checked: None,
-            role: Some(MenuRole::Close),
+            role: Some(role),
             when: When::Auto,
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         });
-        let file = MenuItem::Submenu {
-            label: "File".into(),
+        let menu = MenuItem::Submenu {
+            label: label.into(),
             enabled: true,
-            items: vec![close],
+            items: vec![item],
             icon: None,
             symbol: None,
             inline: false,
         };
-        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![file].into())));
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
     }
 
     /// The menu bar `hwnd` shows (null for none).
@@ -2548,6 +3027,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             };
             assert!(crate::chrome::shortcut(surface, &ctrl_w));
         }
@@ -2681,6 +3161,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let scrolled = {
             let _input = enter(surface, 7);
@@ -2750,6 +3231,8 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
             damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -2899,8 +3382,246 @@ mod tests {
     }
 
     #[test]
+    fn device_loss_on_resize_and_target_recovers_main_and_app_window() {
+        use windows::Win32::{
+            Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow,
+                TranslateMessage,
+            },
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: dispatching messages from this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let main_hwnd = surface.hwnd();
+        let sec_hwnd = open_test_window(surface, 95, None);
+        let sec = get(surface, 95).expect("secondary app window");
+        sec.show_state.set(ShowState::Opened);
+        sec.positioned.set(true);
+        sec.pixels.set((220, 150));
+
+        // SAFETY: showing our test windows without stealing focus.
+        unsafe {
+            let _ = ShowWindow(main_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE);
+        }
+        surface.invalidate();
+        invalidate(&sec);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (surface.swap.borrow().is_none() || sec.swap.borrow().is_none())
+            && std::time::Instant::now() < deadline
+        {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(surface.swap.borrow().is_some());
+        assert!(sec.swap.borrow().is_some());
+
+        // A window recovered once it shows a frame of a swap chain made on a
+        // device newer than `since`. Not by the swap chain's address: the new
+        // one can get the address of the one the device loss released.
+        let recovered = |swap: &RefCell<Option<crate::gfx::SwapChain>>, since: u64| {
+            swap.borrow()
+                .as_ref()
+                .is_some_and(|s| s.generation() != since && s.shows_a_frame())
+        };
+
+        // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
+        // and recovers both main and secondary windows.
+        let gen_before = crate::gfx::generation();
+        surface.invalidate();
+        crate::gfx::fail_next_resize(DXGI_ERROR_DEVICE_REMOVED);
+        surface.paint();
+        assert_ne!(crate::gfx::generation(), gen_before);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (!recovered(&surface.swap, gen_before) || !recovered(&sec.swap, gen_before))
+            && std::time::Instant::now() < deadline
+        {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(recovered(&surface.swap, gen_before));
+        assert!(recovered(&sec.swap, gen_before));
+
+        // 2. Device loss during `GetBuffer` (`target()`) on secondary AppWindow
+        // also resets `gfx` and recovers both windows.
+        let wait_ready = || {
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < dl {
+                if sec.swap.borrow().as_ref().is_some_and(|s| s.wait_ready()) {
+                    return;
+                }
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_ready();
+        let gen_before = crate::gfx::generation();
+        crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
+        paint(surface, &sec);
+        assert_ne!(crate::gfx::generation(), gen_before);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !recovered(&sec.swap, gen_before) && std::time::Instant::now() < deadline {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(recovered(&sec.swap, gen_before));
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn device_loss_across_two_windows_stops_after_retry_budget() {
+        use windows::Win32::{
+            Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow,
+                TranslateMessage,
+            },
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let pump_for = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                let mut msg = MSG::default();
+                // SAFETY: dispatching messages from this thread's queue.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let main_hwnd = surface.hwnd();
+        let sec_hwnd = open_test_window(surface, 98, None);
+        let sec = get(surface, 98).expect("secondary app window");
+        sec.show_state.set(ShowState::Opened);
+        sec.positioned.set(true);
+        sec.pixels.set((220, 150));
+        let third_hwnd = open_test_window(surface, 99, None);
+        let third = get(surface, 99).expect("third app window");
+        third.show_state.set(ShowState::Opened);
+        third.positioned.set(true);
+        third.pixels.set((180, 120));
+        // SAFETY: showing our test windows without stealing focus.
+        unsafe {
+            let _ = ShowWindow(main_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(third_hwnd, SW_SHOWNOACTIVATE);
+        }
+        surface.invalidate();
+        pump_for(300);
+
+        // Every draw loses the device: each window's failure invalidates the
+        // others, which must not refill their retry budgets.
+        crate::gfx::fail_every_target(Some(DXGI_ERROR_DEVICE_REMOVED));
+        let gen_start = crate::gfx::generation();
+        let (refilled_start, by_loss_start) = crate::surface::budgets_refilled();
+        surface.invalidate();
+        // Retries have stopped once no device is lost for well over the
+        // longest retry delay.
+        let longest = crate::surface::RETRY_DELAYS_MS.iter().max().copied();
+        let quiet = std::time::Duration::from_millis(2 * u64::from(longest.unwrap_or(0)) + 1_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_gen = gen_start;
+        let mut last_loss = std::time::Instant::now();
+        while last_loss.elapsed() < quiet {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retries must stop once budgets are spent"
+            );
+            pump_for(10);
+            if crate::gfx::generation() != last_gen {
+                last_gen = crate::gfx::generation();
+                last_loss = std::time::Instant::now();
+            }
+        }
+        let losses = last_gen.wrapping_sub(gen_start);
+        let (refilled, by_loss) = crate::surface::budgets_refilled();
+        let refilled = u64::from(refilled - refilled_start);
+        let budget = crate::surface::RETRY_DELAYS_MS.len() as u64;
+        eprintln!(
+            "device losses: {losses}, spent budgets refilled by new damage: {refilled} \
+             (budget {budget} per window)"
+        );
+        assert_eq!(
+            by_loss, by_loss_start,
+            "a device loss must not refill another window's retry budget"
+        );
+        // A budget is spent by `budget + 1` failed draws: `budget` retries
+        // after the first. Only new damage gives a spent budget back, and
+        // the test cannot keep it all away: the tests on other threads open,
+        // activate and close windows, which can activate or deactivate these
+        // (`WM_ACTIVATEAPP`), and the app's lifecycle changing draws every
+        // window again.
+        assert!(losses <= (budget + 1) * (3 + refilled));
+        for w in [&sec, &third] {
+            assert!(!w.retry_armed.get());
+            assert!(crate::surface::retry_exhausted(&w.retry_count));
+        }
+
+        // The device works again: new damage gets a fresh budget and every
+        // window shows a frame.
+        crate::gfx::fail_every_target(None);
+        surface.invalidate();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let shown = |w: &AppWindow| w.swap.borrow().as_ref().is_some_and(|s| s.shows_a_frame());
+        while !(surface
+            .swap
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.shows_a_frame())
+            && shown(&sec)
+            && shown(&third))
+            && std::time::Instant::now() < deadline
+        {
+            pump_for(10);
+        }
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.shows_a_frame())
+        );
+        assert!(shown(&sec));
+        assert!(shown(&third));
+        assert_eq!(sec.retry_count.get(), 0);
+        assert_eq!(third.retry_count.get(), 0);
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
     fn window_frame_releases_swap_borrow_before_items_placed() {
         use std::rc::Weak;
+
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
         struct ProbeHosted {
@@ -2967,5 +3688,583 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn focus_respects_per_window_modal_scope_and_visibility() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        // Main window: one input behind a modal, one inside the modal.
+        let behind = NshView::new(100, ViewKind::Input);
+        behind.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &behind);
+        crate::text_input::config(surface, &behind, &InputConfig::default());
+
+        let modal = NshView::new(101, ViewKind::Modal);
+        let inside_modal = NshView::new(102, ViewKind::Input);
+        inside_modal.insert_before(&modal, None);
+        crate::text_input::create(surface, &inside_modal);
+        crate::text_input::config(surface, &inside_modal, &InputConfig::default());
+        crate::navigation::present(surface, &modal);
+
+        // Programmatic focus on a field behind the main window modal must be rejected.
+        crate::text_input::focus(&behind);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            None,
+            "field behind active modal must not take focus"
+        );
+
+        // Focus inside the modal succeeds.
+        crate::text_input::focus(&inside_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(inside_modal.clone())
+        );
+
+        // A hidden field must not steal focus.
+        let hidden = NshView::new(103, ViewKind::Input);
+        hidden.insert_before(&modal, None);
+        crate::text_input::create(surface, &hidden);
+        crate::text_input::config(surface, &hidden, &InputConfig::default());
+        hidden.state_mut().style.hidden = true;
+        crate::text_input::focus(&hidden);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(inside_modal.clone()),
+            "hidden field must not steal focus"
+        );
+
+        // An input in a separate AppWindow with no modal of its own CAN take focus even
+        // while the main window has an active modal and remains the input root.
+        let win_root = NshView::new(104, ViewKind::Modal);
+        win_root.set_invalidate(Rc::new(|_| {}));
+        let hwnd = crate::window::create_app_window(
+            surface,
+            104,
+            WindowKind::Normal,
+            &WindowAttributes::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            id: 104,
+            name: String::new(),
+            hwnd,
+            view: win_root.clone(),
+            owner: None,
+            modal: false,
+            composition: None,
+            web: RefCell::default(),
+            placed: RefCell::default(),
+            composed: RefCell::default(),
+            swap: RefCell::new(None),
+            target_scale: Cell::new(0.0),
+            pixels: Cell::new((0, 0)),
+            scale: Cell::new(1.0),
+            prepared_size: Cell::new(None),
+            invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
+            damage: crate::surface::Damage::new_full(104),
+            positioned: Cell::new(true),
+            reported: Cell::new(None),
+            show_state: Cell::new(ShowState::Waiting { focus: false }),
+            closed: Cell::new(false),
+            hidden: Cell::new(false),
+            state: Cell::new(None),
+        }));
+        let other_input = NshView::new(105, ViewKind::Input);
+        other_input.insert_before(&win_root, None);
+        crate::text_input::create(surface, &other_input);
+        crate::text_input::config(surface, &other_input, &InputConfig::default());
+        crate::text_input::focus(&other_input);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(other_input),
+            "field in an unblocked AppWindow must take focus despite main-window modal"
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn multi_window_text_input_focus_is_scoped_to_active_window() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::{
+            Input::{
+                Ime::{ImmGetContext, ImmReleaseContext},
+                KeyboardAndMouse::{VK_APPS, VK_BACK, VK_RETURN},
+            },
+            WindowsAndMessaging::WM_IME_STARTCOMPOSITION,
+        };
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let has_ime = |hwnd: HWND| -> bool {
+            // SAFETY: checks whether `hwnd` currently holds an associated IMC.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                if himc.is_invalid() {
+                    return false;
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+                true
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        let (hwnd_a, root_a) = make_test_window(surface, 50);
+        let (hwnd_b, _root_b) = make_test_window(surface, 51);
+
+        let input_a = NshView::new(52, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &InputConfig::default());
+
+        // Focus input_a inside active Window A.
+        crate::text_input::window_focus(surface, 50, true);
+        crate::text_input::focus(&input_a);
+        assert!(has_ime(hwnd_a), "active Window A must attach IME");
+        assert!(has_ime(host), "host must attach IME for Window A");
+        assert!(!has_ime(hwnd_b), "inactive Window B must not attach IME");
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "hi");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string())
+        );
+
+        // Switch Win32 focus to Window B (e.g. Alt+Tab or titlebar click).
+        crate::text_input::window_focus(surface, 50, false);
+        crate::text_input::window_focus(surface, 51, true);
+        assert!(
+            !has_ime(hwnd_a) && !has_ime(hwnd_b) && !has_ime(host),
+            "switching focus to Window B must detach IME from background Window A"
+        );
+
+        // Keys, characters, IME, and context menu in Window B must not reach Window A's input.
+        {
+            let _root = enter(surface, 51);
+            crate::text_input::char_input(surface, "leak");
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_BACK.0)),
+                "Backspace in Window B must not hit Window A's input"
+            );
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_RETURN.0)),
+                "Return in Window B must not submit Window A's input"
+            );
+            assert!(
+                crate::text_input::ime(
+                    surface,
+                    hwnd_b,
+                    WM_IME_STARTCOMPOSITION,
+                    WPARAM(0),
+                    LPARAM(0)
+                )
+                .is_none(),
+                "IME messages on Window B must not route to Window A's input"
+            );
+            assert!(
+                !crate::keyboard::context_menu(surface, &key_event(VK_APPS.0)),
+                "context menu key in Window B must not open Window A's field menu"
+            );
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string()),
+            "Window B input must leave Window A's text untouched"
+        );
+
+        // Switching focus back to Window A re-attaches IME and resumes editing.
+        crate::text_input::window_focus(surface, 51, false);
+        crate::text_input::window_focus(surface, 50, true);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        assert!(!has_ime(hwnd_b));
+
+        // A stale WM_KILLFOCUS from Window B must not deactivate Window A.
+        crate::text_input::window_focus(surface, 51, false);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "!");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi!".to_string())
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn cross_window_armed_char_does_not_block_target_window_input() {
+        use nsh_core::{EventKind, InputConfig};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN};
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let (hwnd_a, _root_a) = make_test_window(surface, 70);
+        let (hwnd_b, root_b) = make_test_window(surface, 71);
+
+        let input_b = NshView::new(72, ViewKind::Input);
+        input_b
+            .state_mut()
+            .events
+            .set(EventKind::SubmitEditing, true);
+        input_b.insert_before(&root_b, None);
+        crate::text_input::create(surface, &input_b);
+        crate::text_input::config(surface, &input_b, &InputConfig::default());
+
+        // Arm the focus fence while behind the engine (as a shortcut in Window A
+        // opening Window B does) and queue a character from Window A before focus settles.
+        crate::text_input::arm_behind_for_test(surface);
+        {
+            let _root = enter(surface, 70);
+            crate::text_input::char_input(surface, "a");
+        }
+        assert!(crate::text_input::has_pending(surface));
+
+        // Engine catches up and focuses Window B's input: Window A's stale char
+        // must be dropped rather than head-of-line blocking Window B.
+        crate::text_input::clear_behind_for_test(surface);
+        crate::text_input::window_focus(surface, 71, true);
+        crate::text_input::focus(&input_b);
+        crate::text_input::engine_caught_up(surface);
+        assert!(
+            !crate::text_input::has_pending(surface),
+            "stale Window A char must not remain stuck at the head of pending"
+        );
+        assert!(
+            !crate::text_input::is_armed(surface),
+            "focus fence must disarm once Window B's input settles"
+        );
+
+        // Subsequent typing, Backspace, and Return in Window B must all work immediately.
+        {
+            let _root = enter(surface, 71);
+            crate::text_input::char_input(surface, "ok");
+            assert!(crate::input::key(surface, key_event(VK_BACK.0)));
+            assert!(crate::input::key(surface, key_event(VK_RETURN.0)));
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_b).map(|v| v.text),
+            Some("o".to_string()),
+            "Window A's stale char must not leak into Window B and Window B edits must apply"
+        );
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 72 && *kind == EventKind::SubmitEditing),
+            "Return in Window B must submit Window B's input"
+        );
+
+        // Also verify `forget_window` clears pending chars belonging to a closed window.
+        crate::text_input::arm_behind_for_test(surface);
+        {
+            let _root = enter(surface, 70);
+            crate::text_input::char_input(surface, "z");
+        }
+        assert!(crate::text_input::has_pending(surface));
+        crate::text_input::forget_window(surface, 70);
+        assert!(!crate::text_input::has_pending(surface));
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn same_window_stranded_char_after_shortcut_fails_pause_input() {
+        use std::{
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        use nsh_engine::{Bundle, EngineConfig};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_F7,
+            WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW},
+        };
+
+        let code = nsh_bundler::compile_module(
+            "StrandedPauseInput.tsx",
+            r#"
+            import { View, keymap, mount, signal } from "nsh";
+            mount(() => {
+                const count = signal(0);
+                keymap.bind("f7", () => count.update(n => n + 1), { when: "always" });
+                return <View accessibilityLabel={`count:${count()}`} style={{ flex: 1 }} />;
+            });
+            "#,
+            &[],
+        )
+        .unwrap();
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        app.load_with_config(EngineConfig::new(Bundle::source(code)));
+        let surface = app.surface();
+
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: drains queued messages on this test's UI thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+            surface.drain();
+        };
+
+        // Wait for the keymap to mount with no focused TextInput.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::keymap::key(
+            surface,
+            &crate::input::KeyEvent {
+                vk: VK_F7.0,
+                down: true,
+                repeat: false,
+                modifiers: Default::default(),
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            },
+        ) {
+            pump();
+            assert!(Instant::now() < deadline, "F7 keymap binding did not mount");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue a printable character in the same blurred window before the engine catches up.
+        assert!(crate::text_input::is_armed(surface));
+        crate::text_input::char_input(surface, "x");
+        assert!(crate::text_input::has_pending(surface));
+
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let slot = result.clone();
+        app.pause_input(move |res| {
+            *slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while result.lock().unwrap().is_none() {
+            pump();
+            assert!(Instant::now() < deadline, "pause_input did not resolve");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+
+        // Multi-window case: background Window A retains a focused editable TextInput while
+        // foreground Window B (active_window == Some(Some(B))) has no focused input. Triggering
+        // F7 + `x` in Window B must still preserve `x` so `pause_input` rejects it rather than
+        // dropping it because of Window A's retained `FOCUS.view`.
+        app.resume_input();
+        let (hwnd_a, root_a) = make_test_window(surface, 70);
+        let (hwnd_b, _root_b) = make_test_window(surface, 71);
+        let input_a = NshView::new(72, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &nsh_core::InputConfig::default());
+        crate::text_input::window_focus(surface, 70, true);
+        crate::text_input::focus(&input_a);
+        assert!(crate::text_input::wants_text(surface));
+
+        // Switch Win32 active window to Window B (which has no focused TextInput).
+        crate::text_input::window_focus(surface, 70, false);
+        crate::text_input::window_focus(surface, 71, true);
+        assert!(
+            crate::text_input::wants_text(surface),
+            "background Window A retains its focused TextInput"
+        );
+
+        {
+            let _root = enter(surface, 71);
+            assert!(crate::keymap::key(
+                surface,
+                &crate::input::KeyEvent {
+                    vk: VK_F7.0,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            ));
+            assert!(crate::text_input::is_armed(surface));
+            crate::text_input::char_input(surface, "x");
+        }
+        assert!(crate::text_input::has_pending(surface));
+
+        let multi_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let multi_slot = multi_result.clone();
+        app.pause_input(move |res| {
+            *multi_slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while multi_result.lock().unwrap().is_none() {
+            pump();
+            assert!(
+                Instant::now() < deadline,
+                "multi-window pause_input did not resolve"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            multi_result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some(String::new()),
+            "Window B's stranded char must not leak into background Window A's input"
+        );
+
+        app.stop();
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
+    fn programmatic_text_input_focus_reclaims_win32_focus_from_child_hwnd() {
+        use nsh_core::InputConfig;
+        use windows::{
+            Win32::UI::{
+                Input::KeyboardAndMouse::{GetFocus, SetFocus},
+                WindowsAndMessaging::{
+                    CreateWindowExW, SW_SHOW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
+                    WS_CHILD, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        // SAFETY: creates a child HWND owned by this test's host window.
+        let child = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                40,
+                40,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let input = NshView::new(60, ViewKind::Input);
+        input.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &input);
+        crate::text_input::config(surface, &input, &InputConfig::default());
+
+        // Give the child HWND keyboard focus (as an embedded WebView2 child takes it).
+        // SAFETY: shows `host` and focuses `child` on this thread.
+        unsafe {
+            let _ = ShowWindow(host, SW_SHOW);
+            let _ = SetForegroundWindow(host);
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+
+        crate::text_input::focus(&input);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            host,
+            "programmatic TextInput focus must reclaim Win32 focus from a focused child HWND"
+        );
+
+        // Re-focusing an already focused TextInput after a child HWND stole Win32 focus
+        // must also reclaim Win32 focus.
+        // SAFETY: sets focus back to the child HWND.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        crate::text_input::focus(&input);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            host,
+            "re-focusing an already-focused TextInput must reclaim Win32 focus from child HWND"
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: destroys the child HWND owned by this test.
+        unsafe {
+            let _ = DestroyWindow(child);
+        }
     }
 }

@@ -42,6 +42,8 @@ import type {
   WorkspacePath,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
+  SelectionAskMode,
+  WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
@@ -57,6 +59,8 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
+import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
+import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
@@ -70,12 +74,13 @@ import {
   type ReviewNote,
 } from '../reviewState';
 import { settingsValue } from '../settingsOperations';
-import { completed, createTerminals, type TerminalModel, terminalRunning } from '../terminalState';
+import { completed, createTerminals, terminalRunning } from '../terminalState';
 import { errorText, UiError } from '../text';
 import {
   createWorkspaceFiles,
   externalBasename,
   filePathKey,
+  isExternalFilePath,
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
@@ -83,7 +88,7 @@ import {
 
 export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 'agent-terminals';
 
-export type StageSectionTab = 'launchpad' | 'files' | 'changes' | 'terminals';
+export type StageSectionTab = ResourceSection;
 
 export type StageScope =
   | { readonly kind: 'session'; readonly sessionId: string }
@@ -96,8 +101,16 @@ export type ResourceTab = {
 } & (
   | { kind: 'file'; sessionId: string; model: CurrentFileModel }
   | { kind: 'diff'; sessionId: string; model: CurrentDiffModel }
-  | { kind: 'image'; sessionId: string; image: Pick<ImagePreview, 'uri'> }
-  | { kind: 'terminal'; sessionId: string; model: TerminalModel }
+  | {
+      kind: 'image';
+      sessionId: string;
+      image: Pick<ImagePreview, 'uri'> & {
+        title?: string;
+        externalUrl?: string;
+        hostname?: string;
+      };
+    }
+  | { kind: 'media'; sessionId: string; media: MediaPreview }
   | {
       kind: 'pr';
       sessionId: string;
@@ -115,9 +128,17 @@ export type ResourceTab = {
     }
 );
 
-export type StageOverlayEntry = {
+type SelectionQuestion = NonNullable<CurrentFileModel['selectionQuestion']>;
+
+type StageOverlayEntry = {
   id: number;
-  render: (close: () => void) => JSX.Element;
+  render(): JSX.Element;
+  leave?: {
+    question: SelectionQuestion;
+    text: string;
+    decision: Promise<boolean>;
+    cancel(): void;
+  };
 };
 
 type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
@@ -153,6 +174,7 @@ export function createResources(
       },
     ): boolean;
     canPrompt?(): boolean;
+    selectionAskMode?(id: string): SelectionAskMode;
     report(reason: unknown): void;
   },
 ) {
@@ -166,6 +188,10 @@ export function createResources(
   const instance = signal(0);
   const imageViewer = signal<ImageViewerState | null>(null);
   const overlays = signal<readonly StageOverlayEntry[]>([]);
+  const clearOverlays = () => {
+    for (const entry of overlays()) entry.leave?.cancel();
+    overlays.set([]);
+  };
   let nextOverlayId = 0;
   const reviewStore = createReviewStore();
   const navStack = signal<NavStep[]>([]);
@@ -182,12 +208,12 @@ export function createResources(
   let alive = true;
   let root: ViewRef | undefined;
   const focused = signal(false);
-  const lastTerminal = new Map<string, string>();
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
 
   const dispose = (tab: ResourceTab) => {
-    if (tab.kind !== 'image' && tab.kind !== 'pr' && tab.kind !== 'stage') tab.model.dispose();
+    if (tab.kind !== 'image' && tab.kind !== 'media' && tab.kind !== 'pr' && tab.kind !== 'stage')
+      tab.model.dispose();
   };
 
   const ensureSectionTab = (section: StageSectionTab) => {
@@ -246,11 +272,13 @@ export function createResources(
     const prev = scope();
     if (!sameScope(next, prev)) {
       imageViewer.set(null);
-      overlays.set([]);
+      clearOverlays();
       fullscreen.set(false);
       openSections.set([]);
       const drafts = tabs().filter(
-        (tab) => tab.kind === 'file' && (tab.model.dirty() || tab.model.saving()),
+        (tab) =>
+          tab.kind === 'file' &&
+          (tab.model.dirty() || tab.model.saving() || tab.model.selectionQuestion?.hasText()),
       );
       for (const tab of tabs()) {
         if (tab.kind === 'file' && drafts.includes(tab)) {
@@ -283,7 +311,6 @@ export function createResources(
       if (current?.kind === 'root' && sessions.length > 0 && fullscreen()) fullscreen.set(false);
       if (pendingPreview && !sessions.includes(pendingPreview.sessionId)) pendingPreview = null;
       for (const id of headers.keys()) if (!sessions.includes(id)) headers.delete(id);
-      for (const id of lastTerminal.keys()) if (!sessions.includes(id)) lastTerminal.delete(id);
       for (const [id, drafts] of parked)
         if (!sessions.includes(id)) {
           drafts.forEach(dispose);
@@ -381,6 +408,23 @@ export function createResources(
     shown.set(true);
   };
 
+  const activeTab = () => tabs().find((tab) => tab.instance === active());
+  const activeSelectionQuestion = () => {
+    const tab = activeTab();
+    return tab?.kind === 'file' ? tab.model.selectionQuestion : undefined;
+  };
+  const deferSelectionLeave = (proceed: () => void): boolean => {
+    if (!shown()) return false;
+    const tab = activeTab();
+    if (tab?.kind !== 'file') return false;
+    const question = tab.model.selectionQuestion;
+    if (!question?.hasText()) return false;
+    question.leave(() => {
+      if (alive && activeTab() === tab) proceed();
+    });
+    return true;
+  };
+
   const select = (target: { sessionId: string | null; instance: number }) => {
     const targetScope = scopeForSession(target.sessionId);
     if (
@@ -389,6 +433,7 @@ export function createResources(
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
+    if (active() !== target.instance && deferSelectionLeave(() => select(target))) return;
     pendingPreview = null;
     imageViewer.set(null);
     active.set(target.instance);
@@ -413,6 +458,7 @@ export function createResources(
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId)) return;
+    if (deferSelectionLeave(() => openPullRequest(target))) return;
     const repoKey = target.repo
       ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
       : 'default';
@@ -485,6 +531,8 @@ export function createResources(
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     if (!admitsScope(targetScope)) return false;
+    if (deferSelectionLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
+      return true;
     const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
     if (workspaceOwned) {
       if (targetScope.kind !== 'session') return false;
@@ -629,13 +677,18 @@ export function createResources(
     displaySession = target.sessionId,
   ) => {
     if (!admits(displaySession)) return;
+    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
+    if (
+      (session() !== displaySession || activeTab()?.identity !== identity) &&
+      deferSelectionLeave(() => openFileRaw(target, restoreFocus, displaySession))
+    )
+      return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
       ? { ...target.anchor, nonce: ++anchorNonce }
       : undefined;
     const enriched: WorkspaceFileTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
       : target;
-    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     const tab = open(displaySession, identity, (instance) => ({
       kind: 'file',
       instance,
@@ -686,6 +739,7 @@ export function createResources(
 
   const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
     if (!admits(target.sessionId)) return;
+    if (deferSelectionLeave(() => openDiff(target, restoreFocus))) return;
     const stampedAnchor = target.anchor ? { ...target.anchor, nonce: ++anchorNonce } : undefined;
     const enriched: CurrentDiffTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
@@ -724,23 +778,59 @@ export function createResources(
     };
   };
 
-  const showImage = (sessionId: string, uri: string, restoreFocus?: () => boolean) => {
+  const showImage = (
+    sessionId: string,
+    uri: string,
+    restoreFocus?: () => boolean,
+    meta?: { title?: string; externalUrl?: string; hostname?: string },
+  ) => {
     if (!admits(sessionId)) return;
+    if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
       instance,
       identity: uri,
       sessionId,
       get title() {
-        return tr('Original image');
+        return meta?.title || tr('Original image');
       },
-      image: { uri },
+      image: { uri, ...(meta ?? {}) },
     }));
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
   const openImage = (image: ImagePreview) =>
     showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
+    if (!admits(attachment.sessionId)) return;
+    openFile(
+      {
+        sessionId: attachment.sessionId,
+        path: { attachment: attachment.source },
+        parent: null,
+        title: attachment.name,
+      },
+      attachment.restoreFocus,
+      attachment.sessionId,
+    );
+  };
+  const openMedia = (media: MediaPreview): boolean => {
+    if (!admits(media.sessionId)) return false;
+    if (deferSelectionLeave(() => openMedia(media))) return true;
+    const identity = JSON.stringify(['media', media.sessionId, media.source]);
+    open(media.sessionId, identity, (instance) => ({
+      kind: 'media',
+      instance,
+      identity,
+      sessionId: media.sessionId,
+      title: media.name,
+      media,
+    }));
+    const fallback = headerOpener(media.sessionId);
+    opener = () => fallback();
+    return true;
+  };
+  const unregisterMediaOpener = registerMediaOpener(openMedia);
   const openLink = async (
     sessionId: string,
     target: string,
@@ -758,7 +848,15 @@ export function createResources(
     try {
       const link = await host.openLink(target, sourceSessionId);
       if (link && pendingPreview === request && admits(sessionId)) {
-        if ('uri' in link) {
+        if (link.kind === 'remote-image') {
+          showImage(sessionId, link.uri, restoreFocus, {
+            title: link.title,
+            externalUrl: link.externalUrl,
+            hostname: link.hostname,
+          });
+          return;
+        }
+        if (link.kind === 'image') {
           showImage(sessionId, link.uri, restoreFocus);
           return;
         }
@@ -770,14 +868,17 @@ export function createResources(
                 ...(typeof link.column === 'number' ? { column: link.column } : {}),
               }
             : undefined;
+        const title = isWorkspacePath(link.path)
+          ? host.pathLabel(link.path)
+          : isExternalFilePath(link.path)
+            ? externalBasename(link.path.absolute)
+            : link.title || tr('Attachment');
         openFile(
           {
             sessionId: sourceSessionId,
             path: link.path,
             parent: isWorkspacePath(link.path) ? parentPathOf(link.path) : null,
-            title: isWorkspacePath(link.path)
-              ? host.pathLabel(link.path)
-              : externalBasename(link.path.absolute),
+            title,
             ...(anchor ? { anchor } : {}),
           },
           restoreFocus,
@@ -800,16 +901,19 @@ export function createResources(
     if (target.sessionId === null && target.kind !== 'launchpad') return;
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
+    if (deferSelectionLeave(() => inventory(target))) return;
     adoptScope(targetScope);
     imageViewer.set(null);
-    const stageSection: StageSectionTab =
-      target.kind === 'agent-terminals' ? 'terminals' : target.kind;
-    ensureSectionTab(stageSection);
+    ensureSectionTab(target.kind);
     active.set(target.kind);
     if (target.kind === 'launchpad' || target.kind === 'files' || target.kind === 'changes') {
       recordStep({ kind: 'section', section: target.kind });
     }
     reveal();
+    if (target.kind === 'terminals') {
+      focusRequest.set(false);
+      terminals.ensureShell();
+    }
   };
 
   const applyNavStep = (targetScope: StageScope, step: NavStep) => {
@@ -842,6 +946,7 @@ export function createResources(
   const goBack = () => {
     const current = scope();
     if (!current || !canGoBack()) return;
+    if (deferSelectionLeave(goBack)) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -852,6 +957,7 @@ export function createResources(
   const goForward = () => {
     const current = scope();
     if (!current || !canGoForward()) return;
+    if (deferSelectionLeave(goForward)) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -862,19 +968,64 @@ export function createResources(
   const hide = () => {
     pendingPreview = null;
     imageViewer.set(null);
-    overlays.set([]);
+    clearOverlays();
     fullscreen.set(false);
     shown.set(false);
     focusRequest.set(false);
   };
 
-  const openOverlay = (render: (close: () => void) => JSX.Element): (() => void) => {
+  const openOverlay = (
+    render: (close: () => void) => JSX.Element,
+    leave?: StageOverlayEntry['leave'],
+  ): (() => void) => {
     const id = ++nextOverlayId;
     const dismiss = () => {
       overlays.set(overlays().filter((entry) => entry.id !== id));
     };
-    overlays.set([...overlays(), { id, render }]);
+    overlays.set([...overlays(), { id, render: () => render(dismiss), leave }]);
     return dismiss;
+  };
+
+  const confirmDiscard = (question: SelectionQuestion, title: string, text: string) => {
+    const pending = overlays().find((entry) => entry.leave?.question === question)?.leave;
+    if (pending) return pending.text === text ? pending.decision : false;
+    let finish!: (discard: boolean) => void;
+    const decision = new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+    const cancel = () => finish(false);
+    const dismiss = openOverlay(
+      () => {
+        cleanup(cancel);
+        return selectionLeaveDialog(title, text, finish);
+      },
+      { question, text, decision, cancel },
+    );
+    void decision.then(dismiss);
+    return decision;
+  };
+
+  const confirmLeaveSession = async (id: string, current: () => boolean = () => true) => {
+    if (!alive || !current()) return false;
+    const files = () => (session() === id ? tabs() : (parked.get(id) ?? []));
+    for (const tab of files()) {
+      if (tab.kind !== 'file') continue;
+      const question = tab.model.selectionQuestion;
+      if (!question?.hasText()) continue;
+      question.verification.set(null);
+      const text = question.text();
+      const discard = await confirmDiscard(question, tab.title, text);
+      if (!alive || !current() || !discard || !files().includes(tab) || question.text() !== text)
+        return false;
+      question.text.set('');
+    }
+    const remaining = files();
+    if (remaining.some((tab) => tab.kind === 'file' && tab.model.selectionQuestion?.hasText()))
+      return false;
+    for (const tab of remaining) {
+      if (tab.kind === 'file') tab.model.selectionQuestion?.clearSelection();
+    }
+    return true;
   };
 
   const activeStageContext = (sessionId?: string): StageActiveContext | null => {
@@ -894,8 +1045,8 @@ export function createResources(
   });
 
   const pickFallbackActive = () => {
-    const nonTerm = tabs().filter((t) => t.kind !== 'terminal');
-    if (nonTerm.length > 0) return nonTerm.at(-1)!.instance;
+    const last = tabs().at(-1);
+    if (last) return last.instance;
     const secs = openSections();
     if (secs.length > 0) return secs.at(-1)!;
     return null;
@@ -906,24 +1057,26 @@ export function createResources(
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
+    if (tab.kind === 'file' && tab.model.selectionQuestion?.hasText()) {
+      if (active() !== tab.instance && deferSelectionLeave(() => void closeTab(target))) return;
+      active.set(tab.instance);
+      tab.model.selectionQuestion.leave(() => void closeTab(target));
+      return;
+    }
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
       const saved = await tab.model.save();
       if (!tabs().includes(tab)) return;
       if (!saved || tab.model.dirty()) {
-        active.set(tab.instance);
+        if (active() !== tab.instance && !activeSelectionQuestion()?.hasText())
+          active.set(tab.instance);
         return;
       }
+      if (tab.model.selectionQuestion?.hasText()) return void closeTab(target);
     }
     if (imageViewer()?.tab === tab) imageViewer.set(null);
     dispose(tab);
     tabs.set(tabs().filter((candidate) => candidate !== tab));
     if (active() === tab.instance) {
-      if (tab.kind === 'terminal') {
-        ensureSectionTab('terminals');
-        active.set(tab.model.agentOwned() ? 'agent-terminals' : 'terminals');
-        focusRequest.set(true);
-        return;
-      }
       const fallback = pickFallbackActive();
       if (fallback !== null) {
         active.set(fallback);
@@ -935,30 +1088,32 @@ export function createResources(
     }
   };
 
+  const removeSection = (section: StageSectionTab) => {
+    const wasActive = active() === section;
+    openSections.set(openSections().filter((s) => s !== section));
+    if (section === 'agent-terminals') terminals.clearAgent();
+    if (!wasActive) return;
+    const fallback = pickFallbackActive();
+    if (fallback !== null) {
+      active.set(fallback);
+      focusRequest.set(true);
+    } else {
+      active.set('launchpad');
+      hide();
+      opener?.();
+    }
+  };
   const closeSection = (target: { sessionId: string | null; section: StageSectionTab }) => {
-    const targetScope = scopeForSession(target.sessionId);
-    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
-    const nextSecs = openSections().filter((s) => s !== target.section);
-    openSections.set(nextSecs);
+    const owner = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(owner) ||
+      !sameScope(scope(), owner) ||
+      !openSections().includes(target.section)
+    )
+      return;
     if (target.section === 'terminals') {
-      const termTabs = tabs().filter((t) => t.kind === 'terminal');
-      for (const t of termTabs) dispose(t);
-      tabs.set(tabs().filter((t) => t.kind !== 'terminal'));
-    }
-    const cur = active();
-    const wasActive =
-      cur === target.section ||
-      (target.section === 'terminals' && (cur === 'agent-terminals' || activeTerminal() !== null));
-    if (wasActive) {
-      const fallback = pickFallbackActive();
-      if (fallback !== null) {
-        active.set(fallback);
-        focusRequest.set(true);
-      } else {
-        hide();
-        opener?.();
-      }
-    }
+      if (target.sessionId !== null) void terminals.closeAll(target.sessionId);
+    } else removeSection(target.section);
   };
 
   const reorderSection = (target: {
@@ -982,11 +1137,8 @@ export function createResources(
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const all = tabs();
-    const terminalTabs = all.filter((t) => t.kind === 'terminal');
-    const nonTerm = all.filter((t) => t.kind !== 'terminal');
-    const from = nonTerm.findIndex((t) => t.instance === target.instance);
-    if (from < 0) return;
-    tabs.set([...terminalTabs, ...moveArrayItem(nonTerm, from, target.targetIndex)]);
+    const from = all.findIndex((t) => t.instance === target.instance);
+    if (from >= 0) tabs.set(moveArrayItem(all, from, target.targetIndex));
   };
 
   const close = (target: { sessionId: string | null; instance: number }) => {
@@ -997,6 +1149,7 @@ export function createResources(
       target.instance !== instance()
     )
       return;
+    if (deferSelectionLeave(() => close(target))) return;
     hide();
     opener?.();
   };
@@ -1012,13 +1165,14 @@ export function createResources(
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
+    if (deferSelectionLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
       return;
     }
     adopt(target.sessionId);
-    if (openSections().length === 0 && tabs().filter((t) => t.kind !== 'terminal').length === 0) {
+    if (openSections().length === 0 && tabs().length === 0) {
       ensureSectionTab('launchpad');
       active.set('launchpad');
     }
@@ -1102,7 +1256,7 @@ export function createResources(
     payload: string | { text?: string; quotes?: QuoteRef[]; files?: readonly StagePromptFile[] },
     mode: 'insert' | 'send',
   ): boolean => {
-    if (!options.prompt) return false;
+    if (!options.prompt || !admits(sessionId) || session() !== sessionId) return false;
     return options.prompt(
       sessionId,
       typeof payload === 'string' ? { text: payload, mode } : { ...payload, mode },
@@ -1201,7 +1355,10 @@ export function createResources(
     }
   };
 
-  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation | undefined => {
+  const fileNavigation = (
+    target: WorkspaceFileTarget,
+    displaySession = target.sessionId,
+  ): FileCodeNavigation | undefined => {
     if (!isWorkspacePath(target.path)) return undefined;
     const workspacePath = target.path;
     return {
@@ -1209,7 +1366,7 @@ export function createResources(
       get canPrompt() {
         return canPrompt();
       },
-      deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+      deliverPrompt: (text, mode) => deliverPrompt(displaySession, text, mode),
       async checkDefinition(position) {
         try {
           return await host.query('agent', 'codeDefinition', {
@@ -1311,78 +1468,24 @@ export function createResources(
     imageViewer.set(state);
   };
 
-  const activeTab = () => tabs().find((tab) => tab.instance === active());
-  const activeTerminal = () => {
-    const tab = activeTab();
-    return tab?.kind === 'terminal' ? tab.model : null;
-  };
-  const terminalSection = () => {
-    const model = activeTerminal();
-    if (model) return model.agentOwned() ? 'agent-terminals' : 'terminals';
-    const value = active();
-    return value === 'terminals' || value === 'agent-terminals' ? value : null;
-  };
   const terminals = createTerminals(host, {
     sessionId: session,
-    active: () => shown() && terminalSection() !== null,
-    open(entry: ResourceUpdate, model: TerminalModel) {
-      const agent = entry.initiator === 'agent';
-      const identity = `terminal:${entry.result.ref}`;
-      if (agent) {
-        const previous = tabs().find(
-          (tab) => tab.kind === 'terminal' && tab.model.agentOwned() && tab.identity !== identity,
-        );
-        if (previous) closeTab(previous);
-      } else {
-        lastTerminal.set(entry.sessionId, entry.result.ref);
-      }
-      ensureSectionTab('terminals');
-      open(entry.sessionId, identity, (instance) => ({
-        kind: 'terminal',
-        instance,
-        identity,
-        sessionId: entry.sessionId,
-        title: entry.result.cmd || tr('Terminal'),
-        model,
-      }));
-      if (!agent) {
-        focusRequest.set(false);
-        model.focusRequested.set(true);
-      }
+    sessions: options.sessions,
+    active: () => {
+      const section = active();
+      return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
     },
+    empty: (id) => {
+      if (session() === id) removeSection('terminals');
+    },
+    report: options.report,
   });
-  const personalTerminals = computed(() =>
-    terminals.entries().filter((row) => {
-      const entry = row.value();
-      return entry.initiator === 'user' && entry.result.mode === 'pty' && terminalRunning(entry);
-    }),
-  );
-  const agentTerminals = computed(() =>
-    terminals
-      .entries()
-      .filter((row) => row.value().initiator === 'agent')
-      .toReversed(),
-  );
+  const agentTerminals = computed(() => terminals.entries().toReversed());
   const showTerminal = (entry: ResourceUpdate) => {
-    if (admits(entry.sessionId)) terminals.open(entry);
+    if (session() !== entry.sessionId || !admits(entry.sessionId)) return;
+    focusRequest.set(false);
+    terminals.open(entry);
   };
-  effect(() => {
-    const closedShells = tabs().filter(
-      (tab) =>
-        tab.kind === 'terminal' && !tab.model.agentOwned() && !terminalRunning(tab.model.entry()),
-    );
-    const section = shown() && terminalSection();
-    const shells = section === 'terminals' ? personalTerminals() : [];
-    untracked(() => {
-      for (const shell of closedShells) closeTab(shell);
-      if (section !== 'terminals' || activeTerminal()) return;
-      const id = session();
-      if (!id) return;
-      const previous = lastTerminal.get(id);
-      const next = shells.find((row) => row.value().result.ref === previous) ?? shells.at(-1);
-      if (next && next.value().sessionId === id) showTerminal(next.value());
-    });
-  });
   const openAgentTerminal = async (
     target: { sessionId: string; ref: string },
     restoreFocus: () => boolean,
@@ -1399,7 +1502,9 @@ export function createResources(
         entry.result.ref !== target.ref
       )
         throw new UiError('Agent terminal is unavailable.');
-      adopt(target.sessionId);
+      if (deferSelectionLeave(() => void openAgentTerminal(target, restoreFocus))) return;
+      inventory({ sessionId: target.sessionId, kind: 'agent-terminals' });
+      terminals.syncSession(target.sessionId);
       showTerminal(entry);
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
@@ -1420,7 +1525,7 @@ export function createResources(
     const current = tabs();
     untracked(() =>
       current.forEach((tab) => {
-        if (tab.kind === 'file' || tab.kind === 'terminal') {
+        if (tab.kind === 'file') {
           if (visible && selected === tab.instance) tab.model.activate();
           else tab.model.suspend();
         }
@@ -1428,7 +1533,9 @@ export function createResources(
     );
   });
   cleanup(() => {
+    unregisterMediaOpener();
     alive = false;
+    clearOverlays();
     imageViewer.set(null);
     tabs().forEach(dispose);
     for (const drafts of parked.values()) drafts.forEach(dispose);
@@ -1445,9 +1552,6 @@ export function createResources(
     active,
     files,
     terminals,
-    terminalSection,
-    activeTerminal,
-    personalTerminals,
     runningAgentTerminals: computed(() =>
       agentTerminals().filter((row) => terminalRunning(row.value())),
     ),
@@ -1472,16 +1576,13 @@ export function createResources(
     sources(sid: string): readonly WorkspaceSourceItem[] {
       if (session() !== sid) return [];
       return tabs()
-        .filter(
-          (t): t is Exclude<ResourceTab, { kind: 'terminal' | 'stage' }> =>
-            t.kind !== 'terminal' && t.kind !== 'stage',
-        )
+        .filter((t): t is Exclude<ResourceTab, { kind: 'stage' }> => t.kind !== 'stage')
         .map((t) => ({
           id: String(t.instance),
           title:
             t.kind === 'pr' ? t.title : t.title.split(/[\\/]/).filter(Boolean).at(-1) || t.title,
           detail: t.title,
-          kind: t.kind,
+          kind: t.kind === 'media' ? 'file' : t.kind,
           select: () => select({ sessionId: sid, instance: t.instance }),
         }));
     },
@@ -1502,6 +1603,8 @@ export function createResources(
     openFileRaw,
     openDiff,
     openImage,
+    openAttachment,
+    openMedia,
     openLink,
     openImageViewer,
     imageViewer,
@@ -1512,27 +1615,64 @@ export function createResources(
     closeSection,
     hide,
     close,
+    closePreview() {
+      const question = activeSelectionQuestion();
+      if (question?.editing() && question.cancelEditor) {
+        question.cancelEditor();
+        return;
+      }
+      if (scope()) close({ sessionId: session(), instance: instance() });
+    },
     instance,
     scope,
     sessionId: session,
     activeTab,
+    selectionConversation: () => {
+      const question = activeSelectionQuestion();
+      const sessionId = session();
+      return shown() && sessionId && question?.accepted()
+        ? { sessionId, dismiss: () => question.accepted.set(false) }
+        : null;
+    },
+    confirmLeaveSession,
     canGoBack,
     canGoForward,
     goBack,
     goForward,
     reviewStore,
     canPrompt,
+    selectionAskMode(id: string, tab: number): SelectionAskMode {
+      if (
+        !alive ||
+        !shown() ||
+        options.blocked() ||
+        !canPrompt() ||
+        session() !== id ||
+        activeTab()?.instance !== tab ||
+        !admits(id)
+      )
+        return 'unavailable';
+      return options.selectionAskMode?.(id) ?? 'draft';
+    },
     deliverPrompt,
     navigateToLocation,
     jumpToNote,
     fileNavigation,
     diffReview,
-    pathLabel: (path: WorkspaceFileTarget['path']) => host.pathLabel(path),
+    pathLabel: (path: WorkspaceFileTarget['path']) =>
+      isWorkspacePath(path)
+        ? host.pathLabel(path)
+        : isExternalFilePath(path)
+          ? externalBasename(path.absolute)
+          : tr('Attachment'),
     attach(node: ViewRef) {
       root = node;
     },
     root: () => root,
-    focused,
+    focused: () => {
+      const question = activeSelectionQuestion();
+      return focused() || !!question?.editing() || !!question?.hasText();
+    },
     setFocused: (value: boolean) => focused.set(value),
     focusRequest,
     focusHandled: () => focusRequest.set(false),

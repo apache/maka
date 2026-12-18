@@ -290,14 +290,14 @@ export function createGoalController(options: {
       const result = await goalHost.change(rootId, gen, request);
       if (!alive) return false;
       if (result.kind === 'committed') {
-        hapticNotification('success');
+        if (generation() === gen) hapticNotification('success');
         if (generation() === gen && (current()?.revision ?? 0) < result.revision)
           operation.set({ generation: gen, through: result.revision });
         if (generation() === gen) await refresh(gen);
         return true;
       }
       notice.set(result.kind === 'conflict' ? changed() : goalRejection(result.reason));
-      hapticNotification('warning');
+      if (generation() === gen) hapticNotification('warning');
       if (generation() === gen) await refresh(gen);
       return false;
     } catch (cause) {
@@ -309,7 +309,7 @@ export function createGoalController(options: {
         notice.set(tr('Could not confirm the goal change. Check its status before trying again.'));
         if (generation() === gen) await refresh(gen);
       }
-      hapticNotification('warning');
+      if (generation() === gen) hapticNotification('warning');
       return false;
     } finally {
       if (alive && operation() === flight) operation.set(null);

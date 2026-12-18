@@ -109,6 +109,32 @@ pub trait UpdaterHost: Send + Sync + 'static {
         let _ = (file, updates, app_id, roots, newer_than);
         Err("this host runs no packages".into())
     }
+
+    /// The extension packages installed for the app, as this run's
+    /// launcher found them (`docs/dev/extensions.md`); empty (the default):
+    /// the host runs none.
+    fn installed_extensions(&self) -> Vec<super::ExtensionInfo> {
+        Vec::new()
+    }
+
+    /// Verifies the extension package downloaded to `file` as the app's
+    /// launcher will before running it: signed by a release key one of
+    /// `roots` (the app's `extensions.roots`) certifies, extension `id` of
+    /// this app, for an API the app offers, its build newer than
+    /// `newer_than` and than the builds of `id` accepted in the trust state
+    /// under `updates` (the app's updates directory), for this runtime.
+    /// Records nothing. The default refuses: the host runs no extensions.
+    fn verify_extension(
+        &self,
+        file: &std::path::Path,
+        updates: &std::path::Path,
+        id: &str,
+        roots: &[String],
+        newer_than: u64,
+    ) -> Result<PackageVersion, String> {
+        let _ = (file, updates, id, roots, newer_than);
+        Err("this host runs no extensions".into())
+    }
 }
 
 /// A signed package of the app's code: its version and build
@@ -149,6 +175,18 @@ pub(crate) struct UpdateCheckOptions {
     /// is then the manifest's notes in it, or in its language (`zh`),
     /// downloading only that file, else the default notes.
     pub(crate) locale: Option<String>,
+}
+
+/// Options of `downloadUpdate`.
+#[derive(Debug, Clone, Default, JsObject)]
+#[non_exhaustive]
+pub(crate) struct DownloadUpdateOptions {
+    /// Stops the download, as `fetch`'s `signal` does: the promise rejects
+    /// with an `AbortError` (`error.name`, `code` `"ABORT_ERR"`) at once,
+    /// even while the server sends nothing or a retry waits, and the
+    /// partial file is deleted, so the next `downloadUpdate` starts over.
+    /// A signal that already aborted rejects before any request.
+    pub(crate) signal: Option<AbortSignal>,
 }
 
 /// Options of `checkForPackage`.
@@ -206,6 +244,58 @@ pub(crate) struct PackageUpdate {
     pub(crate) notes: Option<String>,
     /// Its size in bytes, when the manifest says it.
     pub(crate) size: Option<f64>,
+}
+
+/// Options of `checkForExtension`.
+#[derive(Debug, Clone, Default, JsObject)]
+#[non_exhaustive]
+pub(crate) struct ExtensionCheckOptions {
+    /// As `checkForUpdate`'s: the language `notes` is in, when the
+    /// manifest has it.
+    pub(crate) locale: Option<String>,
+    /// The extension's manifest (its `"package"` is the newer build), for an
+    /// app whose `nsh.json` lets its code name it (`"extensions": {
+    /// "source": "runtime" }`). HTTPS, or plain HTTP with `"allowHttp":
+    /// true`, which keeps the feed's files and redirects on its origin. The
+    /// manifest's signature is checked against the app's `publicKey`, and the
+    /// package's against `extensions.roots`.
+    pub(crate) url: Option<String>,
+}
+
+/// A newer build of an extension, as a signed package.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub(crate) struct ExtensionUpdate {
+    /// The extension's id.
+    pub(crate) id: String,
+    /// Its version.
+    pub(crate) version: String,
+    /// Its build number, newer than the installed one.
+    pub(crate) build: f64,
+    /// What changed, as the manifest says it: in the check's `locale` when
+    /// the manifest has it.
+    pub(crate) notes: Option<String>,
+    /// Its size in bytes, when the manifest says it.
+    pub(crate) size: Option<f64>,
+}
+
+/// An extension package installed for the app.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub(crate) struct InstalledExtension {
+    /// Its id.
+    pub(crate) id: String,
+    /// Its version.
+    pub(crate) version: String,
+    /// Its build number.
+    pub(crate) build: f64,
+    /// The API of the app it was built for (`"1.2"`).
+    pub(crate) api: String,
+    /// `"running"`: loaded. `"trial"`: loaded for the first time, rolled
+    /// back if it fails before it proves it runs. `"incompatible"`: not
+    /// loaded, built for another API of the app. `"failed"`: its activation
+    /// threw.
+    pub(crate) state: super::ExtensionState,
 }
 
 /// The signed package this run's code came from.
@@ -289,17 +379,22 @@ impl Updater {
     /// resumes on the next call when the host supports HTTP `Range` requests,
     /// starting over when the server ignores the range or the file does not
     /// match. Transient network failures are retried within the call.
-    /// Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when it found
-    /// none or `canInstall` is false, and when the download fails or does not
-    /// match.
+    /// `signal` cancels it: the promise rejects with an `AbortError` and the
+    /// partial file is deleted. A call made while a cancelled transfer
+    /// still winds down (a stalled server, up to its 60-second timeout)
+    /// waits for it. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when
+    /// it found none or `canInstall` is false, and when the download fails
+    /// or does not match.
     pub(crate) fn download_update(
         #[args(progress)] on_progress: Option<Callback<UpdateProgress>>,
+        options: Option<DownloadUpdateOptions>,
         sys: System,
     ) -> Later<()> {
         let on_progress = on_progress.map(|callback| {
             Box::new(move |progress| callback.post(progress)) as Box<dyn Fn(UpdateProgress)>
         });
-        Later::new(native::download(sys, on_progress))
+        let signal = options.and_then(|options| options.signal);
+        Later::new(native::download(sys, on_progress, signal))
     }
 
     /// Replaces the installed app with the downloaded update and restarts
@@ -412,6 +507,73 @@ impl Updater {
         })
     }
 
+    /// Asks a feed for a newer build of extension `id` (installed or not): a
+    /// signed package of it newer than the installed build that this runtime
+    /// runs. The feed is `url`, which the app's code may name when its
+    /// `nsh.json` lets it (`"extensions": { "source": "runtime" }`).
+    /// Resolves with it, or `null` when there is none, the app runs no
+    /// extensions (`nsh.json` `"extensions"`) or runs where apps do not
+    /// update (the web, a development run). Rejects for an id that is no
+    /// extension id, a `url` the app does not let its code name, a manifest
+    /// of another extension, and as `checkForPackage` does.
+    /// `downloadExtension` downloads what it found.
+    pub(crate) fn check_for_extension(
+        id: String,
+        options: Option<ExtensionCheckOptions>,
+        sys: System,
+    ) -> Later<Option<ExtensionUpdate>> {
+        let options = options.unwrap_or_default();
+        Later::new(native::check_extension(
+            sys,
+            id,
+            options.locale,
+            options.url,
+        ))
+    }
+
+    /// Downloads the build `checkForExtension` found (`available`, its
+    /// result), checks it against the manifest and verifies it as the app's
+    /// next start will: signed by a release key the app's extension roots
+    /// certify, for this app and an API it offers, newer than the installed
+    /// build, for this runtime. It then runs from the app's next start
+    /// (extensions do not unload: the running build stays until then).
+    /// Calls `onProgress` as bytes arrive; an interrupted transfer resumes as
+    /// `downloadPackage`'s does. Rejects with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no check found that build,
+    /// and with an error saying why when the download fails or the package
+    /// is refused (a refused package leaves nothing behind).
+    pub(crate) fn download_extension(
+        available: ExtensionUpdate,
+        #[args(progress)] on_progress: Option<Callback<UpdateProgress>>,
+        sys: System,
+    ) -> Later<()> {
+        Later::new(native::download_extension(sys, available, on_progress))
+    }
+
+    /// The extension packages installed for the app, by id, as this run's
+    /// launcher found them: those it loaded (`"running"`, `"trial"`,
+    /// `"failed"` once activating threw) and those it did not
+    /// (`"incompatible"`). Empty for an app that runs no extensions and
+    /// where apps do not update (the web, a development run).
+    pub(crate) fn installed_extensions(sys: System) -> Vec<InstalledExtension> {
+        let Some(host) = sys.updater.as_ref() else {
+            return Vec::new();
+        };
+        let mut installed: Vec<InstalledExtension> = host
+            .installed_extensions()
+            .into_iter()
+            .map(|info| InstalledExtension {
+                id: info.id,
+                version: info.version,
+                build: info.build as f64,
+                api: info.api,
+                state: info.state,
+            })
+            .collect();
+        installed.sort_by(|a, b| a.id.cmp(&b.id));
+        installed
+    }
+
     /// The installed app this code runs in, its shell: the version and build
     /// it was packaged with (on iOS its `CFBundleShortVersionString` and
     /// `CFBundleVersion`), the NSH runtime built into it (`nshVersion`) and
@@ -429,14 +591,23 @@ impl Updater {
     }
 }
 
+mod abort;
 mod prompt;
 
+use abort::AbortSignal;
 pub use prompt::{UpdatePrompt, UpdatePromptOptions, prompt_for_update, set_update_presenter};
 
 /// Why no package can be downloaded.
 fn no_package() -> JsError {
     JsError::Error("no package to download: checkForPackage found none".into())
         .with_code(codes::UNAVAILABLE)
+}
+
+/// What a download its `signal` stopped rejects with, as Node's `AbortError`.
+fn aborted() -> JsError {
+    JsError::Error("the download was aborted".into())
+        .with("name", "AbortError")
+        .with_code("ABORT_ERR")
 }
 
 /// Why nothing can be downloaded or installed.
@@ -458,14 +629,30 @@ mod native {
     use super::*;
 
     /// What the VM's last check found and its download left, whether an
-    /// operation is in progress, and the package the last package check
-    /// found.
+    /// operation is in progress, the package the last package check
+    /// found, and the end of a cancelled download's transfer still
+    /// winding down.
     #[derive(Default)]
     struct Found(
         RefCell<Option<Rc<Pending>>>,
         Cell<bool>,
         RefCell<Option<Arc<PendingPackage>>>,
+        RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
+        /// What the last `checkForExtension` of each extension found.
+        RefCell<BTreeMap<String, Arc<PendingExtension>>>,
     );
+
+    /// A build of an extension `checkForExtension` found.
+    struct PendingExtension {
+        host: Arc<dyn UpdaterHost>,
+        available: nsh_updater::AvailablePackage,
+        /// The extension's directory under the app's updates directory.
+        dir: PathBuf,
+        /// The app's updates directory.
+        updates: PathBuf,
+        roots: Vec<String>,
+        installed_build: u64,
+    }
 
     /// A package the last `checkForPackage` found.
     struct PendingPackage {
@@ -493,6 +680,20 @@ mod native {
             ));
         }
         Ok(Operation(&found.1))
+    }
+
+    /// Waits for the transfer of a download its signal cancelled to end:
+    /// until then it may still write or delete the files an install reads.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    async fn wound_down(found: &Found) {
+        let winding_down = found.3.borrow_mut().take();
+        if let Some(winding_down) = winding_down {
+            let _ = winding_down.await;
+        }
     }
 
     impl crate::element::Local for Found {}
@@ -1119,9 +1320,11 @@ mod native {
     /// bytes already on disk, so a flaky link does not need the app to call
     /// `download` again. The attempt budget resets whenever a pass made
     /// progress; cancellation, verification and `4xx` errors fail at once.
+    /// `cancel` also cuts a wait between attempts short.
     fn download_with_retry(
         target: &DownloadTarget<'_>,
         policy: RetryPolicy,
+        cancel: &AbortSignal,
         mut progress: impl FnMut(u64, Option<u64>) -> bool,
         verify: impl Fn(&std::path::Path) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -1151,9 +1354,16 @@ mod native {
                 return Err(err.message);
             }
             let wait = policy.backoff * (1u32 << (failures - 1).min(4));
-            std::thread::sleep(wait);
+            let until = std::time::Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || cancel.aborted() {
+                    break;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
             // Let a cancellation made during the wait stop the retry.
-            if !progress(furthest, target.size) {
+            if cancel.aborted() || !progress(furthest, target.size) {
                 return Err("download cancelled".to_owned());
             }
         }
@@ -1275,9 +1485,27 @@ mod native {
     pub(super) async fn download(
         sys: System,
         on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
+        signal: Option<AbortSignal>,
     ) -> Result<(), JsError> {
+        let signal = signal.unwrap_or_default();
+        if signal.aborted() {
+            return Err(aborted());
+        }
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        // A cancelled download whose transfer is still winding down (a
+        // stalled body notices only at the host's timeout) holds the
+        // partial file's lock: wait for it before starting again.
+        let winding_down = found.3.borrow_mut().take();
+        if let Some(mut winding_down) = winding_down {
+            tokio::select! {
+                _ = &mut winding_down => {}
+                () = signal.wait() => {
+                    *found.3.borrow_mut() = Some(winding_down);
+                    return Err(aborted());
+                }
+            }
+        }
         let pending = pending(&sys)?;
         let host = pending.host.clone();
         let dir = pending.dir.clone();
@@ -1295,46 +1523,55 @@ mod native {
             .clone()
             .map(|delta| (delta, pending.installation.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Closed when the transfer ends, also one this call stopped waiting for.
+        let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancel = signal.clone();
         let mut work = std::pin::pin!(blocking(move || {
+            let _ended = ended;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let key = part_key(&sha256);
             let part_name = format!("download-{key}.part");
             let dest_name = format!("download-{key}");
-            cleanup_stale_downloads(&dir, &part_name, &dest_name);
-            // The patch from the running version first, the archive when
-            // it cannot make the new app.
-            #[cfg(any(
-                all(target_os = "linux", not(target_env = "ohos")),
-                target_os = "macos",
-                windows
-            ))]
-            if let Some((delta, installation)) = &delta {
-                let progress = |received, total| tx.send((received, total)).is_ok();
-                match patched(&*host, installation, &dir, delta, progress) {
-                    Ok(path) => return Ok(path),
-                    Err(e) => {
-                        log::warn!("updater: downloading the whole app, the patch failed: {e}")
+            let part = dir.join(&part_name);
+            let progress =
+                |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
+            let result = (|| {
+                cleanup_stale_downloads(&dir, &part_name, &dest_name);
+                // The patch from the running version first, the archive when
+                // it cannot make the new app.
+                #[cfg(any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                ))]
+                if let Some((delta, installation)) = &delta {
+                    match patched(&*host, installation, &dir, delta, &cancel, progress) {
+                        Ok(path) => return Ok(path),
+                        Err(e) if cancel.aborted() => return Err(e),
+                        Err(e) => {
+                            log::warn!("updater: downloading the whole app, the patch failed: {e}")
+                        }
                     }
                 }
+                let dest = dir.join(&dest_name);
+                let target = DownloadTarget {
+                    host: &*host,
+                    url: &url,
+                    part: &part,
+                    dest: &dest,
+                    remove_invalid_dest: true,
+                    sha256: &sha256,
+                    size,
+                };
+                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |_| Ok(()))?;
+                Ok(dest)
+            })();
+            if result.is_err() && cancel.aborted() {
+                // Cancelled by the app: start over next time.
+                let _ = std::fs::remove_file(&part);
+                remove_delta_parts(&dir);
             }
-            let part = dir.join(&part_name);
-            let dest = dir.join(&dest_name);
-            let target = DownloadTarget {
-                host: &*host,
-                url: &url,
-                part: &part,
-                dest: &dest,
-                remove_invalid_dest: true,
-                sha256: &sha256,
-                size,
-            };
-            download_with_retry(
-                &target,
-                RetryPolicy::DEFAULT,
-                |received, total| tx.send((received, total)).is_ok(),
-                |_| Ok(()),
-            )?;
-            Ok(dest)
+            result
         }));
         let post = |received: u64, total: Option<u64>| {
             if let Some(on_progress) = &on_progress {
@@ -1346,10 +1583,23 @@ mod native {
         };
         let result = loop {
             tokio::select! {
+                // A transfer that ended wins over a signal aborting
+                // meanwhile; an abort over progress still queued.
+                biased;
                 result = &mut work => break result,
+                () = signal.wait() => {
+                    // The transfer stops at its next piece, retry or the
+                    // host's stall timeout, and deletes its partial file.
+                    *found.3.borrow_mut() = Some(ended_rx);
+                    return Err(aborted());
+                }
                 Some((received, total)) = rx.recv() => post(received, total),
             }
         };
+        // The transfer may have failed on the cancel before the abort was seen.
+        if result.is_err() && signal.aborted() {
+            return Err(aborted());
+        }
         while let Ok((received, total)) = rx.try_recv() {
             post(received, total);
         }
@@ -1360,6 +1610,34 @@ mod native {
             let _ = std::fs::remove_file(previous);
         }
         Ok(())
+    }
+
+    /// Removes the partial patch downloads in `dir`.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )),
+        allow(unused_variables)
+    )]
+    fn remove_delta_parts(dir: &std::path::Path) {
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(name) = name.to_str()
+                    && name.starts_with("delta-")
+                    && name.ends_with(".patch.part")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     /// Makes the new app from the patch of the running version
@@ -1376,6 +1654,7 @@ mod native {
         installation: &nsh_updater::install::Installation,
         dir: &std::path::Path,
         delta: &nsh_updater::Delta,
+        cancel: &AbortSignal,
         progress: impl FnMut(u64, Option<u64>) -> bool,
     ) -> Result<PathBuf, String> {
         use std::{fs, io::BufWriter};
@@ -1415,7 +1694,7 @@ mod native {
                 sha256: &delta.sha256,
                 size: Some(delta.size),
             };
-            download_with_retry(&target, RetryPolicy::DEFAULT, progress, |_| Ok(()))?;
+            download_with_retry(&target, RetryPolicy::DEFAULT, cancel, progress, |_| Ok(()))?;
             let base = fs::read(&base_path).map_err(|e| e.to_string())?;
             let out_path = dir.join(format!("delta-{key}.tar"));
             let applied = (|| {
@@ -1544,6 +1823,7 @@ mod native {
             download_with_retry(
                 &target,
                 RetryPolicy::DEFAULT,
+                &AbortSignal::default(),
                 |received, total| tx.send((received, total)).is_ok(),
                 |file| {
                     pending
@@ -1595,6 +1875,184 @@ mod native {
         restart_into_package().await
     }
 
+    /// Where installed extensions are under the app's updates directory, as
+    /// `nsh_engine::updates` has them (`extensions/<id>/`).
+    const EXTENSIONS: &str = "extensions";
+
+    /// Refuses what is no extension id: it names a directory.
+    fn extension_id(id: &str) -> Result<(), JsError> {
+        match crate::js::extension_of_chunk(&crate::js::extension_chunk(id)) == Some(id) {
+            true => Ok(()),
+            false => Err(JsError::Type(format!("{id:?} is no extension id"))),
+        }
+    }
+
+    pub(super) async fn check_extension(
+        sys: System,
+        id: String,
+        locale: Option<String>,
+        url: Option<String>,
+    ) -> Result<Option<ExtensionUpdate>, JsError> {
+        extension_id(&id)?;
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found)?;
+        let (Some(host), Some(data_dir)) = (sys.updater.clone(), sys.data_dir.clone()) else {
+            found.4.borrow_mut().remove(&id);
+            return Ok(None);
+        };
+        let worker = host.clone();
+        let wanted = id.clone();
+        let checked = blocking(move || {
+            let Some(bytes) = worker.config() else {
+                return Ok(None);
+            };
+            let config = Config::parse(&bytes).map_err(|e| e.to_string())?;
+            if config.extension_roots().is_empty() {
+                return Ok(None);
+            }
+            let config = match &url {
+                Some(url) => config.extension_feed(url).map_err(|e| e.to_string())?,
+                None => {
+                    return Err(
+                        "checkForExtension: pass `url`, the extension's manifest (the \
+                                app's nsh.json sets `extensions.source` to \"runtime\")"
+                            .to_owned(),
+                    );
+                }
+            };
+            let installed_build = worker
+                .installed_extensions()
+                .into_iter()
+                .find(|installed| installed.id == wanted)
+                .map_or(0, |installed| installed.build);
+            let manifest = get_all(&*worker, &config.manifest_url())?;
+            let signature = match config.signature_url() {
+                Some(url) => Some(get_all(&*worker, &url)?),
+                None => None,
+            };
+            let available = config
+                .check_extension(
+                    &wanted,
+                    &manifest,
+                    signature.as_deref(),
+                    installed_build,
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(available.map(|mut available| {
+                if let Some(notes) = localized(&*worker, &available.localized_notes, locale) {
+                    available.notes = Some(notes);
+                }
+                (config, available, installed_build)
+            }))
+        })
+        .await?;
+        let Some((config, available, installed_build)) = checked else {
+            found.4.borrow_mut().remove(&id);
+            return Ok(None);
+        };
+        let update = ExtensionUpdate {
+            id: id.clone(),
+            version: available.version.clone(),
+            build: available.build as f64,
+            notes: available.notes.clone(),
+            size: available.size.map(|size| size as f64),
+        };
+        let updates = data_dir.join(UPDATES);
+        found.4.borrow_mut().insert(
+            id.clone(),
+            Arc::new(PendingExtension {
+                host,
+                available,
+                dir: updates.join(EXTENSIONS).join(&id),
+                updates,
+                roots: config.extension_roots().to_vec(),
+                installed_build,
+            }),
+        );
+        Ok(Some(update))
+    }
+
+    pub(super) async fn download_extension(
+        sys: System,
+        wanted: ExtensionUpdate,
+        on_progress: Option<Callback<UpdateProgress>>,
+    ) -> Result<(), JsError> {
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found)?;
+        let pending = found
+            .4
+            .borrow()
+            .get(&wanted.id)
+            .filter(|pending| pending.available.build as f64 == wanted.build)
+            .cloned()
+            .ok_or_else(|| {
+                JsError::Error(format!(
+                    "no extension to download: checkForExtension found no build {} of {:?}",
+                    wanted.build, wanted.id
+                ))
+                .with_code(codes::UNAVAILABLE)
+            })?;
+        let id = wanted.id;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut work = std::pin::pin!(blocking(move || {
+            let pending = &*pending;
+            let dir = &pending.dir;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let available = &pending.available;
+            let part_name = format!("next-{}.nshpkg.part", part_key(&available.sha256));
+            cleanup_stale_package_parts(dir, &part_name);
+            let part = dir.join(&part_name);
+            let dest = dir.join(NEXT);
+            let target = DownloadTarget {
+                host: &*pending.host,
+                url: &available.url,
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: false,
+                sha256: &available.sha256,
+                size: available.size,
+            };
+            download_with_retry(
+                &target,
+                RetryPolicy::DEFAULT,
+                &AbortSignal::default(),
+                |received, total| tx.send((received, total)).is_ok(),
+                |file| {
+                    pending
+                        .host
+                        .verify_extension(
+                            file,
+                            &pending.updates,
+                            &id,
+                            &pending.roots,
+                            pending.installed_build,
+                        )
+                        .map(|_| ())
+                },
+            )
+            .map_err(|e| format!("extension refused: {e}"))
+        }));
+        let post = |received: u64, total: Option<u64>| {
+            if let Some(callback) = &on_progress {
+                callback.post(UpdateProgress {
+                    received: received as f64,
+                    total: total.map(|t| t as f64),
+                });
+            }
+        };
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                Some((received, total)) = rx.recv() => post(received, total),
+            }
+        };
+        while let Ok((received, total)) = rx.try_recv() {
+            post(received, total);
+        }
+        result
+    }
+
     /// As `Application.restart()`: the app's launcher runs the package
     /// when it starts again.
     #[cfg(any(
@@ -1627,19 +2085,21 @@ mod native {
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        wound_down(&found).await;
         let pending = pending(&sys)?;
         let archive = pending.archive.borrow().clone().ok_or_else(|| {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
         })?;
         let installation = pending.installation.clone();
-        // Installed now instead of as the app quits (`installOnQuit`).
-        crate::restart::set_at_exit(None);
         // The restart starts the app at the path the user knows: once the
         // directory or `.app` is swapped, this process' executable is the
         // old one, moved aside and deleted.
         crate::restart::remember_program();
         let program = blocking(move || {
             let program = installation.install(&archive).map_err(|e| e.to_string())?;
+            // Installed now instead of as the app quits (`installOnQuit`):
+            // only once it is, so a failed install keeps the update staged.
+            crate::restart::set_at_exit(None);
             let _ = std::fs::remove_file(&archive);
             Ok(program)
         })
@@ -1670,6 +2130,7 @@ mod native {
     pub(super) async fn install_on_quit(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        wound_down(&found).await;
         let pending = pending(&sys)?;
         let archive = pending.archive.borrow().clone().ok_or_else(|| {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
@@ -2041,6 +2502,9 @@ mod native {
 
             *found.0.borrow_mut() = Some(make_pending("3.0.0", bad_v3));
             assert!(rt.block_on(install_on_quit(sys.clone())).is_err());
+            // Nor does a failed install now: the update staged for the quit
+            // is still the one that installs.
+            assert!(rt.block_on(install(sys.clone())).is_err());
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
@@ -2099,6 +2563,10 @@ mod native {
             verify_calls: std::sync::atomic::AtomicUsize,
             /// Every URL asked for, in order.
             urls: std::sync::Mutex<Vec<String>>,
+            /// The extensions it reports installed.
+            installed: Vec<crate::runtime::ExtensionInfo>,
+            /// `verify_extension`'s (id, newer than) calls.
+            extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
         }
 
         enum ScriptedResponse {
@@ -2127,6 +2595,8 @@ mod native {
                     verify_error: None,
                     verify_calls: std::sync::atomic::AtomicUsize::new(0),
                     urls: std::sync::Mutex::new(Vec::new()),
+                    installed: Vec::new(),
+                    extension_verified: std::sync::Mutex::new(Vec::new()),
                 }
             }
 
@@ -2197,6 +2667,32 @@ mod native {
                     build: 2,
                 })
             }
+
+            fn installed_extensions(&self) -> Vec<crate::runtime::ExtensionInfo> {
+                self.installed.clone()
+            }
+
+            fn verify_extension(
+                &self,
+                file: &std::path::Path,
+                _updates: &std::path::Path,
+                id: &str,
+                _roots: &[String],
+                newer_than: u64,
+            ) -> Result<PackageVersion, String> {
+                assert!(file.exists());
+                self.extension_verified
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), newer_than));
+                if let Some(err) = &self.verify_error {
+                    return Err(err.clone());
+                }
+                Ok(PackageVersion {
+                    version: "2.0.1".into(),
+                    build: 5,
+                })
+            }
         }
 
         const NO_WAIT: RetryPolicy = RetryPolicy {
@@ -2240,7 +2736,14 @@ mod native {
                 sha256: &sha256,
                 size: Some(payload.len() as u64),
             };
-            download_with_retry(&target, NO_WAIT, |_, _| true, |_| Ok(())).unwrap();
+            download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), payload);
             assert_eq!(host.offsets(), [0, 4, 8, 8, 12]);
         }
@@ -2272,7 +2775,14 @@ mod native {
                 sha256: &sha256,
                 size: Some(payload.len() as u64),
             };
-            let err = download_with_retry(&target, NO_WAIT, |_, _| true, |_| Ok(())).unwrap_err();
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap_err();
             assert_eq!(err, "connection refused");
             // One pass with progress, then two retries without any.
             assert_eq!(host.offsets(), [0, 5, 5]);
@@ -2302,11 +2812,187 @@ mod native {
                 sha256: &sha256,
                 size: Some(payload.len() as u64),
             };
-            let err = download_with_retry(&target, NO_WAIT, |_, _| true, |_| Ok(())).unwrap_err();
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap_err();
             assert_eq!(err, "HTTP 404");
-            let err = download_with_retry(&target, NO_WAIT, |_, _| false, |_| Ok(())).unwrap_err();
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| false,
+                |_| Ok(()),
+            )
+            .unwrap_err();
             assert_eq!(err, "download cancelled");
             assert_eq!(host.offsets(), [0, 0]);
+        }
+
+        #[test]
+        fn a_cancel_cuts_the_wait_between_retries_short() {
+            let dir = TempDir::new("retry-cancel");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let part = dir.path().join("retry.part");
+            let dest = dir.path().join("retry");
+            let host = ScriptedHost::new(
+                payload,
+                [ScriptedResponse::ImmediateErr("connection reset")],
+            );
+            let target = DownloadTarget {
+                host: &host,
+                url: "https://x.dev/app.tar.gz",
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: true,
+                sha256: &sha256,
+                size: Some(payload.len() as u64),
+            };
+            let slow = RetryPolicy {
+                attempts: 5,
+                backoff: std::time::Duration::from_secs(60),
+            };
+            let cancel = AbortSignal::default();
+            let started = std::time::Instant::now();
+            let err = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    cancel.abort();
+                });
+                download_with_retry(&target, slow, &cancel, |_, _| true, |_| Ok(())).unwrap_err()
+            });
+            assert_eq!(err, "download cancelled");
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            assert_eq!(host.offsets(), [0]);
+        }
+
+        /// Sends the first 4 bytes, then stalls until released and fails
+        /// as a stalled body does; every later request gets the rest.
+        struct StallingHost {
+            payload: Vec<u8>,
+            stalled: std::sync::atomic::AtomicBool,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            offsets: std::sync::Mutex<Vec<u64>>,
+        }
+
+        impl UpdaterHost for StallingHost {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, _: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                use std::sync::atomic::Ordering;
+                self.offsets.lock().unwrap().push(from);
+                let total = Some(self.payload.len() as u64);
+                if self.stalled.swap(true, Ordering::AcqRel) {
+                    return sink(from, &self.payload[from as usize..], total);
+                }
+                sink(0, &self.payload[..4], total)?;
+                let _ = self.release.lock().unwrap().recv();
+                Err("download stalled".into())
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_signal_stops_a_stalled_download_and_the_next_starts_over() {
+            use std::sync::atomic::Ordering;
+
+            let dir = TempDir::new("abort");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            let (release, released) = std::sync::mpsc::channel();
+            let host = Arc::new(StallingHost {
+                payload: payload.to_vec(),
+                stalled: Default::default(),
+                release: std::sync::Mutex::new(released),
+                offsets: Default::default(),
+            });
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+            let updates = dir.path().join("updates");
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            *found.0.borrow_mut() = Some(Rc::new(Pending {
+                host: host.clone(),
+                available,
+                dir: updates.clone(),
+                archive: RefCell::new(None),
+                installation: nsh_updater::install::Installation::directory(&root, &exe).unwrap(),
+            }));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            // An aborted signal sends no request.
+            let signal = AbortSignal::default();
+            signal.abort();
+            let err = rt
+                .block_on(download(sys.clone(), None, Some(signal)))
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert!(host.offsets.lock().unwrap().is_empty());
+
+            // A stalled body: the abort rejects at once, the transfer
+            // still waiting on the server.
+            let signal = AbortSignal::default();
+            let err = rt
+                .block_on(async {
+                    let abort = async {
+                        while !host.stalled.load(Ordering::Acquire) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        signal.abort();
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        result = download(sys.clone(), None, Some(signal.clone())) => result,
+                        () = abort => unreachable!(),
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert_eq!(*host.offsets.lock().unwrap(), [0]);
+
+            // The next download waits for the stalled transfer to end
+            // (deleting its partial file), then starts from the beginning.
+            let server = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                release.send(()).unwrap();
+            });
+            rt.block_on(download(sys.clone(), None, None)).unwrap();
+            server.join().unwrap();
+            assert_eq!(*host.offsets.lock().unwrap(), [0, 0]);
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+            assert_eq!(
+                found
+                    .0
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .archive
+                    .borrow()
+                    .as_deref(),
+                Some(&*dest)
+            );
         }
 
         #[test]
@@ -2852,6 +3538,124 @@ mod native {
         }
 
         #[test]
+        fn an_extension_check_and_download_follow_the_packages_rules() {
+            let payload = b"signed-extension-bytes";
+            let manifest = |id: &str| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id,
+                    "version": "2.0.1",
+                    "package": {
+                        "version": "2.0.1", "build": 5, "url": "tools-5.nshpkg",
+                        "sha256": nsh_updater::sha256(payload), "size": payload.len(),
+                        "minRuntime": "0.1.0",
+                    },
+                }))
+                .unwrap()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("extension-feed");
+            let host = |config: String, id: &str| {
+                let mut host = ScriptedHost::new(payload, [ScriptedResponse::Complete]);
+                host.package_config = Some(config.into_bytes());
+                host.package_manifest = Some(manifest(id));
+                host.installed = vec![crate::runtime::ExtensionInfo::new(
+                    "com.example.tools",
+                    "2.0.0",
+                    3,
+                    "1.2",
+                    crate::runtime::ExtensionState::Running,
+                )];
+                let host = Arc::new(host);
+                let mut sys = System::default().with_updater(Some(host.clone()));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                (host, sys)
+            };
+            let feed = "https://x.example/tools/latest.json";
+            let check = |sys: &System, id: &str, url: Option<&str>| {
+                rt.block_on(check_extension(
+                    sys.clone(),
+                    id.to_owned(),
+                    None,
+                    url.map(str::to_owned),
+                ))
+            };
+            let runtime = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","extensions":{{"api":"1.4","roots":["{PUBLIC}"],"source":"runtime"}}}}"#
+            );
+            let (scripted, sys) = host(runtime.clone(), "com.example.tools");
+            let installed = Updater::installed_extensions(sys.clone());
+            assert_eq!(
+                (
+                    installed[0].id.as_str(),
+                    installed[0].build,
+                    installed[0].state
+                ),
+                (
+                    "com.example.tools",
+                    3.0,
+                    crate::runtime::ExtensionState::Running
+                )
+            );
+            // An id that names another directory, or no feed: refused
+            // before any request.
+            assert!(check(&sys, "../app", Some(feed)).is_err());
+            let err = check(&sys, "com.example.tools", None).unwrap_err();
+            assert!(format!("{err:?}").contains("pass `url`"), "{err:?}");
+            assert!(scripted.urls.lock().unwrap().is_empty());
+            let found = check(&sys, "com.example.tools", Some(feed))
+                .unwrap()
+                .unwrap();
+            assert_eq!((found.id.as_str(), found.build), ("com.example.tools", 5.0));
+            // Only the build the check found downloads.
+            let mut other = found.clone();
+            other.build = 6.0;
+            assert!(
+                rt.block_on(download_extension(sys.clone(), other, None))
+                    .is_err()
+            );
+            rt.block_on(download_extension(sys.clone(), found, None))
+                .unwrap();
+            let next = dir
+                .path()
+                .join(UPDATES)
+                .join(EXTENSIONS)
+                .join("com.example.tools")
+                .join(NEXT);
+            assert_eq!(std::fs::read(&next).unwrap(), payload);
+            assert_eq!(
+                *scripted.extension_verified.lock().unwrap(),
+                [("com.example.tools".to_owned(), 3)]
+            );
+            assert_eq!(
+                scripted.urls.lock().unwrap().last().unwrap(),
+                "https://x.example/tools/tools-5.nshpkg"
+            );
+            // The manifest of another extension is refused.
+            let (_, sys) = host(runtime, "com.example.other");
+            assert!(check(&sys, "com.example.tools", Some(feed)).is_err());
+            // An app whose code may not name the feed, and one without
+            // extensions.
+            let fixed = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","url":"{STABLE}","extensions":{{"api":"1.4","roots":["{PUBLIC}"]}}}}"#
+            );
+            let (_, sys) = host(fixed, "com.example.tools");
+            assert!(check(&sys, "com.example.tools", Some(feed)).is_err());
+            let (_, sys) = host(
+                format!(
+                    r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","url":"{STABLE}"}}"#
+                ),
+                "com.example.tools",
+            );
+            assert!(
+                check(&sys, "com.example.tools", Some(feed))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
         fn download_package_resumes_and_cleans_up_refused_packages() {
             let dir = TempDir::new("package-resume");
             let payload = b"signed-nshpkg-bytes";
@@ -3000,7 +3804,11 @@ mod native {
     pub(super) async fn download(
         _: System,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
+        signal: Option<AbortSignal>,
     ) -> Result<(), JsError> {
+        if signal.is_some_and(|signal| signal.aborted()) {
+            return Err(aborted());
+        }
         Err(unavailable())
     }
 
@@ -3030,6 +3838,27 @@ mod native {
 
     pub(super) async fn restart_to_package(_: System) -> Result<(), JsError> {
         Err(no_package())
+    }
+
+    pub(super) async fn check_extension(
+        sys: System,
+        _: String,
+        _: Option<String>,
+        _: Option<String>,
+    ) -> Result<Option<ExtensionUpdate>, JsError> {
+        configured(&sys).await?;
+        Ok(None)
+    }
+
+    pub(super) async fn download_extension(
+        _: System,
+        _: ExtensionUpdate,
+        _: Option<Callback<UpdateProgress>>,
+    ) -> Result<(), JsError> {
+        Err(
+            JsError::Error("no extension to download: checkForExtension found none".into())
+                .with_code(codes::UNAVAILABLE),
+        )
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

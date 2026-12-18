@@ -323,3 +323,165 @@ proptest! {
         prop_assert_eq!(noop.recompressed, 0);
     }
 }
+
+#[tokio::test]
+async fn sparse_content_packs_repack_reclaims_dead_bytes_and_preserves_live_reads() {
+    use maka_event_log::{
+        RootStore,
+        connection::Query,
+        root::{RootNamespaces, RootOwner},
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let owner = RootOwner::create(
+        &base.join("root"),
+        &RootNamespaces {
+            ownership: base.join("owners"),
+            control: base.join("control"),
+        },
+    )
+    .unwrap();
+    let root = Arc::new(
+        RootStore::open(Arc::new(owner), maka_event_log::ROOT_MIGRATIONS)
+            .await
+            .unwrap(),
+    );
+
+    let mut blobs = Vec::new();
+    let shared_prefix = r#"{"kind":"tool_result","tool":"shell","cwd":"/Users/dev/project","status":"ok","env":{"LANG":"en_US.UTF-8","TERM":"xterm-256color","CARGO_INCREMENTAL":"0"},"headers":{"content-type":"application/json; charset=utf-8","x-trace-schema":"v2","x-runtime":"maka-event-log"},"output":""#;
+    for i in 0..64usize {
+        let mut raw = format!(r#"{shared_prefix}entry-{i}:"#).into_bytes();
+        let mut h = Sha256::digest(format!("seed-{i}").as_bytes()).to_vec();
+        for _ in 0..12 {
+            raw.extend_from_slice(hex::encode(&h).as_bytes());
+            h = Sha256::digest(&h).to_vec();
+        }
+        raw.extend_from_slice(br#""}"#);
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
+        blobs.push((digest, raw));
+    }
+
+    let writer = root.data_writer().unwrap();
+    struct InsertBlobs(Vec<(String, Vec<u8>)>);
+    impl maka_event_log::writeback::Statement for InsertBlobs {
+        type Value = Vec<i64>;
+        type Output = Vec<i64>;
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, maka_event_log::StoreError>
+        {
+            let mut ids = Vec::with_capacity(self.0.len());
+            for (digest, raw) in &self.0 {
+                ids.push(content::put(c, digest, raw)?);
+            }
+            Ok(maka_event_log::writeback::Prepared {
+                value: ids,
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    let ids = writer.write(InsertBlobs(blobs.clone())).await.unwrap();
+
+    // Pack all 48 rows into content_packs.
+    root.compact_storage().await.unwrap();
+
+    struct PackStats;
+    impl Query for PackStats {
+        type Output = (i64, i64, i64);
+        fn execute(
+            self,
+            c: &rusqlite::Connection,
+        ) -> Result<Self::Output, maka_event_log::StoreError> {
+            let pack_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM content_packs WHERE owned_by_apps = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            let pack_bytes: i64 = c.query_row(
+                "SELECT COALESCE(SUM(length(payload)), 0) FROM content_packs WHERE owned_by_apps = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            let max_pack_id: i64 = c.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM content_packs WHERE owned_by_apps = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((pack_count, pack_bytes, max_pack_id))
+        }
+    }
+
+    let (packs_before, bytes_before, old_pack_id) = writer.query(PackStats).await.unwrap();
+    assert_eq!(packs_before, 1);
+    assert!(bytes_before > 10_000);
+
+    // Delete 42 of the 48 packed rows (leaving only 6 live rows = 12.5% live -> triggers repack!).
+    struct DeleteIds(Vec<i64>);
+    impl maka_event_log::writeback::Statement for DeleteIds {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            for &id in &self.0 {
+                c.execute("DELETE FROM contents WHERE id = ?1", [id])?;
+            }
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    writer.write(DeleteIds(ids[6..].to_vec())).await.unwrap();
+
+    // compact_storage() must repack the sparse pack into a strictly smaller fresh pack and delete old_pack_id.
+    root.compact_storage().await.unwrap();
+
+    let (packs_after, bytes_after, new_pack_id) = writer.query(PackStats).await.unwrap();
+    assert_eq!(packs_after, 1);
+    assert!(
+        new_pack_id > old_pack_id,
+        "sparse pack must be replaced by a fresh pack"
+    );
+    assert!(
+        bytes_after * 3 < bytes_before,
+        "repacked pack ({bytes_after} B) must be far smaller than fragmented pack ({bytes_before} B)"
+    );
+
+    // Every surviving row must still decode bit-for-bit via both content::read and SQL UDF.
+    struct VerifyLive(Vec<(String, Vec<u8>)>);
+    impl Query for VerifyLive {
+        type Output = ();
+        fn execute(self, c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {
+            for (digest, expected) in &self.0 {
+                let via_read = content::read(c, digest)?.expect("surviving content readable");
+                assert_eq!(&via_read, expected);
+                let via_sql: Vec<u8> = c.query_row(
+                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE content_sha256 = ?1",
+                    [digest],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(&via_sql, expected);
+            }
+            Ok(())
+        }
+    }
+    writer.query(VerifyLive(blobs[..6].to_vec())).await.unwrap();
+}

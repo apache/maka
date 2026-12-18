@@ -57,10 +57,10 @@ frame.src = "https://apps.example.com/player.html"; // 播放器设置 dialogs: 
 发布出去的应用，在桌面浏览器里表现得像桌面应用，在手机浏览器里表现得像手机应用：
 
 - **滚轮和触控板**滚动沿其方向、还能继续滚动的最内层滚动视图（没有可滚动的纵向视图时，纵向滚轮也会滚动横向列表），并且直到这次滚动结束都停留在这个视图上；浏览器本来就会滚动同一个视图时交给浏览器去滚，用它自己的平滑滚轮和触控板惯性，鼠标手感和普通网页一样；分页和吸附的视图每次滚动移动一页。Ctrl + 滚轮和触控板捏合会捏合带原生捏合值的视图，而不是缩放页面。和桌面平台一样，用鼠标拖动不会滚动：鼠标拖动交给拖拽手势、响应者系统和文字选择。滚动视图像桌面平台一样上报 `onScrollDragStart` / `onScrollDragEnd`、`onMomentumStart` / `End` 和 `onScrollEnd`。
-- **键盘**：Tab 和 Shift+Tab 在可按压的视图和输入框之间移动（应用的 `focus-visible:` 样式标出键盘焦点）；回车按下获得焦点的视图，空格在松开时按下；方向键、Page Up / Page Down、空格、Home 和 End 滚动焦点所在或鼠标下方的滚动视图；Escape 先离开输入框、关闭对话框，再返回。`keymap` 的快捷键在浏览器里同样有效，当场匹配（Mac 上的 Safari 和 Chrome 里 `mod` 是 Command，其他地方是 Control）。
-- **返回**：Escape、Alt+左方向键（Mac 上是 Cmd+[）和鼠标的后退键会关闭最上层的对话框或弹出当前显示的最内层的栈（未选中的 tab 里的栈保留它的页面），和 Android 返回键一样；`popOnBack` 和 `onBackPress` 也照常生效。应用占据整个页面时，正在显示的栈里压入的每个页面和打开的每个对话框都是一条浏览器历史记录，浏览器的后退按钮会在应用内返回。`nsh.json` 的 `web.history` 为打包的页面和开发服务器的页面决定这一点：`false` 让浏览器历史只保留页面自己的记录，`true` 在 iframe 里也加入应用的记录。
+- **键盘**：Tab 和 Shift+Tab 在可按压的视图和输入框之间移动（应用的 `focus-visible:` 样式标出键盘焦点）；回车按下获得焦点的视图，空格在松开时按下；方向键、Page Up / Page Down、空格、Home 和 End 滚动焦点所在或鼠标下方的滚动视图；对话框中的输入框里按 Escape 会关闭对话框，其他输入框里则离开输入框；不在输入框中时，Escape 先关闭对话框，再返回。`keymap` 的快捷键在浏览器里同样有效，当场匹配（Mac 上的 Safari 和 Chrome 里 `mod` 是 Command，其他地方是 Control）。
+- **返回**：Escape、Alt+左方向键（Mac 上是 Cmd+[ 或 Cmd+左方向键）和鼠标的后退键会关闭最上层的对话框或弹出当前显示的最内层的栈（未选中的 tab 里的栈保留它的页面），和 Android 返回键一样；`popOnBack` 和 `onBackPress` 也照常生效。应用占据整个页面时，正在显示的栈里压入的每个页面和打开的每个对话框都是一条浏览器历史记录，浏览器的后退按钮会在应用内返回。`nsh.json` 的 `web.history` 为打包的页面和开发服务器的页面决定这一点：`false` 让浏览器历史只保留页面自己的记录，`true` 在 iframe 里也加入应用的记录。
 - **地址**：应用占据整个页面时，[`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) 设置当前历史记录的地址，相对于页面地址（或站点的 `web.base`）解析，`UrlScheme.url()` 读取它。浏览器的后退按钮在应用内后退：栈的页面返回，地址变为那条记录的地址。用户输入的地址（`#fragment`）是应用在当前页面上的一条记录，后退或前进到页面相同的记录时，[`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange) 把那条记录的地址告诉应用。`setUrl(url, { history: "push" })` 为应用自己的地址（标签页、筛选）新建这样一条记录。
-- **触摸**：只有滚动视图可以平移；应用下面的页面本身不会滚动、缩放或下拉刷新，点按没有延迟。嵌在 iframe 里时，应用不处理的滑动会滚动外层页面。在带原生平移、捏合的视图和响应者系统上的拖动都交给应用处理。
+- **触摸**：只有滚动视图可以平移；应用下面的页面本身不会滚动、缩放或下拉刷新，点按没有延迟。嵌在 iframe 里，或页面创建播放器时设置了 `embedded: true`（[嵌入到页面](#嵌入到页面)）时，应用不处理的滑动会滚动外层页面。在带原生平移、捏合的视图和响应者系统上的拖动都交给应用处理。
 - **无障碍**：`role`、`accessibilityLabel`、`accessibilityHint`、`accessibilityDescription`、`accessibilityState`、`accessibilityValue`、`accessibilityLiveRegion` 和 `accessibilityElementsHidden` 会转成 ARIA；`announce` 通过实时区域朗读，`setAccessibilityFocus` 把焦点移过去（输入框则移到它的输入区）；用户正在某个输入框里打字时，它改为朗读该视图，焦点留在输入框里。对话框或提示框下面的视图不可交互。
 - **选择和菜单**：在桌面浏览器中，文字默认可以选择，和网页一样，但交互元素里的文字（带按压或触摸处理的视图：按钮、可按压的列表行、标签栏）以及设置了 `userSelect: "none"` 或 `select-none` 的文字除外；在上面拖动鼠标会选择文字，Ctrl/Cmd+C 按行复制，Ctrl/Cmd+A 全选选区所在的这段文字。在手机和平板浏览器中，只有设置了 `userSelect: "text"` 的文字可以选择，和原生应用一样。右键默认打开浏览器菜单。视图可以通过 `onContextMenu` 显示自己的菜单。
 
@@ -277,6 +277,33 @@ nsh run App.tsx --target web       # TSX 应用
 
 会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
 
+### 连接自己的 API 服务器
+
+页面来自开发服务器，所以相对地址的 `fetch("/api/…")` 会发到开发服务器，得到 `404`。发布后的应用通常在站点自己的源上访问
+API：用相对地址，并带上浏览器发往那里的 Cookie（见[网络](#网络)）。要在开发时以同样方式工作，在开发服务器前面放一个反向代理，
+把 API 的路径转给你的后端，其余请求转给开发服务器；用固定端口启动开发服务器，然后打开代理的地址，而不是开发服务器的地址。
+以 [Caddy](https://caddyserver.com) 为例：
+
+```sh
+nsh run App.tsx --target web --port 8790
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+```
+http://127.0.0.1:8080 {
+	reverse_proxy /api/* 127.0.0.1:3000   # 你的后端
+	reverse_proxy 127.0.0.1:8790          # 开发服务器
+}
+```
+
+任何反向代理都可以，只要它保留请求的 `Host` 头，并把 WebSocket 升级请求转给开发服务器：开发服务器只响应 IP 地址或
+`localhost` 的请求，并且只接受 `Origin` 与 `Host` 一致的页面建立实时更新 WebSocket。Caddy 默认两者都满足。之后后端设置的
+Cookie（包括 `HttpOnly` 的）属于代理的源，会随应用之后发往该源的请求一起发送。
+
+`nsh test --target web` 直接打开开发服务器的页面，测试不会经过这样的代理：请改用 `open` 的
+[`network` 路由](./testing-and-trace.md#模拟网络)应答应用的 API 请求。相对地址在那里按开发服务器的页面解析，
+所以路由用 `*` 匹配它：`"GET */api/items"`。
+
 ## 构建本站的播放器
 
 ```sh
@@ -303,6 +330,10 @@ cargo xtask web --out target/play     # 输出到其他目录
 
 [在线试用](/zh-CN/playground)页面可以在浏览器里编辑并运行应用：页面用 NSH 自己的 JSX 编译器（编进 `nsh-playground.wasm`，不需要 rolldown）编译 TSX，每次停止输入后立即在浏览器的 JavaScript 引擎上运行。本站每个演示都有「在线编辑」链接；「分享」会把代码直接放进链接里，不经过任何服务器存储。
 
+链接带走的是源码。预览运行时的值留在当前页面。比如，代码里设置从零开始的计数器，即使你分享前点了几次，读者打开后也会从零开始。
+
+打开分享链接时，编辑器优先显示链接里的源码。只要没编辑这份源码，从普通的「在线试用」入口打开就能回到原来的草稿。
+
 在线试用的应用只有一个模块：可以导入 NSH 的模块（`nsh` 和 `nsh/*`），但不能导入其他文件或包。`console.log` 的输出和错误显示在手机下方。
 
 编译器也是一个 Rust 函数：`nsh_bundler::compile_module(name, source, ui_sets)`，不开启该 crate 的 `bundle` 特性也能使用。
@@ -322,6 +353,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // history: false,        // 页面和对话框是否作为浏览器历史记录；默认只在应用占据整个页面时开启，iframe 里不开启
   // dialogs: "viewport",   // Dialog 和 AlertDialog 覆盖整个浏览器窗口；默认覆盖容器
   // overlays: "viewport",  // Popover、菜单、提示等锚定浮层显示在整个浏览器窗口之上；默认在容器内
+  // embedded: true,        // 应用不处理的滑动会滚动页面；默认只在 iframe 里开启
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -342,6 +374,8 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 Dialog、Sheet 和 AlertDialog 默认覆盖容器。设置 `dialogs: "viewport"` 后，它们像页面自己的模态对话框一样覆盖整个浏览器窗口，应用的窗口仍是容器：`Dialog` 按窗口的尺寸和安全区域布局，从窗口底边滑入，背景覆盖整个页面，在它上面滚动鼠标滚轮时页面保持不动。对话框显示在浏览器的顶层（Chrome 114、Safari 17、Firefox 125 及更新版本），所以无论容器在页面的什么位置，它都在页面其他内容之上；更早的浏览器里它覆盖容器。
 
 Popover、菜单、提示、`Select` 和 `Combobox` 的列表、编辑器的联想列表，以及其他所有锚定在元素上的浮层（`<Overlay anchor>`）默认显示在容器内。页面只给应用布局中的一小块时，比如 250 像素高的短评发布框里有一个 360 像素高的话题选择层，可以设置 `overlays: "viewport"`：浮层改为显示在整个浏览器窗口之上，不再被容器裁掉。它们按窗口（而不是容器）的边缘和安全区域定位和翻转，页面滚动或容器移动时跟随锚点，点击页面上浮层之外的任何地方会像在应用里点击一样关闭它们。在浮层上的点击、键盘焦点和 Escape 行为不变，覆盖窗口的对话框仍在它们之上，所以设置 `overlays: "viewport"` 的页面也要设置 `dialogs: "viewport"`。浮层显示在浏览器的顶层（Chrome 114、Safari 17、Firefox 125 及更新版本）；更早的浏览器里它们留在容器内。没有锚点的浮层（`fixed` 视图、底部面板的背景等）留在容器内。
+
+应用占据整个页面时，只有它的滚动视图可以平移，下面的页面不会滚动、缩放或下拉刷新。页面只把一部分区域留给应用时（比如文章里的一张卡片），设置 `embedded: true`。iframe 里的播放器默认就是这样。这时在按钮等不滚动的视图上，应用不处理的滑动会滚动页面，页面也保留自己的回弹和下拉刷新。点按和应用自己的滚动视图不受影响。设置 `embedded: false` 时，iframe 里的播放器会像应用占据整个页面时一样，自己处理所有滑动。`embedded` 不改变 `history`，所以只把一部分区域留给应用的页面通常也设置 `history: false`。
 
 ## 宿主的函数
 
@@ -425,6 +459,7 @@ export async function createHost(player) {
 | `fontScale()` | 根元素字号 / 16 px（浏览器的文字大小设置） |
 | `pixelRatio()` | `devicePixelRatio`（随缩放和屏幕变化） |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | 浅色和深色下的 `AccentColor` 系统颜色，浏览器没有时为 `null` |
 | `safeArea()` | 与容器重叠部分的 `env(safe-area-inset-*)`（手机上 `viewport-fit=cover` 的页面） |
 | `keyboardFrame()` | 屏幕键盘遮住容器的高度（`visualViewport`） |
 
@@ -442,7 +477,7 @@ export async function createHost(player) {
 
 ## 拆分 bundle
 
-TSX Web 应用不必在第一个界面出现之前下载全部代码（Rust 应用是一个 `nsh.wasm`，浏览器边下载边编译）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：
+Web 应用不必在第一个界面出现之前下载全部代码。Rust 应用按组件拆分（[Rust 应用](#rust-应用)）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：
 
 ```sh
 nsh build --release --split -o site/app
@@ -467,6 +502,29 @@ await player.runModule(entry, {
 const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 ```
 
+### Rust 应用
+
+Rust 应用（`nsh.json` 的 `"root"`）按名字创建组件来按需加载一个界面：用 `ComponentElement::<C>::by_name(props)` 代替 `c()`。
+在 Web 上，这个组件的代码以及只有它用到的代码是单独的模块，在第一次创建这个组件时才下载；在此之前它不显示任何内容，下载后带着传给它的
+props 和事件处理函数出现。它和第一个界面共用的代码留在 `nsh.wasm` 里。在其他平台上，`by_name` 和 `c()` 一样创建组件。
+
+这适用于 `nsh/base` 的组件（`RichEditor`、各种选择器），也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
+（[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）。应用同时按类型创建的组件留在 `nsh.wasm` 里。应用自己的界面通常是更大的一块，
+因为它按类型创建的组件会随它一起下载：
+
+```rust
+#[native_module("tasks/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+    registry.register::<TaskNotes>(); // 单独一条语句
+}
+
+// 任务页面上：备注以及其中的富文本编辑器，在第一次打开任务时才下载。
+view().child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
+```
+
+`nsh package --target web -v` 会列出按需加载的部分，以及留在 `nsh.wasm` 里的部分。
+
 ## 搜索引擎
 
 用 `nsh package --target web` 发布的站点可以被搜索引擎收录，也能生成链接预览：视图带有文档结构，栈中的每个页面都有自己的 URL，每个页面设置文档的标题和描述。应用仍是同一个应用：同样的代码在手机和桌面上绘制同样的界面。
@@ -486,7 +544,7 @@ const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 </View>
 ```
 
-按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非应用用 `onContextMenu` 显示自己的菜单。
+按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非链接自己用 `onContextMenu` 监听，或者它位于 `ContextMenu` 的触发器内：触发器内的任何内容都会显示触发器的菜单，和其他平台一样。外层用 `onContextMenu` 监听的视图或页面会把链接的菜单留给浏览器。
 
 ### 标题和描述
 

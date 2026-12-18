@@ -10,23 +10,41 @@
 //! `Rows::from_columns` does.
 
 use std::{
+    cell::RefCell,
     hash::{Hash, Hasher},
+    rc::Rc,
     sync::Arc,
 };
 
 use nsh_core::element::{
-    JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsValue, PropError, SharedString, TsTypes,
+    CallbackHandle, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsValue, PropError, SharedString,
+    TsTypes,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 
 /// What a cell holds.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) enum Cell {
     #[default]
     Empty,
     Number(f64),
     Bool(bool),
     Text(Arc<str>),
+}
+
+/// Numbers compare by their bits, as `hash_cell` hashes them: rows
+/// holding the same NaN are equal, so a table given the same data again is
+/// unchanged, and equal rows always hash alike.
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Cell::Empty, Cell::Empty) => true,
+            (Cell::Number(a), Cell::Number(b)) => a.to_bits() == b.to_bits(),
+            (Cell::Bool(a), Cell::Bool(b)) => a == b,
+            (Cell::Text(a), Cell::Text(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Cell {
@@ -271,6 +289,128 @@ fn cell_of(value: JsPrimitive) -> Cell {
     }
 }
 
+/// The cells of one JS row, as read: by position for an array row, by
+/// field for an object row (gaps left out).
+#[derive(Debug)]
+enum RowCells {
+    Array(Vec<(usize, Cell)>),
+    Object(Vec<(String, Cell)>),
+}
+
+impl RowCells {
+    fn read(row: JsIn<'_>) -> Result<Self, PropError> {
+        // A row's cells are read in one call: a page of a wide table holds
+        // thousands, and the browser crosses into JS per call.
+        Ok(if row.kind() == JsKind::Array {
+            RowCells::Array(
+                row.primitives()?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(cell_of)
+                    .enumerate()
+                    .filter(|(_, c)| *c != Cell::Empty)
+                    .collect(),
+            )
+        } else {
+            RowCells::Object(
+                row.primitive_entries()?
+                    .into_iter()
+                    .map(|(k, v)| (k, cell_of(v)))
+                    .filter(|(_, c)| *c != Cell::Empty)
+                    .collect(),
+            )
+        })
+    }
+}
+
+impl DataTableRows {
+    /// Puts `cells` in row `r`.
+    fn put(&mut self, r: usize, cells: &RowCells) {
+        match cells {
+            RowCells::Array(cells) => {
+                for (c, cell) in cells {
+                    self.indexed_column(*c)[r] = cell.clone();
+                }
+            }
+            RowCells::Object(cells) => {
+                for (key, cell) in cells {
+                    self.named_column(key)[r] = cell.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Tables with more rows than this read every row each time: keeping a JS
+/// row alive per row costs more than it saves there.
+const CACHED_ROWS_MAX: usize = 20_000;
+/// How many reads of any table's `data` a row stays cached without being
+/// given again: a few, so tables updating in turn keep theirs.
+const CACHED_READS: u64 = 4;
+
+/// Rows read lately by the JS object they came from: a table given a new
+/// array where most rows are the same objects (`next[i] = {...row}` on a
+/// copy) reads only the new ones, as lists compare rows by identity
+/// (`===`). A row changed in place is not read again: give it as a new
+/// object.
+#[derive(Default)]
+struct RowCache {
+    rows: rustc_hash::FxHashMap<[u64; 2], CachedRow>,
+    generation: u64,
+}
+
+struct CachedRow {
+    /// Keeps the row object alive, so its value names it alone.
+    keep: Rc<dyn CallbackHandle>,
+    cells: Rc<RowCells>,
+    read: u64,
+}
+
+thread_local! {
+    static ROWS: RefCell<RowCache> = RefCell::default();
+}
+
+impl RowCache {
+    /// The cells of `row`: kept ones when it is the same object as a row
+    /// read lately, else read (and kept when the host can keep it).
+    fn row(&mut self, row: JsIn<'_>) -> Result<Rc<RowCells>, PropError> {
+        let host = row.host();
+        let key = row.raw().0;
+        if let Some(cached) = self.rows.get_mut(&key) {
+            // The raw value is only a hint (a host may reuse it for
+            // another object): the kept object must be this one.
+            let same = cached.keep.value(host).is_some_and(|kept| {
+                let same = host.same_value(kept, row.raw());
+                host.free(kept);
+                same
+            });
+            if same {
+                cached.read = self.generation;
+                return Ok(cached.cells.clone());
+            }
+            self.rows.remove(&key);
+        }
+        let cells = Rc::new(RowCells::read(row)?);
+        if let Some(keep) = host.retain(row.raw()) {
+            self.rows.insert(
+                key,
+                CachedRow {
+                    keep,
+                    cells: cells.clone(),
+                    read: self.generation,
+                },
+            );
+        }
+        Ok(cells)
+    }
+
+    /// Lets go of rows no table was given in the last few reads.
+    fn evict(&mut self) {
+        let oldest = self.generation.saturating_sub(CACHED_READS);
+        self.rows.retain(|_, row| row.read > oldest);
+    }
+}
+
 impl JsValue for DataTableRows {
     fn ts_type(_types: &mut TsTypes) -> String {
         "T[]".into()
@@ -284,37 +424,31 @@ impl JsValue for DataTableRows {
             len,
             ..Default::default()
         };
-        for r in 0..len {
-            let row = value.index(r)?;
-            let row = row.get();
-            // A row's cells are read in one call: a page of a wide table
-            // holds thousands, and the browser crosses into JS per call.
-            match row.kind() {
-                JsKind::Array => {
-                    for (c, cell) in row
-                        .primitives()?
-                        .unwrap_or_default()
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let cell = cell_of(cell);
-                        if cell != Cell::Empty {
-                            data.indexed_column(c)[r] = cell;
-                        }
-                    }
-                }
-                JsKind::Object => {
-                    for (key, cell) in row.primitive_entries()? {
-                        let cell = cell_of(cell);
-                        if cell != Cell::Empty {
-                            data.named_column(&key)[r] = cell;
-                        }
-                    }
-                }
-                _ => {}
+        ROWS.with(|cache| {
+            // A row's getter running JS that reads another table's `data`
+            // finds the cache busy: that read goes without it.
+            let mut cache = cache
+                .try_borrow_mut()
+                .ok()
+                .filter(|_| len <= CACHED_ROWS_MAX);
+            if let Some(cache) = &mut cache {
+                cache.generation += 1;
             }
-        }
-        Ok(data)
+            for r in 0..len {
+                let row = value.index(r)?;
+                let row = row.get();
+                let cells = match (row.kind(), &mut cache) {
+                    (JsKind::Array | JsKind::Object, Some(cache)) => cache.row(row)?,
+                    (JsKind::Array | JsKind::Object, None) => Rc::new(RowCells::read(row)?),
+                    _ => continue,
+                };
+                data.put(r, &cells);
+            }
+            if let Some(cache) = &mut cache {
+                cache.evict();
+            }
+            Ok(data)
+        })
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
@@ -360,6 +494,16 @@ mod tests {
         assert_eq!(x.row_hash(0), rows("x").row_hash(0));
         assert_ne!(x.row_hash(0), y.row_hash(0));
         assert_eq!(x.row_hash(1), y.row_hash(1));
+    }
+
+    #[test]
+    fn cells_holding_nan_are_equal() {
+        assert_eq!(Cell::Number(f64::NAN), Cell::Number(f64::NAN));
+        assert_ne!(Cell::Number(f64::NAN), Cell::Empty);
+        assert_ne!(Cell::Number(1.0), Cell::Number(2.0));
+        let rows = || DataTableRows::new(2).numbers("change", [f64::NAN, 1.5]);
+        assert_eq!(rows(), rows(), "the same data with a NaN is unchanged");
+        assert_eq!(rows().row_hash(0), rows().row_hash(0));
     }
 
     #[test]

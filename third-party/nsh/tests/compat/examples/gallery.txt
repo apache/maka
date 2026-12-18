@@ -205,9 +205,7 @@ expect Each kind, with what to do next
 tap text:Copy the link
 expect Copied
 expect The link is on the clipboard (1)
-# The toasts' layer takes a back first: dismissed, the demo's page goes.
-tap text:Dismiss all
-absent Copied
+# A toast is not modal: back leaves the demo's page while one shows.
 back
 tap text:Dock
 expect main.rs: 0 edits

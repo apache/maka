@@ -61,6 +61,8 @@ pub struct InviteRequest {
 #[serde(rename_all = "camelCase")]
 pub struct Invite {
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub token: String,
     pub cert_sha256: Option<String>,
     pub role: InviteRole,
@@ -74,6 +76,8 @@ pub struct Health {
     pub ok: bool,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -135,6 +139,8 @@ pub struct HostJoined {
     pub host_token: String,
     pub directory: ServerDirectorySnapshot,
     pub relay_urls: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceJoined>,
 }
@@ -170,11 +176,21 @@ pub struct Heartbeat {
     pub update_kind: DirectoryUpdateKind,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub relay_auth_token: Option<String>,
     pub revoked_peers: Vec<RevokedPeer>,
     pub revoked_hosts: Vec<RevokedHost>,
     pub authorized_hosts: Vec<ServerPeerId>,
     pub authorized_devices: Vec<ServerDeviceEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckHostDeviceRequest {
+    pub root_id: RegisteredRootId,
+    pub host_peer_id: ServerPeerId,
+    pub device_peer_id: ServerPeerId,
 }
 
 #[derive(Serialize, Deserialize)]

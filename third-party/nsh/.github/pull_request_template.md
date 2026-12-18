@@ -31,6 +31,10 @@ Describe any breaking changes introduced by this pull request. If none, remove t
 
 For changes to a hot path: before / after `nsh test --trace` timings and mount item counts. If none, remove this section.
 
+## Design record
+
+For changes to a core mechanism (algorithms, inner data structures and protocols, formats, tuning, thresholds, performance analyses): the [`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs) pull request or commit that records it. Otherwise `None` and why; without access to nsh-docs, `Maintainers`.
+
 ## How to Test
 
 Please describe the tests that you ran to verify your changes. Provide instructions so we can reproduce.

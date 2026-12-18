@@ -17,27 +17,64 @@
  * under the License.
  */
 
+import { host as nativeHost } from 'maka/host';
 import { signal } from 'nsh';
-import type { PromptTemplate } from './promptTemplatesCore';
+import { mergePromptTemplates, type PromptTemplate } from './promptTemplatesCore';
 
-const createSharedState = () => ({
-  revision: null as number | null,
-  templates: signal<PromptTemplate[]>([]),
-});
+const DEFAULT_ROOT_KEY = '__default__';
+
+type RootTemplatesState = {
+  revision: number | null;
+  templates: ReturnType<typeof createTemplatesSignal>;
+};
+
+function createTemplatesSignal() {
+  return signal<PromptTemplate[]>([]);
+}
+
+function normalizeRootKey(rootId?: string | null): string {
+  return typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_ROOT_KEY;
+}
+
+function localDesktopRootId(): string | null {
+  const id = (nativeHost as { rootId?: unknown }).rootId;
+  return typeof id === 'string' && id.length > 0 && id !== '__web__' ? id : null;
+}
 
 // Settings, conversations, and composer run in independent bundles inside one window VM.
 const OWNER = Symbol.for('maka.prompt-templates');
 const shared = globalThis as {
-  [OWNER]?: ReturnType<typeof createSharedState>;
+  [OWNER]?: Map<string, RootTemplatesState>;
 };
-const state = (shared[OWNER] ??= createSharedState());
+const roots = (shared[OWNER] ??= new Map<string, RootTemplatesState>());
+
+function stateFor(rootId?: string | null): RootTemplatesState {
+  const key = normalizeRootKey(rootId);
+  let entry = roots.get(key);
+  if (!entry) {
+    entry = { revision: null, templates: createTemplatesSignal() };
+    roots.set(key, entry);
+  }
+  return entry;
+}
 
 export const promptTemplates = {
-  templates: (): readonly PromptTemplate[] => state.templates(),
-  observe(snapshot: { revision: number; promptTemplates?: readonly PromptTemplate[] }): void {
+  templates: (rootId?: string | null): readonly PromptTemplate[] => stateFor(rootId).templates(),
+  composerTemplates: (rootId?: string | null): readonly PromptTemplate[] => {
+    const key = normalizeRootKey(rootId);
+    const own = stateFor(key).templates();
+    const localRoot = localDesktopRootId();
+    if (!localRoot || localRoot === key) return own;
+    return mergePromptTemplates(own, stateFor(localRoot).templates());
+  },
+  observe(
+    snapshot: { revision: number; promptTemplates?: readonly PromptTemplate[] },
+    rootId?: string | null,
+  ): void {
     if (!Array.isArray(snapshot.promptTemplates)) return;
-    if (state.revision !== null && snapshot.revision < state.revision) return;
-    state.revision = snapshot.revision;
-    state.templates.set([...snapshot.promptTemplates]);
+    const entry = stateFor(rootId);
+    if (entry.revision !== null && snapshot.revision < entry.revision) return;
+    entry.revision = snapshot.revision;
+    entry.templates.set([...snapshot.promptTemplates]);
   },
 };

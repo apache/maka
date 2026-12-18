@@ -203,7 +203,7 @@ function Column(props: {
   systemLeft?: JSX.Element;
   right?: JSX.Element;
   surface: string;
-  /** The hairline after the column's body, where the columns stand side by side. */
+  /** The hairline after the column, where the columns stand side by side. */
   border?: string;
   /** The sidebar: its header on its surface. */
   sidebar?: boolean;
@@ -213,7 +213,7 @@ function Column(props: {
     <NavPage
       title={props.title}
       // The hairline runs down the whole column, its header included.
-      style={{ backgroundColor: props.surface }}
+      style={{ backgroundColor: props.surface, ...divider(props.border) }}
       {...header}
       headerLeft={ios || android ? props.systemLeft : undefined}
       headerRight={ios || android ? props.right : undefined}
@@ -221,7 +221,11 @@ function Column(props: {
       // others take the page's, over a hairline.
       header={<PageHeader title={props.title} root left={props.left} right={props.right} background={props.sidebar ? props.surface : undefined} />}
     >
-      <View style={{ flex: 1, ...divider(props.border) }}>{props.children}</View>
+      {/* iPadOS's floating sidebar lies over the leading edge of the columns after it, which the page gets as its leading
+          safe-area inset: the content starts after it, the surface still runs under it. */}
+      <View style={{ flex: 1, backgroundColor: props.surface, paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}>
+        {props.children}
+      </View>
     </NavPage>
   );
 }

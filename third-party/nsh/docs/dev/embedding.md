@@ -17,11 +17,15 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
-  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
+  Android's package, the web's site directory and the Linux, Windows and terminal directories, archives and installer
+  are named `<stem>`, the app's name without what Windows forbids in file names (trailing dots and spaces dropped, a
+  device name such as `NUL` prefixed with `_`), since they are written wherever `nsh package` runs and copied anywhere
+  (`package.rs` `output_stem`); display metadata keeps the name as written.
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles unless `android.extractNativeLibs` overrides it — in App Bundles, `true` also disables `uncompress_native_libraries` in `BundleConfig.pb`, `apksigner`;
+  the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<stem>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
-  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<name>.tar.gz`; GTK 4, Pango and
+  is the id, which GTK makes the window's app id) and `<id>.png`, plus the same as `<stem>.tar.gz`; GTK 4, Pango and
   WebKitGTK 6.0 (the runner's default `webview` feature, `linux.md`) must be installed where it runs. macOS:
   `<name>.app` with the release runner (`crates/nsh-macos-app`) as `Contents/MacOS/<executable>`,
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
@@ -34,13 +38,13 @@
   cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
-  Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
-  as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
-  window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
-  16 to 64 pixels as DIBs plus a 256-pixel PNG; packaging off Windows keeps the runner's icon, with a warning), and
-  `nsh\bundle.nshc`, `nsh\assets\` and `nsh\app.json` (the window title, the app id, which groups the app's windows in
-  the taskbar, the version, the appearance, which the window opens in, and nsh.json `window`, the main window's
-  options); plus the same as `<name>.zip`. No tools are needed; `--run` launches the executable.
+  Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
+  as `<stem>.exe`, the icon embedded as its icon group 1 (which the window class loads, and Explorer and the taskbar
+  show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`: 16 to 64 pixels as DIBs plus a 256-pixel
+  PNG; packaging off Windows keeps the runner's icon, with a warning), and `nsh\bundle.nshc`, `nsh\assets\` and
+  `nsh\app.json` (the window title, the app id, which groups the app's windows in the taskbar, the version, the
+  appearance, which the window opens in, and nsh.json `window`, the main window's options); plus the same as
+  `<stem>.zip`. No tools are needed; `--run` launches the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
 - iOS device packages check that the runner contains an `arm64` slice and default
@@ -63,10 +67,14 @@
   `NSUserActivity` (`nsh_platform_apple::handoff::Activity`) and hand an activity the system continues to the app as a
   link (`continued_url`, the root's `UrlScheme` event); web pages go to the other device's browser, since the core
   takes no web links. The other native platforms ignore the command.
-- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, set by `nsh-platform-android/build.rs` and
+- For `android.libraries`, the CLI checks `d8 --help` on the first jar cache miss. When both `--globals-output` and
+  `--globals` are available, it caches each jar's optional `classes.globals` alongside its intermediate dex files.
+  The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
+- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
+  (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
   the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
-  with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and `cargo xtask android-embed`
-  use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
+  and packed relocation table with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and
+  `cargo xtask android-embed` use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
   `arm64-v8a`, `armeabi-v7a` and `x86_64`). APK ZIP alignment is checked separately by `zipalign -c -P 16 -v 4 <app.apk>`.
 - Release runtimes' `lib/<abi>/libnsh.so` is stripped with the NDK's `llvm-strip --strip-unneeded` (a quarter of each
@@ -303,7 +311,11 @@
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
   size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's.
+  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
+  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
+  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
+  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
+  hold through later reports until the app clears them.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's
@@ -319,16 +331,18 @@
   Win32; GPUI's takes `cx` as well; the iOS `AppView`'s too), Swift `NshAppView.setThemeOverrides(_:)` (C `nsh_app_set_theme_overrides`), Java
   `NshView.setThemeOverrides`. The value is a theme file in the format of `nsh.json`'s `"theme"` (shadcn's `cssVars`:
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
-  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets (a `var()` it names and
-  does not set is the default theme's), and a file that does not parse is an error (Swift throws `NshError`, Java an
-  `IllegalArgumentException`, C returns it) that changes nothing. The tokens go to the engine as host tokens
-  (`EngineControl::set_tokens`, `Core::set_host_tokens`): they win over the app's tokens of the same names in both
-  appearances, the app's others stay (`Tokens::over`), and classes naming the changed tokens (`bg-primary`,
-  `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each platform keeps
-  them on its surface and starts every engine with them (`Engine::start_with`), so they are in the first frame of
-  every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its own theme back. A
-  token takes both appearances: one the file gives only in `light` (or `theme`) is that color in dark mode too, as
-  in a theme file, so an override that differs in dark mode names it in `dark`. GPUI's `AppView::set_theme` /
+  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
+  parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
+  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
+  same names, per appearance, the app's colors derived from them (`ring: var(--primary)`) follow them, a `var()`
+  they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens
+  (`bg-primary`, `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each
+  platform keeps them on its surface and starts every engine with them (`Engine::start_with`), so they are in the
+  first frame of every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its
+  own theme back. One the file gives only in `light` (or `theme`) is that color in dark mode too, as in a theme
+  file, so an override that differs in dark mode names it in `dark`; one it gives only in `dark` keeps the app's
+  light color. GPUI's `AppView::set_theme` /
   `set_theme_json` (below) give a whole theme instead, the default's where the file is silent; GPUI's surface keeps
   the two apart and sends the overrides over the theme (`Tokens::over`), so each stays when the other changes.
 - **The iOS SDK** (`crates/xtask/src/ios.rs`): per platform slice (device, simulator, Catalyst) a static

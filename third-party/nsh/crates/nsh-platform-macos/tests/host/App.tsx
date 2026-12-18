@@ -31,6 +31,7 @@ function App() {
         { label: "Locked", shortcut: "mod+l", disabled: true, onSelect: () => chosen.set("locked") },
         { label: "Control", shortcut: "ctrl+j", onSelect: () => chosen.set("ctrl-j") },
         { label: "Function", shortcut: "f5", onSelect: () => chosen.set("f5") },
+        { label: "Backspace", shortcut: "mod+alt+backspace", onSelect: () => chosen.set("backspace") },
       ],
     },
     { label: "Edit", submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "selectAll" }] },

@@ -2,7 +2,7 @@
 //! (`isAvailable`, `BackHandler.on("press" | "progress", …)` over the
 //! registry's module),
 //! `nsh/ios` (`isAvailable`, `InputAccessoryView`), `nsh/mobile`
-//! (`isAvailable`, with the registry's `TabBar`), `nsh`'s `WebView` and
+//! (`isAvailable`, `hasLiquidGlass`, `TabBar` and `TabView`), `nsh`'s `WebView` and
 //! `Video` (their host elements as components, which the compiler makes
 //! in place for their tags), `nsh/native` (`nativeComponent`: the
 //! JS face of components the embedding app registers natively;
@@ -566,8 +566,13 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 )];
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
-/// `TabBar`).
+/// `TabBar` and `TabView`).
 pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "hasLiquidGlass",
+        Export::Value(|cx| boolean(crate::env::current(cx).liquid_glass)),
+        Ts::value("Whether UIKit provides native Liquid Glass.", "boolean"),
+    ),
     (
         "isAvailable",
         Export::Value(|cx| {
@@ -583,7 +588,7 @@ pub(crate) const MOBILE_EXPORTS: &[Item] = &[
         "Icon",
         Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
         Ts::function(
-            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
+            "A `TabBar` tab's icon (its `icon` or `selectedIcon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
             &[
                 "(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): TabIcon",
             ],

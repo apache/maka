@@ -148,10 +148,13 @@ impl bootstrap::Backend for Backend {
                 let guards = Guards::prepare(&compiled)
                     .map_err(|error| context("protect filesystem boundaries", error))?;
                 let result = (|| {
+                    // Denied subtrees can include the installation. Stop the read helper
+                    // before enumerating its staging files, not just before ACL capture.
+                    let preparation = super::reads::Foreground::acquire()?;
                     let plan = policy::Plan::compile(&filesystem, &helper, &executable, &cwd)
                         .map_err(|error| context("compile filesystem access", error))?;
                     let execution = installation
-                        .execution(account_network, &plan.reads, &plan.writes)
+                        .execution_in_foreground(preparation, account_network, &plan.reads, &plan.writes)
                         .map_err(|error| context("prepare execution account", error))?;
                     guards.bind(execution.id)?;
                     Ok::<_, io::Error>((execution, plan.disable_read_group))
@@ -277,6 +280,11 @@ fn prepare_native(
     if !mxc::is_available() {
         return Ok(NativePreparation::Unsupported(
             "native Windows process security environments are unavailable".into(),
+        ));
+    }
+    if !mxc::supports_deny_paths() {
+        return Ok(NativePreparation::Unsupported(
+            "this Windows build cannot enforce native MXC deny paths".into(),
         ));
     }
     let registry = guards::registry_root()?;

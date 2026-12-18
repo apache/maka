@@ -28,6 +28,8 @@ mod directory;
 mod environment;
 pub mod isolated;
 pub mod lifetime;
+#[cfg(unix)]
+pub mod login_path;
 pub mod pipe;
 pub use command::Command;
 #[cfg(target_os = "linux")]
@@ -44,6 +46,8 @@ mod tail;
 pub mod terminal;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::cmd_shim;
 
 use maka_agent_facts::tools::ToolError;
 use maka_agent_facts::tools::ToolExecutor;

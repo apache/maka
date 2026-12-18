@@ -1,4 +1,4 @@
-//! What the keys with no text send, as xterm sends them.
+//! What the keys with no text and pastes send, as xterm sends them.
 
 use super::TerminalModes;
 
@@ -32,16 +32,17 @@ impl KeyBytes {
     }
 }
 
-const CTRL: [&str; 26] = [
+const CTRL: [&str; 29] = [
     "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\x09", "\x0a", "\x0b", "\x0c",
     "\x0d", "\x0e", "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17", "\x18",
-    "\x19", "\x1a",
+    "\x19", "\x1a", "\x1b", "\x1c", "\x1d",
 ];
 
-const CTRL_KEYS: [&str; 26] = [
+const CTRL_KEYS: [&str; 29] = [
     "ctrl+a", "ctrl+b", "ctrl+c", "ctrl+d", "ctrl+e", "ctrl+f", "ctrl+g", "ctrl+h", "ctrl+i",
     "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+m", "ctrl+n", "ctrl+o", "ctrl+p", "ctrl+q", "ctrl+r",
-    "ctrl+s", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z",
+    "ctrl+s", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z", "ctrl+[",
+    "ctrl+\\", "ctrl+]",
 ];
 
 /// The function keys as xterm sends them: F1–F4 as `ESC O P`–`S`, the
@@ -146,6 +147,47 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
     out
 }
 
+/// Bracketed paste's markers (mode 2004): the program reads what is
+/// between them as typed text, not as commands.
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+/// The bytes of a paste: its line breaks as Enter's `\r`, between
+/// bracketed paste's markers when the program asked for them. The markers
+/// the text holds are dropped, so a pasted `ESC [ 201~` cannot end the
+/// paste early and run what follows it as typed commands. They are dropped
+/// outside bracketed mode too: the mode the emulator has read can trail the
+/// program's. Each is dropped as it completes, so one that dropping another
+/// joins up (`ESC [20` + marker + `0~`) goes too.
+pub(super) fn encode_paste(text: &str, bracketed: bool) -> String {
+    let mut out = String::with_capacity(text.len() + PASTE_START.len() + PASTE_END.len());
+    if bracketed {
+        out.push_str(PASTE_START);
+    }
+    let body = out.len();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\r');
+            }
+            '\n' => out.push('\r'),
+            c => out.push(c),
+        }
+        // Both markers are the same length.
+        if out.len() - body >= PASTE_END.len()
+            && (out.ends_with(PASTE_START) || out.ends_with(PASTE_END))
+        {
+            out.truncate(out.len() - PASTE_END.len());
+        }
+    }
+    if bracketed {
+        out.push_str(PASTE_END);
+    }
+    out
+}
+
 /// Command's line editing keys on Apple platforms, sent as Ghostty sends
 /// them, for the moves they make in a text field: Command+Backspace
 /// deletes to the line's start (Ctrl+U), Command+Left and Command+Right go
@@ -214,12 +256,51 @@ mod tests {
             None,
             "Option types on Apple platforms"
         );
+        assert_eq!(sends(false, "ctrl+[").as_deref(), Some("\x1b"));
+        assert_eq!(sends(false, "ctrl+\\").as_deref(), Some("\x1c"));
+        assert_eq!(sends(false, "ctrl+]").as_deref(), Some("\x1d"));
+        assert_eq!(sends(true, "ctrl+[").as_deref(), Some("\x1b"));
         // The modifier parameter holds in application cursor mode.
         let app = TerminalModes {
             application_cursor: true,
             ..Default::default()
         };
         assert_eq!(KeyBytes::ModCursor('D', 5).encode(app), "\x1b[1;5D");
+    }
+
+    #[test]
+    fn pastes_send_line_breaks_as_enter() {
+        assert_eq!(encode_paste("a\r\nb\nc\rd", false), "a\rb\rc\rd");
+        assert_eq!(encode_paste("ls\n", true), "\x1b[200~ls\r\x1b[201~");
+        assert_eq!(encode_paste("", true), "\x1b[200~\x1b[201~");
+    }
+
+    #[test]
+    fn pastes_drop_the_markers_they_hold() {
+        // An end marker would end the paste and run the rest as typed.
+        assert_eq!(
+            encode_paste("echo hi\x1b[201~injected\r", true),
+            "\x1b[200~echo hiinjected\r\x1b[201~"
+        );
+        assert_eq!(
+            encode_paste("\x1b[200~a\x1b[201~", true),
+            "\x1b[200~a\x1b[201~"
+        );
+        assert_eq!(encode_paste("a\x1b[201~b\x1b[200~", false), "ab");
+        // Markers that dropping others joins up go too.
+        assert_eq!(
+            encode_paste("\x1b[20\x1b[20\x1b[201~1~0~x", true),
+            "\x1b[200~x\x1b[201~"
+        );
+        assert_eq!(encode_paste("\x1b[20\x1b[201~1~", false), "");
+    }
+
+    #[test]
+    fn pastes_keep_other_escapes() {
+        assert_eq!(
+            encode_paste("\x1b[A\x1b[200\x1b[2017~\x1b", true),
+            "\x1b[200~\x1b[A\x1b[200\x1b[2017~\x1b\x1b[201~"
+        );
     }
 
     #[test]

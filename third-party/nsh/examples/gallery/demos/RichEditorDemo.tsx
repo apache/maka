@@ -364,6 +364,8 @@ export function RichEditorDemo() {
           bubbleMenu={link.mode() === "closed" ? undefined : <LinkBubble menu={link} />}
           bubbleMenuPlacement="bottom"
           inputAccessoryViewID={KEYBOARD_BAR}
+          autoCorrect
+          autoCapitalize="sentences"
         />
       </If>
       {/* Takes no room here: it shows on the keyboard while the editor has the focus. */}

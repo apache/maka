@@ -1,7 +1,7 @@
 //! `Canvas` end to end: what a `draw` records (the generated methods and
 //! properties, and the hand-written ones) as the core decodes it.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, Size,
@@ -291,6 +291,138 @@ fn canvases_redraw_when_what_they_read_changes() {
     assert!(matches!(d[0].ops[0], CanvasOp::LineWidth(Num::Const(1.0))));
     assert!(matches!(d[1].ops[0], CanvasOp::LineWidth(Num::Const(2.0))));
     assert_eq!(d[1].ops.len(), 2);
+}
+
+#[test]
+fn svg_paths_share_their_parsed_operations_across_drawings() {
+    let (_engine, rx) = start(
+        r#"import { Canvas, Path2D, mount, signal } from "nsh";
+const path = new Path2D("M0 0 L10 0 L10 10 Z");
+const copy = new Path2D(path);
+const added = new Path2D();
+added.addPath(path);
+const frame = signal(0);
+mount(() => <Canvas style={{ width: 20, height: 20 }} draw={cx => {
+  const n = frame();
+  cx.lineWidth = n + 1;
+  cx.fill(path);
+  cx.stroke(path);
+  cx.clip(path);
+  cx.stroke(copy);
+  cx.stroke(added);
+  if (n === 0) setTimeout(() => frame.set(1), 30);
+}} />);
+"#,
+    );
+    let drawings = drawings(&rx, 2);
+    assert_eq!(drawings.len(), 2);
+    let paths: Vec<_> = drawings
+        .iter()
+        .flat_map(|d| &d.ops)
+        .filter_map(|op| match op {
+            CanvasOp::Fill(Some(path), _)
+            | CanvasOp::Stroke(Some(path))
+            | CanvasOp::Clip(Some(path), _) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 10);
+    let c = Num::Const;
+    let expected = [
+        PathOp::MoveTo(c(0.0), c(0.0)),
+        PathOp::LineTo(c(10.0), c(0.0)),
+        PathOp::LineTo(c(10.0), c(10.0)),
+        PathOp::Close,
+    ];
+    for &path in &paths {
+        assert_eq!(path.as_ref(), expected.as_slice());
+        assert!(
+            Arc::ptr_eq(paths[0], path),
+            "fill, stroke, clip, copies and redraws reuse the parsed SVG"
+        );
+    }
+}
+
+#[test]
+fn svg_path_snapshots_keep_mutations_and_animation_slots_separate() {
+    let (_engine, rx) = start(
+        r#"import { Canvas, Path2D, createAnimatedValue, mount, signal } from "nsh";
+const path = new Path2D("M0 0 L10 0");
+const moving = new Path2D(path);
+const x = createAnimatedValue(5);
+const alpha = createAnimatedValue(0.5);
+moving.lineTo(x, 20);
+const frame = signal(0);
+mount(() => <Canvas style={{ width: 40, height: 40 }} draw={cx => {
+  const n = frame();
+  // The same animated tail has a different slot in the second drawing.
+  if (n !== 0) cx.globalAlpha = alpha;
+  const source = new Path2D(path);
+  const copy = new Path2D(source);
+  const added = new Path2D();
+  added.moveTo(-1, -1);
+  added.addPath(source);
+  cx.stroke(source);
+  source.lineTo(20, 30);
+  cx.stroke(source);
+  cx.stroke(copy);
+  cx.stroke(added);
+  copy.addPath(copy);
+  cx.stroke(copy);
+  cx.stroke(moving);
+  cx.stroke(path);
+  added.addPath(source);
+  cx.stroke(added);
+  if (n === 0) setTimeout(() => frame.set(1), 30);
+}} />);
+"#,
+    );
+    let drawings = drawings(&rx, 2);
+    assert_eq!(drawings.len(), 2);
+    let c = Num::Const;
+    let original = [
+        PathOp::MoveTo(c(0.0), c(0.0)),
+        PathOp::LineTo(c(10.0), c(0.0)),
+    ];
+    let tail = PathOp::LineTo(c(20.0), c(30.0));
+    let updated = [original.as_slice(), &[tail]].concat();
+    let prefixed = [&[PathOp::MoveTo(c(-1.0), c(-1.0))][..], original.as_slice()].concat();
+    let doubled = [original.as_slice(), original.as_slice()].concat();
+    let combined = [prefixed.as_slice(), updated.as_slice()].concat();
+    for (n, drawing) in drawings.iter().enumerate() {
+        let paths: Vec<_> = drawing
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Stroke(Some(path)) => Some(path.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), 8);
+        assert_eq!(paths[0], original.as_slice(), "before the source changed");
+        assert_eq!(paths[1], updated.as_slice(), "after the source changed");
+        assert_eq!(paths[2], original.as_slice(), "the copy kept its snapshot");
+        assert_eq!(paths[3], prefixed.as_slice(), "addPath kept its snapshot");
+        assert_eq!(paths[4], doubled.as_slice(), "self-add appends once");
+        assert_eq!(
+            paths[5],
+            [
+                original.as_slice(),
+                &[PathOp::LineTo(Num::Slot(n as u16), c(20.0))],
+            ]
+            .concat()
+            .as_slice()
+        );
+        assert_eq!(
+            paths[6],
+            original.as_slice(),
+            "the original stays unchanged"
+        );
+        assert_eq!(paths[7], combined.as_slice());
+        assert_eq!(drawing.slots.len(), n + 1);
+    }
+    assert_eq!(drawings[0].slots[0], drawings[1].slots[1]);
+    assert_ne!(drawings[1].slots[0], drawings[1].slots[1]);
 }
 
 /// A `draw` that derives a node from an animated value, run again: the same

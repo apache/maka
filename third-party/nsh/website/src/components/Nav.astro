@@ -16,7 +16,7 @@ export interface Props {
   langHref?: string;
   /** The page's locale, when other than `lang`: a machine translation's. */
   locale?: string;
-  /** This page in each language; other pages' menus go to each language's start. */
+  /** This page in each language. Other pages' menus lead to `langHref`, and to the other languages' starts. */
   languages?: { code: string; name: string; href?: string }[];
 }
 
@@ -32,8 +32,8 @@ const activeSection = rest.replace(localeSegment, '').split('/')[0];
 const isMachinePage = locale !== lang;
 const home = url(isMachinePage ? locale : isZh ? 'zh-CN' : '');
 const menu = languages ?? [
-  { code: 'en', name: 'English', href: url('') },
-  { code: 'zh-CN', name: '简体中文', href: url('zh-CN') },
+  { code: 'en', name: 'English', href: isZh ? switchHref : url('') },
+  { code: 'zh-CN', name: '简体中文', href: isZh ? url('zh-CN') : switchHref },
   ...machineLocales.map(({ code, name }) => ({ code, name, href: url(code) })),
 ];
 const currentLanguage = menu.find((l) => l.code === locale)?.name ?? locale;
@@ -191,7 +191,8 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
 <script>
   const menus = document.querySelectorAll<HTMLDetailsElement>('.site-nav__projects, .site-nav__versions');
   document.addEventListener('click', (event) => {
-    for (const menu of menus) if (menu.open && !menu.contains(event.target as Node)) menu.open = false;
+    const target = event.target as HTMLElement;
+    for (const menu of menus) if (menu.open && (!menu.contains(target) || target.closest('a'))) menu.open = false;
   });
   // The same page may not be in another version (added later, or App
   // Stories, the latest's alone): that version's home then.
@@ -203,7 +204,7 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
       try {
         found = (await fetch(link.href, { method: 'HEAD' })).ok;
       } catch {}
-      location.href = found ? link.href : (link.dataset.versionHome ?? link.href);
+      location.href = found ? link.href + location.hash : (link.dataset.versionHome ?? link.href);
     });
   }
   const burger = document.getElementById('nav-burger');
@@ -217,7 +218,14 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
     if ((event.target as HTMLElement).closest('a')) setOpen(false);
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && links?.classList.contains('is-open')) {
+    if (event.key !== 'Escape') return;
+    for (const menu of menus) {
+      if (!menu.open) continue;
+      const hadFocus = menu.contains(document.activeElement);
+      menu.open = false;
+      if (hadFocus) menu.querySelector<HTMLElement>('summary')?.focus();
+    }
+    if (links?.classList.contains('is-open')) {
       setOpen(false);
       burger?.focus();
     }

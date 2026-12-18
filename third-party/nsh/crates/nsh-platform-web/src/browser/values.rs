@@ -147,13 +147,14 @@ impl Value {
                 return Self::checked(n).map(|_| None);
             }
             if n >= 0.0 {
-                break n as usize;
+                break host_len(n, packed.capacity())?;
             }
             packed.reserve_exact(-n as usize);
         };
-        // SAFETY: the host wrote `n` bytes, at most the capacity it was given.
+        // SAFETY: `host_len` checked that `n` is at most `packed.capacity()`;
+        // the host wrote those first `n` bytes in the call that returned it.
         unsafe { packed.set_len(n) };
-        Ok(Some(unpack(&packed, entries)))
+        unpack(&packed, entries).map(Some)
     }
     pub(super) fn call(&self, this: &Self, args: &Self) -> Result<Self, PropError> {
         Self::checked(invoke(26, self.0, this.0, args.0, 0.0))
@@ -208,9 +209,10 @@ impl HostInput for Value {
                 0.0,
             );
             if written >= 0.0 && written != EXCEPTION as f64 {
-                // SAFETY: the host wrote `written` bytes (at most the
-                // capacity it was given) into the buffer.
-                unsafe { bytes.set_len(written as usize) };
+                let written = host_len(written, bytes.capacity()).ok()?;
+                // SAFETY: `host_len` checked that `written` is at most
+                // `bytes.capacity()`; the host wrote those bytes in this call.
+                unsafe { bytes.set_len(written) };
                 return String::from_utf8(bytes).ok();
             }
             if written != -1.0 || bytes.capacity() >= units * 3 {
@@ -260,49 +262,112 @@ impl HostList for Value {
     }
 }
 
+/// A length the browser host returned for a buffer of `capacity` bytes: a
+/// whole number in `0..=capacity`, or an error. Checked before `set_len`,
+/// since a wrong length would expose uninitialized or foreign memory.
+fn host_len(n: f64, capacity: usize) -> Result<usize, PropError> {
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= capacity as f64 {
+        Ok(n as usize)
+    } else {
+        Err(PropError(format!(
+            "browser host returned length {n} for a {capacity}-byte buffer"
+        )))
+    }
+}
+
+/// The `len` bytes of `packed` from `at`, advancing `at` past them.
+fn take<'a>(packed: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8], PropError> {
+    let bytes = at
+        .checked_add(len)
+        .and_then(|end| packed.get(*at..end))
+        .ok_or_else(|| PropError("browser host packed a truncated value list".into()))?;
+    *at += len;
+    Ok(bytes)
+}
+
 /// What op 49 packed: a little-endian u32 count, then per value (after its
 /// key, for entries) a tag (0 other, 1 false, 2 true, 3 number, 4 string,
 /// 5 date) and its payload (f64; a u32 length and UTF-8).
-fn unpack(packed: &[u8], entries: bool) -> Vec<(String, JsPrimitive)> {
+fn unpack(packed: &[u8], entries: bool) -> Result<Vec<(String, JsPrimitive)>, PropError> {
     let mut at = 0;
     let u32_at = |at: &mut usize| {
-        let n = u32::from_le_bytes(packed[*at..*at + 4].try_into().unwrap_or_default());
-        *at += 4;
-        n as usize
+        take(packed, at, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
     };
-    let count = u32_at(&mut at);
+    let count = u32_at(&mut at)?;
     let text = |at: &mut usize, len: usize| {
-        let s = String::from_utf8_lossy(&packed[*at..*at + len]).into_owned();
-        *at += len;
-        s
+        take(packed, at, len).map(|b| String::from_utf8_lossy(b).into_owned())
     };
     let float = |at: &mut usize| {
-        let n = f64::from_le_bytes(packed[*at..*at + 8].try_into().unwrap_or_default());
-        *at += 8;
-        n
+        take(packed, at, 8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default()))
     };
-    let mut out = Vec::with_capacity(count);
+    // Every value takes at least its tag byte, so a larger count is truncated
+    // input that `take` rejects; do not preallocate for it.
+    let mut out = Vec::with_capacity(count.min(packed.len()));
     for _ in 0..count {
         let key = if entries {
-            let len = u32_at(&mut at);
-            text(&mut at, len)
+            let len = u32_at(&mut at)?;
+            text(&mut at, len)?
         } else {
             String::new()
         };
-        let tag = packed[at];
-        at += 1;
+        let tag = take(packed, &mut at, 1)?[0];
         let value = match tag {
             1 => JsPrimitive::Bool(false),
             2 => JsPrimitive::Bool(true),
-            3 => JsPrimitive::Number(float(&mut at)),
+            3 => JsPrimitive::Number(float(&mut at)?),
             4 => {
-                let len = u32_at(&mut at);
-                JsPrimitive::String(text(&mut at, len))
+                let len = u32_at(&mut at)?;
+                JsPrimitive::String(text(&mut at, len)?)
             }
-            5 => JsPrimitive::Date(float(&mut at)),
+            5 => JsPrimitive::Date(float(&mut at)?),
             _ => JsPrimitive::Other,
         };
         out.push((key, value));
     }
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_len_accepts_lengths_within_capacity() {
+        assert_eq!(host_len(0.0, 0), Ok(0));
+        assert_eq!(host_len(512.0, 512), Ok(512));
+    }
+
+    #[test]
+    fn host_len_rejects_out_of_bounds_lengths() {
+        for n in [513.0, -1.0, 1.5, f64::NAN, f64::INFINITY, EXCEPTION as f64] {
+            assert!(host_len(n, 512).is_err(), "{n} accepted");
+        }
+    }
+
+    #[test]
+    fn unpack_reads_packed_values() {
+        let mut packed = 2u32.to_le_bytes().to_vec();
+        packed.extend([1, 0, 0, 0, b'a', 3]);
+        packed.extend(2.5f64.to_le_bytes());
+        packed.extend([1, 0, 0, 0, b'b', 4, 2, 0, 0, 0, b'h', b'i']);
+        assert_eq!(
+            unpack(&packed, true),
+            Ok(vec![
+                ("a".into(), JsPrimitive::Number(2.5)),
+                ("b".into(), JsPrimitive::String("hi".into())),
+            ])
+        );
+    }
+
+    #[test]
+    fn unpack_rejects_out_of_bounds_lengths() {
+        // A string length past the end of the buffer.
+        let mut packed = 1u32.to_le_bytes().to_vec();
+        packed.extend([4, 0xff, 0xff, 0xff, 0xff, b'x']);
+        assert!(unpack(&packed, false).is_err());
+        // A count with no values after it.
+        assert!(unpack(&u32::MAX.to_le_bytes(), false).is_err());
+        // Too short for the count itself.
+        assert!(unpack(&[1, 0], false).is_err());
+    }
 }

@@ -21,45 +21,6 @@ use super::*;
 use crate::protocol::BrowserScreenshotOptions;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-impl Browsers {
-    pub(super) async fn screenshot(
-        &mut self,
-        handle: &str,
-        options: BrowserScreenshotOptions,
-        call: BrowserCall<'_>,
-    ) -> Result<Value, ToolError> {
-        let identity = self
-            .targets
-            .get(handle)
-            .ok_or_else(|| failed("stale_tab: bind it again"))?
-            .identity()?;
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
-        let tab = self.targets.get_mut(handle).expect("verified tab handle");
-        tab.last_turn = call.invocation.turn().to_owned();
-        tab.last_execution = call.invocation.execution_correlation().clone();
-        tab.authorize(None, call.invocation, call.cancellation, call.language)
-            .await?;
-        tab.verify(call).await?;
-        tab.wait_ready(call.language).await?;
-        let frame = tab.frame().await?;
-        let data = tab.screenshot_data(options, call.cancellation).await?;
-        check_input(call.cancellation)?;
-        tab.authorize(None, call.invocation, call.cancellation, call.language)
-            .await?;
-        tab.verify(call).await?;
-        if tab.frame().await? != frame {
-            return Err(failed("document changed during screenshot; observe again"));
-        }
-        Ok(json!({"data":data}))
-    }
-}
-
 impl Tab {
     async fn screenshot_css_scale(&self) -> Result<f64, ToolError> {
         let socket = self
@@ -81,7 +42,6 @@ impl Tab {
                 .as_f64()
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .map_or(1.0, |value| 1.0 / value)),
-            Err(error) if Cdp::is_pre_dispatch_guard_failure(&error) => Err(Cdp::failure(error)),
             Err(error) => {
                 use cua_driver_core::browser::{CdpFailureDisposition, cdp_ws::CdpReplyError};
                 // A matched Chrome error makes this fixed scalar unavailable;
@@ -99,7 +59,7 @@ impl Tab {
         }
     }
 
-    async fn screenshot_data(
+    pub(super) async fn screenshot_data(
         &mut self,
         options: BrowserScreenshotOptions,
         cancellation: &CancellationToken,

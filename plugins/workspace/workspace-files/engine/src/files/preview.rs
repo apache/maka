@@ -56,6 +56,10 @@ pub enum FileCapture {
     Unsupported { file_kind: FileKind },
 }
 
+pub(super) fn captured_version(range_version: &str, digest: &str) -> String {
+    content_digest(format!("{range_version}{digest}").as_bytes())
+}
+
 impl Directory {
     /// Read relative to a captured workspace directory, preserving opaque path bytes.
     pub fn read_file(
@@ -79,15 +83,17 @@ impl Directory {
         expose(self.capture_file(path, version, image_only, cancel))
     }
 
-    fn check_read_policy(
+    pub(super) fn check_read_policy(
         &self,
         path: &WorkspacePath,
         policy: Option<&maka_sandbox::filesystem::Compiled>,
     ) -> io::Result<()> {
         if let Some(policy) = policy {
             let relative =
-                gix::path::from_bstring(path.bytes()?).map_err(|_| error("files_invalid_path"))?;
-            if !policy.access(&self.root_path().join(relative)).can_read() {
+                gix::path::from_bstring(path.bytes().map_err(|_| error("files_invalid_path"))?)
+                    .map_err(|_| error("files_invalid_path"))?;
+            let joined = crate::scoped::join_preserving_components(self.root_path(), &relative);
+            if !policy_access(policy, &joined).can_read() {
                 return Err(error("files_private"));
             }
         }
@@ -153,12 +159,18 @@ impl Directory {
                 return Ok(FileCapture::Changed);
             }
             let chunk = &buffer[..count];
-            if image_only && !checked_prefix {
+            if !checked_prefix {
                 checked_prefix = true;
-                if !matches!(
-                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                let sniffed = maka_agent_facts::attachment::sniff_binary_mime(chunk);
+                let is_image_header = matches!(
+                    sniffed,
                     Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                ) {
+                );
+                let is_pdf_file = is_pdf_file_name(name) && sniffed == Some("application/pdf");
+                if (image_only && !is_image_header)
+                    || is_pdf_file
+                    || (chunk.contains(&0) && !is_image_header)
+                {
                     return Ok(FileCapture::Binary {
                         bytes: before.len(),
                     });
@@ -223,14 +235,17 @@ impl Directory {
         if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
             return Err(error("files_private"));
         }
-        let canonical = dunce::canonicalize(&absolute)?;
-        // On case-insensitive filesystems the leaf spelling may change.
-        // Check the resolved entry against the same access boundaries.
-        if canonical.parent() != Some(target.path.as_path())
+        let canonical = canonicalize_anchor(&absolute)?;
+        // On case-insensitive filesystems the leaf spelling may change, and on Windows
+        // crossing MAX_PATH can introduce a `\\?\` prefix on `canonical` while `target.path`
+        // remains non-verbatim. Check the resolved entry against the same access boundaries.
+        if !canonical
+            .parent()
+            .is_some_and(|parent_path| crate::scoped::same_path_spelling(parent_path, &target.path))
             || canonical
                 .file_name()
                 .is_none_or(|name| parent.excluded_child(&target.path, name))
-            || policy.is_some_and(|p| !p.access(&canonical).can_read())
+            || policy.is_some_and(|p| !policy_access(p, &canonical).can_read())
         {
             return Err(error("files_private"));
         }
@@ -238,7 +253,7 @@ impl Directory {
         Ok(canonical)
     }
 
-    fn file_parent(
+    pub(super) fn file_parent(
         &self,
         path: &WorkspacePath,
         cancel: &AtomicBool,
@@ -282,19 +297,8 @@ impl Directory {
         metadata: &Metadata,
         digest: &str,
     ) -> io::Result<String> {
-        Ok(content_digest(
-            &serde_json::to_vec(&(
-                self.directory_identity(),
-                directory.directory_identity(),
-                path,
-                metadata.dev(),
-                metadata.ino(),
-                time(metadata.created().ok()),
-                time(metadata.modified().ok()),
-                digest,
-            ))
-            .map_err(io::Error::other)?,
-        ))
+        let range_version = self.workspace_file_version(directory, path, metadata)?;
+        Ok(captured_version(&range_version, digest))
     }
 
     /// Replace an existing, single-link text file only while its captured version still matches.
@@ -317,7 +321,8 @@ impl Directory {
         };
         let target = parent.anchors.last().expect("file parent");
         if policy.is_some_and(|p| {
-            !p.access(&target.path.join(&name)).can_write() || !p.access(&target.path).can_write()
+            let child = crate::scoped::join_preserving_components(&target.path, Path::new(&name));
+            !policy_access(p, &child).can_write() || !policy_access(p, &target.path).can_write()
         }) {
             return Err(error("files_read_only"));
         }
@@ -398,18 +403,249 @@ impl Directory {
     }
 }
 
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.is_file() && right.is_file() && left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
+pub(super) fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
     Ok(same_file(left, right)
         && left.len() == right.len()
         && left.modified()? == right.modified()?
         && left.created().ok() == right.created().ok())
 }
 
-fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
+pub(super) fn is_pdf_file_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub(super) fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
     time.and_then(|value| value.into_std().duration_since(std::time::UNIX_EPOCH).ok())
         .map(|value| (value.as_secs(), value.subsec_nanos()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ascii_pdf_fast_bails_as_binary_without_misclassifying_as_text() {
+        let temp = tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        let control = root.join("control");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        let (workspace, identity) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &workspace, &identity, &private, &control, None, None, &cancel,
+        )
+        .unwrap();
+
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        std::fs::write(workspace.join("report.pdf"), pdf_bytes).unwrap();
+        std::fs::write(workspace.join("notes.txt"), pdf_bytes).unwrap();
+
+        let pdf = dir
+            .read_file(
+                &WorkspacePath::from_path(Path::new("report.pdf")).unwrap(),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(matches!(
+            pdf,
+            FileCapture::Binary { bytes } if bytes == pdf_bytes.len() as u64
+        ));
+
+        let external =
+            Directory::read_external_file(&workspace.join("report.pdf"), None, false, &cancel)
+                .unwrap();
+        assert!(matches!(
+            external,
+            FileCapture::Binary { bytes } if bytes == pdf_bytes.len() as u64
+        ));
+
+        let text = dir
+            .read_file(
+                &WorkspacePath::from_path(Path::new("notes.txt")).unwrap(),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(matches!(
+            text,
+            FileCapture::Ready(FileSnapshot {
+                content: FileContent::Text,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_noncanonical_casing_long_paths_and_excluded_dirs_respect_policy() {
+        use crate::path::FileReadPath;
+        use maka_sandbox::filesystem::{Access, Policy, Rule};
+
+        let temp = tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        let control = workspace.join(".maka-control");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(workspace.join("src\\main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(control.join("secret.txt"), "hidden\n").unwrap();
+
+        let (workspace, identity) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &workspace, &identity, &private, &control, None, None, &cancel,
+        )
+        .unwrap();
+
+        let policy_root = maka_sandbox::policy_path_from_resolved(&workspace)
+            .unwrap()
+            .into_owned();
+        let policy = Policy {
+            default: Access::Deny,
+            rules: vec![Rule::subtree(&policy_root, Access::Write)],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap();
+
+        // 1. Differently-cased excluded control directory must never resolve as Workspace.
+        let excluded_link = dir
+            .resolve_link(b".MAKA-CONTROL/secret.txt".to_vec(), None)
+            .unwrap();
+        assert!(
+            matches!(excluded_link, FileReadPath::External { .. }),
+            "differently-cased control path should be excluded, got {excluded_link:?}"
+        );
+
+        // 2. Non-canonical casing link (SRC/main.rs for src/main.rs) reads, reveals, and saves.
+        let link = dir.resolve_link(b"SRC/main.rs".to_vec(), None).unwrap();
+        let ws_path = match link {
+            FileReadPath::Workspace(p) => p,
+            other => panic!("expected Workspace path, got {other:?}"),
+        };
+        let captured = dir
+            .read_permitted_file(&ws_path, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let version = match captured {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"fn main() {}\n");
+                snap.version
+            }
+            other => panic!("expected Ready snapshot, got {other:?}"),
+        };
+        let revealed = dir.reveal_target(&ws_path, Some(&policy), &cancel).unwrap();
+        assert!(crate::scoped::same_path_spelling(
+            &revealed,
+            &workspace.join("src\\main.rs")
+        ));
+        let saved = dir
+            .save_text(
+                &ws_path,
+                &version,
+                "fn main() { /* ok */ }\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+
+        // 3. Long path > 260 UTF-16 code units (dunce::canonicalize keeps `\\?\`) reads, reveals,
+        //    and saves under compiled policy, including when parent <= 256 and file > 260.
+        let wide_len = |p: &Path| {
+            use std::os::windows::ffi::OsStrExt;
+            p.as_os_str().encode_wide().count()
+        };
+        let mut long_rel = PathBuf::new();
+        while wide_len(&policy_root.join(&long_rel)) < 220 {
+            long_rel.push("segment_0123456789_abcdef");
+        }
+        let boundary_dir = policy_root.join(&long_rel);
+        assert!(wide_len(&boundary_dir) <= 256);
+        let boundary_file_name = "long_boundary_crossing_file_name_0123456789_0123456789.txt";
+        let boundary_file = boundary_dir.join(boundary_file_name);
+        assert!(wide_len(&boundary_file) > 260);
+        std::fs::create_dir_all(&boundary_dir).unwrap();
+        let verbatim_boundary_file = PathBuf::from(format!(r"\\?\{}", boundary_file.display()));
+        std::fs::write(&verbatim_boundary_file, "boundary\n").unwrap();
+
+        let boundary_ws = WorkspacePath::from_path(&long_rel.join(boundary_file_name)).unwrap();
+        let boundary_read = dir
+            .read_permitted_file(&boundary_ws, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let boundary_version = match boundary_read {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"boundary\n");
+                snap.version
+            }
+            other => panic!("expected Ready for boundary long file, got {other:?}"),
+        };
+        let boundary_revealed = dir
+            .reveal_target(&boundary_ws, Some(&policy), &cancel)
+            .unwrap();
+        assert!(crate::scoped::same_path_spelling(
+            &boundary_revealed,
+            &boundary_file
+        ));
+        assert!(
+            dir.save_text(
+                &boundary_ws,
+                &boundary_version,
+                "boundary updated\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Also test a directory anchor itself > 260 UTF-16 code units.
+        let deeper_rel = long_rel.join("deep_dir_0123456789_0123456789_0123456789");
+        let deeper_dir = policy_root.join(&deeper_rel);
+        assert!(wide_len(&deeper_dir) > 260);
+        let verbatim_deeper_dir = PathBuf::from(format!(r"\\?\{}", deeper_dir.display()));
+        std::fs::create_dir_all(&verbatim_deeper_dir).unwrap();
+        std::fs::write(verbatim_deeper_dir.join("note.txt"), "deep\n").unwrap();
+        let deeper_ws = WorkspacePath::from_path(&deeper_rel.join("note.txt")).unwrap();
+        let deeper_read = dir
+            .read_permitted_file(&deeper_ws, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let deeper_version = match deeper_read {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"deep\n");
+                snap.version
+            }
+            other => panic!("expected Ready for deep long file, got {other:?}"),
+        };
+        assert!(
+            dir.reveal_target(&deeper_ws, Some(&policy), &cancel)
+                .is_ok()
+        );
+        assert!(
+            dir.save_text(
+                &deeper_ws,
+                &deeper_version,
+                "deep updated\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
 }

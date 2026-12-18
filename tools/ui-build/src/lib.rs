@@ -210,6 +210,7 @@ fn compile_ui(
         "LiveImage",
         "MarkdownFileEditor",
         "TerminalGrid",
+        "TerminalView",
         "UploadIntake",
         "iosAttachments",
         "workbenchLocales",
@@ -269,6 +270,11 @@ fn compile_ui(
     if let Some(manifest_path) = manifest_path {
         inputs.push(manifest_path);
     }
+    let package_manifests: Vec<PathBuf> = inputs
+        .iter()
+        .filter_map(|path| nearest_package_manifest(path))
+        .collect();
+    inputs.extend(package_manifests);
     inputs.sort();
     inputs.dedup();
     let manifest = CompiledUi {
@@ -364,4 +370,14 @@ fn matches_files(expected: &BTreeMap<PathBuf, String>) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn nearest_package_manifest(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors().skip(1) {
+        let manifest = ancestor.join("package.json");
+        if manifest.is_file() {
+            return Some(manifest);
+        }
+    }
+    None
 }

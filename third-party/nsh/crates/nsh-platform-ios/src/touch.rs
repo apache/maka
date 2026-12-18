@@ -620,9 +620,11 @@ fn scrolls_along(scroll: &UIScrollView, horizontal: bool) -> bool {
         scroll.adjustedContentInset(),
     );
     if horizontal {
-        scroll.alwaysBounceHorizontal() || content.width + inset.left + inset.right > bounds.width
+        (scroll.bounces() && scroll.alwaysBounceHorizontal())
+            || content.width + inset.left + inset.right > bounds.width
     } else {
-        scroll.alwaysBounceVertical() || content.height + inset.top + inset.bottom > bounds.height
+        (scroll.bounces() && scroll.alwaysBounceVertical())
+            || content.height + inset.top + inset.bottom > bounds.height
     }
 }
 

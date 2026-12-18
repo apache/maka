@@ -86,9 +86,9 @@ function Consent() {
         providerId: 'maka_workspace_computer',
         contractId: 'maka_workspace_computer_v1',
         serverId: 'maka_workspace_computer',
-        toolName: 'cua_repl',
-        capability: 'computer_use',
-        scope: { kind: 'capability' },
+        toolName: 'Browser',
+        capability: 'browser',
+        scope: { kind: 'browser_origin', origin: 'https://example.org' },
       },
       basis: {
         boundaryRevision: 3,
@@ -228,10 +228,6 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
       notice: () => '',
       trust: unexpected,
       dismiss: unexpected,
-    },
-    computerAccess: {
-      snapshot: () => ({ entries: [] }),
-      stop: unexpected,
     },
     checklist: {
       read: unexpected,
@@ -405,7 +401,6 @@ function WorkspacePages(props: { busy: boolean }) {
     needsYouCount: () => 0,
     sessions,
     hasMore: () => page < 3,
-    waitingForRevision: () => false,
     loading,
     projects: () =>
       props.busy

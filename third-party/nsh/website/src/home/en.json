@@ -15,7 +15,7 @@
   "numbersTitle": "A client written in TSX, right beside Rust",
   "numbersLead": "In NSH only your app’s code is JS. The reactive graph, the renderer, layout and every module are Rust. TSX and Rust apps share the same native execution pipeline.",
   "stats": [
-    "22 live sparklines, an order book and a tape updating together, frame p95 under 4 ms",
+    "22 live sparklines, an order book and a tape updating together, frame p95 about 7 ms",
     "Engine startup (75–155 µs)",
     "First frame of a counter app",
     "One tap, from event to commit",
@@ -50,7 +50,7 @@
     "Web"
   ],
   "sizeWeb": "~1.1 MB download",
-  "numbersNote": "Release builds. Memory at rest: macOS footprint on an Apple M3 (the counter app and the Rust template at 1200 × 800; the system window holds one label at 480 × 640); Linux private dirty memory on an NVIDIA RTX 3060 Ti (nsh init’s TSX and Rust templates and a GTK window with one label, all at 480 × 640); Windows private working set. Each platform’s measure, with RSS and USS, is in the report. Sizes: nsh package’s release builds, with link-time optimization and stripped; the TSX executable holds the QuickJS runtime, the app’s code is under 1 KB; the package is the zipped .app on macOS, the .tar.gz on Linux and the .zip on Windows; on the web, what the browser downloads, runtime and app.",
+  "numbersNote": "Release builds. Memory at rest: macOS footprint on a Mac mini (Apple M6) with 0.8.1 (the counter app at its own window size; the Rust template and the system window, which holds one label, at 480 × 640); Linux private dirty memory on an NVIDIA RTX 3060 Ti (nsh init’s TSX and Rust templates and a GTK window with one label, all at 480 × 640); Windows private working set. Each platform’s measure, with RSS and USS, is in the report. Sizes: nsh package’s release builds, with link-time optimization and stripped; the TSX executable holds the QuickJS runtime, the app’s code is under 1 KB; the package is the zipped .app on macOS, the .tar.gz on Linux and the .zip on Windows; on the web, what the browser downloads, runtime and app.",
   "numbersCta": "The full performance report",
   "zeroTitle": "TSX with 0 dependencies",
   "zeroLead": "An app is the files below. The nsh command line brings its own bundler and toolchain, and the modules you import are native.",
@@ -60,7 +60,7 @@
     "nsh check type-checks with TypeScript 7’s native tsc"
   ],
   "viewsTitle": "8 platforms, each with the system’s own controls",
-  "viewsLead": "NSH builds each UI from what its platform already has. Text input, selection, input methods and accessibility come from the system, and what a new OS release brings to them reaches the app with it.",
+  "viewsLead": "NSH builds each UI from what its platform already has. On each operating system, text input, selection, input methods and accessibility come from the system, and what a new OS release brings to them reaches the app with it.",
   "cols": [
     "Platform",
     "Views",
@@ -86,7 +86,7 @@
   "fastLead": "Every element is a view the platform keeps. A change runs only the expressions that read the changed signal, in one batch per frame. The main thread never waits for JS and native animations run without it, so scrolling and animation hold 120 FPS and the app sits near idle at rest.",
   "fastPress": "Press +1",
   "fastLegend": "The two texts that read the signals change and the history gains a row; no other view is touched.",
-  "fastIdle": "24 nodes, at rest",
+  "fastIdle": "18 nodes, at rest",
   "fastTouched": "Updated by this press",
   "fastKept": "Left untouched",
   "fastStat": "1 commit · 7 mount items",
@@ -118,7 +118,7 @@
   "kitNote": [
     "Building for the desktop only? ",
     "GPUI Kit",
-    ", from the same Longbridge team, is a ready-to-use UI component library for macOS, Windows and Linux. Much of NSH's design comes from GPUI Kit, and apps built with NSH embed directly in GPUI Kit apps."
+    ", from the same Longbridge team, is a ready-to-use UI component library for macOS, Windows and Linux. Much of NSH's design comes from GPUI Kit, and apps built with NSH embed directly in GPUI and GPUI Kit apps."
   ],
   "closeTitle": [
     "Native views and interaction,",
@@ -131,7 +131,7 @@
   "terminalLabel": "The chat in a terminal",
   "surfaces": {
     "Windows": {
-      "input": "NSH’s editor, IMM32"
+      "input": "RichEdit, TSF"
     },
     "Web": {
       "text": "The browser’s",
@@ -146,8 +146,8 @@
     },
     "GPUI": {
       "text": "GPUI’s text system",
-      "input": "NSH’s editor",
-      "needs": "Embedded in GPUI Kit apps"
+      "input": "NSH’s own editor",
+      "needs": "Embedded in GPUI and GPUI Kit apps"
     }
   },
   "ways": [

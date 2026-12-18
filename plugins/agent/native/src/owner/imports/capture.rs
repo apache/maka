@@ -341,13 +341,7 @@ impl MediaSink for Capture {
                 .media
                 .checked_add(1)
                 .ok_or_else(|| sink(std::io::Error::other("source media ordinal overflow")))?;
-            let kind = if media.mime_type.starts_with("image/") {
-                ArtifactKind::Image
-            } else if media.mime_type == "application/pdf" {
-                ArtifactKind::Pdf
-            } else {
-                ArtifactKind::File
-            };
+            let kind = ArtifactKind::from_mime(&media.mime_type);
             let artifact = Artifact {
                 id,
                 session_id: self.session.clone(),

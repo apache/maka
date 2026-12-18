@@ -457,7 +457,10 @@ impl Entries {
         let entries = self.entries();
         let old = entries.get(&key).map_or(0, |v| key.len() + v.len());
         let new = bytes - old + key.len() + value.len();
-        if new > QUOTA {
+        // Only growth is refused: storage already over the quota (entries
+        // another tab or an edited file made) may still be rewritten or
+        // shrunk.
+        if new > QUOTA && new > bytes {
             return Err(StorageFull { bytes: new });
         }
         if entries.get(&key) == Some(&value) {
@@ -710,6 +713,23 @@ mod tests {
         assert!(storage.set("a".into(), "b".into()).is_err());
         storage.set("k".into(), "small".into()).unwrap();
         storage.set("a".into(), "b".into()).unwrap();
+    }
+
+    #[test]
+    fn a_value_that_does_not_grow_the_storage_is_kept_over_the_quota() {
+        // Entries over the quota (another tab's, or an edited file) are
+        // loaded as they are.
+        let backend = Arc::new(Recorder {
+            kept: BTreeMap::from([("k".into(), "v".repeat(QUOTA + 10))]),
+            ..Recorder::default()
+        });
+        let storage = Store::new(Some(backend));
+        // Only a value that would grow it is refused.
+        assert!(storage.set("k".into(), "v".repeat(QUOTA + 11)).is_err());
+        assert!(storage.set("a".into(), "b".into()).is_err());
+        storage.set("k".into(), "v".repeat(QUOTA + 10)).unwrap();
+        storage.set("k".into(), "v".repeat(QUOTA + 5)).unwrap();
+        assert_eq!(storage.get("k").map(|v| v.len()), Some(QUOTA + 5));
     }
 
     #[test]

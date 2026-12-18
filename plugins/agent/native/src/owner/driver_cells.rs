@@ -28,7 +28,7 @@ use futures_util::future::BoxFuture;
 use maka_agent_engine::{
     RunError,
     cleanup::Evidence,
-    ports::{CellObservation, CellPorts},
+    ports::{CellObservation, CellPorts, HistoricalCellPort},
 };
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
@@ -50,7 +50,7 @@ use maka_agent_state::{
     Change, ContentBlob, Head, artifacts::ArtifactStore, cells::CellsStore, fold::tool_key,
 };
 use maka_capabilities::call::Identity;
-use maka_host_runtime::application::NativeRequest;
+use maka_host_runtime::application::{NativeRequest, NativeServices};
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
 use maka_tools::{
     CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, CodeCells, CodeExecutor,
@@ -82,9 +82,83 @@ pub(super) struct RunCells {
     owned: Arc<Mutex<BTreeSet<CellId>>>,
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
     readers: Arc<Mutex<Vec<Arc<NativeRequest>>>>,
-    workers: TaskTracker,
-    cleanup_signals_armed: Arc<std::sync::OnceLock<()>>,
+    workers: CellWorkers,
     cleanup: Evidence,
+}
+#[derive(Clone, Default)]
+struct CellWorkers {
+    vm: TaskTracker,
+    child: TaskTracker,
+    in_flight_children: Arc<std::sync::atomic::AtomicUsize>,
+    vm_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+    child_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+}
+struct InFlightChildGuard {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Drop for InFlightChildGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+struct SignalArmedGuard {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for SignalArmedGuard {
+    fn drop(&mut self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl CellWorkers {
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.in_flight_children
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightChildGuard {
+            count: self.in_flight_children.clone(),
+        }
+    }
+    fn has_in_flight_children(&self) -> bool {
+        self.in_flight_children
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    fn has_original_workers(&self) -> bool {
+        !self.vm.is_empty() || !self.child.is_empty()
+    }
+    fn close_original_workers(&self) {
+        self.vm.close();
+        self.child.close();
+    }
+    async fn join_original_workers(&self, coordinator_idle: bool) {
+        self.vm.close();
+        self.vm.wait().await;
+        self.child.close();
+        if coordinator_idle && !self.has_in_flight_children() {
+            // Safe once in-flight children hit zero: only synchronous task drop can remain.
+            self.child.wait().await;
+        }
+    }
+    fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
+        let mut signals: Vec<BoxFuture<'static, ()>> = Vec::new();
+        for (tracker, armed) in [
+            (&self.vm, &self.vm_signal_armed),
+            (&self.child, &self.child_signal_armed),
+        ] {
+            if !tracker.is_empty() && !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let tracker = tracker.clone();
+                tracker.close();
+                let guard = SignalArmedGuard {
+                    armed: armed.clone(),
+                };
+                signals.push(Box::pin(async move {
+                    let _guard = guard;
+                    tracker.wait().await;
+                }));
+            }
+        }
+        signals
+    }
 }
 struct OriginalPublication {
     changes: Vec<Change>,
@@ -136,7 +210,6 @@ impl RunCells {
         owner: Arc<Owner>,
         access: Arc<RunAccess>,
         executor: CodeExecutor,
-        workers: TaskTracker,
         cleanup: Evidence,
     ) -> Result<Arc<Self>, ToolError> {
         owner
@@ -182,8 +255,7 @@ impl RunCells {
             owned: Arc::default(),
             effects: Arc::default(),
             readers: Arc::default(),
-            workers,
-            cleanup_signals_armed: Arc::default(),
+            workers: CellWorkers::default(),
             cleanup,
         }))
     }
@@ -197,30 +269,35 @@ impl RunCells {
         let (javascript, python) = self.executor.physical_changes();
         (javascript, python, self.coordinator.physical_changes())
     }
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.workers.enter_child_invocation()
+    }
     pub(super) fn has_original_workers(&self) -> bool {
-        !self.workers.is_empty()
+        self.workers.has_original_workers()
     }
     pub(super) fn close_original_workers(&self) {
-        self.workers.close();
+        self.workers.close_original_workers();
     }
     pub(super) async fn join_original_workers(&self) {
-        self.workers.close();
-        self.workers.wait().await;
+        self.coordinator.join_local_teardown().await;
+        self.workers
+            .join_original_workers(
+                self.coordinator.is_idle() && !self.coordinator.has_active_nested_tools(),
+            )
+            .await;
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
-        if self.cleanup_signals_armed.set(()).is_err() {
-            return Vec::new();
-        }
-        let workers = self.workers.clone();
-        workers.close();
-        vec![Box::pin(async move {
-            workers.wait().await;
-        })]
+        self.workers.original_cleanup_signals()
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+        self.coordinator.cancel();
+        self.close_original_workers();
+        if !self.coordinator.is_idle() || self.has_original_workers() {
+            return Ok(false);
+        }
         // Shutdown joins the original coordinator tasks; its historical error is not positive or negative cleanup truth.
         let _shutdown = self.coordinator.shutdown().await;
-        if !self.coordinator.is_idle() || !self.workers.is_empty() {
+        if !self.coordinator.is_idle() || self.has_original_workers() {
             return Ok(false);
         }
         let publications: Vec<_> = self
@@ -693,40 +770,68 @@ impl RunCells {
             .children
             .get(&operation)
             .ok_or_else(|| persistence("Cell child not recorded"))?;
-        let (reply, material) = maka_agent_state::operation::prepare_reply(reply)
+        let recovered = crate::tools::recovered_operation(&reply);
+        let (recorded, material) = maka_agent_state::operation::prepare_reply(reply)
             .await
             .map_err(persistence)?;
-        if child.reference.as_ref() == Some(&reply.reference)
-            && child.reply.as_ref() == Some(&reply)
-        {
+        let observed_same = child.reference.as_ref() == Some(&recorded.reference)
+            && child.reply.as_ref() == Some(&recorded);
+        let host_result = match recovered {
+            Some((is_error, projection)) if child.provider_result.is_none() => {
+                let blob = maka_agent_state::operation::recovered_cell_return(
+                    &recorded, is_error, projection,
+                )
+                .map_err(persistence)?;
+                Some((is_error, blob))
+            }
+            _ => None,
+        };
+        if observed_same && host_result.is_none() {
             return Ok(());
         }
         let at = self.now();
         let mut changes = Vec::new();
+        let mut contents = Vec::new();
         if child.reference.is_none() {
             changes.push(Change::new(
                 Fact::Cell {
                     event: CellEvent::ChildBound {
                         cell,
                         operation,
-                        reference: reply.reference.clone(),
+                        reference: recorded.reference.clone(),
                     },
                 },
                 at,
             ));
         }
-        changes.push(Change::new(
-            Fact::Cell {
-                event: CellEvent::ChildObserved {
-                    cell,
-                    operation,
-                    reply,
+        if !observed_same {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildObserved {
+                        cell,
+                        operation,
+                        reply: recorded,
+                    },
                 },
-            },
-            at,
-        ));
-        self.publish(changes, material.into_iter().collect(), vec![])
-            .await?;
+                at,
+            ));
+            contents.extend(material);
+        }
+        if let Some((is_error, blob)) = host_result {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildResultRecorded {
+                        cell,
+                        operation,
+                        result: blob.reference().clone(),
+                        is_error,
+                    },
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
+        self.publish(changes, contents, vec![]).await?;
         Ok(())
     }
     /// Observation always uses the actual current scope. A historical operation
@@ -838,14 +943,13 @@ impl RunCells {
             )
             .await
             .map_err(persistence)?;
-        let selected = selection
-            .selected_service(&self.owner.services, &self.owner.tool_basis, &child.name)
+        let Some(selected) = self
+            .owner
+            .child_service(&selection, &canonical, child)
             .map_err(ToolError::OutcomeUnknown)?
-            .ok_or_else(|| {
-                ToolError::OutcomeUnknown(
-                    "Cell child has no original selected native service".into(),
-                )
-            })?;
+        else {
+            return Ok(None);
+        };
         let operation_id = child_operation(cell, operation);
         let request = Arc::new(
             selected
@@ -865,20 +969,18 @@ impl RunCells {
             .map_err(persistence)?
             .push(request.clone());
         let result = async {
-            let id = crate::tools::operation_uuid(execution, &operation_id);
-            let intent = request
-                .lookup_intent(id)
-                .map_err(persistence)?
-                .await
-                .map_err(persistence)?
-                .ok_or_else(|| {
-                    ToolError::OutcomeUnknown("Original Cell CallerIntent is unavailable".into())
-                })?;
-            if intent.reference.operation != id
-                || child
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference != &intent.reference)
+            let Some(intent) = child_intent(&request, execution, &operation_id).await? else {
+                if unbound_external_child(&canonical, child) {
+                    return Ok(None);
+                }
+                return Err(ToolError::OutcomeUnknown(
+                    "Original Cell CallerIntent is unavailable".into(),
+                ));
+            };
+            if child
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference != &intent.reference)
                 || child
                     .reply
                     .as_ref()
@@ -980,7 +1082,17 @@ impl RunCells {
                         "local Cell return cannot contain a Host operation",
                     ));
                 };
-                return output(body.output, body.is_error).map(ChildToolOutput::from);
+                if result.settlement == ToolSettlement::Failed {
+                    let message = match body.output {
+                        ToolOutput::Text(text) => text,
+                        other => other
+                            .into_code_value()
+                            .map_err(ToolError::Failed)?
+                            .to_string(),
+                    };
+                    return Err(ToolError::Failed(message));
+                }
+                return Ok(ChildToolOutput::from(body.output));
             }
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
@@ -1153,7 +1265,7 @@ impl RunCells {
                         result: result.clone(),
                     });
                     let run = self.clone();
-                    self.workers.spawn(async move {
+                    self.workers.vm.spawn(async move {
                         let outcome = AssertUnwindSafe(run.publish_vm_gone(&original))
                             .catch_unwind()
                             .await
@@ -1346,34 +1458,11 @@ impl RunCells {
                 .clone()?;
             return Ok(true);
         }
-        let Some(vm) = &canonical.vm else {
+        let Some(binding) =
+            original_vm_binding(&self.cells, &self.access.execution().session_id, canonical)
+                .await?
+        else {
             return Ok(false);
-        };
-        let bytes = self
-            .cells
-            .content(
-                &self.access.execution().session_id,
-                canonical.id,
-                vm.descriptor.clone(),
-            )
-            .await
-            .map_err(persistence)?;
-        let descriptor: Value = match tokio::task::spawn_blocking(move || {
-            serde_json::from_slice(&bytes)
-        })
-        .await
-        .map_err(persistence)?
-        {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(cell=%canonical.id,%error,"Original Cell VM descriptor cannot be decoded");
-                return Ok(false);
-            }
-        };
-        let binding = maka_code_runtime::VmBinding {
-            runtime: vm.runtime.clone(),
-            version: vm.version,
-            descriptor,
         };
         match self.executor.observe_binding(&binding).await {
             maka_code_runtime::RuntimeVmObservation::Gone(proof) => {
@@ -2135,7 +2224,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
-            tool_provider_images,
+            projected_images,
             is_error,
             observed,
             material,
@@ -2209,20 +2298,20 @@ impl NativeCellPort {
         match value {
             ToolOutput::Operation(reply) => operation_output_with_images(
                 *reply,
-                tool_provider_images.map(OperationImageProjection::Prepared),
+                projected_images.map(OperationImageProjection::Prepared),
             ),
-            value => output(value, is_error).map(ChildToolOutput::from),
+            value => Ok(ChildToolOutput::from(value)),
         }
     }
 }
 
-pub(super) enum ToolProviderImageProjection {
+pub(super) enum ProjectedImages {
     Ready(Vec<maka_agent_facts::tool_output::ImageOutput>),
     Failed,
 }
 
 pub(super) enum OperationImageProjection {
-    Prepared(ToolProviderImageProjection),
+    Prepared(ProjectedImages),
     Stored(maka_agent_facts::tool_output::OperationProjection),
 }
 
@@ -2232,9 +2321,9 @@ fn is_tool_provider_call(reply: &OperationReply) -> bool {
         && reply.reference.method == "callTool"
 }
 
-fn extract_tool_provider_images(
+fn extract_projected_images(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
-) -> Option<ToolProviderImageProjection> {
+) -> Option<ProjectedImages> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
     match projection {
         DurableToolProjection::Content { parts } => {
@@ -2245,9 +2334,9 @@ fn extract_tool_provider_images(
                     _ => None,
                 })
                 .collect();
-            Some(ToolProviderImageProjection::Ready(images))
+            Some(ProjectedImages::Ready(images))
         }
-        DurableToolProjection::Failure => Some(ToolProviderImageProjection::Failed),
+        DurableToolProjection::Failure => Some(ProjectedImages::Failed),
         _ => None,
     }
 }
@@ -2255,7 +2344,7 @@ fn extract_tool_provider_images(
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
-    tool_provider_images: Option<ToolProviderImageProjection>,
+    projected_images: Option<ProjectedImages>,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2291,13 +2380,14 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
-    let (blob, value, tool_provider_images, observed, material) = match normalized.output {
+    let (blob, value, projected_images, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
-            let tool_provider_images = if is_tool_provider_call(&reply) {
-                extract_tool_provider_images(&normalized.projection)
-            } else {
-                None
-            };
+            let projected_images =
+                if is_tool_provider_call(&reply) || crate::tools::computer::is_call(&reply) {
+                    extract_projected_images(&normalized.projection)
+                } else {
+                    None
+                };
             let (recorded, material) =
                 maka_agent_state::operation::record_reply((*reply).clone()).map_err(persistence)?;
             let blob = ContentBlob::json(&ToolReturn {
@@ -2315,7 +2405,7 @@ pub(super) fn prepare_child_return(
             (
                 blob,
                 ToolOutput::Operation(reply),
-                tool_provider_images,
+                projected_images,
                 Some(recorded),
                 material,
             )
@@ -2337,7 +2427,7 @@ pub(super) fn prepare_child_return(
     Ok(PreparedChildReturn {
         blob,
         value,
-        tool_provider_images,
+        projected_images,
         is_error,
         observed,
         material,
@@ -2388,24 +2478,28 @@ impl CellPersistence for NativeCellPort {
         let port = self.clone();
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
-            let workers = port.run.workers.clone();
+            let workers = port.run.workers.child.clone();
+            let in_flight = port.run.enter_child_invocation();
             workers.spawn(async move {
-                let result = AssertUnwindSafe(port.invoke_child(
-                    cell,
-                    operation,
-                    name,
-                    input,
-                    catalog,
-                    cancellation,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ToolError::OutcomeUnknown(
-                        "Cell child worker panicked".into(),
+                let result = {
+                    let _in_flight = in_flight;
+                    let result = AssertUnwindSafe(port.invoke_child(
+                        cell,
+                        operation,
+                        name,
+                        input,
+                        catalog,
+                        cancellation,
                     ))
-                });
-                let result = port.fence_uncertain(cell, result).await;
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ToolError::OutcomeUnknown(
+                            "Cell child worker panicked".into(),
+                        ))
+                    });
+                    port.fence_uncertain(cell, result).await
+                };
                 let _ = send.send(result);
             });
             receive.await.map_err(|_| {
@@ -2435,17 +2529,6 @@ impl ChildAdmissionCommitError {
 
 fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
-}
-fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
-    if is_error {
-        return Err(ToolError::Failed(
-            output
-                .into_code_value()
-                .map_err(ToolError::Failed)?
-                .to_string(),
-        ));
-    }
-    Ok(output)
 }
 #[cfg(test)]
 pub(super) fn operation_output(
@@ -2484,6 +2567,28 @@ pub(super) fn operation_output_with_images(
             observation: Box::new(reply),
         });
     }
+    if crate::tools::computer::is_call(&reply) {
+        let images = match projection {
+            Some(OperationImageProjection::Prepared(images)) => Some(images),
+            Some(OperationImageProjection::Stored(
+                maka_agent_facts::tool_output::OperationProjection::Inline { projection },
+            )) => extract_projected_images(&projection),
+            Some(OperationImageProjection::Stored(_)) => None,
+            None => None,
+        };
+        return match images {
+            Some(ProjectedImages::Ready(images)) => {
+                let [image] = images
+                    .try_into()
+                    .map_err(|_| persistence("Expected one Computer frame"))?;
+                Ok(ChildToolOutput::computer_frame(Box::new(reply), image))
+            }
+            None => Ok(ChildToolOutput::from(ToolOutput::Operation(Box::new(
+                reply,
+            )))),
+            _ => Err(persistence("Invalid Computer frame projection")),
+        };
+    }
     if is_tool_provider_call(&reply) {
         let resolved_images = match projection {
             Some(OperationImageProjection::Prepared(images)) => Some(images),
@@ -2503,7 +2608,7 @@ pub(super) fn operation_output_with_images(
                 );
                 if has_images {
                     let resolved = stored.resolve(&reply).map_err(persistence)?;
-                    extract_tool_provider_images(&resolved)
+                    extract_projected_images(&resolved)
                 } else {
                     None
                 }
@@ -2531,7 +2636,7 @@ pub(super) fn operation_output_with_images(
                     Err(ToolError::Failed(message))
                 } else if !out.images.is_empty() {
                     match resolved_images {
-                        Some(ToolProviderImageProjection::Ready(images)) => {
+                        Some(ProjectedImages::Ready(images)) => {
                             if images.len() != out.images.len() {
                                 return Err(ToolError::Failed(
                                     "plugin tool returned invalid image output".into(),
@@ -2564,7 +2669,7 @@ pub(super) fn operation_output_with_images(
                                 images,
                             })
                         }
-                        Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
+                        Some(ProjectedImages::Failed) => Err(ToolError::Failed(
                             "plugin tool returned invalid image output".into(),
                         )),
                         None => Err(ToolError::OutcomeUnknown(
@@ -2639,12 +2744,20 @@ impl maka_code_runtime::ImageAuthorizer for RunImageAuthorizer {
         &self,
         image: &maka_agent_facts::tool_output::ImageOutput,
     ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
+        self.verify_media(image, maka_agent_facts::artifact::ArtifactKind::Image)
+    }
+
+    fn verify_media(
+        &self,
+        image: &maka_agent_facts::tool_output::ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
         let artifacts = self.artifacts.clone();
         let run = self.run;
         let image = image.clone();
         let (reply, observed) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
-            let _ = reply.send(artifacts.verify_cell_image(run, image).await);
+            let _ = reply.send(artifacts.verify_cell_media(run, image, expected_kind).await);
         });
         let result = observed.recv().map_err(|_| {
             maka_code_runtime::ImageAuthorizationError::Unavailable(
@@ -2672,6 +2785,187 @@ fn uncertain(error: &ToolError) -> bool {
             | ToolError::CleanupUnconfirmed(_)
             | ToolError::OperationCleanupUnconfirmed { .. }
     )
+}
+
+async fn original_vm_binding(
+    cells: &CellsStore,
+    session: &str,
+    cell: &CellView,
+) -> Result<Option<maka_code_runtime::VmBinding>, ToolError> {
+    let Some(vm) = &cell.vm else {
+        return Ok(None);
+    };
+    let bytes = cells
+        .content(session, cell.id, vm.descriptor.clone())
+        .await
+        .map_err(persistence)?;
+    let descriptor = match tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
+        .await
+        .map_err(persistence)?
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(cell=%cell.id,%error,"Original Cell VM descriptor cannot be decoded");
+            return Ok(None);
+        }
+    };
+    Ok(Some(maka_code_runtime::VmBinding {
+        runtime: vm.runtime.clone(),
+        version: vm.version,
+        descriptor,
+    }))
+}
+
+fn unbound_external_child(cell: &CellView, child: &CellChild) -> bool {
+    matches!(cell.owner, CellOwner::External { .. })
+        && child.reference.is_none()
+        && child.reply.is_none()
+        && child.local_result.is_none()
+        && child.provider_result.is_none()
+}
+
+async fn child_intent(
+    request: &NativeRequest,
+    execution: &ExecutionIdentity,
+    operation_id: &str,
+) -> Result<Option<maka_event_log::applications::intents::CallerIntent>, ToolError> {
+    let id = crate::tools::operation_uuid(execution, operation_id);
+    let intent = request
+        .lookup_intent(id)
+        .map_err(persistence)?
+        .await
+        .map_err(persistence)?;
+    if intent
+        .as_ref()
+        .is_some_and(|intent| intent.reference.operation != id)
+    {
+        return Err(ToolError::OutcomeUnknown(
+            "Cell CallerIntent differs from its original operation".into(),
+        ));
+    }
+    Ok(intent)
+}
+
+impl Owner {
+    fn child_service(
+        &self,
+        selection: &crate::tools::SelectionSnapshot,
+        cell: &CellView,
+        child: &CellChild,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, String> {
+        let selected = selection.selected_service(&self.services, &self.tool_basis, &child.name)?;
+        if selected.is_some() {
+            return Ok(selected);
+        }
+        if unbound_external_child(cell, child)
+            && !selection.direct_only.contains(&child.name)
+            && !selection.internal_bindings.contains_key(&child.name)
+            && let Some(current) = self
+                .tools
+                .as_catalog()
+                .nested_prepared_definition(&child.name, child.semantics)
+            && selection.definitions.iter().any(|original| {
+                original.name == child.name && super::driver::same_tool_contract(original, current)
+            })
+        {
+            return Ok(None);
+        }
+        Err("Cell child has no original selected native service".into())
+    }
+
+    async fn confirm_child_gaps(&self, view: &RunView, cell: &CellView) -> Result<bool, RunError> {
+        if cell.children.is_empty() {
+            return Ok(true);
+        }
+        let selection = self
+            .selection_snapshot(&self.durable, view.run, &view.spec.tool_selection)
+            .await?;
+        let execution = ExecutionIdentity {
+            session_id: view.spec.session_id.clone(),
+            turn_id: view.spec.turn_id.clone(),
+            run_id: view.run,
+        };
+        for (&operation, child) in &cell.children {
+            if child.known() && child.physical_cleanup_confirmed() {
+                continue;
+            }
+            if !child.admitted || !unbound_external_child(cell, child) {
+                return Ok(false);
+            }
+            let services = match self.child_service(&selection, cell, child) {
+                Ok(Some((_, services))) => services,
+                Ok(None) => continue,
+                Err(diagnostic) => {
+                    tracing::warn!(cell=%cell.id, %operation, %diagnostic, "Original Cell child cannot be verified");
+                    return Ok(false);
+                }
+            };
+            let operation_id = child_operation(cell.id, operation);
+            let request = services
+                .request(
+                    Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                    self.stop.child_token(),
+                )
+                .map_err(ToolError::Failed)?;
+            let intent = child_intent(&request, &execution, &operation_id).await;
+            request
+                .finish()
+                .await
+                .map_err(ToolError::CleanupUnconfirmed)?;
+            if intent?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl HistoricalCellPort for Owner {
+    fn observe_interruption<'a>(
+        &'a self,
+        view: &'a RunView,
+        cell: &'a CellView,
+    ) -> BoxFuture<'a, Result<Option<CellInterruption>, RunError>> {
+        Box::pin(async move {
+            if view.spec.owner != self.run_owner() {
+                return Ok(None);
+            }
+            let Some(binding) =
+                original_vm_binding(&self.durable.cells(), &view.spec.session_id, cell).await?
+            else {
+                return Ok(None);
+            };
+            if binding.runtime != maka_code_runtime::JAVASCRIPT_VM {
+                return Ok(None);
+            }
+            let proof = match maka_code_runtime::observe_binding(&binding).await {
+                maka_code_runtime::RuntimeVmObservation::Gone(proof) => proof,
+                maka_code_runtime::RuntimeVmObservation::Alive => return Ok(None),
+                maka_code_runtime::RuntimeVmObservation::Unobservable { diagnostic } => {
+                    tracing::warn!(cell=%cell.id, %diagnostic, "Original Cell VM lifetime is unobservable");
+                    return Ok(None);
+                }
+            };
+            let Some(process) = proof.process() else {
+                return Ok(None);
+            };
+            if !self.confirm_child_gaps(view, cell).await? {
+                return Ok(None);
+            }
+            Ok(Some(CellInterruption {
+                cell: cell.id,
+                diagnostic: format!(
+                    "Original VM process is confirmed gone: {:?}",
+                    process.identity()
+                ),
+                children: cell.children.clone(),
+                prior_output: None,
+            }))
+        })
+    }
 }
 
 impl CellPorts for RunCells {
@@ -3297,5 +3591,99 @@ mod tests {
             .admit(run3_admission)
             .await
             .expect("follow-up Run 3 admission must succeed");
+    }
+
+    #[tokio::test]
+    async fn cell_workers_join_isolates_shared_driver_workers_and_never_blocks_on_stuck_child() {
+        let driver_workers = TaskTracker::new();
+        let (_driver_release_tx, driver_release_rx) = oneshot::channel::<()>();
+        driver_workers.spawn(async move {
+            let _ = driver_release_rx.await;
+        });
+
+        let cell_workers = CellWorkers::default();
+        let (vm_release_tx, vm_release_rx) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_release_rx.await;
+        });
+        let (child_release_tx, child_release_rx) = oneshot::channel::<()>();
+        let in_flight = cell_workers.enter_child_invocation();
+        cell_workers.child.spawn(async move {
+            let _in_flight = in_flight;
+            let _ = child_release_rx.await;
+        });
+
+        // Releasing vm_workers lets join_original_workers return immediately without blocking
+        // on either the stuck child worker or an unrelated shared driver TaskTracker.
+        let _ = vm_release_tx.send(());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cell_workers.join_original_workers(true),
+        )
+        .await
+        .expect("join_original_workers must not block on stuck child or shared driver workers");
+        assert!(cell_workers.has_original_workers());
+        assert!(!driver_workers.is_empty());
+
+        // Once the child releases, join_original_workers drains child_workers too.
+        let _ = child_release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), cell_workers.child.wait())
+            .await
+            .expect("released child worker must exit");
+        cell_workers.join_original_workers(true).await;
+        assert!(!cell_workers.has_original_workers());
+    }
+
+    #[tokio::test]
+    async fn cell_workers_cleanup_signals_rearm_after_drop_or_completion_without_duplication() {
+        let cell_workers = CellWorkers::default();
+        let (vm_tx1, vm_rx1) = oneshot::channel::<()>();
+        let (child_tx1, child_rx1) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_rx1.await;
+        });
+        cell_workers.child.spawn(async move {
+            let _ = child_rx1.await;
+        });
+
+        let first = cell_workers.original_cleanup_signals();
+        assert_eq!(first.len(), 2, "must arm one signal per non-empty pool");
+        assert!(
+            cell_workers.original_cleanup_signals().is_empty(),
+            "must not duplicate signals while armed"
+        );
+
+        // Dropping armed signals resets their guards so subsequent polls can re-arm.
+        drop(first);
+        let mut second = cell_workers.original_cleanup_signals();
+        assert_eq!(second.len(), 2, "dropped signals must re-arm");
+        let _ = vm_tx1.send(());
+        let _ = child_tx1.send(());
+        for sig in second.drain(..) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), sig)
+                .await
+                .expect("signal must resolve after workers drain");
+        }
+
+        // Late-spawned worker after previous signal completed must still arm a fresh signal.
+        let late_workers = TaskTracker::new();
+        let (late_tx, late_rx) = oneshot::channel::<()>();
+        late_workers.spawn(async move {
+            let _ = late_rx.await;
+        });
+        let cell_workers = CellWorkers {
+            vm: late_workers,
+            ..cell_workers
+        };
+        let mut late = cell_workers.original_cleanup_signals();
+        assert_eq!(
+            late.len(),
+            1,
+            "completed signal must re-arm for late worker"
+        );
+        let _ = late_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), late.remove(0))
+            .await
+            .expect("late signal must resolve");
     }
 }

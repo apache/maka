@@ -342,8 +342,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let sandbox = Sandbox::new().await.unwrap();
     let rebound = sandbox.home.join("rebound");
     tokio::fs::create_dir_all(&rebound).await.unwrap();
-    let mut hosts = Vec::new();
-    hosts.push(Host::spawn(&sandbox).unwrap());
+    let mut hosts = vec![Host::spawn(&sandbox).unwrap()];
     let (client, _) = hosts.last_mut().unwrap().ready().await.unwrap();
     let connection = save_connection(&client, &base).await;
 
@@ -380,7 +379,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let worker = wait_worker(&client, &bot, &state).await;
     wait_completed(&client, &bot, &sent["messageId"]).await;
 
-    // Move the Bot away from the route cached when the worker was created.
+    // Bot sessions are pinned to $HOME and reject changeSessionWorkspace.
     let session = call(
         &client,
         "agent",
@@ -389,6 +388,10 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
+    let original_workspace = session["session"]["workspacePath"]
+        .as_str()
+        .expect("bot workspace path")
+        .to_owned();
     let changed = call(
         &client,
         "agent",
@@ -401,9 +404,24 @@ async fn bot_reports_a_worker_on_its_current_route() {
         Attachments::new(),
     )
     .await;
-    assert_eq!(changed["kind"], "changed", "{changed}");
+    assert_eq!(changed["kind"], "rejected", "{changed}");
+    assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+    let after_reject = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({"sessionId": bot}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        after_reject["session"]["workspacePath"].as_str(),
+        Some(original_workspace.as_str()),
+        "rejected workspace change must leave the Bot workspace unchanged"
+    );
 
-    // The model picker updates the saved preference without starting a Run.
+    // Move the Bot away from the route cached when the worker was created:
+    // the model picker updates the saved preference without starting a Run.
     let selected = call(
         &client,
         "agent",
@@ -465,6 +483,234 @@ async fn bot_reports_a_worker_on_its_current_route() {
     for mut host in hosts {
         host.cleanup().await.unwrap();
     }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let state = Arc::new(MockState {
+        worker: Mutex::new(None),
+        wakes: AtomicUsize::new(0),
+        wake_models: Mutex::new(Vec::new()),
+    });
+    let server = start_mock(state.clone(), nonce.clone()).await;
+    let base = server.base_url();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &base).await;
+
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Bot completion regression"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("delegate-{nonce}"),
+            "delivery": "queue",
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    let worker = wait_worker(&client, &bot, &state).await;
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    let db_path = sandbox.root.join("runtime-rust.sqlite");
+    // Session ids are `<owner prefix><32 hex chars>`; the completion key hex-encodes
+    // the owner, worker and recipient exactly as the store does.
+    let prefix = &bot[..bot.len() - 32];
+    let owner_prefix = format!("v1/{}/", hex::encode(prefix));
+    let pair_prefix = format!(
+        "{owner_prefix}{}/{}/",
+        hex::encode(&worker),
+        hex::encode(&bot)
+    );
+    let bad_row = format!("{pair_prefix}00undecodable");
+    let bad_request = format!("{pair_prefix}01badrequest");
+    let bad_frozen = format!("{pair_prefix}02badfrozen");
+    let bad_retire = format!("{pair_prefix}03badretire");
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let binding_id: String = db
+        .query_row(
+            "SELECT json_extract(configuration, '$.workspace.id') FROM session_control WHERE id=?",
+            [&bot],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (workspace_json, permission_epoch): (String, u64) = db
+        .query_row(
+            "SELECT workspace_json, permission_epoch FROM workspace_bindings WHERE id=?",
+            [&binding_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let workspace: serde_json::Value = serde_json::from_str(&workspace_json).unwrap();
+    let bot_run: String = db
+        .query_row(
+            "SELECT run FROM agent_catalog_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+            [&bot],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let valid_request = |epoch: u64| {
+        json!({
+            "source": {
+                "sessionId": bot,
+                "turnId": format!("turn-{nonce}"),
+                "runId": bot_run,
+            },
+            "model": {
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+            },
+            "thinking_level": null,
+            "workspace": workspace,
+            "binding": {
+                "id": binding_id,
+                "permissionEpoch": epoch,
+            },
+        })
+    };
+    let rows = [
+        (bad_row.as_str(), r#"{"bad":true}"#.to_owned()),
+        (
+            bad_request.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-request-msg",
+                "recipient": bot,
+                "request": {"bad": true},
+                "notification": null,
+            })
+            .to_string(),
+        ),
+        (
+            bad_frozen.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-frozen-msg",
+                "recipient": bot,
+                "request": valid_request(permission_epoch),
+                "notification": {"bad": true},
+            })
+            .to_string(),
+        ),
+        (
+            bad_retire.as_str(),
+            json!({
+                "session_id": worker,
+                "message_id": "bad-retire-msg",
+                "recipient": bot,
+                "request": valid_request(permission_epoch + 1),
+                "notification": {"bad": true},
+            })
+            .to_string(),
+        ),
+    ];
+    for (key, value) in &rows {
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![key, value],
+        )
+        .unwrap();
+    }
+    let upper = format!("{pair_prefix}g");
+    let inserted: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key>=? AND key<?",
+            rusqlite::params![pair_prefix, upper],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        inserted,
+        rows.len() as i64,
+        "all corrupted completion rows must exist before the restart"
+    );
+    drop(db);
+
+    // Rows are scanned before the producer waits on commit topics, so a restart
+    // reproduces the durable-corruption path rather than relying on a topic event.
+    host.cleanup().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+
+    let mut remaining = None;
+    for _ in 0..600 {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        remaining = Some(
+            db.query_row(
+                "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key>=? AND key<?",
+                rusqlite::params![pair_prefix, upper],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        );
+        if remaining == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        remaining,
+        Some(0),
+        "all undecodable completion rows must be retired on startup"
+    );
+
+    let finished = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": worker,
+            "message": format!("finish-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(finished["kind"], "queued", "{finished}");
+    wait_completed(&client, &worker, &finished["messageId"]).await;
+
+    for _ in 0..600 {
+        if state.wakes.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Give a duplicate wake a chance to arrive so the count is a real convergence check.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        state.wakes.load(Ordering::SeqCst),
+        1,
+        "the undecodable row must not block the worker completion wake"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
     server.shutdown().await;
 }
 
@@ -796,6 +1042,38 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         Some(format!("BOT_CUSTOM_PROMPT_{nonce}").as_str())
     );
 
+    let preferences = call(
+        &client,
+        "settings",
+        "assistantPreferences",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    let enabled = call(
+        &client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": preferences["revision"],
+            "mutation": {"kind":"memory", "value":{"enabled":true, "agentReadEnabled":true}}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(enabled["kind"], "committed", "{enabled}");
+
+    let disabled = call(
+        &client,
+        "agent",
+        "setAutomaticMemory",
+        json!({ "sessionId": bot, "enabled": false }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(disabled["enabled"], false, "{disabled}");
+    assert_eq!(disabled["epoch"], 0, "{disabled}");
+
     // Bot is eligible for automatic memory controls.
     let auto_mem = call(
         &client,
@@ -953,34 +1231,37 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "Bot SessionSend must preserve target session's configured model instead of overwriting with Bot's model"
     );
 
-    let outputs = tool_outputs.lock().unwrap();
-    assert!(
-        outputs.len() >= 5,
-        "expected 5 recorded tool results before sleep, got {}",
-        outputs.len()
-    );
-    assert!(
-        !outputs[0].contains("WebSearch"),
-        "WebSearch must not appear in Bot tool_search results, got: {}",
-        outputs[0]
-    );
-    let note_result: Value = serde_json::from_str(&outputs[2])
-        .unwrap_or_else(|err| panic!("NoteSearch must return valid JSON ({err}): {}", outputs[2]));
-    assert!(
-        note_result.get("notes").is_some(),
-        "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
-    );
-    assert_eq!(
-        outputs[3].trim(),
-        "true",
-        "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
-        outputs[3]
-    );
-    assert!(
-        outputs[5].contains(&created_task_id),
-        "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
-        outputs[5]
-    );
+    {
+        let outputs = tool_outputs.lock().unwrap();
+        assert!(
+            outputs.len() >= 5,
+            "expected 5 recorded tool results before sleep, got {}",
+            outputs.len()
+        );
+        assert!(
+            !outputs[0].contains("WebSearch"),
+            "WebSearch must not appear in Bot tool_search results, got: {}",
+            outputs[0]
+        );
+        let note_result: Value = serde_json::from_str(&outputs[2]).unwrap_or_else(|err| {
+            panic!("NoteSearch must return valid JSON ({err}): {}", outputs[2])
+        });
+        assert!(
+            note_result.get("notes").is_some(),
+            "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
+        );
+        assert_eq!(
+            outputs[3].trim(),
+            "true",
+            "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
+            outputs[3]
+        );
+        assert!(
+            outputs[5].contains(&created_task_id),
+            "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
+            outputs[5]
+        );
+    }
     let task_after = call(
         &client,
         "agent",
@@ -1940,4 +2221,1272 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
         )
         .unwrap();
     assert_eq!(catalog_rev_after, catalog_rev_before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let side_request_seen = Arc::new(Mutex::new(None::<(String, bool, bool, bool)>));
+    let side_request_seen_mock = side_request_seen.clone();
+    let mock_nonce = nonce.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.clone())
+                .unwrap_or_default();
+
+            if last_user.contains(&format!("bot-turn-{mock_nonce}")) {
+                let sent_user = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("send-1")
+                });
+                let slept = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("sleep-1")
+                });
+                if !sent_user {
+                    return TurnPlan::new()
+                        .with_response_id("bot-send")
+                        .push_tool_call(
+                            "send-1",
+                            "SendUser",
+                            json!({
+                                "messageId": format!("msg-{mock_nonce}"),
+                                "messages": [{ "text": format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}") }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if !slept {
+                    return TurnPlan::new()
+                        .with_response_id("bot-sleep")
+                        .push_tool_call("sleep-1", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("bot-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+
+            if last_user.contains(&format!("side-question-{mock_nonce}"))
+                || last_user.contains(&format!("nested-fork-{mock_nonce}"))
+                || last_user.contains(&format!("restored-bot-{mock_nonce}"))
+            {
+                let system_text = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == NormalizedRole::System)
+                    .map(|m| m.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let has_bot_tool = request
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "SendUser" || t.name == "sleep");
+                let raw = serde_json::to_string(&request.messages).unwrap_or_default();
+                let has_inherited_payload =
+                    raw.contains(&format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}"));
+                let has_ordinary_note = system_text.contains("do not call SendUser or sleep");
+                *side_request_seen_mock.lock().unwrap() =
+                    Some((system_text, has_bot_tool, has_inherited_payload, has_ordinary_note));
+                return TurnPlan::new()
+                    .with_response_id("side-answer")
+                    .push_text("Plain side answer without SendUser")
+                    .with_usage(Usage::new(12, 6))
+                    .finish(FinishReason::Stop);
+            }
+
+            if last_user.contains(&format!("block-side-{mock_nonce}")) {
+                let asked = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool
+                        && m.tool_call_id.as_deref() == Some("ask-side-busy")
+                });
+                if !asked {
+                    if !request.tools.iter().any(|t| t.name == "AskUserQuestion") {
+                        return TurnPlan::new()
+                            .with_response_id("side-busy-search")
+                            .push_tool_call(
+                                "side-busy-search-call",
+                                "tool_search",
+                                json!({ "query": "AskUserQuestion", "limit": 5 }),
+                            )
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::ToolCalls);
+                    }
+                    return TurnPlan::new()
+                        .with_response_id("side-busy-ask")
+                        .push_tool_call(
+                            "ask-side-busy",
+                            "AskUserQuestion",
+                            json!({
+                                "questions": [{
+                                    "question": "Hold side question open?",
+                                    "options": [{ "label": "Yes" }, { "label": "No" }],
+                                }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("side-busy-done")
+                    .push_text("side-unblocked")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+
+            TurnPlan::new()
+                .with_response_id("idle")
+                .push_text("ok")
+                .with_usage(Usage::new(5, 2))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot Side Archive" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-turn-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    let history = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot,
+            "through": null,
+            "position": { "kind": "tail" },
+            "includeThinking": false,
+            "view": "conversation",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(history["kind"], "ready", "{history}");
+    let position = history["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.last())
+        .map(|chunk| chunk["position"].clone())
+        .expect("bot turn must have a history row position");
+
+    let bot_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot }),
+        Attachments::new(),
+    )
+    .await;
+    let bot_rev = bot_obs["session"]["revision"].clone();
+
+    // 1. Fork a tucked side question (side: true) from MakaBot.
+    let forked_side = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "position": { "kind": "through_source_turn", "position": position },
+            "title": "Bot side question",
+            "labels": [],
+            "side": true,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(forked_side["kind"], "forked", "{forked_side}");
+    assert_eq!(
+        forked_side["session"]["backend"], backend,
+        "forking a Bot with backend=None must inherit remembered_backend: {forked_side}"
+    );
+    let side_id = forked_side["session"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Fork a standalone conversation (side: false) from MakaBot.
+    let forked_plain = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "position": { "kind": "through_source_turn", "position": position },
+            "title": "Bot standalone fork",
+            "labels": [],
+            "side": false,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(forked_plain["kind"], "forked", "{forked_plain}");
+    assert_eq!(
+        forked_plain["session"]["backend"], backend,
+        "{forked_plain}"
+    );
+    let plain_fork_id = forked_plain["session"]["id"].as_str().unwrap().to_owned();
+
+    // 3. Send a question in the side question WITHOUT passing an explicit backend, proving
+    //    remembered_backend inheritance works end-to-end alongside inherited SendUser history.
+    let side_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": side_id,
+            "message": format!("side-question-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(side_sent["kind"], "queued", "{side_sent}");
+    wait_completed(&client, &side_id, &side_sent["messageId"]).await;
+
+    let (sys, has_bot_tool, has_inherited_payload, has_ordinary_note) = side_request_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("side question must invoke model");
+    assert!(
+        !has_bot_tool,
+        "side question forked from Bot must not expose SendUser or sleep tools"
+    );
+    assert!(
+        has_inherited_payload,
+        "side question must inherit Bot SendUser conversation history"
+    );
+    assert!(
+        has_ordinary_note,
+        "side question forked from Bot must include direct-reply note; got system: {sys}"
+    );
+
+    // 4. Busy side question must atomically block Bot reset archive.
+    let busy_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": side_id,
+            "message": format!("block-side-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(busy_sent["kind"], "queued", "{busy_sent}");
+
+    let mut pending_request_id = None;
+    for _ in 0..200 {
+        let pending = call(
+            &client,
+            "agent",
+            "pendingInteractions",
+            json!({ "sessionId": side_id }),
+            Attachments::new(),
+        )
+        .await;
+        if let Some(req) = pending["entries"]
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry["requestId"].as_str())
+        {
+            pending_request_id = Some(req.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let request_id = pending_request_id.expect("busy side question must reach AskUserQuestion");
+
+    let rejected = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(rejected["kind"], "rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "busy", "{rejected}");
+
+    // Unblock side question and let it complete.
+    let answered = call(
+        &client,
+        "agent",
+        "respond",
+        json!({
+            "sessionId": side_id,
+            "requestId": request_id,
+            "answer": { "kind": "question", "answers": ["Yes"] },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(answered["kind"], "recorded", "{answered}");
+    wait_completed(&client, &side_id, &busy_sent["messageId"]).await;
+
+    // 5. Archiving the Bot now cascades to the side question, while leaving the standalone fork unarchived.
+    let archived = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_rev,
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(archived["kind"], "changed", "{archived}");
+
+    let side_after = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": side_id }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        side_after["session"]["archived"], true,
+        "Bot reset must cascade-archive Lineage::Branch side questions: {side_after}"
+    );
+
+    let plain_after = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": plain_fork_id }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        plain_after["session"]["archived"], false,
+        "Bot reset must not archive non-side standalone forks: {plain_after}"
+    );
+
+    // 6. Nested fork (Bot -> standalone fork -> fork2) still walks lineage to Bot history
+    //    and receives direct-reply guidance without exposing Bot-only tools.
+    let plain_history = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": plain_fork_id,
+            "through": null,
+            "position": { "kind": "tail" },
+            "includeThinking": false,
+            "view": "conversation",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(plain_history["kind"], "ready", "{plain_history}");
+    let plain_pos = plain_history["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.last())
+        .map(|chunk| chunk["position"].clone())
+        .expect("standalone fork must carry snapshot history row");
+    let nested_fork = call(
+        &client,
+        "agent",
+        "fork",
+        json!({
+            "sessionId": plain_fork_id,
+            "expectedRevision": plain_after["session"]["revision"],
+            "position": { "kind": "through_source_turn", "position": plain_pos },
+            "title": "Nested fork of Bot fork",
+            "labels": [],
+            "side": false,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(nested_fork["kind"], "forked", "{nested_fork}");
+    let nested_id = nested_fork["session"]["id"].as_str().unwrap().to_owned();
+
+    *side_request_seen.lock().unwrap() = None;
+    let nested_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": nested_id,
+            "message": format!("nested-fork-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(nested_sent["kind"], "queued", "{nested_sent}");
+    wait_completed(&client, &nested_id, &nested_sent["messageId"]).await;
+    let (nested_sys, nested_has_bot_tool, nested_has_payload, nested_has_note) = side_request_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("nested fork must invoke model");
+    assert!(
+        !nested_has_bot_tool,
+        "nested fork must not expose SendUser/sleep"
+    );
+    assert!(
+        nested_has_payload,
+        "nested fork must retain inherited Bot SendUser payload"
+    );
+    assert!(
+        nested_has_note,
+        "nested fork must inherit direct-reply note via bounded ancestor walk; got: {nested_sys}"
+    );
+
+    // 7. Open a fresh Bot B, then restore the archived former Bot A as an ordinary conversation:
+    //    it is no longer the active Bot, yet its own history used SendUser/sleep so it must
+    //    likewise receive direct-reply guidance and hide Bot-only tools.
+    let open_b = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot B Replacement" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open_b["kind"], "opened", "{open_b}");
+    assert_ne!(open_b["sessionId"].as_str().unwrap(), bot);
+
+    let bot_archived_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot }),
+        Attachments::new(),
+    )
+    .await;
+    let restored = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_archived_obs["session"]["revision"],
+            "action": "restore",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(restored["kind"], "changed", "{restored}");
+
+    *side_request_seen.lock().unwrap() = None;
+    let restored_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("restored-bot-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(restored_sent["kind"], "queued", "{restored_sent}");
+    wait_completed(&client, &bot, &restored_sent["messageId"]).await;
+    let (restored_sys, restored_has_bot_tool, restored_has_payload, restored_has_note) =
+        side_request_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("restored former Bot must invoke model");
+    assert!(
+        !restored_has_bot_tool,
+        "restored former Bot must not expose SendUser/sleep"
+    );
+    assert!(
+        restored_has_payload,
+        "restored former Bot must retain its prior SendUser history"
+    );
+    assert!(
+        restored_has_note,
+        "restored former Bot must receive direct-reply guidance; got: {restored_sys}"
+    );
+}
+
+struct BytesAttachment {
+    bytes: Vec<u8>,
+}
+impl maka_capabilities::call::ReadResource for BytesAttachment {
+    fn resource_type(&self) -> ResourceType {
+        maka_plugin_core::contract::binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        self.bytes
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "invalid attachment range".into())
+    }
+}
+
+const PNG_1X1_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn tiny_wav_bytes() -> Vec<u8> {
+    let sample_rate: u32 = 8000;
+    let num_samples: u32 = 80;
+    let data_bytes: u32 = num_samples * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
+}
+
+async fn upload_bytes(client: &Client, session: &str, name: &str, bytes: Vec<u8>) -> String {
+    let digest = maka_agent_facts::artifact::content_digest(&bytes);
+    let len = bytes.len();
+    let payload: Arc<dyn maka_capabilities::call::ReadResource> =
+        Arc::new(BytesAttachment { bytes });
+    let upload = call(
+        client,
+        "agent",
+        "uploadAttachment",
+        json!({
+            "sessionId": session,
+            "name": name,
+            "bytes": len,
+            "digest": digest,
+        }),
+        [("file".into(), payload)].into(),
+    )
+    .await;
+    assert_eq!(upload["kind"], "uploaded", "{upload}");
+    upload["attachment"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_multimodal_ax_foundation_end_to_end() {
+    let nonce = format!("bot-mm-ax-{}", std::process::id());
+    let shared_worker: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_bot_att: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_worker_audio_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    type ObservedTools = Arc<Mutex<Option<Vec<(String, String)>>>>;
+    let observed_bot_tools: ObservedTools = Arc::new(Mutex::new(None));
+    let observed_local_read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_local_video_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_wake_artifacts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_cross_read_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let observed_audio_read_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+
+    let sw = shared_worker.clone();
+    let sba = shared_bot_att.clone();
+    let swau = shared_worker_audio_uri.clone();
+    let obt = observed_bot_tools.clone();
+    let olre = observed_local_read_err.clone();
+    let olve = observed_local_video_err.clone();
+    let owa = observed_wake_artifacts.clone();
+    let ocro = observed_cross_read_ok.clone();
+    let oaro = observed_audio_read_ok.clone();
+    let nonce_h = nonce.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let user_text = message_text(request);
+            let tool_outputs: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == NormalizedRole::Tool)
+                .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.text.as_str()))
+                .collect();
+
+            // Worker turn: read local workspace PNG to produce a Run tool artifact, then finish.
+            if user_text.contains(&format!("worker-inspect-{nonce_h}")) {
+                if tool_outputs.is_empty() {
+                    return TurnPlan::new()
+                        .push_tool_call("w-read", "Read", json!({ "path": "worker-chart.png" }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::text("Worker produced chart artifact.")
+                    .finish(FinishReason::Stop)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            // Bot second turn: verify cross-session audio Read.
+            if user_text.contains(&format!("bot-read-audio-{nonce_h}")) {
+                let audio_uri = swau
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("worker audio URI must be populated");
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-read-audio") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-read-audio", "Read", json!({ "path": audio_uri }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-audio")
+                    && !body.contains("Cross-session audio")
+                    && !body.contains("failed")
+                {
+                    *oaro.lock().unwrap() = true;
+                }
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-sleep-audio") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-sleep-audio", "sleep", json!({}))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::new().finish(FinishReason::Stop);
+            }
+
+            // Bot wake turn from worker completion: verify <worker_artifacts>, then Read cross-session worker image!
+            if user_text.contains("<worker_artifacts>") {
+                *owa.lock().unwrap() = Some(user_text.clone());
+                let uri = user_text
+                    .split_whitespace()
+                    .find(|tok| tok.starts_with("maka://session/") && tok.contains("/attachments/"))
+                    .map(|tok| tok.trim_end_matches([')', ',', '.', '<']))
+                    .expect("worker_artifacts must contain canonical maka:// URI")
+                    .to_owned();
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-read-chart") {
+                    return TurnPlan::new()
+                        .push_tool_call("b-read-chart", "Read", json!({ "path": uri }))
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-chart")
+                    && !body.contains("failed")
+                    && !body.contains("error")
+                {
+                    *ocro.lock().unwrap() = true;
+                }
+                if !tool_outputs.iter().any(|(id, _)| *id == "b-send-wake") {
+                    return TurnPlan::new()
+                        .push_tool_call(
+                            "b-send-wake",
+                            "SendUser",
+                            json!({
+                                "messageId": format!("wake-{nonce_h}"),
+                                "messages": [{ "text": "Verified worker chart." }]
+                            }),
+                        )
+                        .finish(FinishReason::ToolCalls)
+                        .with_usage(Usage::new(10, 5));
+                }
+                return TurnPlan::new()
+                    .push_tool_call("b-sleep-wake", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            // Bot first turn: load SessionCreate/SessionSend/Read via tool_search if deferred,
+            // then record tool definitions, test ResourcesOnly rejections, create worker, and forward Bot attachment.
+            if !request.tools.iter().any(|t| t.name == "SessionCreate")
+                || !request.tools.iter().any(|t| t.name == "SessionSend")
+            {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "b-search",
+                        "tool_search",
+                        json!({ "query": "SessionCreate SessionSend Read", "limit": 5 }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if obt.lock().unwrap().is_none() {
+                let defs: Vec<(String, String)> = request
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        let desc = t
+                            .parameters
+                            .as_ref()
+                            .and_then(|p| p.pointer("/properties/path/description"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        (t.name.clone(), desc)
+                    })
+                    .collect();
+                *obt.lock().unwrap() = Some(defs);
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-local-read") {
+                return TurnPlan::new()
+                    .push_tool_call("b-local-read", "Read", json!({ "path": "secret.txt" }))
+                    .push_tool_call("b-local-video", "VideoView", json!({ "path": "clip.mp4" }))
+                    .push_tool_call("b-create", "SessionCreate", json!({ "title": "mm-worker" }))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            if olre.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-read")
+            {
+                *olre.lock().unwrap() = Some((*body).to_owned());
+            }
+            if olve.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-video")
+            {
+                *olve.lock().unwrap() = Some((*body).to_owned());
+            }
+
+            if sw.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-create")
+            {
+                let parsed: Value = serde_json::from_str(body).expect("SessionCreate JSON");
+                if let Some(id) = session_id(&parsed) {
+                    *sw.lock().unwrap() = Some(id);
+                }
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-dispatch") {
+                let worker_id = sw
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("worker created before SessionSend");
+                let att_id = sba
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("bot attachment id must exist");
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "b-dispatch",
+                        "SessionSend",
+                        json!({
+                            "sessionId": worker_id,
+                            "message": format!("worker-inspect-{nonce_h}"),
+                            "attachments": [format!("attachment:{att_id}")],
+                            "delivery": "queue",
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+
+            if !tool_outputs.iter().any(|(id, _)| *id == "b-sleep-1") {
+                return TurnPlan::new()
+                    .push_tool_call("b-sleep-1", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            TurnPlan::new().finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    for dir in [&sandbox.workspace, &sandbox.home] {
+        std::fs::write(dir.join("secret.txt"), b"TOP-SECRET-DATA").unwrap();
+        std::fs::write(dir.join("worker-chart.png"), PNG_1X1_BYTES).unwrap();
+    }
+
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot MM AX" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    // Upload a PNG attachment into the Bot session.
+    let bot_att_id = upload_bytes(&client, &bot, "user-shot.png", PNG_1X1_BYTES.to_vec()).await;
+    *shared_bot_att.lock().unwrap() = Some(bot_att_id.clone());
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-start-{nonce}"),
+            "attachments": [bot_att_id],
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    // 1. Verify Bot tool surface has ResourcesOnly Read & VideoView, and no Write/Edit/Shell.
+    let defs = observed_bot_tools
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bot tools observed");
+    let read_def = defs
+        .iter()
+        .find(|(name, _)| name == "Read")
+        .expect("Bot must expose Read");
+    assert!(
+        read_def.1.contains("Maka resource URI only"),
+        "Bot Read path schema must advertise ResourcesOnly scope: {}",
+        read_def.1
+    );
+    let vv_def = defs
+        .iter()
+        .find(|(name, _)| name == "VideoView")
+        .expect("Bot must expose VideoView for non-native-video image model");
+    assert!(
+        vv_def.1.contains("Session video attachment URI only"),
+        "Bot VideoView path schema must advertise ResourcesOnly scope: {}",
+        vv_def.1
+    );
+    assert!(
+        !defs
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "Write" | "Edit" | "Shell")),
+        "Bot must never expose local workspace mutation/shell tools: {defs:?}"
+    );
+
+    // 2. Verify Bot local disk Read & VideoView calls were rejected.
+    let local_read_err = observed_local_read_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("local Read result recorded");
+    assert!(
+        local_read_err.contains("only read Maka resources")
+            && !local_read_err.contains("TOP-SECRET-DATA"),
+        "Bot Read must block local workspace files: {local_read_err}"
+    );
+    let local_video_err = observed_local_video_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("local VideoView result recorded");
+    assert!(
+        local_video_err.contains("only inspect Maka session video attachments"),
+        "Bot VideoView must block local workspace videos: {local_video_err}"
+    );
+
+    // 3. Wait for Bot wake turn after worker finishes and delivers <worker_artifacts>.
+    for _ in 0..200 {
+        if *observed_cross_read_ok.lock().unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let wake_text = observed_wake_artifacts
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Bot must receive <worker_artifacts> in worker completion notice");
+    assert!(
+        wake_text.contains("<worker_artifacts>") && wake_text.contains("maka://session/"),
+        "completion notice must list canonical worker artifact URIs: {wake_text}"
+    );
+    assert!(
+        *observed_cross_read_ok.lock().unwrap(),
+        "Bot must be able to Read worker-produced image attachment across sessions"
+    );
+
+    // 4. Verify SessionRead(worker) exposes both forwarded user attachments AND run.artifacts.
+    let worker_id = shared_worker.lock().unwrap().clone().expect("worker id");
+    let worker_read = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": worker_id }),
+        Attachments::new(),
+    )
+    .await;
+    let run_artifacts = worker_read["run"]["artifacts"]
+        .as_array()
+        .expect("SessionRead(worker) must expose run.artifacts");
+    assert!(
+        !run_artifacts.is_empty()
+            && run_artifacts[0]["resourcePath"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("maka://session/") && p.contains("/attachments/")),
+        "SessionRead(worker).run.artifacts must contain canonical resourcePath: {worker_read}"
+    );
+    let transcript_items = worker_read["transcript"]["items"]
+        .as_array()
+        .expect("worker transcript items");
+    assert!(
+        transcript_items.iter().any(|item| {
+            item["role"] == "user"
+                && item["attachments"]
+                    .as_array()
+                    .is_some_and(|atts| atts.iter().any(|a| a["name"] == "user-shot.png"))
+        }),
+        "SessionRead(worker) must show forwarded user-shot.png on user entry: {worker_read}"
+    );
+
+    // 5. Upload a WAV audio clip to the worker and verify Bot can Read it across sessions.
+    let wav_id = upload_bytes(&client, &worker_id, "clip.wav", tiny_wav_bytes()).await;
+    *shared_worker_audio_uri.lock().unwrap() =
+        Some(format!("maka://session/{worker_id}/attachments/{wav_id}"));
+    let sent_audio = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("bot-read-audio-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent_audio["kind"], "queued", "{sent_audio}");
+    wait_completed(&client, &bot, &sent_audio["messageId"]).await;
+    assert!(
+        *observed_audio_read_ok.lock().unwrap(),
+        "Bot must be able to Read bounded cross-session WAV audio attachment"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only_messages() {
+    let nonce = format!("bot-send-att-{}", std::process::id());
+    let shared_worker_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_mismatch_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_dup_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+
+    let swu = shared_worker_uri.clone();
+    let ome = observed_mismatch_err.clone();
+    let odo = observed_dup_ok.clone();
+    let nonce_h = nonce.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let tool_outputs: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == NormalizedRole::Tool)
+                .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.text.as_str()))
+                .collect();
+            let uri = swu
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("worker attachment URI must be ready");
+
+            // 1. SendUser with text+attachment AND attachment-only message.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-1") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-1",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image.", "attachments": [uri] },
+                                { "text": "", "attachments": [uri] }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            // 2. Idempotent retry with identical messageId and attachments.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-dup") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-dup",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image.", "attachments": [uri] },
+                                { "text": "", "attachments": [uri] }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-dup")
+                && body.contains("Already sent: 2 message(s)")
+            {
+                *odo.lock().unwrap() = true;
+            }
+            // 3. Reuse same messageId with different content (missing attachments) -> must fail.
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-mismatch") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        "su-mismatch",
+                        "SendUser",
+                        json!({
+                            "messageId": format!("deliver-{nonce_h}"),
+                            "messages": [
+                                { "text": "Here is the worker image." }
+                            ]
+                        }),
+                    )
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            if ome.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-mismatch")
+            {
+                *ome.lock().unwrap() = Some((*body).to_owned());
+            }
+            if !tool_outputs.iter().any(|(id, _)| *id == "su-sleep") {
+                return TurnPlan::new()
+                    .push_tool_call("su-sleep", "sleep", json!({}))
+                    .finish(FinishReason::ToolCalls)
+                    .with_usage(Usage::new(10, 5));
+            }
+            TurnPlan::new().finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot SendUser Att" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open["kind"], "opened", "{open}");
+    let bot = open["sessionId"].as_str().unwrap().to_owned();
+
+    // Create a separate worker session and upload a PNG into it.
+    let worker_created = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Attachment Worker",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": sandbox.workspace.to_string_lossy() },
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(worker_created["kind"], "created", "{worker_created}");
+    let worker_id = worker_created["session"]["id"].as_str().unwrap().to_owned();
+    let worker_att_id = upload_bytes(
+        &client,
+        &worker_id,
+        "result-chart.png",
+        PNG_1X1_BYTES.to_vec(),
+    )
+    .await;
+    *shared_worker_uri.lock().unwrap() = Some(format!(
+        "maka://session/{worker_id}/attachments/{worker_att_id}"
+    ));
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("deliver-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    assert!(
+        *observed_dup_ok.lock().unwrap(),
+        "retrying SendUser with identical messageId and attachments must return duplicate:true"
+    );
+    let mismatch = observed_mismatch_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("mismatched SendUser retry must be recorded");
+    assert!(
+        mismatch.contains("different content"),
+        "retrying SendUser with same messageId and different attachments must be rejected: {mismatch}"
+    );
+
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "after": 0, "limit": 10 }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        outbox["through"], 2,
+        "must record exactly 2 messages: {outbox}"
+    );
+    assert_eq!(
+        outbox["preview"], "[result-chart.png]",
+        "attachment-only tail message must supply a non-empty preview: {outbox}"
+    );
+    let msgs = outbox["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["text"], "Here is the worker image.");
+    assert_eq!(msgs[1]["text"], "");
+    let bot_att = &msgs[1]["attachments"][0];
+    let bot_att_id = bot_att["id"].as_str().expect("projected Bot attachment id");
+    assert_ne!(
+        bot_att_id, worker_att_id,
+        "SendUser must project a Bot-session-owned CopyArtifact rather than referencing worker id"
+    );
+    assert_eq!(bot_att["name"], "result-chart.png");
+    assert_eq!(bot_att["mimeType"], "image/png");
+    assert_eq!(bot_att["kind"], "image");
+
+    // Archive the worker session and confirm the Bot's projected attachment still reads cleanly.
+    let worker_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": worker_id }),
+        Attachments::new(),
+    )
+    .await;
+    let archived = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": worker_id,
+            "expectedRevision": worker_obs["session"]["revision"],
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(archived["kind"], "changed", "{archived}");
+
+    let img_chunk = call(
+        &client,
+        "agent",
+        "attachmentImage",
+        json!({
+            "sessionId": bot,
+            "source": { "kind": "artifact", "id": bot_att_id },
+            "offset": 0,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        img_chunk["kind"], "ready",
+        "Bot-owned projected attachment must remain readable after worker archive: {img_chunk}"
+    );
+    assert_eq!(img_chunk["mimeType"], "image/png");
+    assert_eq!(img_chunk["totalBytes"], PNG_1X1_BYTES.len());
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
 }

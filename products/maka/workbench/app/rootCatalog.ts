@@ -21,16 +21,20 @@ import { cleanup, computed, effect, signal } from 'nsh';
 import type {
   AgentProjectCursor,
   AgentProjectsPage,
+  AgentSession,
   AgentSessionFilter,
   AgentSessionPage,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { assembleChildren } from './botTranscriptCore';
 import {
   mirrorPage,
   type MirrorProjects,
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
+import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
 import {
   checkoutKey,
@@ -41,13 +45,31 @@ import {
   type CatalogProject,
   type CatalogSession,
   type RootInfo,
+  type ScopedCatalogRow,
 } from './scopedRoots';
-import { errorMessage, isObservationCancelled, UiError } from './text';
+import { isObservationCancelled, UiError } from './text';
+import { collectUnread } from './unread';
 
 const PAGE_SIZE = 32;
+
+type RootBotOpenChoice = NonNullable<Output<'agent', 'watchBotOutbox'>['openChoices']>[number];
+
+export type RootBotState = {
+  readonly ready: boolean;
+  readonly sessionId: string | null;
+  readonly unread: boolean;
+  readonly unreadThrough: number | null;
+  readonly hasUnreadSessionRow: boolean;
+  readonly openChoiceCount: number;
+  readonly openChoices: readonly RootBotOpenChoice[];
+  readonly workers: readonly CatalogSession[];
+};
+
 type Window = {
-  page: { revision: string; after: string | null };
-  sessions: CatalogSession[];
+  headRevision: string;
+  page: { after: string | null };
+  sessions: Map<string, CatalogSession>;
+  headCount: number;
 };
 type RootRead = {
   root: RootInfo;
@@ -55,13 +77,24 @@ type RootRead = {
   mirrored: boolean;
   topologyKey: string;
   stream?: RootSubscription<AgentSessionPage>;
+  botStream?: RootSubscription<Output<'agent', 'watchBotOutbox'>>;
+  botTimer?: ReturnType<typeof setTimeout>;
+  botReady?: boolean;
+  botError?: boolean;
+  botSessionId?: string | null;
+  botUnread?: boolean;
+  botUnreadThrough?: number | null;
+  botOpenChoices?: readonly RootBotOpenChoice[];
+  botWorkerStream?: RootSubscription<AgentSessionPage>;
+  botWorkerTimer?: ReturnType<typeof setTimeout>;
+  botWorkerSessionId?: string | null;
+  botWorkers?: CatalogSession[];
   window?: Window;
   mirrorCursor?: unknown | null;
   mirrorSyncedAt?: number;
   mirrorProjectNames?: Map<string, string>;
   cursors: Set<string>;
   extending?: Window;
-  superseded?: Window;
   catalogError?: unknown;
   projectError?: unknown;
   projects?: CatalogProject[];
@@ -82,8 +115,23 @@ export function createRootCatalog(
   active: () => boolean,
   roots: () => readonly RootInfo[],
   checkConnections: () => void,
+  options?: {
+    excludeCatalogRootId?: () => string | null;
+    selectedRef?: () => { rootId: string; sessionId: string } | null;
+  },
 ) {
+  const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
+  const selectedRef = () => options?.selectedRef?.() ?? null;
+  const selectedRemoteWorker = signal<{
+    rootId: string;
+    botSessionId: string;
+    session: CatalogSession;
+  } | null>(null);
+  let selectedWorkerLookupKey = '';
+  let selectedWorkerToken = 0;
+  const localSessions = signal<readonly CatalogSession[]>([]);
   const filter = signal<AgentSessionFilter>('all');
+  const computerFilter = signal<string | null>(null);
   const extent = signal(PAGE_SIZE);
   const change = signal(0);
   const restart = signal(0);
@@ -93,11 +141,30 @@ export function createRootCatalog(
   let alive = true;
   const publish = () => change.set(change() + 1);
   const owns = (read: RootRead) => alive && sources.get(read.root.rootId) === read;
-  const close = (stream?: RootSubscription<AgentSessionPage>) =>
+  const close = (stream?: { close(): Promise<void> }) =>
     stream?.close().catch((reason) => console.warn('Could not close Root catalog:', reason));
+  const stopBotWorkers = (read: RootRead) => {
+    clearTimeout(read.botWorkerTimer);
+    read.botWorkerTimer = undefined;
+    read.botWorkerSessionId = null;
+    const workerStream = read.botWorkerStream;
+    read.botWorkerStream = undefined;
+    void close(workerStream);
+  };
+  const stopBot = (read: RootRead) => {
+    clearTimeout(read.botTimer);
+    read.botTimer = undefined;
+    const botStream = read.botStream;
+    read.botStream = undefined;
+    void close(botStream);
+    stopBotWorkers(read);
+  };
   cleanup(() => {
     alive = false;
-    for (const read of sources.values()) void close(read.stream);
+    for (const read of sources.values()) {
+      void close(read.stream);
+      stopBot(read);
+    }
     sources.clear();
   });
 
@@ -195,7 +262,12 @@ export function createRootCatalog(
         if (!owns(read)) return;
       }
       if (result.reply.kind !== 'ready') {
-        read.window = { page: { revision: 'mirror', after: null }, sessions: [] };
+        read.window = {
+          headRevision: 'mirror',
+          page: { after: null },
+          sessions: new Map(),
+          headCount: 0,
+        };
         publish();
         return;
       }
@@ -205,8 +277,10 @@ export function createRootCatalog(
       read.mirrorCursor = value.nextCursor;
       const sessions = toMirroredSessions(read, value.sessions, 0);
       read.window = {
-        page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
-        sessions,
+        headRevision: 'mirror',
+        page: { after: value.nextCursor != null ? 'mirror' : null },
+        sessions: new Map(sessions.map((session) => [session.id, session])),
+        headCount: sessions.length,
       };
       read.catalogError = undefined;
     } catch (reason) {
@@ -239,53 +313,53 @@ export function createRootCatalog(
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
             }
             reconnects = 0;
-            if (read.window?.page.revision === page.revision) continue;
-            // Assemble the currently visible page range on this single revision before replacing
-            // the mounted window, re-checking the live window count after every await so an
-            // in-flight extension on the previous revision cannot cause a shrink on swap.
+            if (read.window?.headRevision === page.revision) continue;
+            // Reassemble the currently visible page range before replacing the mounted
+            // window, re-checking the live window count after every await so an in-flight
+            // extension on the previous window cannot cause a shrink on swap.
             const targetCount = () =>
-              read.window ? Math.min(extent(), read.window.sessions.length) : PAGE_SIZE;
+              read.window ? Math.min(extent(), read.window.sessions.size) : page.sessions.length;
             let tail = page;
             const rows = new Map(page.sessions.map((session) => [session.id, session]));
             const seenCursors = new Set<string>();
-            let conflicted = false;
-            while (rows.size < targetCount() && tail.after) {
-              const cursor = tail.after;
-              try {
-                const next = await rootClient(read.root.rootId).query(
-                  'agent',
-                  'list',
-                  listInput(read.filter, { kind: 'after', revision: page.revision, cursor }),
-                );
-                if (!owns(read)) return;
-                if (next.revision !== page.revision) {
-                  conflicted = true;
-                  break;
-                }
-                if (
-                  next.sessions.length === 0 ||
-                  next.after === cursor ||
-                  (next.after && seenCursors.has(next.after))
-                ) {
-                  throw new UiError('Conversation paging did not advance. Refresh to continue.');
-                }
-                seenCursors.add(cursor);
-                tail = next;
-                for (const session of next.sessions) rows.set(session.id, session);
-              } catch (reason) {
-                if (!owns(read)) return;
-                if (errorMessage(reason).endsWith('agent_catalog_changed')) {
-                  conflicted = true;
-                  break;
-                }
-                throw reason;
+            while (rows.size < targetCount() && tail.after && !seenCursors.has(tail.after)) {
+              if (read.window) {
+                const updated =
+                  tail === page
+                    ? mergeMountedCatalogHead(
+                        read.window.sessions,
+                        tail.sessions,
+                        read.window.headCount,
+                      )
+                    : updateMountedCatalogStatus(read.window.sessions, tail.sessions);
+                if (tail === page) read.window.headCount = tail.sessions.length;
+                if (updated) publish();
               }
+              const cursor = tail.after;
+              seenCursors.add(cursor);
+              const next = await rootClient(read.root.rootId).query(
+                'agent',
+                'list',
+                listInput(read.filter, { kind: 'after', cursor }),
+              );
+              if (!owns(read)) return;
+              if (next.sessions.length === 0 || next.after === cursor) break;
+              let added = 0;
+              for (const session of next.sessions) {
+                if (!rows.has(session.id)) added += 1;
+                rows.set(session.id, session);
+              }
+              if (added === 0) break;
+              tail = next;
             }
-            if (conflicted) continue;
-            read.window = { page: tail, sessions: [...rows.values()] };
+            read.window = {
+              headRevision: page.revision,
+              page: { after: tail.after },
+              sessions: rows,
+              headCount: page.sessions.length,
+            };
             read.catalogError = undefined;
             read.cursors = seenCursors;
-            read.superseded = undefined;
             publish();
           }
         } catch (reason) {
@@ -313,10 +387,152 @@ export function createRootCatalog(
     }
   };
 
+  const watchBotWorkers = (read: RootRead, sessionId: string) => {
+    stopBotWorkers(read);
+    read.botWorkerSessionId = sessionId;
+    read.botWorkers = [];
+    let delay = 250;
+    const stillWatching = () => owns(read) && read.botWorkerSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const workerQuery = {
+      kind: 'agent' as const,
+      filter: 'active' as const,
+      includeArchived: false,
+      scope: { kind: 'children' as const, sessionId },
+    };
+    const connect = async () => {
+      if (!stillWatching()) return;
+      let stream: RootSubscription<AgentSessionPage> | undefined;
+      let lastRevision: string | null = null;
+      try {
+        stream = await client.subscribe('catalog', {
+          ...workerQuery,
+          position: { kind: 'start' },
+        });
+        if (!stillWatching()) {
+          void close(stream);
+          return;
+        }
+        read.botWorkerStream = stream;
+        for (;;) {
+          const page = await stream.next();
+          if (!stillWatching() || page === null) break;
+          delay = 250;
+          if (page.revision === lastRevision) continue;
+          try {
+            const rows = await assembleChildren<AgentSession, AgentSessionPage>(
+              page,
+              (previous) => {
+                if (!stillWatching()) {
+                  return Promise.resolve({ ...previous, sessions: [], after: null });
+                }
+                return client.query('agent', 'list', {
+                  ...workerQuery,
+                  position: {
+                    kind: 'after',
+                    cursor: previous.after!,
+                  },
+                });
+              },
+            );
+            if (!stillWatching()) break;
+            lastRevision = page.revision;
+            read.botWorkers = rows;
+            publish();
+          } catch {
+            // The catalog moved or a page read failed; keep the previous worker list until the next push.
+          }
+        }
+      } catch {
+        // Reconnect with bounded backoff while this Root remains active.
+      } finally {
+        if (stream && read.botWorkerStream === stream) {
+          read.botWorkerStream = undefined;
+        }
+        await close(stream);
+        if (stillWatching()) {
+          read.botWorkerTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
+  const watchBot = (read: RootRead) => {
+    let delay = 250;
+    const connect = async () => {
+      if (!owns(read)) return;
+      let stream: RootSubscription<Output<'agent', 'watchBotOutbox'>> | undefined;
+      try {
+        stream = await rootClient(read.root.rootId).subscribe('watchBotOutbox', { limit: 0 });
+        if (!owns(read)) {
+          void close(stream);
+          return;
+        }
+        read.botStream = stream;
+        for (;;) {
+          const frame = await stream.next();
+          if (!owns(read) || frame === null) break;
+          delay = 250;
+          const nextBotId = frame.isBot ? (frame.sessionId ?? null) : null;
+          const nextUnread = Boolean(frame.isBot && nextBotId && frame.through > frame.readThrough);
+          const nextUnreadThrough = nextUnread ? frame.through : null;
+          const nextOpenChoices = frame.isBot && nextBotId ? (frame.openChoices ?? []) : [];
+          const prevOpenChoices = read.botOpenChoices ?? [];
+          const openChoicesChanged =
+            prevOpenChoices.length !== nextOpenChoices.length ||
+            prevOpenChoices.some(
+              (item, idx) =>
+                item.sequence !== nextOpenChoices[idx]?.sequence ||
+                item.choices.id !== nextOpenChoices[idx]?.choices.id,
+            );
+          const readyChanged = !read.botReady || Boolean(read.botError);
+          const idChanged = read.botSessionId !== nextBotId;
+          const unreadChanged = read.botUnread !== nextUnread;
+          const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
+          read.botReady = true;
+          read.botError = false;
+          read.botSessionId = nextBotId;
+          read.botUnread = nextUnread;
+          read.botUnreadThrough = nextUnreadThrough;
+          read.botOpenChoices = nextOpenChoices;
+          if (idChanged) {
+            if (nextBotId && read.root.rootId !== excludedCatalogRootId()) {
+              watchBotWorkers(read, nextBotId);
+            } else {
+              stopBotWorkers(read);
+              read.botWorkers = [];
+            }
+          }
+          if (readyChanged || idChanged || unreadChanged || throughChanged || openChoicesChanged) {
+            publish();
+          }
+        }
+      } catch {
+        if (owns(read) && !read.botError) {
+          read.botError = true;
+          publish();
+        }
+      } finally {
+        if (stream && read.botStream === stream) {
+          read.botStream = undefined;
+        }
+        await close(stream);
+        if (owns(read)) {
+          read.botTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
   const stopRead = (read: RootRead) => {
     const stream = read.stream;
     read.stream = undefined;
     void close(stream);
+    stopBot(read);
   };
 
   effect(() => {
@@ -371,8 +587,20 @@ export function createRootCatalog(
       sources.set(rootId, read);
       if (entry.mirrored) {
         void loadMirrored(read, readBatchProjects);
+      } else if (rootId === excludedCatalogRootId()) {
+        // Desktop local catalog and bot workers are owned by browsing / botWorkers;
+        // keep only lightweight bot head and project metadata here.
+        read.window = {
+          headRevision: 'local',
+          page: { after: null },
+          sessions: new Map(),
+          headCount: 0,
+        };
+        watchBot(read);
+        if (currentFilter === 'all') void loadProjects(read);
       } else {
         void watch(read);
+        watchBot(read);
         if (currentFilter === 'all') void loadProjects(read);
       }
       changed = true;
@@ -382,8 +610,7 @@ export function createRootCatalog(
 
   const extend = async (read: RootRead) => {
     const previous = read.window;
-    if (!previous?.page.after || read.extending === previous || read.superseded === previous)
-      return;
+    if (!previous?.page.after || read.extending === previous) return;
     read.extending = previous;
     const current = () => owns(read) && read.window === previous;
     if (read.mirrored) {
@@ -396,16 +623,24 @@ export function createRootCatalog(
         if (!current()) return;
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
-          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
+          read.window = {
+            headRevision: 'mirror',
+            page: { after: null },
+            sessions: previous.sessions,
+            headCount: previous.headCount,
+          };
           return;
         }
         const value = reply.value as MirrorSessions;
         read.mirrorCursor = value.nextCursor;
-        const base = restarted ? [] : previous.sessions;
-        const added = toMirroredSessions(read, value.sessions, base.length);
+        const sessions = restarted ? new Map<string, CatalogSession>() : previous.sessions;
+        for (const session of toMirroredSessions(read, value.sessions, sessions.size))
+          sessions.set(session.id, session);
         read.window = {
-          page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
-          sessions: [...base, ...added],
+          headRevision: 'mirror',
+          page: { after: value.nextCursor != null ? 'mirror' : null },
+          sessions,
+          headCount: restarted ? sessions.size : previous.headCount,
         };
       } catch (reason) {
         if (current()) read.catalogError = reason;
@@ -415,18 +650,14 @@ export function createRootCatalog(
       }
       return;
     }
-    const { after: cursor, revision } = previous.page;
+    const { after: cursor } = previous.page;
     try {
       const next = await rootClient(read.root.rootId).query(
         'agent',
         'list',
-        listInput(read.filter, { kind: 'after', revision, cursor }),
+        listInput(read.filter, { kind: 'after', cursor }),
       );
       if (!current()) return;
-      if (next.revision !== revision) {
-        read.superseded = previous;
-        return;
-      }
       if (
         next.sessions.length === 0 ||
         next.after === cursor ||
@@ -434,11 +665,18 @@ export function createRootCatalog(
       )
         throw new UiError('Conversation paging did not advance. Refresh to continue.');
       read.cursors.add(cursor);
-      read.window = { page: next, sessions: [...previous.sessions, ...next.sessions] };
+      for (const session of next.sessions) {
+        if (!previous.sessions.has(session.id)) previous.sessions.set(session.id, session);
+      }
+      read.window = {
+        headRevision: previous.headRevision,
+        page: { after: next.after },
+        sessions: previous.sessions,
+        headCount: previous.headCount,
+      };
     } catch (reason) {
       if (!current()) return;
-      if (errorMessage(reason).endsWith('agent_catalog_changed')) read.superseded = previous;
-      else read.catalogError = reason;
+      read.catalogError = reason;
     } finally {
       if (read.extending === previous) read.extending = undefined;
       if (owns(read)) publish();
@@ -447,13 +685,26 @@ export function createRootCatalog(
 
   const merged = computed(() => {
     change();
-    const loading = [...sources.values()].some((read) => !read.window && !read.catalogError);
-    const ready = [...sources.values()].flatMap(({ root, window, catalogError }) =>
+    const scopedRoot = computerFilter();
+    const activeSources = [...sources.values()].filter(
+      (read) => scopedRoot === null || read.root.rootId === scopedRoot,
+    );
+    const loading = activeSources.some((read) => !read.window && !read.catalogError);
+    const currentFilter = filter();
+    const ready = activeSources.flatMap(({ root, window, catalogError, botSessionId }) =>
       window
         ? [
             {
               rootId: root.rootId,
-              sessions: window.sessions,
+              sessions:
+                currentFilter === 'all' && botSessionId
+                  ? [...window.sessions.values()].filter(
+                      (session) =>
+                        session.id !== botSessionId &&
+                        session.parentSessionId !== botSessionId &&
+                        !session.ancestorIds?.includes(botSessionId),
+                    )
+                  : [...window.sessions.values()],
               after: catalogError ? null : window.page.after,
             },
           ]
@@ -473,7 +724,18 @@ export function createRootCatalog(
 
   function identifyCheckouts() {
     if (!alive || !active() || filter() !== 'all') return;
-    for (const { ref, session } of merged().rows) {
+    const localId = excludedCatalogRootId();
+    const candidates =
+      localId !== null
+        ? [
+            ...merged().rows,
+            ...localSessions().map((session) => ({
+              ref: { rootId: localId, sessionId: session.id, kind: session.kind },
+              session,
+            })),
+          ]
+        : merged().rows;
+    for (const { ref, session } of candidates) {
       const read = sources.get(ref.rootId);
       if (read?.mirrored) continue;
       const rawPath = checkoutPath(session);
@@ -520,9 +782,141 @@ export function createRootCatalog(
   }
   effect(identifyCheckouts);
 
+  effect(() => {
+    change();
+    if (!active()) {
+      selectedWorkerLookupKey = '';
+      selectedRemoteWorker.set(null);
+      return;
+    }
+    const sel = selectedRef();
+    if (!sel || sel.rootId === excludedCatalogRootId()) {
+      selectedWorkerLookupKey = '';
+      selectedRemoteWorker.set(null);
+      return;
+    }
+    const read = sources.get(sel.rootId);
+    const botId = read?.botSessionId ?? null;
+    if (!read || read.mirrored || !botId || sel.sessionId === botId) {
+      selectedWorkerLookupKey = '';
+      selectedRemoteWorker.set(null);
+      return;
+    }
+    if ((read.botWorkers ?? []).some((row) => row.id === sel.sessionId)) {
+      selectedWorkerLookupKey = '';
+      if (selectedRemoteWorker()?.session.id !== sel.sessionId) selectedRemoteWorker.set(null);
+      return;
+    }
+    const key = `${sel.rootId}\0${botId}\0${sel.sessionId}`;
+    if (key === selectedWorkerLookupKey) return;
+    selectedWorkerLookupKey = key;
+    selectedRemoteWorker.set(null);
+    const token = ++selectedWorkerToken;
+    const client = rootClient(sel.rootId);
+    void (async () => {
+      try {
+        const meta = await client.query('agent', 'sessionMetadata', {
+          sessionIds: [sel.sessionId],
+        });
+        if (!alive || selectedWorkerToken !== token) return;
+        const item = meta.sessions.find((row) => row.id === sel.sessionId);
+        if (!item || item.archived || item.parentSessionId !== botId) return;
+        const page = await client.query('agent', 'list', {
+          kind: 'agent',
+          filter: 'all',
+          includeArchived: false,
+          scope: { kind: 'children', sessionId: botId },
+          position: { kind: 'at', cursor: sel.sessionId },
+        });
+        if (!alive || selectedWorkerToken !== token) return;
+        const found = page.sessions.find((row) => row.id === sel.sessionId);
+        if (found && !found.archived) {
+          selectedRemoteWorker.set({ rootId: sel.rootId, botSessionId: botId, session: found });
+        }
+      } catch {
+        // Non-fatal if the remote worker is unreachable or removed.
+      }
+    })();
+  });
+
+  const botStates = computed<ReadonlyMap<string, RootBotState>>(() => {
+    change();
+    const extra = selectedRemoteWorker();
+    const map = new Map<string, RootBotState>();
+    for (const [rootId, read] of sources) {
+      if (read.mirrored) continue;
+      let workers = read.botWorkers ?? [];
+      if (
+        extra &&
+        extra.rootId === rootId &&
+        extra.botSessionId === (read.botSessionId ?? null) &&
+        !workers.some((row) => row.id === extra.session.id)
+      ) {
+        workers = [...workers, extra.session];
+      }
+      const botId = read.botSessionId ?? null;
+      const botRow = botId ? read.window?.sessions.get(botId) : undefined;
+      const hasUnreadSessionRow = Boolean(
+        botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
+      );
+      map.set(rootId, {
+        ready: Boolean(read.botReady),
+        sessionId: botId,
+        unread: Boolean(read.botUnread),
+        unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
+        hasUnreadSessionRow,
+        openChoiceCount: read.botOpenChoices?.length ?? 0,
+        openChoices: read.botOpenChoices ?? [],
+        workers,
+      });
+    }
+    return map;
+  });
+
+  const unreadReady = computed<boolean>(() => {
+    change();
+    const scopedRoot = computerFilter();
+    const excluded = excludedCatalogRootId();
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded) continue;
+      if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
+      if (scopedRoot !== null && rootId !== scopedRoot) continue;
+      if ((!read.window && !read.catalogError) || (!read.botReady && !read.botError)) return false;
+    }
+    return true;
+  });
+
+  const unreadSessions = computed<readonly ScopedCatalogRow[]>(() => {
+    change();
+    const scopedRoot = computerFilter();
+    const excluded = excludedCatalogRootId();
+    const rows: ScopedCatalogRow[] = [];
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded || !read.window || !read.botReady) continue;
+      if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
+      if (scopedRoot !== null && rootId !== scopedRoot) continue;
+      const eligible = collectUnread([...read.window.sessions.values()], {
+        isBot: false,
+        sessionId: read.botSessionId ?? null,
+        through: 0,
+        readThrough: 0,
+      }).sessions;
+      for (const session of eligible) {
+        rows.push({
+          ref: { rootId, sessionId: session.id, kind: session.kind },
+          session,
+        });
+      }
+    }
+    return rows;
+  });
+
   return {
     filter,
     merged,
+    unreadReady,
+    unreadSessions,
+    botStates,
     groups: computed(() => {
       change();
       if (filter() !== 'all') return [];
@@ -545,8 +939,21 @@ export function createRootCatalog(
         filter.set(next);
       }
     },
+    setComputerFilter(next: string | null) {
+      if (next !== computerFilter()) {
+        extent.set(PAGE_SIZE);
+        computerFilter.set(next);
+      }
+    },
     more() {
       if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);
+    },
+    setLocalSessions(sessions: readonly CatalogSession[]) {
+      localSessions.set(sessions);
+    },
+    repoIdentity(rootId: string, path: string): string | null {
+      change();
+      return identities.get(checkoutKey(rootId, path)) ?? null;
     },
     refresh() {
       identities.clear();

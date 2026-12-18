@@ -230,6 +230,8 @@ impl Owner {
             labels,
             workspace: binding,
             permissions,
+            host_capabilities: maka_sandbox::workspace::HostCapabilities::ALL,
+            host_capability_ceiling: None,
             native_access_before_external,
             boundary_revision: 0,
         };

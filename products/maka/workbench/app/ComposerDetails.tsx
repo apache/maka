@@ -23,24 +23,48 @@ import {
   effect,
   inputAction,
   platform,
+  Scroll,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
 } from 'nsh';
+import {
+  BotChoiceCard,
+  type BotChoiceDismissHandler,
+  type BotChoiceSubmitHandler,
+} from './BotChoiceCard';
+import {
+  deriveBotActionQueue,
+  hasNewBotActionQueueItems,
+  type BotOpenChoiceLike,
+  type WaitingBotWorkerLike,
+} from './botChoicesCore';
 import type {
   ComposerSession,
   ComposerShelfStatus,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { ComposerShelf, ComposerShelfRow } from './Feedback';
 import { createChecklist } from './Checklist';
-import { createComputerAppControls } from './ComputerAppControls';
 import { createMessagesDock } from './MessagesDock';
 import { createGoalContent, goalStatusLabel } from './GoalDialog';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, controlStyle, stateLayer, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlStyle,
+  fontWeights,
+  lineWidth,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -51,7 +75,6 @@ export function ComposerDetails(props: {
     ComposerSession,
     | 'sessionId'
     | 'checklist'
-    | 'computerAccess'
     | 'queue'
     | 'connected'
     | 'goal'
@@ -66,9 +89,10 @@ export function ComposerDetails(props: {
   const session = props.session;
   const height = () => windowSize().height / 4;
   const goal = () => session.goal?.view()?.current;
+  const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
+  const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
   const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
-  const computer = createComputerAppControls(session.computerAccess, height);
   const messages = createMessagesDock(session, height);
 
   let alive = true;
@@ -88,7 +112,7 @@ export function ComposerDetails(props: {
       shown: () => !!goal() && !goal()!.dismissed,
       mark: () => (
         <If
-          when={goal()?.status === 'active' || !!goal()?.pending}
+          when={goal()?.status === 'active' || goalPendingBusy()}
           else={
             <Icon
               name={
@@ -137,17 +161,11 @@ export function ComposerDetails(props: {
       dismiss: () => (todo.shown() ? hideTodo : null),
       dismissLabel: () => tr('Hide todo'),
     },
-    computer: {
-      ...computer,
-      mark: () => <Icon name="shield" color={computer.problem() ? C.warning : C.secondary} />,
-      dismiss: () => null as (() => void) | null,
-      dismissLabel: () => '',
-    },
     messages: {
       ...messages,
       mark: () => (
         <If
-          when={session.sends().some((item) => item.busy)}
+          when={sendsBusy()}
           else={<Icon name="queue" color={messages.problem() ? C.warning : C.secondary} />}
         >
           <LoadingIndicator color={C.secondary} />
@@ -156,19 +174,17 @@ export function ComposerDetails(props: {
     },
   };
   type Panel = keyof typeof panels;
-  const keys: Panel[] = ['goal', 'todo', 'computer', 'messages'];
+  const keys: Panel[] = ['goal', 'todo', 'messages'];
   const available = computed(() => keys.filter((key) => panels[key].shown()));
   const selected = signal<Panel | null>(null);
   const labels: Record<Panel, () => string> = {
     goal: () => tr('Goal'),
     todo: () => tr('Todo'),
-    computer: () => tr('Computer access'),
     messages: () => tr('Messages'),
   };
   const accessibilityLabels: Record<Panel, () => string> = {
     goal: () => `${tr('Goal progress')}: ${panels.goal.summary()}`,
     todo: () => tr('Toggle conversation todo'),
-    computer: () => tr('Toggle computer access'),
     messages: () => tr('Messages'),
   };
 
@@ -387,6 +403,207 @@ export function ComposerDetails(props: {
           {row()}
           {platform.idiom === 'terminal' ? detail() : null}
         </If>
+      </ComposerShelf>
+    </If>
+  );
+}
+
+export function BotActionQueueShelf<W extends WaitingBotWorkerLike>(props: {
+  sessionId(): string | null;
+  openChoices(): readonly BotOpenChoiceLike[];
+  waitingWorkers(): readonly W[];
+  onSubmitChoice?: BotChoiceSubmitHandler;
+  onDismissChoice?: BotChoiceDismissHandler;
+  onOpenWorker?(worker: W): void;
+}) {
+  const queue = computed(() => deriveBotActionQueue(props.openChoices(), props.waitingWorkers()));
+  const expanded = signal(true);
+  let knownKeys = new Set<string>();
+
+  effect(() => {
+    const current = queue();
+    if (current.isEmpty) {
+      knownKeys = new Set();
+      return;
+    }
+    if (hasNewBotActionQueueItems(knownKeys, current.itemKeys)) {
+      expanded.set(true);
+    }
+    knownKeys = new Set(current.itemKeys);
+  });
+
+  const toggleExpanded = () => {
+    expanded.set(!untracked(expanded));
+  };
+  const drawerMaxHeight = () => Math.max(120, Math.min(320, Math.floor(windowSize().height * 0.4)));
+  const countLabel = () => tr('{count} waiting on you', { count: queue().totalCount });
+  const chevronName = () => (expanded() ? 'down' : platform.idiom === 'terminal' ? 'right' : 'up');
+
+  const body = () => (
+    <If when={expanded()}>
+      <Scroll
+        accessibilityLabel={tr('Waiting on you')}
+        style={{
+          maxHeight: drawerMaxHeight(),
+          minHeight: 0,
+          flexShrink: 1,
+          flexGrow: 0,
+          borderBottomWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+          borderTopWidth: platform.idiom === 'terminal' ? lineWidth() : 0,
+          borderColor: C.line,
+        }}
+      >
+        <View
+          style={{
+            paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
+            paddingVertical: platform.idiom === 'terminal' ? 6 : 10,
+            gap: 8,
+          }}
+        >
+          <Each of={queue().openChoices} key={(item) => `${item.sequence}:${item.choices.id}`}>
+            {(item) => (
+              <BotChoiceCard
+                compact
+                sessionId={props.sessionId() ?? undefined}
+                sequence={item().sequence}
+                choices={() => item().choices}
+                onSubmit={props.onSubmitChoice}
+                onDismiss={props.onDismissChoice}
+              />
+            )}
+          </Each>
+          <Each of={queue().waitingWorkers} key={(worker) => worker.id}>
+            {(worker) => (
+              <Button
+                accessibilityLabel={tr('Open waiting task {title}', { title: worker().title })}
+                onPress={() => props.onOpenWorker?.(worker())}
+                style={{
+                  alignSelf: 'stretch',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
+                  paddingVertical: platform.idiom === 'terminal' ? 4 : 8,
+                  borderRadius: radius(6),
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                  backgroundColor: C.card,
+                }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                activeStyle={{ backgroundColor: stateLayer('press') }}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="pause" color={C.warning} />
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: C.text,
+                      fontWeight: fontWeights.medium,
+                      flex: 1,
+                      minWidth: 0,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {worker().title}
+                </Text>
+                <Icon name="right" color={C.muted} />
+              </Button>
+            )}
+          </Each>
+        </View>
+      </Scroll>
+    </If>
+  );
+
+  const header = () => (
+    <Button
+      accessibilityLabel={countLabel()}
+      accessibilityState={{ expanded: expanded() }}
+      onPress={toggleExpanded}
+      style={{
+        alignSelf: 'stretch',
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
+        paddingVertical: platform.idiom === 'terminal' ? 4 : 7,
+      }}
+      hoverStyle={{ backgroundColor: stateLayer('hover') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
+      focusStyle={quietFocusStyle()}
+    >
+      <View
+        style={{
+          minWidth: 18,
+          height: 18,
+          paddingHorizontal: 5,
+          borderRadius: 9,
+          backgroundColor: C.warning,
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <Text
+          style={{
+            color: C.onAction,
+            fontSize: 11,
+            fontWeight: fontWeights.semibold,
+            lineHeight: 14,
+          }}
+        >
+          {String(queue().totalCount)}
+        </Text>
+      </View>
+      <Text
+        style={{
+          ...captionTextStyle,
+          color: C.text,
+          fontWeight: fontWeights.semibold,
+          flexShrink: 0,
+        }}
+      >
+        {countLabel()}
+      </Text>
+      <If when={!expanded() && queue().firstSummary.length > 0}>
+        <Text
+          style={[
+            { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+            { numberOfLines: 1 },
+          ]}
+        >
+          {`· ${queue().firstSummary}`}
+        </Text>
+      </If>
+      <If when={expanded() || queue().firstSummary.length === 0}>
+        <View style={{ flex: 1 }} />
+      </If>
+      <Icon name={chevronName()} color={C.muted} />
+    </Button>
+  );
+
+  return (
+    <If when={!queue().isEmpty}>
+      <ComposerShelf
+        inset={composerCorner}
+        accessibilityLabel={tr('Waiting on you')}
+        style={
+          platform.idiom === 'terminal'
+            ? undefined
+            : {
+                backgroundColor: C.sheet,
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                borderRadius: radius(12),
+                marginBottom: 8,
+              }
+        }
+      >
+        {platform.idiom === 'terminal' ? null : body()}
+        {header()}
+        {platform.idiom === 'terminal' ? body() : null}
       </ComposerShelf>
     </If>
   );

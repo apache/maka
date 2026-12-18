@@ -16,7 +16,6 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Small rebuildable catalog metadata, sealed by the original cold source scan.
 use super::*;
 use crate::{
     session_catalog::{Message, SourceSummary, fact_message, run_status},
@@ -81,7 +80,6 @@ fn load(c: &Connection, snapshot: &Snapshot) -> Result<Option<SourceSummary>, St
     Ok(Some(cached.summary))
 }
 
-/// Fed by the existing navigation producer, never by a catalog read.
 pub(super) struct CatalogBuilder {
     snapshot: SnapshotId,
     manifest: ContentRef,
@@ -156,7 +154,9 @@ impl CatalogBuilder {
             manifest: self.manifest.clone(),
             summary: self.summary.clone(),
         };
-        c.execute("INSERT INTO agent_history_snapshot_catalog(snapshot,summary_json) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET summary_json=excluded.summary_json", params![self.snapshot.to_string(), serde_json::to_string(&value)?])?;
+        let snapshot_key = self.snapshot.to_string();
+        c.execute("INSERT INTO agent_history_snapshot_catalog(snapshot,summary_json) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET summary_json=excluded.summary_json", params![&snapshot_key, serde_json::to_string(&value)?])?;
+        crate::session_catalog::refresh_snapshot_activity(c, &snapshot_key)?;
         Ok(())
     }
 }
@@ -209,5 +209,41 @@ impl Query for Begin {
             summary,
             last_fact: None,
         })
+    }
+}
+
+pub(super) struct ForkCatalog(pub Snapshot, pub HistoryCut);
+impl Query for ForkCatalog {
+    type Output = Option<CatalogBuilder>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(snapshot, cut) = self;
+        let owner = serde_json::to_string(&cut.owner)?;
+        let through = bind_u64(cut.through_sequence)?;
+        let available: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_catalog_sessions WHERE owner=? AND session=? AND last_sequence>=?)"
+        )?.query_row(params![owner, cut.session, through], |row| row.get(0))?;
+        if through != 0 && !available {
+            return Ok(None);
+        }
+        let mut catalog = Begin(snapshot).execute(c)?;
+        let mut statement = c.prepare_cached(
+            "SELECT m.message,m.at,m.preview FROM agent_catalog_messages m
+             WHERE m.owner=?1 AND m.session=?2 AND m.sequence>?3 AND m.sequence<=?4
+               AND EXISTS(SELECT 1 FROM agent_history_snapshot_positions p
+                          WHERE p.snapshot=?5 AND p.kind='canonical' AND p.major=m.sequence
+                          AND p.admission_sequence>?3)
+             ORDER BY m.sequence",
+        )?;
+        let mut rows = statement.query(params![
+            owner,
+            cut.session,
+            bind_u64(catalog.after_admission)?,
+            through,
+            catalog.snapshot.to_string()
+        ])?;
+        while let Some(row) = rows.next()? {
+            catalog.message(Some(row.get(0)?), Some(read_u64(row, 1)?), row.get(2)?);
+        }
+        Ok(Some(catalog))
     }
 }

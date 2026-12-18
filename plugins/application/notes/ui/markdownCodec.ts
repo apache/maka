@@ -23,14 +23,31 @@
  * extraction with document positions, and block diff highlights.
  */
 
-export type NoteStatus = 'todo' | 'in-progress' | 'done';
+import {
+  extractFrontmatterStatus,
+  joinFrontmatter,
+  parseFrontmatterMeta,
+  splitFrontmatter,
+  updateFrontmatterPriority,
+  updateFrontmatterStatus,
+  updateFrontmatterTags,
+  type NoteFrontmatterMeta,
+  type NoteStatus,
+  type SplitFrontmatterResult,
+} from '../../../shared/noteFrontmatter.ts';
 
-export interface NoteFrontmatterMeta {
-  title?: string;
-  status: NoteStatus;
-  tags: string[];
-  priority?: string;
-}
+export {
+  extractFrontmatterStatus,
+  joinFrontmatter,
+  parseFrontmatterMeta,
+  splitFrontmatter,
+  updateFrontmatterPriority,
+  updateFrontmatterStatus,
+  updateFrontmatterTags,
+  type NoteFrontmatterMeta,
+  type NoteStatus,
+  type SplitFrontmatterResult,
+};
 
 export interface VideoMarker {
   time: number;
@@ -80,11 +97,6 @@ export interface RichDocNode {
   text?: string;
 }
 
-export interface SplitFrontmatterResult {
-  frontmatter: string;
-  body: string;
-}
-
 export interface OutlineHeading {
   level: number;
   text: string;
@@ -104,163 +116,6 @@ export interface DiffSummary {
   removedLines: number;
   changedBlocks: number;
   highlights: DiffHighlightRange[];
-}
-
-const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
-const EMPTY_FRONTMATTER_RE = /^---\r?\n---(?:\r?\n|$)/;
-
-/** Separate leading YAML frontmatter so ProseMirror never mangles metadata. */
-export function splitFrontmatter(markdown: string): SplitFrontmatterResult {
-  const normalized = markdown.replace(/^\uFEFF/, '');
-  const emptyMatch = EMPTY_FRONTMATTER_RE.exec(normalized);
-  if (emptyMatch) {
-    return {
-      frontmatter: emptyMatch[0],
-      body: normalized.slice(emptyMatch[0].length),
-    };
-  }
-  const match = FRONTMATTER_RE.exec(normalized);
-  if (!match) return { frontmatter: '', body: normalized };
-  return {
-    frontmatter: match[0],
-    body: normalized.slice(match[0].length),
-  };
-}
-
-export function joinFrontmatter(frontmatter: string, body: string): string {
-  if (!frontmatter) return body;
-  const fm = frontmatter.endsWith('\n') ? frontmatter : `${frontmatter}\n`;
-  return `${fm}${body}`;
-}
-
-/** Parse status, tags (both inline `[a, b]` and multi-line YAML lists), and priority from YAML frontmatter. */
-export function parseFrontmatterMeta(markdown: string): NoteFrontmatterMeta {
-  const { frontmatter } = splitFrontmatter(markdown);
-  const meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
-  if (!frontmatter) return meta;
-  const inner = frontmatter.replace(/^---\r?\n/, '').replace(/\r?\n?---\r?\n?$/, '');
-
-  const lines = inner.split(/\r?\n/);
-  let inTagsList = false;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (inTagsList) {
-      if (trimmed.startsWith('- ')) {
-        const clean = trimmed
-          .slice(2)
-          .trim()
-          .replace(/^["']|["']$/g, '');
-        if (clean) meta.tags.push(clean);
-        continue;
-      }
-      if (trimmed !== '') inTagsList = false;
-    }
-    const colon = trimmed.indexOf(':');
-    if (colon <= 0) continue;
-    const key = trimmed.slice(0, colon).trim().toLowerCase();
-    const val = trimmed.slice(colon + 1).trim();
-    if (key === 'title') {
-      const clean = val.replace(/^["']|["']$/g, '').trim();
-      if (clean) meta.title = clean;
-    } else if (key === 'status') {
-      const lower = val
-        .replace(/^["']|["']$/g, '')
-        .trim()
-        .toLowerCase();
-      if (lower === 'done' || lower === 'completed' || lower === 'complete') meta.status = 'done';
-      else if (
-        lower === 'in-progress' ||
-        lower === 'in_progress' ||
-        lower === 'in progress' ||
-        lower === 'doing' ||
-        lower === 'active'
-      ) {
-        meta.status = 'in-progress';
-      } else {
-        meta.status = 'todo';
-      }
-    } else if (key === 'priority') {
-      const clean = val.replace(/^["']|["']$/g, '').trim();
-      if (clean) meta.priority = clean;
-    } else if (key === 'tags') {
-      if (!val) {
-        inTagsList = true;
-      } else if (val.startsWith('[') && val.endsWith(']')) {
-        meta.tags.push(
-          ...val
-            .slice(1, -1)
-            .split(',')
-            .map((t) => t.trim().replace(/^["']|["']$/g, ''))
-            .filter(Boolean),
-        );
-      } else {
-        const clean = val.replace(/^["']|["']$/g, '').trim();
-        if (clean) meta.tags.push(clean);
-      }
-    }
-  }
-  return meta;
-}
-
-/** Update or insert `status:` inside YAML frontmatter without disturbing body or empty frontmatter. */
-export function updateFrontmatterStatus(markdown: string, nextStatus: NoteStatus): string {
-  const { frontmatter, body } = splitFrontmatter(markdown);
-  if (!frontmatter) {
-    return `---\nstatus: ${nextStatus}\n---\n\n${body}`;
-  }
-  if (/^status:[ \t]*[^\r\n]*$/im.test(frontmatter)) {
-    const updated = frontmatter.replace(/^status:[ \t]*[^\r\n]*$/im, `status: ${nextStatus}`);
-    return `${updated}${body}`;
-  }
-  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
-    ? `---\nstatus: ${nextStatus}\n---\n`
-    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\nstatus: ${nextStatus}\n---$1`);
-  return `${updated}${body}`;
-}
-
-/** Update, insert, or clear `priority:` inside YAML frontmatter. */
-export function updateFrontmatterPriority(markdown: string, nextPriority: string | null): string {
-  const { frontmatter, body } = splitFrontmatter(markdown);
-  const clean = nextPriority?.trim() || null;
-  if (!frontmatter) {
-    if (!clean) return markdown;
-    return `---\npriority: ${clean}\n---\n\n${body}`;
-  }
-  if (/^priority:[ \t]*[^\r\n]*$/im.test(frontmatter)) {
-    const updated = clean
-      ? frontmatter.replace(/^priority:[ \t]*[^\r\n]*$/im, `priority: ${clean}`)
-      : frontmatter.replace(/^priority:[ \t]*[^\r\n]*(?:\r?\n|$)/im, '');
-    return `${updated}${body}`;
-  }
-  if (!clean) return markdown;
-  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
-    ? `---\npriority: ${clean}\n---\n`
-    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\npriority: ${clean}\n---$1`);
-  return `${updated}${body}`;
-}
-
-/** Update or insert inline YAML `tags: [...]` inside frontmatter. */
-export function updateFrontmatterTags(markdown: string, nextTags: readonly string[]): string {
-  const { frontmatter, body } = splitFrontmatter(markdown);
-  const unique = [...new Set(nextTags.map((t) => t.trim()).filter(Boolean))];
-  const rendered = `tags: [${unique.join(', ')}]`;
-  if (!frontmatter) {
-    if (unique.length === 0) return markdown;
-    return `---\n${rendered}\n---\n\n${body}`;
-  }
-  const blockRe = /^tags:[ \t]*(?:\[[^\]\r\n]*\]|[^\r\n]*)(?:\r?\n[ \t]*-[ \t]+[^\r\n]+)*/im;
-  if (blockRe.test(frontmatter)) {
-    const updated =
-      unique.length > 0
-        ? frontmatter.replace(blockRe, rendered)
-        : frontmatter.replace(new RegExp(`${blockRe.source}(?:\r?\n|$)`, 'im'), '');
-    return `${updated}${body}`;
-  }
-  if (unique.length === 0) return markdown;
-  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
-    ? `---\n${rendered}\n---\n`
-    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\n${rendered}\n---$1`);
-  return `${updated}${body}`;
 }
 
 /** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */

@@ -99,6 +99,31 @@ final class KeyCaptures {
      * event still reports the actual Unicode character.
      */
     static int eventKey(int code, int unicode) {
+        int key = layoutKey(code, unicode);
+        if (keypadShifted(code, key)) return key == '+' ? '=' : '8';
+        return key;
+    }
+
+    /**
+     * The modifiers of a key event for its canonical key
+     * ({@link #eventKey}): its meta state's, and Shift for the keypad's
+     * {@code +} and {@code *}, which bindings name {@code shift+=} and
+     * {@code shift+8} as on the main keyboard ({@code keymap.rs}
+     * {@code keystroke}).
+     */
+    static int eventModifiers(int code, int unicode, int meta) {
+        int modifiers = modifiers(meta);
+        if (keypadShifted(code, layoutKey(code, unicode))) modifiers |= SHIFT;
+        return modifiers;
+    }
+
+    /** Whether {@code key} is the keypad's {@code +} or {@code *} on key code {@code code}. */
+    private static boolean keypadShifted(int code, int key) {
+        return code >= 154 && code <= 158 && (key == '+' || key == '*');
+    }
+
+    /** {@link #eventKey} before the keypad's shifted operators are named. */
+    private static int layoutKey(int code, int unicode) {
         int us = usKey(code);
         if (us == Integer.MIN_VALUE) return us;
         if (us >= 0 && us != ' ') {
@@ -116,6 +141,12 @@ final class KeyCaptures {
         if (code >= 29 && code <= 54) return (int) 'a' + (code - 29);
         if (code >= 144 && code <= 153) return (int) '0' + (code - 144);
         switch (code) {
+            // The keypad's operators and decimal point.
+            case 154: return (int) '/';
+            case 155: return (int) '*';
+            case 156: return (int) '-';
+            case 157: return (int) '+';
+            case 158: return (int) '.';
             case 55: return (int) ',';
             case 56: return (int) '.';
             case 61: return TAB;

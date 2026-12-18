@@ -31,9 +31,11 @@
 //! outputs mix at, so the output's own conversion is usually none.
 
 use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -49,12 +51,19 @@ const FRAME_BYTES: usize = CHANNELS * 4;
 const SILENCE_SAMPLES: i32 = 480;
 /// How long a sound may take to decode.
 const DECODE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one GStreamer call on a mixer's thread may take before the
+/// mixer counts as broken (its thread is left behind, a new one made).
+const STUCK: Duration = Duration::from_secs(2);
 /// Voices at once (`nsh_core::audio::MAX_VOICES`).
 const MAX_VOICES: usize = 32;
 /// The outputs a mixer plays into, the first installed: the system's
 /// default, then PipeWire, PulseAudio and ALSA directly (`alsasink` is a
 /// base plug-in).
-const OUTPUTS: &[&str] = &["autoaudiosink", "pipewiresink", "pulsesink", "alsasink"];
+///
+/// `pulsesink` goes before `pipewiresink`: with PipeWire's PulseAudio server
+/// (the usual setup) both reach the same daemon, and `pipewiresink`'s state
+/// changes can block for good when voices come and go (#5411).
+const OUTPUTS: &[&str] = &["autoaudiosink", "pulsesink", "pipewiresink", "alsasink"];
 
 /// A decoded sound: interleaved 32-bit float frames, little-endian, at
 /// [`RATE`]. Cloning shares the samples.
@@ -307,17 +316,66 @@ struct Voice {
     until: Instant,
 }
 
-/// The pipeline every sound of an engine plays through.
-pub(crate) struct Mixer {
-    pipeline: Object,
-    mixer: Object,
-    voices: Vec<Voice>,
-    /// Set by the bus when the output failed.
-    broken: Rc<Cell<bool>>,
-    _bus: Option<gst::Watch>,
-    /// The output element, which tests read from.
+/// What the calling thread asks of a [`Mixer`]'s thread.
+enum Command {
+    Play {
+        sound: u32,
+        pcm: Pcm,
+        volume: f32,
+        rate: f32,
+    },
+    Stop(u32),
+    /// Keeps the thread busy, as a call that hangs does.
     #[cfg(test)]
-    output: Object,
+    Hold(Duration),
+}
+
+/// The pipeline every sound of an engine plays through, driven from a
+/// thread of its own.
+///
+/// GStreamer state changes can block: with `pipewiresink`, a voice's
+/// removal or the pipeline's teardown sometimes never returns (#5411).
+/// So the caller (the main thread) only sends [`Command`]s: starting the
+/// pipeline, each play and stop, and the teardown when the mixer drops all
+/// run on the mixer's thread, and the caller never waits for them. A
+/// failure there is logged, as the caller logged it before. A call that
+/// stays stuck past [`STUCK`] makes the mixer broken, so the next play
+/// makes a new one rather than queueing behind it.
+pub(crate) struct Mixer {
+    commands: mpsc::Sender<Command>,
+    /// Set by the bus, or the thread, when the output failed.
+    broken: Arc<AtomicBool>,
+    busy: Arc<Busy>,
+    _bus: Option<gst::Watch>,
+}
+
+/// When the mixer's thread began its current command, if it is in one.
+struct Busy {
+    since: Instant,
+    /// Milliseconds after `since`, plus one; 0 while idle.
+    at: AtomicU64,
+}
+
+impl Busy {
+    fn enter(&self) {
+        let ms = self.since.elapsed().as_millis() as u64 + 1;
+        self.at.store(ms, Ordering::Relaxed);
+    }
+
+    fn leave(&self) {
+        self.at.store(0, Ordering::Relaxed);
+    }
+
+    /// How long the current command has been running.
+    fn running(&self) -> Duration {
+        match self.at.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            at => self
+                .since
+                .elapsed()
+                .saturating_sub(Duration::from_millis(at - 1)),
+        }
+    }
 }
 
 impl Mixer {
@@ -329,20 +387,135 @@ impl Mixer {
             .iter()
             .find(|factory| gst::has_element(factory))
             .ok_or("no GStreamer audio output is installed")?;
-        let mut mixer = Self::with_sink(output)?;
-        let flag = mixer.broken.clone();
-        mixer._bus = mixer.pipeline.bus().and_then(|bus| {
-            bus.watch_errors(move |error| {
-                log::warn!("the sound output failed: {}", error.message);
-                flag.set(true);
-            })
-        });
-        Ok(mixer)
+        Self::with_sink(output, true)
     }
 
+    /// Makes the pipeline into an element of `sink`, its errors watched
+    /// on the main loop when `watch` (tests leave it off: no main loop).
+    fn with_sink(sink: &str, watch: bool) -> Result<Mixer, String> {
+        let pipeline = Pipeline::build(sink)?;
+        let broken = Arc::new(AtomicBool::new(false));
+        let bus = if watch {
+            let flag = broken.clone();
+            pipeline.pipeline.bus().and_then(|bus| {
+                bus.watch_errors(move |error| {
+                    log::warn!("the sound output failed: {}", error.message);
+                    flag.store(true, Ordering::Relaxed);
+                })
+            })
+        } else {
+            None
+        };
+        let (commands, received) = mpsc::channel();
+        let busy = Arc::new(Busy {
+            since: Instant::now(),
+            at: AtomicU64::new(0),
+        });
+        let (flag, thread_busy) = (broken.clone(), busy.clone());
+        std::thread::Builder::new()
+            .name("nsh-sound".into())
+            .spawn(move || run(pipeline, received, &flag, &thread_busy))
+            .map_err(|e| format!("the sound thread did not start: {e}"))?;
+        Ok(Mixer {
+            commands,
+            broken,
+            busy,
+            _bus: bus,
+        })
+    }
+
+    /// Whether the output failed: the next play makes a new mixer.
+    pub(crate) fn is_broken(&self) -> bool {
+        if self.busy.running() > STUCK {
+            if !self.broken.swap(true, Ordering::Relaxed) {
+                log::warn!("the sound output stopped responding");
+            }
+            return true;
+        }
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    /// Plays `pcm` (the samples of `sound`) at `volume` and `rate`, over
+    /// what plays. Returns at once.
+    pub(crate) fn play(
+        &mut self,
+        sound: u32,
+        pcm: &Pcm,
+        volume: f32,
+        rate: f32,
+    ) -> Result<(), String> {
+        self.send(Command::Play {
+            sound,
+            pcm: pcm.clone(),
+            volume,
+            rate,
+        })
+    }
+
+    /// Stops the plays of `sound`. Returns at once.
+    pub(crate) fn stop(&mut self, sound: u32) {
+        let _ = self.send(Command::Stop(sound));
+    }
+
+    fn send(&self, command: Command) -> Result<(), String> {
+        self.commands.send(command).map_err(|_| {
+            self.broken.store(true, Ordering::Relaxed);
+            "the sound thread ended".to_owned()
+        })
+    }
+}
+
+/// The mixer's thread: starts the pipeline, then runs commands until the
+/// [`Mixer`] drops, and drops the pipeline (its teardown) here.
+fn run(
+    mut pipeline: Pipeline,
+    commands: mpsc::Receiver<Command>,
+    broken: &AtomicBool,
+    busy: &Busy,
+) {
+    busy.enter();
+    let started = pipeline.start();
+    busy.leave();
+    if let Err(e) = started {
+        log::warn!("no sound output: {e}");
+        broken.store(true, Ordering::Relaxed);
+        return;
+    }
+    for command in commands {
+        busy.enter();
+        match command {
+            Command::Play {
+                sound,
+                pcm,
+                volume,
+                rate,
+            } => {
+                if let Err(e) = pipeline.play(sound, &pcm, volume, rate) {
+                    log::warn!("a sound did not play: {e}");
+                }
+            }
+            Command::Stop(sound) => pipeline.stop(sound),
+            #[cfg(test)]
+            Command::Hold(time) => std::thread::sleep(time),
+        }
+        busy.leave();
+    }
+}
+
+/// The pipeline itself, on the mixer's thread.
+struct Pipeline {
+    pipeline: Object,
+    mixer: Object,
+    voices: Vec<Voice>,
+    /// The output element, which tests read from.
+    #[cfg(test)]
+    output: Object,
+}
+
+impl Pipeline {
     /// Makes the pipeline, playing into an element of `sink` (tests use
-    /// `fakesink`), unwatched.
-    fn with_sink(sink: &str) -> Result<Mixer, String> {
+    /// `fakesink`), not started yet.
+    fn build(sink: &str) -> Result<Pipeline, String> {
         init()?;
         let pipeline = Object::pipeline();
         // The silent source keeps the mixer running, live, between plays:
@@ -368,34 +541,33 @@ impl Mixer {
             pipeline.add(e)?;
         }
         Object::link_many(&all)?;
-        pipeline
-            .set_state(gst::STATE_PLAYING)
-            .map_err(|_| "the sound output did not start".to_owned())?;
-        Ok(Mixer {
+        Ok(Pipeline {
             pipeline,
             mixer,
             voices: Vec::new(),
-            broken: Rc::default(),
-            _bus: None,
             #[cfg(test)]
             output,
         })
     }
 
-    /// Whether the output failed: the next play makes a new mixer.
-    pub(crate) fn is_broken(&self) -> bool {
-        self.broken.get()
+    /// Starts it playing (silence until the first voice).
+    fn start(&mut self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::STATE_PLAYING)
+            .map_err(|_| "the sound output did not start".to_owned())
+    }
+
+    /// Made and started, for tests.
+    #[cfg(test)]
+    fn started(sink: &str) -> Pipeline {
+        let mut pipeline = Pipeline::build(sink).unwrap();
+        pipeline.start().unwrap();
+        pipeline
     }
 
     /// Plays `pcm` (the samples of `sound`) at `volume` and `rate`, over
     /// what plays.
-    pub(crate) fn play(
-        &mut self,
-        sound: u32,
-        pcm: &Pcm,
-        volume: f32,
-        rate: f32,
-    ) -> Result<(), String> {
+    fn play(&mut self, sound: u32, pcm: &Pcm, volume: f32, rate: f32) -> Result<(), String> {
         self.sweep();
         if self.voices.len() >= MAX_VOICES
             && let Some(oldest) = (0..self.voices.len()).min_by_key(|&i| self.voices[i].started)
@@ -453,7 +625,7 @@ impl Mixer {
     }
 
     /// Stops the plays of `sound`.
-    pub(crate) fn stop(&mut self, sound: u32) {
+    fn stop(&mut self, sound: u32) {
         let (stopped, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.voices)
             .into_iter()
             .partition(|v| v.sound == sound);
@@ -491,7 +663,7 @@ impl Mixer {
     }
 }
 
-impl Drop for Mixer {
+impl Drop for Pipeline {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::STATE_NULL);
     }
@@ -801,7 +973,7 @@ mod tests {
         // loaded runner). Sound 2 is the short one that ends on its own.
         let long = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
         let short = decode(tone(100), Duration::from_secs(5)).unwrap().pcm;
-        let mut mixer = Mixer::with_sink("fakesink").unwrap();
+        let mut mixer = Pipeline::started("fakesink");
         mixer.play(1, &long, 1.0, 1.0).unwrap();
         mixer.play(1, &long, 0.5, 2.0).unwrap();
         mixer.play(2, &short, 1.0, 1.0).unwrap();
@@ -811,14 +983,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         mixer.sweep();
         assert_eq!(mixer.voices(), 0);
-        assert!(!mixer.is_broken());
     }
 
     /// Between plays the output gets silence, not gaps: an audio sink
     /// drops a gap and cuts the start of the play after it.
     #[test]
     fn the_silence_between_plays_is_not_a_gap() {
-        let mixer = Mixer::with_sink("appsink").unwrap();
+        let mixer = Pipeline::started("appsink");
         let sample = (0..20)
             .find_map(|_| mixer.output.try_pull_sample(100_000_000))
             .expect("the mixer's output");
@@ -828,10 +999,58 @@ mod tests {
     #[test]
     fn past_the_voices_the_oldest_stops() {
         let pcm = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
-        let mut mixer = Mixer::with_sink("fakesink").unwrap();
+        let mut mixer = Pipeline::started("fakesink");
         for _ in 0..MAX_VOICES + 3 {
             mixer.play(1, &pcm, 1.0, 1.0).unwrap();
         }
         assert_eq!(mixer.voices(), MAX_VOICES);
+    }
+
+    /// Plays and stops overlapping voices as fast as an app may, through
+    /// each output installed, and drops the mixer: no call blocks the
+    /// caller. With `pipewiresink` the pipeline's own state changes used to
+    /// hang the caller within a few plays, or at the drop (#5411).
+    #[test]
+    fn plays_and_stops_never_block_the_caller() {
+        init().unwrap();
+        let pcm = decode(tone(60), Duration::from_secs(5)).unwrap().pcm;
+        for sink in ["pipewiresink", "pulsesink", "fakesink"] {
+            if !gst::has_element(sink) {
+                continue;
+            }
+            let mut mixer = Mixer::with_sink(sink, false).unwrap();
+            let mut slowest = Duration::ZERO;
+            for i in 0..3000u32 {
+                let at = Instant::now();
+                let _ = mixer.play(i % 3, &pcm, 1.0, 1.0);
+                if i % 2 == 1 {
+                    mixer.stop((i + 1) % 3);
+                }
+                slowest = slowest.max(at.elapsed());
+                if i % 7 == 0 {
+                    std::thread::sleep(Duration::from_millis(u64::from(i % 5)));
+                }
+            }
+            let at = Instant::now();
+            drop(mixer);
+            let dropped = at.elapsed();
+            assert!(
+                slowest < Duration::from_millis(100) && dropped < Duration::from_millis(100),
+                "{sink}: a play or stop took {slowest:?}, the drop {dropped:?}"
+            );
+        }
+    }
+
+    /// A thread stuck in a call makes the mixer broken, so the app makes a
+    /// new one rather than staying silent behind it.
+    #[test]
+    fn a_stuck_thread_breaks_the_mixer() {
+        init().unwrap();
+        let mixer = Mixer::with_sink("fakesink", false).unwrap();
+        mixer.send(Command::Hold(STUCK * 2)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!mixer.is_broken(), "a short call is not stuck");
+        std::thread::sleep(STUCK);
+        assert!(mixer.is_broken());
     }
 }

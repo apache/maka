@@ -7,6 +7,7 @@ type Route = { name: "root" } | { name: "detail" };
 function App() {
   const selected = signal(0);
   const hits = signal(0);
+  const back = signal("idle");
   const nav = createNavStack<Route>([{ name: "root" }]);
 
   return (
@@ -28,7 +29,12 @@ function App() {
               </View>
             </NavPage>
           ) : (
-            <NavPage title="Detail" hidesBottomBarWhenPushed>
+            <NavPage
+              title="Detail"
+              hidesBottomBarWhenPushed
+              onTransitionStart={({ closing }) => back.set(closing ? "dragging" : "idle")}
+              onGestureCancel={() => back.set("cancelled")}
+            >
               <View style={{ flex: 1, padding: 20, gap: 16 }}>
                 <Text>{`depth=${nav.routes().length} selected=${selected()} hits=${hits()}`}</Text>
                 <View
@@ -39,6 +45,7 @@ function App() {
                 >
                   <Text>Pop Page</Text>
                 </View>
+                <Text>{`back ${back()}`}</Text>
                 <View
                   testID="edge"
                   style={{ position: "absolute", left: 0, top: 200, width: 4, height: 120 }}

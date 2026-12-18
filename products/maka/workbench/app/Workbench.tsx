@@ -19,22 +19,43 @@
 
 import {
   cleanup,
+  context,
   effect,
   inputAction,
   keyboardFrame,
   keymap,
   safeArea,
   signal,
+  split,
   View,
   platform,
   windowSize,
   type JSX,
 } from 'nsh';
-import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { C, lineWidth, radius } from './ui';
+import {
+  ContextMenu as BaseContextMenu,
+  Input as BaseInput,
+  Menu as BaseMenu,
+  Popover as BasePopover,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from 'nsh/base';
+import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
+import {
+  dialogTop,
+  inlineTitleBar,
+  ownTitleBar,
+  PANEL_INSET,
+  topChromeBar,
+  windowDrag,
+} from './chrome';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import {
+  createHoldRegistry,
+  createSidebarHoverCore,
+  supportsSidebarHoverPeek,
+} from './sidebarHoverCore';
 
 const CELL = 8;
 const CENTER_DOCK_WIDTH = 72 * CELL;
@@ -42,6 +63,7 @@ const CENTER_MIN = 48 * CELL;
 const BROWSER_MIN = 24 * CELL;
 const BROWSER_MAX = 40 * CELL;
 const PREVIEW_MIN = 40 * CELL;
+export const DEFAULT_SIDEBAR_WIDTH = 32 * CELL;
 export const MOBILE_BREAKPOINT = 768;
 export const isCompactViewport = () => windowSize().width < MOBILE_BREAKPOINT;
 /** A side question's card: it takes this much of the selected conversation's panel. */
@@ -60,6 +82,21 @@ export const canDockBrowser = (withPreview = false, cardWidth = 0) =>
     BROWSER_MIN +
     GAP +
     (withPreview && canDockPreview(cardWidth) ? PREVIEW_MIN + GAP : 0);
+export const isBrowserDocked = (options: {
+  expanded: boolean;
+  previewShown?: boolean;
+  previewFullscreen?: boolean;
+  cardWidth?: number;
+}) => {
+  const fullscreen = options.previewFullscreen ?? false;
+  return (
+    options.expanded &&
+    canDockBrowser(
+      Boolean(options.previewShown) && !fullscreen,
+      fullscreen ? 0 : (options.cardWidth ?? 0),
+    )
+  );
+};
 export const canDockPreview = (cardWidth = 0) =>
   available() >= CENTER_DOCK_WIDTH + cardWidth + PREVIEW_MIN + GAP;
 /** Side conversations that fit beside the selected one at the panels' minimum widths. */
@@ -71,6 +108,12 @@ export const sidePaneRoom = (browser: boolean, preview: boolean, cardWidth = 0) 
         CENTER_MIN,
     ) - 1,
   );
+
+export function sidePaneVisible(index: number, slots: number, preferred: number) {
+  if (index < 0) return false;
+  if (preferred < slots) return index < slots;
+  return index === preferred || index < slots - 1;
+}
 
 export function createPreviewDialog(props: {
   shown(): boolean;
@@ -94,8 +137,157 @@ export function createPreviewDialog(props: {
   return open;
 }
 
+type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
+type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
+const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
+type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
+  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
+};
+// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
+// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
+// across bundles without reusing a disposed instance's reactive graph.
+const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
+  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
+  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
+  let current = contexts.get(context);
+  if (!current) {
+    current = context<SidebarHoverAcquireHold | null>(null);
+    contexts.set(context, current);
+  }
+  return current;
+};
+
+const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
+
+/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
+export function holdSidebarHover(active: () => boolean) {
+  if (!sidebarHoverSupported) return;
+  const acquire = sidebarHoverHoldContext()();
+  if (!acquire) return;
+  effect(() => {
+    if (!active()) return;
+    acquire(cleanup);
+  });
+}
+
+/** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
+export function Popover(props: Parameters<typeof BasePopover>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BasePopover {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BasePopover
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
+export function Menu(props: Parameters<typeof BaseMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
+export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseContextMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(false);
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseContextMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Input` that automatically holds a floating hover-peek sidebar open while focused. */
+export function Input(props: Parameters<typeof BaseInput>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseInput {...props} />;
+  const [own, rest] = split(props, ['onFocus', 'onBlur']);
+  const focused = signal(Boolean(rest.autoFocus));
+  holdSidebarHover(focused);
+  return (
+    <BaseInput
+      {...rest}
+      onFocus={() => {
+        focused.set(true);
+        own.onFocus?.();
+      }}
+      onBlur={() => {
+        focused.set(false);
+        own.onBlur?.();
+      }}
+    />
+  );
+}
+
+export type SidebarHover = {
+  shown(): boolean;
+  waitingForExit(): boolean;
+  hover(entered: boolean, unmounted?: boolean): void;
+  hoverOverlay(entered: boolean): void;
+  notePointerOutside(): void;
+  acquireHold: SidebarHoverAcquireHold;
+  close(): void;
+};
+
+/** The collapsed sidebar's hover-peek on native desktops; `null` on Web, touch idioms and terminals. */
+export function createSidebarHover(available: () => boolean): SidebarHover | null {
+  const shown = signal(false);
+  const waitingForExit = signal(false);
+  const core = createSidebarHoverCore(
+    { idiom: platform.idiom, ownTitleBar },
+    shown.set,
+    waitingForExit.set,
+  );
+  if (!core) return null;
+  const holdCount = signal(0);
+  const holds = createHoldRegistry(holdCount.set);
+  effect(() => core.setAvailable(available() && !isCompactViewport()));
+  effect(() => core.setHeld(holdCount() > 0 || hasOpenModalSurface()));
+  cleanup(() => {
+    holds.clear();
+    core.dispose();
+  });
+  return {
+    shown,
+    waitingForExit,
+    hover: core.hover,
+    hoverOverlay: core.hoverOverlay,
+    notePointerOutside: core.notePointerOutside,
+    acquireHold: (onCleanup) => {
+      holds.acquire(onCleanup);
+    },
+    close: core.close,
+  };
+}
+
 export function Workbench(props: {
+  sidebarHover?: SidebarHover | null;
   expanded(): boolean;
+  sidebarWidth(): number;
+  setSidebarWidth(width: number): void;
   closeDrawer?(): void;
   previewShown(): boolean;
   previewFullscreen?(): boolean;
@@ -103,8 +295,9 @@ export function Workbench(props: {
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(): JSX.Element;
+  navigation(peek?: boolean): JSX.Element;
   preview(docked: boolean): JSX.Element;
+  preferredSide?(): number;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
   /** A side question's card, in the selected conversation's panel at its right.
@@ -112,15 +305,20 @@ export function Workbench(props: {
   card?(): { render(): JSX.Element } | null;
   children: JSX.Element;
 }) {
-  const preferredWidth = signal(32 * CELL);
   const preferredPreviewWidth = signal(platform.idiom === 'terminal' ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
-  const card = () => (fullscreen() ? null : (props.card?.() ?? null));
-  const cardWidth = () => (card() ? sideCardWidth() : 0);
+  const card = () => props.card?.() ?? null;
+  const cardWidth = () => (!fullscreen() && card() ? sideCardWidth() : 0);
   const preview = () => props.previewShown() && canDockPreview(cardWidth());
   const browser = () =>
-    props.expanded() && canDockBrowser(props.previewShown() && !fullscreen(), cardWidth());
+    isBrowserDocked({
+      expanded: props.expanded(),
+      previewShown: props.previewShown(),
+      previewFullscreen: fullscreen(),
+      cardWidth: cardWidth(),
+    });
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
+  const preferredSide = () => (preview() ? (props.preferredSide?.() ?? -1) : -1);
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
   const cardAtRight = () => !preview() && visibleSideCount() === 0;
   const focused = signal(false);
@@ -138,7 +336,7 @@ export function Workbench(props: {
   const panes = () => (
     <>
       <ResizablePanel
-        visible={!fullscreen()}
+        visible={!fullscreen() && (room() > 0 || preferredSide() < 0)}
         minSize={centerMin() + dockedCardWidth()}
         style={{ minHeight: 0 }}
       >
@@ -181,7 +379,7 @@ export function Workbench(props: {
       <Each of={props.sides?.() ?? []} key={(pane) => pane}>
         {(pane, index) => (
           <ResizablePanel
-            visible={!fullscreen() && index() < room()}
+            visible={!fullscreen() && sidePaneVisible(index(), room(), preferredSide())}
             minSize={CENTER_MIN}
             style={{ minHeight: 0 }}
           >
@@ -212,10 +410,15 @@ export function Workbench(props: {
     inset() * (browser() ? 1 : 2);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const SidebarHoverHoldProvider = sidebarHoverHoldContext().Provider;
   return (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
+      onMouseMove={
+        props.sidebarHover?.waitingForExit() ? props.sidebarHover.notePointerOutside : undefined
+      }
+      onMouseLeave={props.sidebarHover ? props.sidebarHover.notePointerOutside : undefined}
       style={{
         flex: 1,
         flexDirection: 'row',
@@ -235,10 +438,10 @@ export function Workbench(props: {
       >
         <ResizablePanel
           visible={browser()}
-          size={preferredWidth()}
+          size={props.sidebarWidth()}
           minSize={BROWSER_MIN}
           maxSize={BROWSER_MAX}
-          onResize={({ size }) => preferredWidth.set(size)}
+          onResize={({ size }) => props.setSidebarWidth(size)}
           style={{ minHeight: 0, backgroundColor: C.chrome }}
         >
           <If when={browser()}>{props.navigation()}</If>
@@ -323,10 +526,36 @@ export function Workbench(props: {
           />
         </View>
       </If>
+      <If when={props.sidebarHover?.shown() && !browser() && !fullscreen()}>
+        <SidebarHoverHoldProvider value={props.sidebarHover!.acquireHold}>
+          <View
+            onMouseEnter={() => props.sidebarHover?.hoverOverlay(true)}
+            onMouseLeave={() => props.sidebarHover?.hoverOverlay(false)}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              bottom: 0,
+              zIndex: 20,
+              width: Math.min(props.sidebarWidth(), available()),
+              backgroundColor: C.chrome,
+              borderRightWidth: lineWidth(),
+              borderRightColor: C.lineSoft,
+              boxShadow: floatingElevation(),
+              overflow: 'hidden',
+            }}
+          >
+            {props.navigation(true)}
+          </View>
+        </SidebarHoverHoldProvider>
+      </If>
       <If when={props.previewDialog()}>
         <WindowDialog
           animation="none"
-          onOpenChange={inputAction(props.closePreview, null)}
+          closeOnEscape={false}
+          closeOnBackdropPress={false}
+          closeOnSwipe={false}
+          onCancel={inputAction(props.closePreview, null)}
           style={{
             flex: 1,
             paddingTop: dialogTop(8) + insets().top,

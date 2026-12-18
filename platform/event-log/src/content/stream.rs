@@ -197,6 +197,84 @@ fn validate_stream_header(digest: &str, bytes: u64) -> Result<i32, StoreError> {
     })
 }
 
+/// Stream an already-compressed or raw immutable payload outside SQLite,
+/// computing or verifying SHA-256 without spending CPU on zstd compression.
+pub fn prepare_stream_raw(
+    expected_digest: Option<&str>,
+    bytes: u64,
+    reader: &mut dyn Read,
+) -> Result<PreparedStreamContent, StoreError> {
+    if let Some(digest) = expected_digest {
+        validate_stream_header(digest, bytes)?;
+    }
+    let size = i32::try_from(bytes).map_err(|_| {
+        StoreError::InvalidTransition(
+            "immutable content exceeds SQLite incremental Blob length limit".into(),
+        )
+    })?;
+    let length = size as usize;
+    if length <= SEEKABLE_FRAME_BYTES {
+        let mut buf = vec![0_u8; length];
+        reader.read_exact(&mut buf)?;
+        if reader.read(&mut [0_u8; 1])? != 0 {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream exceeds its declared byte length".into(),
+            ));
+        }
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&buf)));
+        if let Some(expected) = expected_digest
+            && digest != expected
+        {
+            return Err(StoreError::InvalidTransition(
+                "immutable content stream does not match its declared digest".into(),
+            ));
+        }
+        return Ok(PreparedStreamContent {
+            digest,
+            size,
+            payload: PreparedPayload::Inline {
+                bytes: buf,
+                encoding: ENCODING_RAW,
+                logical_bytes: None,
+            },
+        });
+    }
+
+    let mut hash = Sha256::new();
+    let mut chunk_buf = [0_u8; 64 * 1024];
+    let mut staged = StagingSink::new();
+    let mut remaining = length;
+    while remaining > 0 {
+        let take = chunk_buf.len().min(remaining);
+        reader.read_exact(&mut chunk_buf[..take])?;
+        hash.update(&chunk_buf[..take]);
+        staged.write_all(&chunk_buf[..take])?;
+        remaining -= take;
+    }
+    if reader.read(&mut [0_u8; 1])? != 0 {
+        return Err(StoreError::InvalidTransition(
+            "immutable content stream exceeds its declared byte length".into(),
+        ));
+    }
+    let digest = format!("sha256:{}", hex::encode(hash.finalize()));
+    if let Some(expected) = expected_digest
+        && digest != expected
+    {
+        return Err(StoreError::InvalidTransition(
+            "immutable content stream does not match its declared digest".into(),
+        ));
+    }
+    Ok(PreparedStreamContent {
+        digest,
+        size,
+        payload: PreparedPayload::Staged {
+            sink: staged,
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        },
+    })
+}
+
 /// Verify and compress an immutable content stream completely outside any SQLite
 /// transaction so foreground imports do not hold `BEGIN IMMEDIATE` across zstd CPU
 /// work or temporary staging I/O.
@@ -368,14 +446,13 @@ pub fn put_prepared_stream(
             bytes,
             encoding,
             logical_bytes,
-        } => Ok(connection
-            .prepare_cached(
-                "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,?2,?3,?4) RETURNING id",
-            )?
-            .query_row(
-                params![&prepared.digest, bytes.as_slice(), *encoding, *logical_bytes],
-                |row| row.get(0),
-            )?),
+        } => super::insert_encoded(
+            connection,
+            &prepared.digest,
+            bytes.as_slice(),
+            *encoding,
+            *logical_bytes,
+        ),
         PreparedPayload::Staged {
             sink,
             encoding,
@@ -518,15 +595,31 @@ impl PreparedStreamBatch {
         }
 
         match &entry.payload {
-            BatchPayload::Inline(bytes) => Ok(connection
-                .prepare_cached(
-                    "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,?2,?3,?4) RETURNING id",
-                )?
-                .query_row(
-                    params![&entry.digest, bytes.as_slice(), entry.encoding, entry.logical_bytes],
-                    |row| row.get(0),
-                )?),
+            BatchPayload::Inline(bytes) => super::insert_encoded(
+                connection,
+                &entry.digest,
+                bytes.as_slice(),
+                entry.encoding,
+                entry.logical_bytes,
+            ),
             BatchPayload::Spool { offset, len } => {
+                if let Ok(n) = usize::try_from(*len)
+                    && super::is_loose_eligible(n, entry.encoding, entry.logical_bytes)
+                {
+                    let spool = self.spool.as_mut().ok_or_else(|| {
+                        StoreError::InvalidTransition("missing staged batch spool file".into())
+                    })?;
+                    spool.seek(SeekFrom::Start(*offset))?;
+                    let mut bytes = vec![0u8; n];
+                    spool.read_exact(&mut bytes)?;
+                    return super::insert_encoded(
+                        connection,
+                        &entry.digest,
+                        &bytes,
+                        entry.encoding,
+                        entry.logical_bytes,
+                    );
+                }
                 let stored_size = i32::try_from(*len).map_err(|_| {
                     StoreError::InvalidTransition(
                         "staged content exceeds SQLite incremental Blob length limit".into(),
@@ -544,7 +637,8 @@ impl PreparedStreamBatch {
                     StoreError::InvalidTransition("missing staged batch spool file".into())
                 })?;
                 let mut blob = connection.blob_open("main", "contents", "payload", id, false)?;
-                let write_result = write_file_slice_to_blob(spool, *offset, *len, &mut blob).map(|()| id);
+                let write_result =
+                    write_file_slice_to_blob(spool, *offset, *len, &mut blob).map(|()| id);
                 match (write_result, blob.close()) {
                     (result, Ok(())) => result,
                     (Ok(_), Err(close)) => Err(close.into()),

@@ -584,15 +584,6 @@ impl Journal {
             .bind(host.deployment.to_string())
             .bind(serde_json::to_string(&CONTROL_METHODS).map_err(error)?)
             .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
-            .bind(&correlation)
             .fetch_all(&self.pool)
             .await
             .map_err(error)?;

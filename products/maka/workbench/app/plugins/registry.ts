@@ -85,6 +85,7 @@ import {
   setDeployedDesktopCapabilities,
 } from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
+import { collectStartupPluginIdentities } from './bootTargets';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
 // The Host validates JSON maps; their present values cannot be undefined.
@@ -139,7 +140,12 @@ const contributionKey = (instance: UiInstance['instance'], id: string) =>
   JSON.stringify([instance, id]);
 const MAX_STALE_UI_REVISIONS = 32;
 
-export function createPlugins(application = nativeHost, local = application === nativeHost) {
+export function createPlugins(
+  application = nativeHost,
+  local = application === nativeHost,
+  options?: { preloadStartup?: boolean },
+) {
+  const preloadStartup = Boolean(options?.preloadStartup);
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -396,6 +402,15 @@ export function createPlugins(application = nativeHost, local = application === 
         ),
       ),
   );
+  const startupEntries = computed<PluginEntry[]>(() => {
+    const identities = collectStartupPluginIdentities(catalog());
+    if (identities.length === 0) return [];
+    const byId = new Map(entries().map((entry) => [entry.identity, entry]));
+    return identities.flatMap((identity) => {
+      const entry = byId.get(identity);
+      return entry ? [entry] : [];
+    });
+  });
   const rootContribution = computed(() => {
     const selected = catalog()?.ui;
     return selected
@@ -432,6 +447,7 @@ export function createPlugins(application = nativeHost, local = application === 
     if (state.kind === 'active') state.closeBindings();
   };
   const sameRuntimeInstance = (existing: PluginEntry, next: UiInstance) =>
+    existing.instance.package.revision === next.package.revision &&
     existing.instance.definitionBasis === next.definitionBasis &&
     existing.instance.bindingBasis === next.bindingBasis &&
     sameCapabilities(existing.instance.desktopCapabilities, next.desktopCapabilities);
@@ -488,6 +504,11 @@ export function createPlugins(application = nativeHost, local = application === 
       ready.set(true);
       updateError.set(null);
     });
+    if (preloadStartup) {
+      for (const entry of untracked(startupEntries)) {
+        if (entry.state().kind === 'idle') void load(entry).catch(() => undefined);
+      }
+    }
   };
   const needsReload = (value: Catalog) => {
     const previous = catalog();
@@ -631,6 +652,8 @@ export function createPlugins(application = nativeHost, local = application === 
             throw interruption ?? new UiError('The interface update could not be completed.');
           interruption = null;
         }
+        const initialPublish = catalog() === null;
+        if (initialPublish) publish(first);
         const stream = (await application.subscribe('management', 'watch', {
           source: first.source,
         })) as UiSubscription<Catalog['source']>;
@@ -639,7 +662,7 @@ export function createPlugins(application = nativeHost, local = application === 
           return;
         }
         subscription = stream;
-        publish(first);
+        if (!initialPublish) publish(first);
         try {
           for (;;) {
             const source = await stream.next();
@@ -1062,6 +1085,7 @@ export function createPlugins(application = nativeHost, local = application === 
   const manager = {
     runtime,
     entries,
+    startupEntries,
     rootContribution,
     resolveContribution,
     resolveView: view,
@@ -1071,8 +1095,54 @@ export function createPlugins(application = nativeHost, local = application === 
     retry,
     contextFor,
   };
+  const snapshotOff =
+    local && hasShell()
+      ? shell.on<{ token?: string }>('desktop.snapshotUiState', (payload) => {
+          const token = typeof payload?.token === 'string' ? payload.token : '';
+          if (!token || !alive) return;
+          void (async () => {
+            const activeEntries = untracked(entries).flatMap((entry) => {
+              const state = entry.state();
+              return state.kind === 'active' ? [{ entry, state }] : [];
+            });
+            const snapshotTimeout = Symbol('snapshotTimeout');
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            // Share one budget strictly below Rust's 500ms capture timeout across all
+            // concurrent plugin snapshots so N plugins never accumulate N * 300ms.
+            const deadline = new Promise<typeof snapshotTimeout>((resolve) => {
+              timer = setTimeout(() => resolve(snapshotTimeout), 300);
+            });
+            try {
+              const instances: Array<InstanceIdentity & { state: unknown }> = await Promise.all(
+                activeEntries.map(async ({ entry, state }) => {
+                  let snapshot: unknown = null;
+                  if (state.activation.prepareReload) {
+                    try {
+                      const result = await Promise.race([
+                        Promise.resolve().then(() => state.activation.prepareReload?.()),
+                        deadline,
+                      ]);
+                      snapshot = result === snapshotTimeout ? null : (result ?? null);
+                    } catch {
+                      snapshot = null;
+                    }
+                  }
+                  return { ...identityFor(entry), state: snapshot };
+                }),
+              );
+              if (!alive) return;
+              void shell
+                .call('desktop.snapshotUiStateReply', { token, state: { instances } })
+                .catch(() => undefined);
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
+          })();
+        })
+      : null;
   cleanup(() => {
     alive = false;
+    snapshotOff?.();
     ++watchGeneration;
     entries().forEach((entry) => retire(entry, true));
     if (local) setDeployedDesktopCapabilities([]);

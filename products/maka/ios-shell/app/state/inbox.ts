@@ -25,12 +25,20 @@ import {
   hostMutate,
   hostQuery,
   watchHost,
+  onWatchAvailability,
+  type HostWatch,
   type AgentInteractionRecord,
   type AgentInteractionSummary,
   type AgentSessionPage,
   type AgentSession,
 } from '../bridge';
-import { activeHostInfo, connectedHosts, savedHosts, showToast } from './hostPool';
+import {
+  activeHostInfo,
+  connectedHosts,
+  retryDisconnectedHosts,
+  savedHosts,
+  showToast,
+} from './hostPool';
 import { hapticNotification } from './preferences';
 import { refreshAllSessions } from './sessions';
 import { catalogInput, readCatalog } from './sessionCatalog';
@@ -41,6 +49,8 @@ export interface InboxItem {
   hostName: string;
   sessionId: string;
   sessionTitle: string;
+  incognito?: boolean;
+  generation: number;
   workspaceName: string;
   requestId: string;
   summary: AgentInteractionSummary;
@@ -79,6 +89,21 @@ export const allInboxItems = computed<InboxItem[]>(() => {
   return out;
 });
 
+export const inboxSnapshot = () => itemsByHost();
+
+export function reliablePendingCount() {
+  for (const { rootId } of savedHosts()) {
+    const status = statusByHost()[rootId];
+    if (
+      !hasAgentEndpoint(activeHostInfo(rootId)) ||
+      status?.sync.kind !== 'ready' ||
+      status.watchError
+    )
+      return;
+  }
+  return totalPendingCount();
+}
+
 export const totalPendingCount = computed<number>(() => allInboxItems().length);
 
 export function pendingCountForHost(rootId: string): number {
@@ -93,9 +118,10 @@ interface InboxHost {
   rootId: string;
   hostName: string;
   connectionGeneration: number;
-  stopWatch?: () => void;
+  stopWatch?: HostWatch;
   queued?: string | null;
   flight?: { hint: string | null; revision?: string; dismissed: Set<string> };
+  drain?: Promise<void>;
   syncedRevision?: string;
 }
 const inboxHosts = new Map<string, InboxHost>();
@@ -114,7 +140,6 @@ function setStatus(host: InboxHost, patch: Partial<InboxStatus>) {
 }
 
 function startWatch(host: InboxHost) {
-  if (host.stopWatch || !current(host)) return;
   host.stopWatch = watchHost<AgentSessionPage>(
     host.rootId,
     host.connectionGeneration,
@@ -122,38 +147,52 @@ function startWatch(host: InboxHost) {
     'catalog',
     catalogInput('needs_you'),
     ({ revision }) => enqueueInbox(host, revision),
-    (cause) => {
-      host.stopWatch = undefined;
-      setStatus(host, { watchError: message(cause) });
-    },
+    (cause) => setStatus(host, { watchError: message(cause) }),
     () => setStatus(host, { watchError: undefined }),
   );
 }
 
-function enqueueInbox(host: InboxHost, hint: string | null) {
-  if (!current(host)) return;
+function enqueueInbox(host: InboxHost, hint: string | null): Promise<void> | undefined {
+  if (!current(host)) return undefined;
   if (hint !== null) {
     if (hint === host.flight?.revision) {
       // The ordered stream has caught up to the revision we're reading.
       if (host.queued !== null) host.queued = undefined;
-      return;
+      return host.drain;
     }
     if (
       host.queued === null ||
       hint === host.flight?.hint ||
       (!host.flight && hint === host.syncedRevision)
     )
-      return;
+      return host.drain;
   }
   host.queued = hint;
-  if (!host.flight) void drainInbox(host);
+  if (!host.flight) {
+    const run = drainInbox(host).finally(() => {
+      if (host.drain === run) host.drain = undefined;
+    });
+    host.drain = run;
+  }
+  return host.drain;
 }
 
-export function refreshHostInbox(rootId: string) {
+export function refreshHostInbox(rootId: string, retry = false) {
   const host = inboxHosts.get(rootId);
   if (!host) return;
-  startWatch(host);
-  enqueueInbox(host, null);
+  if (retry) host.stopWatch?.retry();
+  void enqueueInbox(host, null);
+}
+
+export async function refreshAllInboxes() {
+  retryDisconnectedHosts();
+  const tasks: Promise<void>[] = [];
+  for (const host of inboxHosts.values()) {
+    host.stopWatch?.retry();
+    const task = enqueueInbox(host, null);
+    if (task) tasks.push(task);
+  }
+  await Promise.all(tasks);
 }
 
 async function drainInbox(host: InboxHost) {
@@ -230,6 +269,8 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             hostName,
             sessionId: session.id,
             sessionTitle: session.title,
+            incognito: session.incognito,
+            generation: host.connectionGeneration,
             workspaceName,
             requestId: summary.requestId,
             summary,
@@ -257,10 +298,16 @@ export function dismissInboxRequest(rootId: string, sessionId: string, requestId
   });
 }
 
-export async function respondInboxItem(item: InboxItem, answer: Record<string, unknown>) {
-  if (isInboxItemBusy(item.key)) return null;
+export async function respondInboxItem(
+  item: InboxItem,
+  answer: Record<string, unknown>,
+  active: () => boolean,
+) {
+  if (!active() || isInboxItemBusy(item.key)) return null;
   busyKeys.update((prev) => ({ ...prev, [item.key]: true }));
   const generation = activeHostInfo(item.rootId)?.generation;
+  const current = () =>
+    generation !== undefined && activeHostInfo(item.rootId)?.generation === generation;
   try {
     const result = await hostMutate<AgentInteractionResult>(
       'agent',
@@ -270,23 +317,22 @@ export async function respondInboxItem(item: InboxItem, answer: Record<string, u
         requestId: item.requestId,
         answer,
       },
-      { rootId: item.rootId },
+      { rootId: item.rootId, generation },
     );
-    if (
-      (result.kind === 'recorded' || result.reason === 'closed') &&
-      activeHostInfo(item.rootId)?.generation === generation
-    ) {
+    if (!current()) return null;
+    if (result.kind === 'recorded' || result.reason === 'closed') {
       dismissInboxRequest(item.rootId, item.sessionId, item.requestId);
     }
     refreshHostInbox(item.rootId);
     if (result.kind === 'rejected') {
       throw approvalRejectionError(result.reason);
     }
-    hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
+    if (active())
+      hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
     void refreshAllSessions();
     return result.record;
   } catch (cause) {
-    hapticNotification('error');
+    if (active() && current()) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return null;
   } finally {
@@ -301,6 +347,10 @@ export async function respondInboxItem(item: InboxItem, answer: Record<string, u
 export function startInboxStore() {
   if (initialized) return;
   initialized = true;
+
+  onWatchAvailability((available) => {
+    for (const host of inboxHosts.values()) host.stopWatch?.setAvailable(available);
+  });
 
   effect(() => {
     const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));

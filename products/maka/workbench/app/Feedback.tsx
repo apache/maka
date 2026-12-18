@@ -338,12 +338,12 @@ export function Toaster(props: {
           style={{
             paddingHorizontal: 6,
             paddingVertical: 1,
-            borderRadius: 999,
+            borderRadius: radius(PILL),
             backgroundColor: C.cardRaised,
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+          <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
             +{hiddenCount()}
           </Text>
         </View>

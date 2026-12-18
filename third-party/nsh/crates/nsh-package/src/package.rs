@@ -33,6 +33,96 @@ pub struct App {
     pub build: u64,
 }
 
+/// The version of the extension API a host app offers, or an extension was
+/// built for: `MAJOR.MINOR` (`"1.4"` in JSON). A minor adds to the API, a
+/// major changes or removes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub struct ApiVersion {
+    /// Changes or removals.
+    pub major: u32,
+    /// Additions.
+    pub minor: u32,
+}
+
+impl ApiVersion {
+    /// `major.minor`.
+    pub fn new(major: u32, minor: u32) -> ApiVersion {
+        ApiVersion { major, minor }
+    }
+
+    /// Whether a host offering this API runs an extension built for
+    /// `built_for`: the same major, and at least its minor.
+    pub fn accepts(&self, built_for: ApiVersion) -> bool {
+        self.major == built_for.major && self.minor >= built_for.minor
+    }
+}
+
+impl std::fmt::Display for ApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+impl std::str::FromStr for ApiVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<ApiVersion, String> {
+        let number = |part: &str| {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<u32>().ok())
+                .flatten()
+        };
+        match s.split_once('.') {
+            Some((major, minor)) => match (number(major), number(minor)) {
+                (Some(major), Some(minor)) => Ok(ApiVersion { major, minor }),
+                _ => Err(format!("API version `{s}` is not MAJOR.MINOR (e.g. 1.4)")),
+            },
+            None => Err(format!("API version `{s}` is not MAJOR.MINOR (e.g. 1.4)")),
+        }
+    }
+}
+
+impl Serialize for ApiVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ApiVersion, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// What makes a package an extension: an add-on that runs in its host
+/// app's engine, beside the app's own code, rather than the app itself.
+/// The package's `app` is then the extension (its id, version, build). A
+/// header with it names `extension` in `critical`, so runtimes that do not
+/// know extensions refuse the package instead of running it as an app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Extension {
+    /// The id of the app it runs in.
+    pub host: String,
+    /// The host API it was built for.
+    pub api: ApiVersion,
+}
+
+impl Extension {
+    /// An extension of app `host`, built for its API `api`.
+    pub fn new(host: impl Into<String>, api: ApiVersion) -> Extension {
+        Extension {
+            host: host.into(),
+            api,
+        }
+    }
+}
+
+/// The header field an extension is in (and its name in `critical`).
+const EXTENSION: &str = "extension";
+
 /// What a file in a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +200,9 @@ pub struct Header {
     /// The release key's certificate.
     certificate: Certificate,
     files: Vec<FileEntry>,
+    /// Set for an extension package (see [`Extension`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension: Option<Extension>,
     /// Fields a runtime must understand to run the package: a runtime that
     /// does not know one of them refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +231,9 @@ pub struct Contents {
     /// one, [`crate::RUNTIME_VERSION`]). Older runtimes refuse the package;
     /// it must not be newer than this runtime.
     pub min_runtime: Option<String>,
+    /// Set to build an extension package rather than an app's: `app` is
+    /// then the extension.
+    pub extension: Option<Extension>,
 }
 
 fn check_path(path: &str) -> Result<(), Error> {
@@ -155,6 +251,37 @@ fn check_path(path: &str) -> Result<(), Error> {
     } else {
         Err(Error::Format(format!("invalid file path `{path}`")))
     }
+}
+
+/// Checks the names of the assets in `files`: each a valid path, and no two
+/// that land on the same place when written under one directory (the same
+/// path twice, or a path that is a directory of another: the later write
+/// would replace the earlier file, or fail).
+fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if file.known_kind() != Some(FileKind::Asset) {
+            continue;
+        }
+        check_path(&file.path)?;
+        if !seen.insert(file.path.as_str()) {
+            return Err(Error::Format(format!(
+                "duplicate file path `{}`",
+                file.path
+            )));
+        }
+    }
+    for path in &seen {
+        for (at, _) in path.match_indices('/') {
+            if seen.contains(&path[..at]) {
+                return Err(Error::Format(format!(
+                    "file path `{}` is a directory of `{path}`",
+                    &path[..at]
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that app id `id` is one path segment: devices name directories
@@ -208,6 +335,7 @@ pub fn build(
 pub fn resign(bytes: &[u8], key: &SecretKey, certificate: &Certificate) -> Result<Vec<u8>, Error> {
     let (header, data_start, signed) = self_signed(bytes)?;
     check_tiling(&header, data_start, signed)?;
+    check_assets(&header.files)?;
     for file in &header.files {
         file_data(bytes, data_start, signed, file)?;
     }
@@ -264,7 +392,6 @@ fn assemble(
         blobs.push(("bundle.js.map".into(), FileKind::SourceMap, map.as_bytes()));
     }
     for (path, bytes) in &contents.assets {
-        check_path(path)?;
         blobs.push((path.clone(), FileKind::Asset, bytes));
     }
     let mut files = Vec::with_capacity(blobs.len());
@@ -280,6 +407,7 @@ fn assemble(
         });
         offset += data.len() as u64;
     }
+    check_assets(&files)?;
     let header = Header {
         app: contents.app.clone(),
         capabilities: contents.capabilities.clone(),
@@ -291,7 +419,12 @@ fn assemble(
         created_at,
         certificate: certificate.clone(),
         files,
-        critical: Vec::new(),
+        extension: contents.extension.clone(),
+        critical: contents
+            .extension
+            .iter()
+            .map(|_| EXTENSION.to_owned())
+            .collect(),
         unknown: BTreeMap::new(),
     };
     let header = serde_json::to_vec(&header).expect("serializable");
@@ -333,6 +466,10 @@ pub struct VerifiedPackage {
     pub key_id: String,
     /// When it was signed (Unix seconds).
     pub created_at: u64,
+    /// Set when it is an extension, not an app: `app` is then the
+    /// extension. Where an app's package is expected, one with this set
+    /// must be refused (and the other way around).
+    pub extension: Option<Extension>,
     /// What this runtime left unused, as a newer signer wrote it: top-level
     /// header fields it does not know, files of kinds (or with fields) it
     /// does not know. Unknown `app` fields are ignored without a mention.
@@ -432,10 +569,12 @@ pub fn source_map(bytes: &[u8]) -> Result<Option<String>, Error> {
 
 /// Checks that the files tile the data exactly: nothing unaccounted for.
 fn check_tiling(header: &Header, data_start: usize, signed: usize) -> Result<(), Error> {
-    let total = header
-        .files
-        .iter()
-        .try_fold(0u64, |sum, f| sum.checked_add(f.size));
+    // Each file starts where the one before it ends.
+    let total = header.files.iter().try_fold(0u64, |end, f| {
+        Some(end)
+            .filter(|&end| f.offset == end)?
+            .checked_add(f.size)
+    });
     if total != Some((signed - data_start) as u64) {
         return Err(Error::Format(
             "the file table does not match the data".into(),
@@ -475,6 +614,11 @@ impl Header {
     /// The lowest runtime that runs the package (`0.2.0`).
     pub fn min_runtime(&self) -> &str {
         &self.min_runtime
+    }
+
+    /// Set for an extension package.
+    pub fn extension(&self) -> Option<&Extension> {
+        self.extension.as_ref()
     }
 }
 
@@ -517,6 +661,7 @@ pub(crate) fn open(
         });
     }
     check_tiling(&header, data_start, signed)?;
+    check_assets(&header.files)?;
     let mut package = VerifiedPackage {
         app: header.app.clone(),
         capabilities: header.capabilities.clone(),
@@ -527,6 +672,7 @@ pub(crate) fn open(
         sha256: hex(&Sha256::digest(bytes)),
         key_id,
         created_at: header.created_at,
+        extension: header.extension.clone(),
         ignored: header
             .unknown
             .keys()
@@ -553,7 +699,6 @@ pub(crate) fn open(
             FileKind::Bytecode => {}
             FileKind::SourceMap => package.source_map = String::from_utf8(data.to_vec()).ok(),
             FileKind::Asset => {
-                check_path(&file.path)?;
                 package.assets.push((file.path.clone(), data.to_vec()));
             }
         }
@@ -583,6 +728,7 @@ mod tests {
             source_map: None,
             assets: Vec::new(),
             min_runtime: None,
+            extension: None,
         }
     }
 
@@ -698,6 +844,22 @@ mod tests {
         }
         let original = assemble(&contents("com.example.demo"), &first, &first_cert, 150).unwrap();
         assert!(resign(&original, &platform, &platform_cert).is_ok());
+    }
+
+    /// A minimum runtime this runtime cannot read is not read as 0: the
+    /// package asked for something, and no runtime can say it has it.
+    #[test]
+    fn devices_refuse_minimum_runtimes_they_cannot_read() {
+        let (key, cert, store) = signer();
+        for min in ["abc", "99999999999999999999.0.0"] {
+            let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+                header["minRuntime"] = min.into();
+            });
+            assert!(
+                matches!(store.verify(&bytes, "v"), Err(Error::RuntimeTooOld { ref needs, .. }) if needs == min),
+                "{min}"
+            );
+        }
     }
 
     /// A package for a newer runtime is refused with both versions named.
@@ -862,6 +1024,70 @@ mod tests {
         assert_eq!(package.ignored, ["file `bundle.nshc`"]);
     }
 
+    /// Assets are written under one directory: two that land on the same
+    /// place (the same path, or a file that is another's directory) are
+    /// refused when building, verifying and signing again.
+    #[test]
+    fn assets_that_collide_are_refused() {
+        let (key, cert, store) = signer();
+        let (platform, platform_cert, _) = signer();
+        for paths in [["a.png", "a.png"], ["a", "a/b.png"], ["x/y", "x/y/z/w"]] {
+            let with = Contents {
+                assets: paths.iter().map(|p| ((*p).into(), vec![1])).collect(),
+                ..contents("com.example.demo")
+            };
+            assert!(
+                matches!(build(&with, &key, &cert), Err(Error::Format(_))),
+                "{paths:?}"
+            );
+            // A signer that skipped the check still cannot get past a device.
+            let bytes = assemble(&with, &key, &cert, 150);
+            assert!(bytes.is_err(), "{paths:?}");
+            let ok = Contents {
+                assets: vec![("a.png".into(), vec![1]), ("b/a.png".into(), vec![1])],
+                ..contents("com.example.demo")
+            };
+            let forged = newer(&ok, &key, &cert, |header, _| {
+                header["files"][1]["path"] = paths[0].into();
+                header["files"][2]["path"] = paths[1].into();
+            });
+            assert!(
+                matches!(store.verify(&forged, "v"), Err(Error::Format(_))),
+                "{paths:?}"
+            );
+            assert!(
+                matches!(
+                    resign(&forged, &platform, &platform_cert),
+                    Err(Error::Format(_))
+                ),
+                "{paths:?}"
+            );
+        }
+        // Siblings that only share a prefix are fine.
+        let fine = Contents {
+            assets: vec![("a".into(), vec![1]), ("ab/c".into(), vec![1])],
+            ..contents("com.example.demo")
+        };
+        assert!(build(&fine, &key, &cert).is_ok());
+    }
+
+    /// Signing again refuses an asset path devices refuse.
+    #[test]
+    fn signing_again_refuses_asset_paths_devices_refuse() {
+        let (ci, ci_cert, _) = signer();
+        let (key, cert, _) = signer();
+        let with = Contents {
+            assets: vec![("a.png".into(), vec![1])],
+            ..contents("com.example.demo")
+        };
+        let bad = newer(&with, &ci, &ci_cert, |header, _| {
+            header["files"][1]["path"] = "../escape".into();
+        });
+        assert!(matches!(resign(&bad, &key, &cert), Err(Error::Format(m)) if m.contains("path")));
+        let good = assemble(&with, &ci, &ci_cert, 150).unwrap();
+        assert!(resign(&good, &key, &cert).is_ok());
+    }
+
     /// A package's header as JSON, with every field it holds.
     fn header_json(bytes: &[u8]) -> serde_json::Value {
         let len = u32::from_le_bytes(bytes[8..PREFIX].try_into().unwrap()) as usize;
@@ -946,6 +1172,36 @@ mod tests {
         ));
     }
 
+    /// Files are laid out one after another in header order: sizes that
+    /// add up to the data are not enough, as files at overlapping offsets
+    /// leave other bytes covered by no file.
+    #[test]
+    fn files_must_follow_one_another() {
+        let (key, cert, store) = signer();
+        let extra = [7u8; 4];
+        let bytes = newer(
+            &contents("com.example.demo"),
+            &key,
+            &cert,
+            |header, data| {
+                data.extend_from_slice(&extra);
+                // Starts at the bundle's offset: its last bytes are in no file.
+                header["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "path": "extra.bin",
+                        "kind": "asset",
+                        "offset": 0,
+                        "size": extra.len(),
+                        "sha256": hex(&Sha256::digest(&data[..extra.len()])),
+                    }));
+            },
+        );
+        assert!(matches!(store.verify(&bytes, "v"), Err(Error::Format(_))));
+        assert!(matches!(resign(&bytes, &key, &cert), Err(Error::Format(_))));
+    }
+
     /// What a package names in `critical` must be understood: a runtime
     /// that does not know such a field refuses the package.
     #[test]
@@ -963,5 +1219,61 @@ mod tests {
             header["critical"] = serde_json::json!(["minRuntime"]);
         });
         assert!(store.verify(&bytes, "v").is_ok());
+    }
+
+    #[test]
+    fn api_versions_read_and_accept() {
+        let v = |s: &str| s.parse::<ApiVersion>().unwrap();
+        assert_eq!(v("1.4"), ApiVersion::new(1, 4));
+        assert_eq!(v("10.0").to_string(), "10.0");
+        for bad in ["", "1", "1.", ".4", "1.4.0", "a.b", "-1.2", "1.+2", " 1.2"] {
+            assert!(bad.parse::<ApiVersion>().is_err(), "{bad:?}");
+        }
+        assert!(v("1.4").accepts(v("1.4")));
+        assert!(v("1.4").accepts(v("1.0")));
+        assert!(!v("1.4").accepts(v("1.5")));
+        assert!(!v("2.4").accepts(v("1.0")));
+        assert!(!v("1.4").accepts(v("2.0")));
+        assert_eq!(serde_json::to_value(v("1.4")).unwrap(), "1.4");
+        assert!(serde_json::from_value::<ApiVersion>(serde_json::json!(1.4)).is_err());
+    }
+
+    /// An extension's header carries it as a critical field, so runtimes
+    /// that do not know extensions refuse it rather than run it as an app.
+    #[test]
+    fn extensions_are_critical() {
+        let (key, cert, store) = signer();
+        let extension = Contents {
+            extension: Some(Extension::new("com.example.app", ApiVersion::new(1, 2))),
+            ..contents("com.example.app.tools")
+        };
+        let bytes = build(&extension, &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(json["critical"], serde_json::json!(["extension"]));
+        assert_eq!(
+            json["extension"],
+            serde_json::json!({ "host": "com.example.app", "api": "1.2" })
+        );
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(
+            verified.extension,
+            Some(Extension::new("com.example.app", ApiVersion::new(1, 2)))
+        );
+        assert_eq!(
+            verify_signature(&bytes).unwrap().extension().unwrap().host,
+            "com.example.app"
+        );
+        // An app's package has neither.
+        let app = build(&contents("com.example.app"), &key, &cert).unwrap();
+        assert!(header_json(&app).get("critical").is_none());
+        assert!(store.verify(&app, "v").unwrap().extension.is_none());
+        // Signing again keeps it.
+        let again = resign(&bytes, &key, &cert).unwrap();
+        assert!(store.verify(&again, "v").unwrap().extension.is_some());
+        // An API that is not a version is malformed.
+        let bad = newer(&extension, &key, &cert, |header, _| {
+            header["extension"]["api"] = "one".into();
+        });
+        assert!(matches!(store.verify(&bad, "v"), Err(Error::Format(_))));
     }
 }

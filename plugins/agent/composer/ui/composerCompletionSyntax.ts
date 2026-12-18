@@ -203,12 +203,61 @@ export function noteInvocation(note: { id: string; title: string; uri?: string }
 }
 
 /** A session reference retains its title and stable ID in the message text. */
-export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | 'kind'>): string {
-  const label = (session.title || session.id)
-    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
-    .replace(/[\\\]/]/g, '\\$&');
+export function sessionInvocation(
+  session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
+    readonly rootId?: string;
+    readonly rootName?: string;
+    readonly isBot?: boolean;
+  },
+): string {
+  const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
+  const displayTitle =
+    session.isBot && session.rootId && session.rootName
+      ? `${baseTitle} (${session.rootName})`
+      : baseTitle;
+  const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
   const marker = session.kind === 'room' ? '#' : '@';
-  return `[${marker}${label}](maka://session/${session.id})`;
+  const target = session.rootId
+    ? `maka://root/${session.rootId}/session/${session.id}`
+    : `maka://session/${session.id}`;
+  return `[${marker}${label}](${target})`;
+}
+
+export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  const compactQuery = query.replace(/\s+/g, '');
+  const targets = computerName
+    ? [
+        'baka',
+        'maka bot',
+        computerName.toLowerCase(),
+        `baka ${computerName}`.toLowerCase(),
+        `maka bot ${computerName}`.toLowerCase(),
+      ]
+    : ['baka', 'maka bot'];
+  return targets.some(
+    (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
+  );
+}
+
+export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit: number): T[] {
+  const out: T[] = [];
+  const cursors = groups.map(() => 0);
+  while (out.length < limit) {
+    let advanced = false;
+    for (let i = 0; i < groups.length && out.length < limit; i += 1) {
+      const group = groups[i]!;
+      const index = cursors[i]!;
+      if (index < group.length) {
+        out.push(group[index]!);
+        cursors[i] = index + 1;
+        advanced = true;
+      }
+    }
+    if (!advanced) break;
+  }
+  return out;
 }
 
 /**
@@ -218,7 +267,7 @@ export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | '
 export function stripSessionReference(draft: string, sessionId: string): string {
   const id = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const reference = new RegExp(
-    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://session/${id}\\)[ \\t]*`,
+    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://(?:root/[a-f0-9]{64}/)?session/${id}\\)[ \\t]*`,
     'g',
   );
   return draft.replace(reference, (found, at: number) => {

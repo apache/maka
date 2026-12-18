@@ -183,7 +183,7 @@ jobs:
           cargo build -p nsh-cli
           run() { ./target/debug/nsh test "$@" --target windows; }
           run examples/counter
-          for file in combobox-click context-menu copy-selection-windows device dock form gestures hover keymap-defaults links navigation network photos resizable shortcuts storage timers; do
+          for file in clock-pause combobox-click context-menu copy-selection-windows device dock form gestures hover keymap-defaults links navigation network photos resizable shortcuts storage timers; do
             run "examples/gallery/tests/$file.test.tsx"
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance
@@ -232,7 +232,8 @@ jobs:
         run: |
           curl -sSfL -o "$RUNNER_TEMP/llvm-mingw.zip" \
             "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$LLVM_MINGW.zip"
-          unzip -q "$RUNNER_TEMP/llvm-mingw.zip" -d "$RUNNER_TEMP"
+          # Some Windows runner images ship Git Bash without unzip; 7-Zip is on all of them.
+          7z x -y -bd -o"$RUNNER_TEMP" "$RUNNER_TEMP/llvm-mingw.zip" > /dev/null
           m="$(cygpath -m "$RUNNER_TEMP/$LLVM_MINGW")"
           echo "$m/bin" >> "$GITHUB_PATH"
           {

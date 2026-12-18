@@ -10,33 +10,12 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
-dependencies = [
- "crypto-common 0.1.7",
- "generic-array",
-]
-
-[[package]]
-name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
- "inout 0.2.5",
-]
-
-[[package]]
-name = "aes"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac1f845298e95f983ff1944b728ae08b8cebab80d684f0a832ed0fc74dfa27e2"
-dependencies = [
- "cfg-if",
- "cipher 0.4.4",
- "cpufeatures 0.2.17",
+ "inout",
 ]
 
 [[package]]
@@ -45,23 +24,9 @@ version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35f0f96ce78e38c3dc6d8948aa8163d06385be74000f3c7a95bf1eef35d3ea32"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
-]
-
-[[package]]
-name = "aes-gcm"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
-dependencies = [
- "aead 0.5.2",
- "aes 0.8.3",
- "cipher 0.4.4",
- "ctr 0.9.2",
- "ghash 0.5.1",
- "subtle",
 ]
 
 [[package]]
@@ -70,11 +35,12 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
- "aead 0.6.1",
- "cipher 0.5.2",
- "ctr 0.10.1",
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
  "ctutils",
- "ghash 0.6.0",
+ "ghash",
 ]
 
 [[package]]
@@ -83,15 +49,15 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41ac571010bd60765c56085a4f1d412012a9be2663b1a2f2b19b49318653fd0d"
 dependencies = [
- "aes 0.9.3",
+ "aes",
  "const-oid",
 ]
 
 [[package]]
 name = "agent-client-protocol"
-version = "5.6.1"
+version = "5.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2889673b9bc92e57857cb780f5431b684840c78a95a8edaa4afc00293d10dda"
+checksum = "2c4dfa7e2d3e5f1fe28b43dcf5f14c2df1d8117aab9cf126e477d5a66459b04c"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
@@ -107,9 +73,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "5.6.1"
+version = "5.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28022fad62329e9d350c3ddf818b6966b91196ef948e772d9a4d27f441f955f3"
+checksum = "e94c1b11750453da20741440877511fb4e12d1e6c6102b0542d27ba2eca86949"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -117,9 +83,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.22.0"
+version = "1.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "650e76dae0c8d3e772acb35184e6dd4defa0e15e130c96bf4c4586597f1f2d91"
+checksum = "9f90c5b37a9e377e57dc1b4c1a0186186f939d2ed4e46617b193242d047f75c6"
 dependencies = [
  "anyhow",
  "derive_more",
@@ -334,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "apply-patch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -399,7 +365,7 @@ checksum = "fb8421aaa9644a5faf26735f258b669b15f063313ef8f8e2bdb28912a1a6f111"
 dependencies = [
  "enumflags2",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "serde",
  "serde_repr",
  "zbus",
@@ -508,19 +474,6 @@ dependencies = [
  "event-listener-strategy",
  "futures-core",
  "pin-project-lite",
-]
-
-[[package]]
-name = "async-compat"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c97d7ff3c25d6c10d64170c12acaf5d4245e76dece3779c1d92b153a64f11df"
-dependencies = [
- "futures-core",
- "futures-io",
- "once_cell",
- "pin-project-lite",
- "tokio",
 ]
 
 [[package]]
@@ -675,6 +628,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f28d99ec8bfea296261ca1af174f24225171fea9664ba9003cbebee704810528"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "atoi_simd"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3cdb3708a128e559a30fb830e8a77a5022ee6902806925c216658652b452a44"
+dependencies = [
+ "debug_unsafe",
+ "rustversion",
 ]
 
 [[package]]
@@ -933,7 +896,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.11.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -953,7 +916,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.11.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -975,9 +938,9 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34ddef2995421ab6a5c779542c81ee77c115206f4ad9d5a8e05f4ff49716a3dd"
+checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
 dependencies = [
  "bit-vec 0.9.1",
 ]
@@ -1268,6 +1231,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "calamine"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553a225397137420dc7aac65d854e91063d61a311e642b5ab1ab65e4219418cb"
+dependencies = [
+ "atoi_simd",
+ "byteorder",
+ "cfb",
+ "chrono",
+ "codepage",
+ "encoding_rs",
+ "fast-float2",
+ "log",
+ "quick-xml 0.42.0",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "calendrical_calculations"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1366,7 +1348,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
 ]
 
 [[package]]
@@ -1394,6 +1376,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
  "nom 7.1.3",
+]
+
+[[package]]
+name = "cfb"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -1425,7 +1418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher 0.5.2",
+ "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
  "zeroize",
@@ -1437,9 +1430,9 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
- "aead 0.6.1",
+ "aead",
  "chacha20",
- "cipher 0.5.2",
+ "cipher",
  "poly1305",
  "zeroize",
 ]
@@ -1515,23 +1508,13 @@ checksum = "579504560394e388085d0c080ea587dfa5c15f7e251b4d5247d1e1a61d1d6928"
 
 [[package]]
 name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common 0.1.7",
- "inout 0.1.4",
-]
-
-[[package]]
-name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
- "inout 0.2.5",
+ "inout",
 ]
 
 [[package]]
@@ -1605,7 +1588,7 @@ dependencies = [
 [[package]]
 name = "clipboard-rs"
 version = "0.3.5"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "clipboard-win",
  "image",
@@ -1659,6 +1642,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "codepage"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdff162541cd8b79de82e2edcc7eff3a8c2a6dc3d75152636028f96d93de3b26"
+dependencies = [
+ "encoding_rs",
 ]
 
 [[package]]
@@ -2083,7 +2075,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -2157,20 +2149,11 @@ dependencies = [
 
 [[package]]
 name = "ctr"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
-dependencies = [
- "cipher 0.4.4",
-]
-
-[[package]]
-name = "ctr"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
 ]
 
 [[package]]
@@ -2186,7 +2169,7 @@ dependencies = [
 [[package]]
 name = "cua-cursor-motion"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "serde",
 ]
@@ -2194,7 +2177,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-contract"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2205,7 +2188,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-core"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2216,7 +2199,7 @@ dependencies = [
  "cua-driver-contract",
  "fs2",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "icu_normalizer",
@@ -2246,29 +2229,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-driver-sdk"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
-dependencies = [
- "async-trait",
- "core-foundation 0.10.1",
- "cua-cursor-motion",
- "cua-driver-contract",
- "cua-driver-core",
- "cursor-overlay",
- "platform-linux",
- "platform-macos",
- "platform-windows",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "uniffi",
- "uuid",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2277,7 +2237,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 [[package]]
 name = "cursor-overlay"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -2403,6 +2363,12 @@ name = "data-url"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c297a1c74b71ae29df00c3e22dd9534821d60eb9af5a0192823fa2acea70c2a"
+
+[[package]]
+name = "debug_unsafe"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7eed2c4702fa172d1ce21078faa7c5203e69f5394d48cc436d25928394a867a2"
 
 [[package]]
 name = "debugid"
@@ -3240,6 +3206,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-float2"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
+
+[[package]]
 name = "fast-glob"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3891,26 +3863,16 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "ghash"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
-dependencies = [
- "opaque-debug",
- "polyval 0.6.2",
 ]
 
 [[package]]
@@ -3919,7 +3881,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
- "polyval 0.7.3",
+ "polyval",
 ]
 
 [[package]]
@@ -4732,7 +4694,7 @@ dependencies = [
  "bstr",
  "bytes",
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "gix-error",
  "prodash",
  "unicode-normalization",
@@ -5243,12 +5205,6 @@ dependencies = [
  "outref",
  "vsimd",
 ]
-
-[[package]]
-name = "hexf-parse"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hkdf"
@@ -5813,15 +5769,6 @@ dependencies = [
 
 [[package]]
 name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
-name = "inout"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b5cf4372d022092674a83b8febf5865f7a573cc0c5baec5e49c879b6a20978f"
@@ -5911,9 +5858,9 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iroh"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ac5d8330439176254581b6db4bc6f1d947d7cc741fda4e04b96d758addf1db"
+checksum = "b47ccc5094758ea037a2b87086a36f8f1964b64a0088b3e7e01533f290f7b6ad"
 dependencies = [
  "backon",
  "blake3",
@@ -5924,7 +5871,7 @@ dependencies = [
  "derive_more",
  "ed25519-dalek",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "ipnet",
  "iroh-base",
@@ -5961,16 +5908,16 @@ dependencies = [
 
 [[package]]
 name = "iroh-base"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
+checksum = "0129286688a3e9430d7c57fd7e9804e02132b1cb4df3d28f70c465aaf569b5a6"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
  "data-encoding-macro",
  "derive_more",
  "ed25519-dalek",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "n0-error",
  "rand 0.10.3",
  "serde",
@@ -5981,9 +5928,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-dns"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf4ac424ab7e13357c7bff7b6320b865e6ffc2320d726b58d1c8162f52a1406"
+checksum = "2f8e73718589963ca7b990c12607742b3c49898acd76daa2a0d601e492c575ab"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -6039,9 +5986,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-relay"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef6e9c979c78b0dadf6a2aac4ff629c4ffb91ec34586275673524248dc72f55"
+checksum = "4fe759bdaf2395995b4ae7411c8a6cd2e80cf52da9bb346cccc743228593d0f6"
 dependencies = [
  "blake3",
  "bytes",
@@ -6050,7 +5997,7 @@ dependencies = [
  "dashmap",
  "data-encoding",
  "derive_more",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -6138,15 +6085,6 @@ name = "itertools"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1c173a5686ce8bfa551b3563d0c2170bf24ca44da99c7ca4bfdab5418c3fe57"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
 dependencies = [
  "either",
 ]
@@ -6381,7 +6319,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -6788,11 +6726,12 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maka-acp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
  "futures-util",
+ "hex",
  "libc",
  "maka-agent-api",
  "maka-agent-facts",
@@ -6800,9 +6739,11 @@ dependencies = [
  "maka-capabilities",
  "maka-host-runtime",
  "maka-plugin-core",
+ "maka-sandbox",
  "maka-settings-native",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -6811,7 +6752,7 @@ dependencies = [
 
 [[package]]
 name = "maka-acp-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dunce",
  "futures-util",
@@ -6838,7 +6779,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jsonschema 0.63.1",
  "maka-agent-facts",
@@ -6860,7 +6801,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-authority"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -6883,7 +6824,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6919,7 +6860,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-facts"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6946,8 +6887,9 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "agent-client-protocol",
  "asyncband",
  "axum",
  "base64 0.23.1",
@@ -6971,6 +6913,7 @@ dependencies = [
  "maka-code-runtime",
  "maka-computer-use",
  "maka-config",
+ "maka-docx-preview",
  "maka-event-log",
  "maka-external-agent",
  "maka-files-native",
@@ -7025,7 +6968,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-ports"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7046,7 +6989,7 @@ dependencies = [
 
 [[package]]
 name = "maka-agent-state"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "maka-agent-facts",
@@ -7072,7 +7015,7 @@ dependencies = [
 
 [[package]]
 name = "maka-app-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libsqlite3-sys",
  "maka-agent-facts",
@@ -7087,12 +7030,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "maka-assistant"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -7108,7 +7052,7 @@ dependencies = [
 
 [[package]]
 name = "maka-background-health"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-facts",
  "maka-capabilities",
@@ -7122,7 +7066,7 @@ dependencies = [
 
 [[package]]
 name = "maka-capabilities"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7152,7 +7096,7 @@ dependencies = [
 
 [[package]]
 name = "maka-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -7240,7 +7184,7 @@ dependencies = [
 
 [[package]]
 name = "maka-code-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -7256,7 +7200,7 @@ dependencies = [
 
 [[package]]
 name = "maka-computer-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7267,12 +7211,10 @@ dependencies = [
  "maka-agent-facts",
  "maka-agent-state",
  "maka-capabilities",
- "maka-code-runtime",
  "maka-computer-use",
  "maka-event-log",
  "maka-fs-tools",
  "maka-host-runtime",
- "maka-js-runtime",
  "maka-plugin-core",
  "maka-sandbox",
  "maka-workspace-api",
@@ -7288,14 +7230,13 @@ dependencies = [
 
 [[package]]
 name = "maka-computer-use"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "core-foundation 0.10.1",
  "cua-driver-contract",
  "cua-driver-core",
- "cua-driver-sdk",
  "cursor-overlay",
  "futures-util",
  "hex",
@@ -7304,12 +7245,10 @@ dependencies = [
  "libc",
  "maka-agent-facts",
  "maka-capabilities",
- "maka-code-runtime",
  "maka-i18n",
  "maka-i18n-build",
- "maka-js-runtime",
  "maka-plugin-core",
- "markdown",
+ "maka-workspace-api",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -7321,7 +7260,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
- "sysinfo",
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
@@ -7331,13 +7269,14 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "uuid",
+ "windows 0.58.0",
  "windows-sys 0.61.2",
- "zstd 0.14.5",
+ "x11rb",
 ]
 
 [[package]]
 name = "maka-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "libc",
@@ -7362,7 +7301,7 @@ dependencies = [
 
 [[package]]
 name = "maka-decisions-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7380,7 +7319,7 @@ dependencies = [
 
 [[package]]
 name = "maka-decisions-api-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -7402,7 +7341,7 @@ dependencies = [
 
 [[package]]
 name = "maka-desktop-shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -7417,6 +7356,7 @@ dependencies = [
  "maka-event-log",
  "maka-host-runtime",
  "maka-network",
+ "maka-process",
  "maka-sandbox",
  "maka-terminal-shell",
  "maka-ui-build",
@@ -7440,12 +7380,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "which 8.0.6",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
+name = "maka-docx-preview"
+version = "0.4.0"
+dependencies = [
+ "quick-xml 0.42.0",
+ "zip",
+]
+
+[[package]]
 name = "maka-eval"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "libc",
@@ -7471,7 +7420,7 @@ dependencies = [
 
 [[package]]
 name = "maka-event-log"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -7504,7 +7453,7 @@ dependencies = [
 
 [[package]]
 name = "maka-external-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -7535,7 +7484,7 @@ dependencies = [
 
 [[package]]
 name = "maka-files-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -7559,12 +7508,14 @@ dependencies = [
 
 [[package]]
 name = "maka-fs-tools"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apply-patch",
  "base64 0.23.1",
+ "calamine",
  "cap-fs-ext",
  "cap-std",
+ "chrono",
  "dunce",
  "flate2",
  "gix",
@@ -7575,6 +7526,7 @@ dependencies = [
  "maka-plugin-core",
  "maka-sandbox",
  "notify",
+ "quick-xml 0.42.0",
  "rustix 1.1.6",
  "schemars 1.2.3",
  "serde",
@@ -7585,11 +7537,12 @@ dependencies = [
  "tokio-util",
  "uuid",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
 name = "maka-goal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "maka-agent-facts",
@@ -7606,7 +7559,7 @@ dependencies = [
 
 [[package]]
 name = "maka-host-js"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7631,12 +7584,12 @@ dependencies = [
 
 [[package]]
 name = "maka-host-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "http-body-util",
  "hyper",
@@ -7670,18 +7623,19 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+ "yamux",
 ]
 
 [[package]]
 name = "maka-host-shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "maka-i18n"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -7691,7 +7645,7 @@ dependencies = [
 
 [[package]]
 name = "maka-i18n-build"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7700,7 +7654,7 @@ dependencies = [
 
 [[package]]
 name = "maka-insights"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-facts",
  "maka-plugin-core",
@@ -7710,7 +7664,7 @@ dependencies = [
 
 [[package]]
 name = "maka-interactions-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-facts",
  "maka-plugin-core",
@@ -7721,7 +7675,7 @@ dependencies = [
 
 [[package]]
 name = "maka-interactions-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7737,10 +7691,12 @@ dependencies = [
 
 [[package]]
 name = "maka-ios-shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "base64 0.23.1",
  "block2 0.6.2",
  "bytes",
+ "cc",
  "core-foundation 0.10.1",
  "dispatch2",
  "futures-util",
@@ -7764,6 +7720,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
  "nsh-platform-apple",
  "nsh-platform-ios",
  "nsh-system-controls",
@@ -7790,7 +7747,7 @@ dependencies = [
 
 [[package]]
 name = "maka-js-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -7811,7 +7768,7 @@ dependencies = [
 
 [[package]]
 name = "maka-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -7829,7 +7786,7 @@ dependencies = [
 
 [[package]]
 name = "maka-mock-ai"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7861,11 +7818,12 @@ dependencies = [
 
 [[package]]
 name = "maka-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-util",
+ "h2",
  "hyper",
  "imagesize",
  "jiff 1.0.3",
@@ -7894,7 +7852,7 @@ dependencies = [
 
 [[package]]
 name = "maka-network"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7920,7 +7878,7 @@ dependencies = [
 
 [[package]]
 name = "maka-notes-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-plugin-core",
  "schemars 1.2.3",
@@ -7930,7 +7888,7 @@ dependencies = [
 
 [[package]]
 name = "maka-notes-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apply-patch",
  "base64 0.23.1",
@@ -7951,7 +7909,7 @@ dependencies = [
 
 [[package]]
 name = "maka-operation-id"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "sha2 0.11.2",
@@ -7959,7 +7917,7 @@ dependencies = [
 
 [[package]]
 name = "maka-packages"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cap-fs-ext",
@@ -7978,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "maka-plugin-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7997,7 +7955,7 @@ dependencies = [
 
 [[package]]
 name = "maka-presentation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-facts",
  "maka-plugin-core",
@@ -8010,7 +7968,7 @@ dependencies = [
 
 [[package]]
 name = "maka-process"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "dirs 7.0.0",
@@ -8038,7 +7996,7 @@ dependencies = [
 
 [[package]]
 name = "maka-processes-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -8070,7 +8028,7 @@ dependencies = [
 
 [[package]]
 name = "maka-product-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-acp-native",
@@ -8100,7 +8058,7 @@ dependencies = [
 
 [[package]]
 name = "maka-provider-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "proptest",
@@ -8111,7 +8069,7 @@ dependencies = [
 
 [[package]]
 name = "maka-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -8135,7 +8093,7 @@ dependencies = [
 
 [[package]]
 name = "maka-python-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -8152,7 +8110,7 @@ dependencies = [
 
 [[package]]
 name = "maka-remote-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -8181,12 +8139,12 @@ dependencies = [
 
 [[package]]
 name = "maka-remote-pairing"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
  "gethostname",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "hmac 0.13.0",
  "rustls-pki-types",
@@ -8201,7 +8159,7 @@ dependencies = [
 
 [[package]]
 name = "maka-remote-transport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "flate2",
@@ -8217,6 +8175,7 @@ dependencies = [
  "maka-host-runtime",
  "maka-packages",
  "maka-remote-pairing",
+ "netdev",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -8224,6 +8183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",
@@ -8239,7 +8199,7 @@ dependencies = [
 
 [[package]]
 name = "maka-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -8265,7 +8225,7 @@ dependencies = [
 
 [[package]]
 name = "maka-scheduler"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff 1.0.3",
  "maka-agent-facts",
@@ -8279,7 +8239,7 @@ dependencies = [
 
 [[package]]
 name = "maka-schema"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-api",
  "maka-agent-facts",
@@ -8301,11 +8261,11 @@ dependencies = [
 
 [[package]]
 name = "maka-server-web"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "maka-session-import"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "dunce",
@@ -8331,7 +8291,7 @@ dependencies = [
 
 [[package]]
 name = "maka-session-state"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8340,7 +8300,7 @@ dependencies = [
 
 [[package]]
 name = "maka-session-title"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-facts",
  "maka-agent-ports",
@@ -8349,7 +8309,7 @@ dependencies = [
 
 [[package]]
 name = "maka-settings-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -8385,7 +8345,7 @@ dependencies = [
 
 [[package]]
 name = "maka-skills"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "libc",
@@ -8405,7 +8365,7 @@ dependencies = [
 
 [[package]]
 name = "maka-skills-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-api",
  "maka-agent-facts",
@@ -8419,7 +8379,7 @@ dependencies = [
 
 [[package]]
 name = "maka-skills-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -8454,7 +8414,7 @@ dependencies = [
 
 [[package]]
 name = "maka-terminal-shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -8483,7 +8443,7 @@ dependencies = [
 
 [[package]]
 name = "maka-tool-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jsonschema 0.63.1",
  "maka-agent-facts",
@@ -8499,7 +8459,7 @@ dependencies = [
 
 [[package]]
 name = "maka-tools"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "maka-agent-facts",
@@ -8521,7 +8481,7 @@ dependencies = [
 
 [[package]]
 name = "maka-transport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-event-log",
  "maka-host-runtime",
@@ -8531,7 +8491,7 @@ dependencies = [
 
 [[package]]
 name = "maka-ui-build"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "hex",
@@ -8547,7 +8507,7 @@ dependencies = [
 
 [[package]]
 name = "maka-ui-support"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -8565,17 +8525,19 @@ dependencies = [
 
 [[package]]
 name = "maka-updater"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "futures-util",
  "libc",
  "maka-event-log",
  "maka-host-runtime",
+ "maka-i18n",
  "maka-network",
  "maka-wsl-bridge",
  "nsh-updater",
  "reqwest",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
@@ -8590,7 +8552,7 @@ dependencies = [
 
 [[package]]
 name = "maka-web"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dom_smoothie",
  "encoding_rs",
@@ -8618,7 +8580,7 @@ dependencies = [
 
 [[package]]
 name = "maka-web-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-plugin-core",
  "maka-sandbox",
@@ -8630,7 +8592,7 @@ dependencies = [
 
 [[package]]
 name = "maka-workbench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cc",
@@ -8685,7 +8647,7 @@ dependencies = [
 
 [[package]]
 name = "maka-workspace-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maka-agent-api",
  "maka-agent-facts",
@@ -8704,7 +8666,7 @@ dependencies = [
 
 [[package]]
 name = "maka-workspace-support"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cap-std",
  "maka-agent-api",
@@ -8720,7 +8682,7 @@ dependencies = [
 
 [[package]]
 name = "maka-wsl-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8967,7 +8929,7 @@ dependencies = [
  "ahash",
  "bytecount",
  "fancy-regex 0.20.2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itoa",
@@ -9176,27 +9138,39 @@ dependencies = [
 
 [[package]]
 name = "naga"
-version = "29.0.4"
+version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df"
+checksum = "fd0dd362bf26c0ffdd143df6da66a25d287e196eff482f117771010b207ad163"
 dependencies = [
  "arrayvec",
- "bit-set 0.9.1",
+ "bit-set 0.10.0",
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
  "codespan-reporting",
  "half",
- "hashbrown 0.16.1",
- "hexf-parse",
+ "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "libm",
  "log",
+ "naga-types",
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
  "thiserror 2.0.21",
  "unicode-ident",
+]
+
+[[package]]
+name = "naga-types"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
+dependencies = [
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "rustc-hash 1.1.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9224,9 +9198,9 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "netdev"
-version = "0.47.0"
+version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98a4d13f8061600697d721c5fd45262aba533a7d4a7670e7c64fd02d68e4a9fb"
+checksum = "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9295,9 +9269,9 @@ dependencies = [
 
 [[package]]
 name = "netwatch"
-version = "0.20.2"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acf7a1ca9205d7c1fc9a1595193a8cbaa7537b4a07dca93c6ae3de7c8d0e597"
+checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -9398,7 +9372,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 [[package]]
 name = "nom"
 version = "1.2.4"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 
 [[package]]
 name = "nom"
@@ -9433,9 +9407,9 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "noq"
-version = "1.5.0"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c2cf8bf3b78c2684a8485782c3357344416f264050f8d08a06c45c4642d87a2"
+checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -9455,16 +9429,16 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.5.0"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afb15c81d1f9b529d0c1f5095ee2e799eca9f361aa5f712424e758ce90f825d3"
+checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
- "aes-gcm 0.10.3",
+ "aes-gcm",
  "aws-lc-rs",
  "bytes",
  "derive_more",
  "enum-assoc",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "identity-hash",
  "lru-slab",
  "rand 0.10.3",
@@ -9475,7 +9449,6 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "slab",
- "sorted-index-buffer",
  "thiserror 2.0.21",
  "tinyvec",
  "tracing",
@@ -9484,9 +9457,9 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.5.0"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716df6621d528211d75608903c0dd54bee78745444cdcbb791bcfbc55717a29f"
+checksum = "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -9535,7 +9508,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -9549,6 +9522,8 @@ dependencies = [
  "ratex-parser",
  "ratex-types",
  "regex",
+ "regex-cursor",
+ "regex-syntax",
  "ropey",
  "rustc-hash 2.1.3",
  "serde",
@@ -9565,7 +9540,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -9595,7 +9570,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -9622,7 +9597,6 @@ dependencies = [
  "sha2 0.11.2",
  "simplecss",
  "skrifa 0.44.0",
- "slab",
  "taffy",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -9636,7 +9610,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -9657,8 +9631,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-extra"
+version = "0.9.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "ndk-context",
+ "nsh-core",
+ "nsh-platform-android",
+ "nsh-platform-apple",
+ "nsh-platform-ios",
+ "nsh-platform-macos",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-ui-kit",
+ "tokio",
+ "url",
+ "wasm-bindgen",
+ "web-sys",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "nsh-i18n"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "jiff-tzdb 1.0.0",
  "rust-i18n-support",
@@ -9667,10 +9667,11 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
+ "icu_normalizer",
  "libc",
  "log",
  "nsh-core",
@@ -9680,18 +9681,18 @@ dependencies = [
  "quickjs-jit-stdlib",
  "rustc-hash 2.1.3",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "nsh-macros"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -9703,7 +9704,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -9716,7 +9717,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -9733,7 +9734,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -9749,6 +9750,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "objc2-image-io",
+ "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
  "rustc-hash 2.1.3",
  "serde_json",
@@ -9757,7 +9759,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-ios"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9784,7 +9786,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "gdk4-x11",
@@ -9804,7 +9806,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -9825,6 +9827,7 @@ dependencies = [
  "objc2-image-io",
  "objc2-io-kit",
  "objc2-io-surface",
+ "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "rustc-hash 2.1.3",
  "serde_json",
@@ -9833,7 +9836,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -9851,7 +9854,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -9874,8 +9877,6 @@ dependencies = [
 [[package]]
 name = "nsh-system-controls"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a7f5b2ee99e12ae4538a0515a480a1f5374fa1c2b2fea6cb356ef822268483f"
 dependencies = [
  "block2 0.6.2",
  "chrono",
@@ -9892,7 +9893,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-terminal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9904,7 +9905,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -9917,11 +9918,12 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "nsh-package",
  "semver",
  "serde",
  "serde_json",
@@ -9930,15 +9932,6 @@ dependencies = [
  "thiserror 2.0.21",
  "zip",
  "zstd 0.14.5",
-]
-
-[[package]]
-name = "ntapi"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
-dependencies = [
- "winapi",
 ]
 
 [[package]]
@@ -10249,7 +10242,7 @@ dependencies = [
  "block2 0.5.1",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
- "objc2-metal",
+ "objc2-metal 0.2.2",
 ]
 
 [[package]]
@@ -10383,6 +10376,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+]
+
+[[package]]
 name = "objc2-quartz-core"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10392,7 +10398,7 @@ dependencies = [
  "block2 0.5.1",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
- "objc2-metal",
+ "objc2-metal 0.2.2",
 ]
 
 [[package]]
@@ -10405,7 +10411,9 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
 ]
 
 [[package]]
@@ -10529,12 +10537,6 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[package]]
-name = "opaque-debug"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "open"
@@ -11629,7 +11631,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "platform-linux"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -11638,7 +11640,7 @@ dependencies = [
  "atspi-connection",
  "base64 0.22.1",
  "bitflags 2.13.2",
- "clipboard-rs 0.3.5 (git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd)",
+ "clipboard-rs 0.3.5 (git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581)",
  "crossbeam-channel",
  "cua-driver-contract",
  "cua-driver-core",
@@ -11675,7 +11677,7 @@ dependencies = [
 [[package]]
 name = "platform-macos"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11687,9 +11689,10 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
+ "dispatch2",
  "foreign-types 0.5.0",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "image",
  "libc",
  "mach2",
@@ -11714,7 +11717,7 @@ dependencies = [
 [[package]]
 name = "platform-windows"
 version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11723,7 +11726,7 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "image",
  "serde",
  "serde_json",
@@ -11815,7 +11818,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.1",
- "universal-hash 0.6.1",
+ "universal-hash",
 ]
 
 [[package]]
@@ -11829,25 +11832,13 @@ dependencies = [
 
 [[package]]
 name = "polyval"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "opaque-debug",
- "universal-hash 0.5.1",
-]
-
-[[package]]
-name = "polyval"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
 dependencies = [
  "cpubits",
  "cpufeatures 0.3.1",
- "universal-hash 0.6.1",
+ "universal-hash",
 ]
 
 [[package]]
@@ -12155,6 +12146,7 @@ version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
+ "encoding_rs",
  "memchr",
 ]
 
@@ -12202,8 +12194,8 @@ version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3ad9800d6824112e3d1032078c8e8bcabc47870bbedc858ef6b6fae12de3070"
 dependencies = [
- "aes 0.9.3",
- "aes-gcm 0.11.1",
+ "aes",
+ "aes-gcm",
  "aes-kw",
  "base64-simd",
  "brotli 9.1.3",
@@ -12213,7 +12205,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "cshake",
- "ctr 0.10.1",
+ "ctr",
  "ctutils",
  "der",
  "ecdsa",
@@ -12293,7 +12285,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.3",
  "rand_pcg",
@@ -12361,9 +12353,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radium"
@@ -12409,7 +12401,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -12812,6 +12804,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-cursor"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0497c781d2f982ae8284d2932aee6a877e58a4541daa5e8fadc18cc75c23a61d"
+dependencies = [
+ "log",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "ropey",
+]
+
+[[package]]
 name = "regex-lite"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12899,6 +12904,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -14063,10 +14069,10 @@ version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5107b24b91445dd2aa449a258a1807b63240942157292354dc5bfdbeb8bc6db8"
 dependencies = [
- "aes 0.9.3",
+ "aes",
  "cbc",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hkdf 0.13.0",
  "hybrid-array",
  "num",
@@ -14647,12 +14653,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "sorted-index-buffer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
 
 [[package]]
 name = "sourcemap"
@@ -15251,20 +15251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sysinfo"
-version = "0.40.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
-dependencies = [
- "libc",
- "memchr",
- "ntapi",
- "objc2-core-foundation",
- "objc2-io-kit",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "system-configuration"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15349,7 +15335,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -15697,27 +15683,30 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls-acme"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14303ebe76ff697adc251341c800c56e7a6a15c53dcd6e45986dbc291e2ae9a4"
+checksum = "e2e2a210c9601ec39aded15a23beba9b2a7be8a41b6615798a20892cac3562e8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "futures",
- "log",
+ "futures-core",
+ "n0-future",
  "num-bigint 0.4.8",
  "pem",
- "proc-macro2",
  "rcgen",
  "reqwest",
  "ring",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "url",
  "webpki-roots 1.0.11",
  "x509-parser",
 ]
@@ -15818,7 +15807,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "httparse",
  "rand 0.10.3",
@@ -16395,7 +16384,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0ef62e69762fbb9386dcb6c87cd3dd05d525fa8a3a579a290892e60ddbda47e"
 dependencies = [
  "anyhow",
- "async-compat",
  "bytes",
  "once_cell",
  "static_assertions",
@@ -16466,16 +16454,6 @@ dependencies = [
  "textwrap",
  "uniffi_meta",
  "weedle2",
-]
-
-[[package]]
-name = "universal-hash"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
-dependencies = [
- "crypto-common 0.1.7",
- "subtle",
 ]
 
 [[package]]
@@ -16648,7 +16626,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "rand 0.10.3",
  "serde_core",
@@ -18116,7 +18094,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "git+https://github.com/maka-agent/cua?rev=360b11d03a14404e039d84aa9a606eae1e4c36dd#360b11d03a14404e039d84aa9a606eae1e4c36dd"
+source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -18335,7 +18313,7 @@ dependencies = [
  "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indexmap 2.14.2",
  "libc",
  "memchr",

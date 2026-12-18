@@ -157,7 +157,6 @@ function Fixture() {
       decline: unexpected,
       dismiss: unexpected,
     },
-    computerAccess: { snapshot: () => ({ entries: [] }), stop: unexpected },
     checklist: {
       read: unexpected,
       async watch() {

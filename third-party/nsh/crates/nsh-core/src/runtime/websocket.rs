@@ -288,7 +288,7 @@ impl WebSocket {
             )
             .with_code(codes::UNAVAILABLE));
         };
-        let parsed = url::Url::parse(&url)
+        let parsed = crate::url_host::ParsedUrl::parse(&url)
             .map_err(|error| JsError::Type(format!("invalid WebSocket URL: {error}")))?;
         if !matches!(parsed.scheme(), "ws" | "wss")
             || parsed.host_str().is_none()

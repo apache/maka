@@ -33,10 +33,25 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { afterKeyword, search } from '../../shared/quick-search';
 import {
-  expandLink,
-  librarySearchTerms,
+  compactLinkPreview,
+  compactSnippetPreview,
+  createPendingEditQueue,
+  expandSafeLink,
+  expandSnippet,
+  hasSnippetPlaceholders,
   isTemplate,
+  libraryItemActions,
+  librarySearchTerms,
+  linkDirectKeywords,
+  linkFallbacks,
+  linkIdFromScopeId,
+  linkInlineScopes,
+  linkScopeId,
+  linkScopeTriggers,
   parseLibrary,
+  scopedLinkQuery,
+  snippetPreview,
+  websiteUrl,
   type LibraryItem,
   type LibraryKind,
 } from './library';
@@ -51,6 +66,7 @@ const linkKeywords = () => localizedKeywords(['link', 'links'], 'launcher.keywor
 function createLibrary(): Library {
   const items = signal<readonly LibraryItem[] | null>(null);
   const failure = signal<unknown>(null);
+  const pendingEdit = createPendingEditQueue();
   runQuickLibraryStorageOp(() => Storage.getItem(KEY)).then(
     (stored) => {
       try {
@@ -64,6 +80,8 @@ function createLibrary(): Library {
   return {
     items,
     failure,
+    requestEdit: pendingEdit.request,
+    takePendingEdit: pendingEdit.take,
     save(next) {
       const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
       items.set(owned);
@@ -87,8 +105,6 @@ function createLibrary(): Library {
   };
 }
 
-const preview = (value: string) => value.replace(/\s+/g, ' ').slice(0, 120);
-
 function entry(kind: LibraryKind): QuickEntry {
   switch (kind) {
     case 'link':
@@ -105,53 +121,150 @@ function entry(kind: LibraryKind): QuickEntry {
 
 function LibraryTool(props: { input: QuickToolInput; library: Library; kind: LibraryKind }) {
   const { input, library, kind } = props;
+  const open = (url: string) => {
+    const safe = websiteUrl(url);
+    if (safe === null) {
+      input.report(new Error(tr('The link could not be opened')));
+      return;
+    }
+    void openUrl(safe).then(({ opened }) => {
+      if (opened) input.close();
+      else input.report(new Error(tr('The link could not be opened')));
+    }, input.report);
+  };
+  const copyAndClose = async (text: string) => {
+    try {
+      if ((await Clipboard.writeText(text)) === 'failed') {
+        input.report(new Error(tr('Could not copy to the clipboard.')));
+        return;
+      }
+      input.close();
+    } catch (reason) {
+      input.report(reason);
+    }
+  };
+  const copySnippet = (value: string) => {
+    void expandSnippet(value, { clipboard: () => Clipboard.readText() }).then(
+      copyAndClose,
+      input.report,
+    );
+  };
+  const editItem = (item: LibraryItem) => {
+    const clear = library.requestEdit(item.id, kind);
+    try {
+      input.openSettings();
+    } catch (reason) {
+      clear();
+      input.report(reason);
+      return;
+    }
+    queueMicrotask(clear);
+  };
+  const deleteItem = (item: LibraryItem) => {
+    const current = library.items();
+    if (!current) return;
+    library.save(current.filter((other) => other.id !== item.id));
+  };
+  const itemActions = (item: LibraryItem, expandedUrl?: string) => async () =>
+    libraryItemActions(item, {
+      expandedUrl,
+      labels: {
+        copyUrl: tr('Copy URL'),
+        copyRawTemplate: tr('Copy raw template'),
+        edit: tr('Edit'),
+        remove: tr('Delete'),
+        confirmDelete: tr('Delete “{title}”?', { title: item.name }),
+      },
+      handlers: {
+        copyUrl: (url) => void copyAndClose(url),
+        copyRaw: (raw) => void copyAndClose(raw),
+        onEdit: editItem,
+        onDelete: deleteItem,
+      },
+    });
+  const activeLinkItem = computed((): LibraryItem | null => {
+    if (kind !== 'link') return null;
+    const id = linkIdFromScopeId(input.activeEntry());
+    if (id === null) return null;
+    const found = library.items()?.find((item) => item.id === id && isTemplate(item));
+    return found && websiteUrl(found.value) !== null ? found : null;
+  });
   const items = computed((): QuickItem[] => {
     const all = library.items();
     if (!all) return [];
+    const activeTarget = activeLinkItem();
+    if (activeTarget !== null) {
+      const term = scopedLinkQuery(activeTarget, input.query());
+      if (!term) return [];
+      const expanded = expandSafeLink(activeTarget.value, term);
+      if (expanded === null) return [];
+      return [
+        {
+          id: activeTarget.id,
+          title: `${activeTarget.name}: ${term}`,
+          detail: compactLinkPreview(expanded),
+          icon: 'link',
+          source: tr('Search engine'),
+          action: tr('Search'),
+          match: 0,
+          remembered: true,
+          actions: itemActions(activeTarget, expanded),
+          run: () => open(expanded),
+        },
+      ];
+    }
     const own = all.filter((item) => item.kind === kind);
     const query = input.query();
     const command = entry(kind);
     const scoped = afterKeyword(query, command.keywords);
     const matches = search(own, query, command.keywords, (item) => librarySearchTerms(item), true);
-    const open = (url: string) =>
-      void openUrl(url).then(({ opened }) => {
-        if (opened) input.close();
-        else input.report(new Error(tr('The link could not be opened')));
-      }, input.report);
     const rows = matches.map(({ item, match }): QuickItem => {
-      const engine = kind === 'link' && isTemplate(item);
+      const engine = isTemplate(item);
+      const trigger = engine ? linkScopeTriggers(item).triggers[0] : undefined;
       return {
         id: item.id,
         title: item.name,
-        detail: preview(item.value),
+        detail:
+          kind === 'link' ? compactLinkPreview(item.value) : compactSnippetPreview(item.value),
+        badge: trigger,
         match,
         remembered: true,
         icon: command.icon,
         source: engine ? tr('Search engine') : command.title,
-        action: kind === 'snippet' ? tr('Copy and close') : engine ? tr('Search') : tr('Open'),
+        action:
+          kind === 'snippet'
+            ? hasSnippetPlaceholders(item.value)
+              ? tr('Copy expanded')
+              : tr('Copy and close')
+            : engine
+              ? tr('Search')
+              : tr('Open'),
+        actions: itemActions(item),
         run: () => {
-          if (kind === 'snippet')
-            void Clipboard.writeText(item.value).then(input.close, input.report);
-          else if (engine) input.enter(command.id, item.name + ' ');
+          if (kind === 'snippet') copySnippet(item.value);
+          else if (engine) input.enter(linkScopeId(item.id), '');
           else open(item.value);
         },
       };
     });
     if (kind === 'link') {
       for (const item of own.filter(isTemplate)) {
-        const text = afterKeyword(scoped ?? query, [item.name]);
-        if (text)
-          rows.unshift({
-            id: item.id,
-            title: item.name + ': ' + text,
-            detail: preview(expandLink(item.value, text)),
-            icon: 'link',
-            source: tr('Search engine'),
-            action: tr('Open'),
-            match: 0,
-            remembered: true,
-            run: () => open(expandLink(item.value, text)),
-          });
+        const text = afterKeyword(scoped ?? query, linkDirectKeywords(item));
+        if (!text) continue;
+        const expanded = expandSafeLink(item.value, text);
+        if (expanded === null) continue;
+        rows.unshift({
+          id: item.id,
+          title: item.name + ': ' + text,
+          detail: compactLinkPreview(expanded),
+          icon: 'link',
+          source: tr('Search engine'),
+          action: tr('Open'),
+          match: 0,
+          remembered: true,
+          actions: itemActions(item, expanded),
+          run: () => open(expanded),
+        });
       }
     }
     return rows;
@@ -159,14 +272,27 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
   input.attach({
     items,
     entries: () => [entry(kind)],
-    ...(kind === 'snippet'
+    ...(kind === 'link'
       ? {
+          scopes: () => linkInlineScopes(library.items() ?? []),
+          emptyMessage: () => {
+            const target = activeLinkItem();
+            return target ? tr('Type a query to search {name}', { name: target.name }) : '';
+          },
+          fallbacks: (query: string) =>
+            linkFallbacks(library.items() ?? [], query, open, linkKeywords()),
+        }
+      : {
           preview: (id: string) => {
             const item = library.items()?.find((other) => other.id === id && other.kind === kind);
-            return item ? { text: item.value, fields: [] } : undefined;
+            return item
+              ? snippetPreview(item.value, {
+                  preview: tr('Preview'),
+                  placeholders: tr('Placeholders'),
+                })
+              : undefined;
           },
-        }
-      : {}),
+        }),
   });
   return null;
 }

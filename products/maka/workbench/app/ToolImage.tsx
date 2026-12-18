@@ -67,7 +67,7 @@ export function ToolImage(props: {
   );
 }
 
-function toolImageRead(
+export function toolImageRead(
   sessionId: string,
   through: number,
   ref: { position: HistoryRowAddress; image?: number },

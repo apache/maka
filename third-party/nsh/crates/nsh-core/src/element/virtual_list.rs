@@ -20,7 +20,7 @@ use super::{
 use crate::{
     CellSlot, Command, EventKind, EventPayload, ListContentStyle, ListViewport, PayloadValue, Prop,
     Tag, Viewability,
-    geometry::{Percentage, Points},
+    geometry::{Percentage, Points, Size},
 };
 
 crate::static_reactive!(ListContentStyle: ListContentStyle);
@@ -189,6 +189,26 @@ pub(crate) type SeparatorFn = Rc<dyn Fn() -> AnyElement>;
 /// The rows' identities, hashed, read in a binding.
 pub(crate) type KeysFn = Rc<dyn Fn() -> Rc<[u64]>>;
 
+/// One row's identity, hashed, read in place by index without cloning or
+/// hashing every row up front ([`List::key_at`]).
+pub(crate) type KeyAtFn = Rc<dyn Fn(usize) -> u64>;
+
+/// How a component's own list identifies its rows.
+#[derive(Clone)]
+pub(crate) enum ListKeys {
+    /// Every row's key hashed up front ([`List::keys`]).
+    All(KeysFn),
+    /// One row's key hashed on demand by index ([`List::key_at`]).
+    At(KeyAtFn),
+}
+
+#[inline]
+fn hash_key<K: Hash>(key: K) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// A list of the component's own rows, as a view makes it.
 #[derive(Clone)]
 pub(crate) struct VirtualListEl {
@@ -198,7 +218,7 @@ pub(crate) struct VirtualListEl {
     pub(crate) row: RowFn,
     /// The rows' identities, for splices (rows keep their cells and sizes
     /// when rows are added or removed before them).
-    pub(crate) keys: Option<KeysFn>,
+    pub(crate) keys: Option<ListKeys>,
     /// Between rows (after each row but the last; before it, inverted).
     pub(crate) separator: Option<SeparatorFn>,
     /// Where the list scrolls before the first frame.
@@ -245,19 +265,6 @@ pub fn list<R: IntoElement>(
     List(node)
 }
 
-/// The old name of [`list`].
-#[deprecated(since = "0.9.0", note = "renamed to `list`, matching TSX `<List>`")]
-pub fn virtual_list<R: IntoElement>(
-    count: impl IntoReactive<usize>,
-    row: impl Fn(Position) -> R + 'static,
-) -> List {
-    list(count, row)
-}
-
-/// The old name of [`List`].
-#[deprecated(since = "0.9.0", note = "renamed to `List`, matching TSX `<List>`")]
-pub type VirtualList = List;
-
 /// One of a list's own cells (header, footer, empty) holding `content`.
 fn extra_cell(slot: CellSlot, key: &'static str, content: AnyElement) -> ElNode {
     let mut cell = ElNode::new(Tag::Cell);
@@ -303,20 +310,28 @@ impl List {
     /// The rows' identities, in order (any hashable id per row), read in a
     /// binding:
     /// `.keys(move || rows.with(|r| r.iter().map(|r| r.id).collect::<Vec<_>>()))`.
+    ///
+    /// Replaces any earlier [`Self::keys`] or [`Self::key_at`]. For large
+    /// lists, prefer [`Self::key_at`] to avoid cloning and hashing every row.
     pub fn keys<K: Hash, I: IntoIterator<Item = K>>(
         mut self,
         keys: impl Fn() -> I + 'static,
     ) -> Self {
-        self.list().keys = Some(Rc::new(move || {
-            keys()
-                .into_iter()
-                .map(|k| {
-                    let mut h = rustc_hash::FxHasher::default();
-                    k.hash(&mut h);
-                    h.finish()
-                })
-                .collect()
-        }));
+        self.list().keys = Some(ListKeys::All(Rc::new(move || {
+            keys().into_iter().map(hash_key).collect()
+        })));
+        self
+    }
+
+    /// The identity of row `index` (any hashable id), read in place without
+    /// cloning or hashing every row up front:
+    /// `.key_at(move |i| rows.with(|r| r[i].id))`.
+    ///
+    /// Prefer this over [`Self::keys`] for large lists: only the live rows
+    /// and the rows around them are read when the list changes. Replaces any
+    /// earlier [`Self::keys`] or [`Self::key_at`].
+    pub fn key_at<K: Hash>(mut self, key: impl Fn(usize) -> K + 'static) -> Self {
+        self.list().keys = Some(ListKeys::At(Rc::new(move |i| hash_key(key(i)))));
         self
     }
 
@@ -436,6 +451,16 @@ impl List {
         )
     }
 
+    /// The list's laid-out content size changed (in points; TS:
+    /// `onContentSizeChange`): reported at most once per commit without
+    /// requiring a scroll, after visible rows finish measuring.
+    pub fn on_content_size_change<M>(self, listener: impl IntoListener<Size<Points>, M>) -> Self {
+        self.on(
+            EventKind::ContentSizeChange,
+            events::typed(listener.into_listener(), events::size),
+        )
+    }
+
     /// Scrolled close to the end (load more).
     pub fn on_load_more<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.on(
@@ -468,6 +493,18 @@ impl List {
     pub fn load_more_at_start_threshold(mut self, viewports: f32) -> Self {
         super::host::set(&mut self.0, Prop::LoadMoreAtStartThreshold(viewports));
         self
+    }
+
+    /// Rows came within a few rows past those the list renders, in the
+    /// direction it scrolls (TS: `onPrefetch`): the items in `range` are
+    /// next, so warm their images or parse their text now. Each row once as
+    /// it enters the lookahead; one that leaves and comes back is reported
+    /// again, and a change of the rows starts over.
+    pub fn on_prefetch<M>(self, listener: impl IntoListener<RangeInclusive<usize>, M>) -> Self {
+        self.on(
+            EventKind::Prefetch,
+            events::typed(listener.into_listener(), prefetched),
+        )
     }
 
     /// This list as the rows of a component's `Items` prop named `name`
@@ -556,6 +593,11 @@ fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
         viewable: range("first", "last"),
         previous: range("previousFirst", "previousLast"),
     }))
+}
+
+/// The items of an `onPrefetch` payload.
+fn prefetched(p: &EventPayload) -> Option<Cow<'_, RangeInclusive<usize>>> {
+    viewable_range(p, "first", "last").map(|(f, l)| Cow::Owned(f as usize..=l as usize))
 }
 
 impl ListLayout for List {

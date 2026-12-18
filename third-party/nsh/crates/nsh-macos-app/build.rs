@@ -29,6 +29,18 @@ const PARTS: &[(&str, Option<&str>)] = &[
     ("term", Some("TERM")),
 ];
 
+/// The parts of the feature `nshm`: each module of `nsh-extra`, and
+/// `nsh-icon`.
+const NSHM_PARTS: &[&str] = &[
+    "extra_camera",
+    "extra_location",
+    "extra_photos",
+    "extra_push",
+    "extra_share",
+    "extra_speech",
+    "icon",
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
@@ -39,6 +51,12 @@ fn main() {
             continue;
         }
         println!("cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_{part},_nsh_part_{part}");
+    }
+    // The official nshm (`src/main.rs` `nshm`).
+    if std::env::var_os("CARGO_FEATURE_NSHM").is_some() {
+        for part in NSHM_PARTS {
+            println!("cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_{part},_nsh_part_{part}");
+        }
     }
     // Not exported, as an executable's symbols are by default: a part whose
     // gate points elsewhere then has nothing that keeps it, and

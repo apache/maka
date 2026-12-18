@@ -18,9 +18,22 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { effect, openUrl, untracked, View, Text, platform, reduceMotion } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  openUrl,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   SettingsBody,
   SettingsButton,
@@ -30,7 +43,19 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { Button, C, captionTextStyle, quietFocusStyle, radius, fontWeights } from './ui';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  fontWeights,
+  interactiveTransition,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+} from './ui';
 import { currentLocale, tr } from './locale';
 
 import {
@@ -99,11 +124,52 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
     const locale = currentLocale();
     untracked(() => props.owner.syncCommunity(term, locale));
   });
+  const terminal = platform.idiom === 'terminal';
+  const categories: readonly { key: CommunityPluginCategory; label: () => string }[] = [
+    { key: 'all', label: () => tr('All plugins') },
+    { key: 'quick', label: () => tr('Quick tools') },
+    { key: 'other', label: () => tr('Other plugins') },
+  ];
+  const categoryBarFocused = signal(false);
+  const categoryNodes = new Map<CommunityPluginCategory, ViewRef>();
+  const focusableCategory = () => rovingTabKey(categories, category());
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const selectCategory = (next: CommunityPluginCategory) => {
+    category.set(next);
+    categoryNodes.get(next)?.focus();
+    queueMicrotask(() => {
+      if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
+    });
+  };
+  effect(() => {
+    if (!categoryBarFocused() || hasOpenModalSurface()) return;
+    const opts = { when: 'notEditing' } as const;
+    for (const [stroke, key] of [
+      ['left', 'ArrowLeft'],
+      ['right', 'ArrowRight'],
+      ['home', 'Home'],
+      ['end', 'End'],
+    ] as const) {
+      cleanup(
+        keymap.bind(
+          stroke,
+          () => {
+            const next = nextSettingsTabKey(categories, category(), key);
+            if (next !== null) selectCategory(next as CommunityPluginCategory);
+          },
+          opts,
+        ),
+      );
+    }
+  });
   const reload = () => props.owner.reloadCommunity(currentLocale());
   const loadMore = () => props.owner.loadMoreCommunity(currentLocale());
   return (
     <SettingsBody>
-      <View style={{ gap: platform.idiom === 'terminal' ? 0 : 12 }}>
+      <View style={{ gap: terminal ? 0 : 12 }}>
         <View
           style={{
             flexDirection: 'row',
@@ -127,35 +193,62 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           />
         </View>
         <View
+          role="tablist"
+          accessibilityLabel={tr('Categories')}
+          ref={() => {
+            // NSH does not dispatch onFocusOut when a focused subtree unmounts.
+            cleanup(() => categoryBarFocused.set(false));
+          }}
+          onFocusIn={() => categoryBarFocused.set(true)}
+          onFocusOut={() => categoryBarFocused.set(false)}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: settingsInset,
-            columnGap: 20,
+            gap: terminal ? 4 : 6,
             flexWrap: 'wrap',
           }}
         >
-          <Each<CommunityPluginCategory> of={['all', 'quick', 'other']} key={(value) => value}>
-            {(value) => {
-              const selected = () => category() === value();
-              const label = () =>
-                value() === 'all'
-                  ? tr('All plugins')
-                  : value() === 'quick'
-                    ? tr('Quick tools')
-                    : tr('Other plugins');
+          <Each of={categories} key={(item) => item.key}>
+            {(item) => {
+              const selected = () => category() === item().key;
               return (
                 <Button
-                  accessibilityLabel={label()}
-                  selected={selected()}
-                  onPress={() => category.set(value())}
-                  style={{
-                    paddingHorizontal: 0,
-                    paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
-                    borderBottomWidth: platform.idiom === 'terminal' ? 0 : 2,
-                    borderBottomColor: selected() ? C.text : 'transparent',
+                  role="tab"
+                  ref={(node) => {
+                    const key = item().key;
+                    categoryNodes.set(key, node);
+                    cleanup(() => {
+                      if (categoryNodes.get(key) === node) categoryNodes.delete(key);
+                    });
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusable={focusableCategory() === item().key}
+                  accessibilityLabel={item().label()}
+                  selected={selected()}
+                  onPress={() => selectCategory(item().key)}
+                  style={{
+                    minHeight: terminal ? 16 : 28,
+                    paddingHorizontal: terminal ? 4 : 10,
+                    paddingVertical: terminal ? 0 : 4,
+                    borderRadius: terminal ? 0 : radius(PILL),
+                    backgroundColor: selected()
+                      ? terminal
+                        ? C.cardRaised
+                        : stateLayer('selected')
+                      : 'transparent',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    ...interactiveTransition(),
+                  }}
+                  hoverStyle={
+                    terminal
+                      ? { backgroundColor: selected() ? C.cardRaised : C.raised }
+                      : { backgroundColor: stateLayer(selected() ? 'selected' : 'hover') }
+                  }
+                  activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+                  focusVisibleStyle={
+                    terminal && selected() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                  }
                 >
                   <Text
                     style={{
@@ -164,7 +257,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       fontWeight: fontWeights.medium,
                     }}
                   >
-                    {label()}
+                    {item().label()}
                   </Text>
                 </Button>
               );

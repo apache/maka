@@ -31,10 +31,13 @@ use self::{
         ScheduleAction, SchedulerTracker, SystemWallClock, WallClock, active_window,
     },
 };
-use maka_updater::{AvailableUpdate, BuildInfo, Channel, Progress, StagedUpdate};
+use maka_updater::{
+    AvailableUpdate, BuildInfo, Channel, FetchedReleaseNotes, Progress, StagedUpdate,
+};
 use nsh_engine::{HostChannel, JsonValue};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -81,6 +84,20 @@ pub(crate) struct ScheduledCountdown {
     pub ends_at_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WhatsNewSnapshot {
+    pub current_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    pub should_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
+    pub release_url: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -93,6 +110,15 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
     pub preferences: UpdaterPreferences,
     pub countdown: Option<ScheduledCountdown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whats_new: Option<WhatsNewSnapshot>,
+}
+
+struct CacheableReleaseNotes {
+    version: String,
+    highlights: Option<String>,
+    highlights_localized: Option<BTreeMap<String, String>>,
+    release_url: String,
 }
 
 struct ActiveCountdown {
@@ -192,9 +218,20 @@ type IdleProbeFn = Arc<
         + Sync,
 >;
 
+type ReleaseNotesFetchFn = Arc<
+    dyn Fn(
+            BuildInfo,
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<FetchedReleaseNotes>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct RuntimeHooks {
     clock: Arc<dyn WallClock>,
     is_host_idle: IdleProbeFn,
+    fetch_release_notes: ReleaseNotesFetchFn,
     countdown_duration: Duration,
 }
 
@@ -205,6 +242,13 @@ impl RuntimeHooks {
             is_host_idle: Arc::new(|endpoint, epoch| {
                 Box::pin(async move {
                     maka_updater::is_host_idle(&endpoint, epoch)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+            }),
+            fetch_release_notes: Arc::new(|info, version| {
+                Box::pin(async move {
+                    maka_updater::fetch_release_notes(&info, &version)
                         .await
                         .map_err(|error| error.to_string())
                 })
@@ -316,6 +360,7 @@ pub(crate) struct Controller {
     prefs_notify: Arc<Notify>,
     scheduler_notify: Arc<Notify>,
     persist_lock: tokio::sync::Mutex<()>,
+    notes_fetch_lock: tokio::sync::Mutex<()>,
     downloads: Mutex<DownloadSlot>,
     state: Mutex<State>,
 }
@@ -346,6 +391,7 @@ impl Controller {
             RuntimeHooks::production(),
         );
         if controller.info.channel != Channel::Dev {
+            controller.spawn_seed_first_run_version();
             controller.spawn_background_check_loop();
             controller.spawn_scheduler_loop();
         }
@@ -367,6 +413,7 @@ impl Controller {
     ) -> Arc<Self> {
         let prefs_store = PreferencesStore::load(&data_dir);
         let preferences = prefs_store.preferences();
+        let whats_new = Self::initial_whats_new(&info, &prefs_store);
         let snapshot = Snapshot {
             channel: info.channel,
             current_version: info.version.clone(),
@@ -377,6 +424,7 @@ impl Controller {
             error: None,
             preferences,
             countdown: None,
+            whats_new,
         };
         let (shutdown, _) = watch::channel(false);
         let (refresh_cancel, _) = watch::channel(0u64);
@@ -397,6 +445,7 @@ impl Controller {
             prefs_notify: Arc::new(Notify::new()),
             scheduler_notify: Arc::new(Notify::new()),
             persist_lock: tokio::sync::Mutex::new(()),
+            notes_fetch_lock: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(DownloadSlot {
                 closing: false,
                 active: None,
@@ -414,6 +463,292 @@ impl Controller {
                 countdown_generation: 0,
             }),
         })
+    }
+
+    fn initial_whats_new(
+        info: &BuildInfo,
+        prefs_store: &PreferencesStore,
+    ) -> Option<WhatsNewSnapshot> {
+        if info.channel == Channel::Dev {
+            return None;
+        }
+        let previous = prefs_store.last_seen_version();
+        let upgraded = previous
+            .filter(|prev| maka_updater::is_newer_version(&info.version, prev))
+            .map(str::to_owned);
+        let cached = prefs_store.cached_release_notes(&info.version);
+        let release_url = cached
+            .and_then(|entry| entry.url.clone())
+            .unwrap_or_else(|| maka_updater::release_page_url(info, Some(&info.version)));
+        // Present automatically only when an upgrade carries real user-facing highlights.
+        let should_present = upgraded.is_some() && cached.is_some();
+        Some(WhatsNewSnapshot {
+            current_version: info.version.clone(),
+            should_present,
+            previous_version: upgraded,
+            notes: cached.and_then(|entry| (!entry.notes.is_empty()).then(|| entry.notes.clone())),
+            highlights_localized: cached.and_then(|entry| entry.highlights_localized.clone()),
+            release_url,
+        })
+    }
+
+    fn spawn_seed_first_run_version(self: &Arc<Self>) {
+        if self.info.channel == Channel::Dev {
+            return;
+        }
+        let needs_sync = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let presenting = guard
+                .snapshot
+                .whats_new
+                .as_ref()
+                .is_some_and(|wn| wn.should_present);
+            !presenting
+                && guard
+                    .prefs_store
+                    .plan_mark_version_seen(&self.info.version)
+                    .is_some()
+        };
+        if !needs_sync {
+            return;
+        }
+        let controller = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = controller.seed_first_run_version().await;
+        });
+    }
+
+    pub(crate) async fn seed_first_run_version(&self) -> Result<(), String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(());
+        }
+        let persist_guard = self.persist_lock.lock().await;
+        let plan = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let presenting = guard
+                .snapshot
+                .whats_new
+                .as_ref()
+                .is_some_and(|wn| wn.should_present);
+            if presenting {
+                None
+            } else {
+                guard
+                    .prefs_store
+                    .plan_mark_version_seen(&self.info.version)
+                    .map(|next| (guard.prefs_store.path().to_path_buf(), next))
+            }
+        };
+        if let Some((path, next_state)) = plan {
+            Self::persist_preferences_file(path, next_state.clone()).await?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_store.commit(next_state);
+        }
+        drop(persist_guard);
+        Ok(())
+    }
+
+    pub(crate) async fn dismiss_whats_new(&self) -> Result<Snapshot, String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(self.snapshot());
+        }
+        let persist_guard = self.persist_lock.lock().await;
+        let plan = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .prefs_store
+                .plan_mark_version_seen(&self.info.version)
+                .map(|next| (guard.prefs_store.path().to_path_buf(), next))
+        };
+        if let Some((path, next_state)) = plan {
+            Self::persist_preferences_file(path, next_state.clone()).await?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_store.commit(next_state);
+        }
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(wn) = guard.snapshot.whats_new.as_mut() {
+                wn.should_present = false;
+            }
+            guard.snapshot()
+        };
+        drop(persist_guard);
+        self.emit(&snapshot);
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn cache_release_notes(
+        &self,
+        version: &str,
+        notes: &str,
+        highlights_localized: Option<&BTreeMap<String, String>>,
+        url: Option<&str>,
+    ) -> Result<Snapshot, String> {
+        if self.info.channel == Channel::Dev {
+            return Ok(self.snapshot());
+        }
+        let persist_guard = self.persist_lock.lock().await;
+        let plan = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .prefs_store
+                .plan_cache_release_notes(version, notes, highlights_localized, url)
+                .map(|next| (guard.prefs_store.path().to_path_buf(), next))
+        };
+        let mut changed_current = false;
+        if let Some((path, next_state)) = plan {
+            Self::persist_preferences_file(path, next_state.clone()).await?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_store.commit(next_state);
+            if version == self.info.version
+                && let Some((notes, localized, cached_url)) = guard
+                    .prefs_store
+                    .cached_release_notes(&self.info.version)
+                    .map(|cached| {
+                        (
+                            (!cached.notes.is_empty()).then(|| cached.notes.clone()),
+                            cached.highlights_localized.clone(),
+                            cached.url.clone(),
+                        )
+                    })
+                && let Some(wn) = guard.snapshot.whats_new.as_mut()
+            {
+                wn.notes = notes;
+                wn.highlights_localized = localized;
+                if let Some(cached_url) = cached_url {
+                    wn.release_url = cached_url;
+                }
+                changed_current = true;
+            }
+        }
+        let snapshot = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        drop(persist_guard);
+        if changed_current {
+            self.emit(&snapshot);
+        }
+        Ok(snapshot)
+    }
+
+    fn extract_cacheable_available_notes(
+        &self,
+        available: &AvailableUpdate,
+    ) -> Option<CacheableReleaseNotes> {
+        let highlights = available
+            .highlights
+            .as_deref()
+            .and_then(maka_updater::truncate_release_notes);
+        let highlights_localized = available
+            .highlights_localized
+            .as_ref()
+            .and_then(maka_updater::sanitize_highlights_localized);
+        if highlights.is_none() && highlights_localized.is_none() {
+            return None;
+        }
+        let release_url = available.release_url.clone().unwrap_or_else(|| {
+            maka_updater::release_page_url(&self.info, Some(&available.version))
+        });
+        Some(CacheableReleaseNotes {
+            version: available.version.clone(),
+            highlights,
+            highlights_localized,
+            release_url,
+        })
+    }
+
+    fn spawn_cache_available_notes(self: &Arc<Self>, available: &AvailableUpdate) {
+        if self.info.channel == Channel::Dev {
+            return;
+        }
+        let Some(notes) = self.extract_cacheable_available_notes(available) else {
+            return;
+        };
+        let controller = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = controller
+                .cache_release_notes(
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
+                )
+                .await;
+        });
+    }
+
+    async fn persist_available_notes_before_swap(&self) {
+        if self.info.channel == Channel::Dev {
+            return;
+        }
+        let pending = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .snapshot
+                .available
+                .as_ref()
+                .and_then(|available| self.extract_cacheable_available_notes(available))
+        };
+        if let Some(notes) = pending {
+            let _ = self
+                .cache_release_notes(
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
+                )
+                .await;
+        }
+    }
+
+    pub(crate) async fn load_release_notes(&self) -> Result<Snapshot, String> {
+        let current = self.snapshot();
+        if *self.shutdown.borrow()
+            || self.info.channel == Channel::Dev
+            || current
+                .whats_new
+                .as_ref()
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
+        {
+            return Ok(current);
+        }
+        let mut shutdown = self.shutdown.subscribe();
+        let _fetch_guard = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&closed| closed) => return Ok(self.snapshot()),
+            guard = self.notes_fetch_lock.lock() => guard,
+        };
+        let current = self.snapshot();
+        if *shutdown.borrow()
+            || current
+                .whats_new
+                .as_ref()
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
+        {
+            return Ok(current);
+        }
+        let fetch_future =
+            (self.hooks.fetch_release_notes)(self.info.clone(), self.info.version.clone());
+        let fetched = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&closed| closed) => return Ok(self.snapshot()),
+            result = fetch_future => result?,
+        };
+        let Some(fetched) = fetched else {
+            return Ok(self.snapshot());
+        };
+        if *shutdown.borrow() {
+            return Ok(self.snapshot());
+        }
+        self.cache_release_notes(
+            &fetched.version,
+            &fetched.notes,
+            fetched.highlights_localized.as_ref(),
+            fetched.url.as_deref(),
+        )
+        .await
     }
 
     fn take_pending_background_check(&self) -> bool {
@@ -1051,6 +1386,9 @@ impl Controller {
         }
         let (snapshot, auto_download) =
             self.apply_check_result(result, can_install, user_initiated);
+        if let Some(available) = snapshot.available.as_ref() {
+            self.spawn_cache_available_notes(available);
+        }
         if let Some(available) = auto_download {
             let _ = self.spawn_download(available, user_initiated);
         }
@@ -1449,6 +1787,9 @@ impl Controller {
             let _ = tokio::task::spawn_blocking(move || drop(unused)).await;
             return Ok(snapshot);
         }
+        if let Some(available) = snapshot.available.as_ref() {
+            self.spawn_cache_available_notes(available);
+        }
         self.emit(&snapshot);
         self.scheduler_notify.notify_one();
         if let Some(old_staged) = replaced {
@@ -1535,15 +1876,9 @@ impl Controller {
         self.refresh_cancel
             .send_modify(|generation| *generation += 1);
 
-        // Confirm the staged directory is still intact on disk before stopping the Host.
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        self.persist_available_notes_before_swap().await;
+
+        let staged = self.lock_update(staged).await?;
 
         // Pause Host reconnection before stopping the Host so follow() does not
         // spawn the old Host binary while we swap files; clearing resumes it on failure.
@@ -1556,7 +1891,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1620,6 +1955,17 @@ impl Controller {
         self.emit(&snapshot);
     }
 
+    async fn lock_update(
+        &self,
+        staged: StagedUpdate,
+    ) -> Result<maka_updater::LockedUpdate, String> {
+        staged.lock().await.map_err(|error| {
+            let message = error.to_string();
+            self.set_error(&message);
+            message
+        })
+    }
+
     async fn install_and_restart_scheduled(
         &self,
         staged: StagedUpdate,
@@ -1629,14 +1975,9 @@ impl Controller {
         self.refresh_cancel
             .send_modify(|generation| *generation += 1);
 
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        self.persist_available_notes_before_swap().await;
+
+        let staged = self.lock_update(staged).await?;
 
         self.updating.send_replace(true);
 
@@ -1646,7 +1987,7 @@ impl Controller {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.updating.send_replace(false);
-                self.rollback_busy_scheduled_attempt(staged, version, window_date)
+                self.rollback_busy_scheduled_attempt(staged.unlock(), version, window_date)
                     .await;
                 return Ok(());
             }
@@ -1654,7 +1995,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1667,7 +2008,7 @@ impl Controller {
 
     async fn finish_swap_and_relaunch(
         &self,
-        staged: StagedUpdate,
+        staged: maka_updater::LockedUpdate,
         lease: maka_updater::RootLease,
     ) -> Result<(), String> {
         // Admit the swap only if desktop shutdown has not begun, then move both
@@ -1681,16 +2022,15 @@ impl Controller {
                 "Desktop is exiting; update installation cancelled before file swap.".into(),
             );
         };
-        let new_executable =
-            match maka_updater::finish_with_guard(staged, (lease, swap_guard)).await {
-                Ok(path) => path,
-                Err(error) => {
-                    self.updating.send_replace(false);
-                    let message = error.to_string();
-                    self.set_error(&message);
-                    return Err(message);
-                }
-            };
+        let new_executable = match staged.finish_with_guard((lease, swap_guard)).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.updating.send_replace(false);
+                let message = error.to_string();
+                self.set_error(&message);
+                return Err(message);
+            }
+        };
         if let Err(error) = maka_updater::spawn_restarted_desktop(&new_executable, Some(&self.root))
         {
             self.updating.send_replace(false);

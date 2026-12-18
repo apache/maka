@@ -342,6 +342,19 @@ pub(super) struct BoundStepTools {
     pub(super) config: maka_agent_api::session::ResolvedConfiguration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Finish {
+    Confirmed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupProbe {
+    Confirmed,
+    WorkersPending,
+    Unconfirmed,
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "A driver owns one selected backend; keep the backend value inline"
@@ -815,7 +828,7 @@ impl NativeDriver {
             });
         }
         if matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. })
-            && !catalog.direct_only().names().contains(&tool.call.name)
+            && !catalog.is_direct_only(&tool.call.name)
         {
             return Err(ToolRejection::Unavailable);
         }
@@ -833,25 +846,49 @@ impl NativeDriver {
         .await
         .map(PreparedDispatch::ordinary)
     }
-    pub(super) async fn finish(&self) -> Result<(), RunError> {
-        if !self.original_cleanup_confirmed().await? {
-            return Err(RunError::CleanupUnconfirmed);
+    pub(super) fn is_clean_executor_backend(&self) -> bool {
+        matches!(&self.backend, NativeBackend::Executor(_)) && self.cleanup.confirmed()
+    }
+
+    pub(super) async fn finish(&self, terminal_exit: bool) -> Result<Finish, RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
         }
-        if !self.cleanup.confirmed() {
-            tracing::warn!("Original sources settled after historical cleanup errors");
+        match self.probe_original_cleanup().await? {
+            CleanupProbe::Confirmed => {
+                if !self.cleanup.confirmed() {
+                    tracing::warn!("Original sources settled after historical cleanup errors");
+                }
+                Ok(Finish::Confirmed)
+            }
+            CleanupProbe::WorkersPending if terminal_exit && self.is_clean_executor_backend() => {
+                Ok(Finish::Pending)
+            }
+            CleanupProbe::WorkersPending | CleanupProbe::Unconfirmed => {
+                Err(RunError::CleanupUnconfirmed)
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.coordinator.cancel();
+        }
         self.workers.close();
-        self.workers.wait().await;
         match &self.backend {
-            NativeBackend::Model { model, .. } => model.original_worker_join().await?,
-            NativeBackend::Executor(executor) => {
-                executor.workers.close();
-                executor.workers.wait().await;
+            NativeBackend::Model { model, .. } => {
+                self.workers.wait().await;
+                model.original_worker_join().await?;
             }
+            NativeBackend::Executor(executor) => {
+                // External executors share `self.workers` with child-process teardown,
+                // Host effects, and publications; never block shutdown on a wedged worker.
+                let _ = executor.retire_root_observation().await?;
+                executor.workers.close();
+            }
+        }
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
         }
         Ok(())
     }
@@ -861,6 +898,9 @@ impl NativeDriver {
         signals.extend(self.access.binding_cleanup_signals().await);
         if let Some(external) = self.external_effects.get() {
             signals.extend(external.original_cleanup_signals().await);
+        }
+        if let Some(cells) = self.run_cells() {
+            signals.extend(cells.original_cleanup_signals());
         }
         if self.cleanup_signals_armed.set(()).is_ok() {
             let workers = self.workers.clone();
@@ -886,17 +926,22 @@ impl NativeDriver {
             NativeBackend::Executor(_) => false,
         }
     }
-    pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+    pub(super) async fn probe_original_cleanup(&self) -> Result<CleanupProbe, RunError> {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
             cells.coordinator.cancel();
+            cells.close_original_workers();
         }
-        if let NativeBackend::Executor(executor) = &self.backend {
-            executor.retire_root_observation().await?
+        if let NativeBackend::Executor(executor) = &self.backend
+            && executor.retire_root_observation().await?
+                == super::driver_executor::RootObservation::Deferred
+        {
+            self.workers.close();
+            return Ok(CleanupProbe::WorkersPending);
         }
         self.workers.close();
         if !self.workers.is_empty() {
-            return Ok(false);
+            return Ok(CleanupProbe::WorkersPending);
         }
         let binding = self.access.binding_cleanup_confirmed().await;
         let external = match self.external_effects.get() {
@@ -949,12 +994,17 @@ impl NativeDriver {
         let ordinary = ordinary?;
         let external = external?;
         let backend = backend?;
-        Ok(binding
+        if binding
             && ordinary
             && external
             && backend
             && self.prepared.lock().await.is_empty()
-            && self.workers.is_empty())
+            && self.workers.is_empty()
+        {
+            Ok(CleanupProbe::Confirmed)
+        } else {
+            Ok(CleanupProbe::Unconfirmed)
+        }
     }
     pub(super) fn has_live_resources(&self) -> bool {
         !self.original_effects.is_empty()
@@ -965,7 +1015,7 @@ impl NativeDriver {
             || matches!(&self.backend, NativeBackend::Model { model, .. } if model.original_cleanup.has_retained())
             || self
                 .run_cells()
-                .is_some_and(|cells| !cells.coordinator.is_idle())
+                .is_some_and(|cells| !cells.coordinator.is_idle() || cells.has_original_workers())
     }
 
     pub(super) fn run_cells(&self) -> Option<&Arc<super::driver_cells::RunCells>> {
@@ -993,6 +1043,9 @@ impl DriverPorts for NativeDriver {
             self.resume_after_checkpoint(view, baseline, target).await
         }
         .boxed()
+    }
+    fn external_activation(&self) -> Option<&str> {
+        Some(&self.owner.revision.activation)
     }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
         match &self.backend {
@@ -1591,6 +1644,12 @@ impl DriverPorts for NativeDriver {
             }
             Ok(reply)
         })
+    }
+    fn classify_recovered_operation(
+        &self,
+        reply: &OperationReply,
+    ) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
+        crate::tools::recovered_operation(reply)
     }
     fn cancel_live(&self, run: RunId) {
         if run == self.access.execution().run_id {

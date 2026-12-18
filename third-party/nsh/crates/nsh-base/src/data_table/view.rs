@@ -518,6 +518,11 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                // A custom cell's own cursor (#4971).
+                                .cursor({
+                                    let cursor = dt.cell_cursor;
+                                    move || cursor.get()
+                                })
                                 .on_touch(drag)
                                 .on(EventKind::Press, move |p: &EventPayload| {
                                     if let EventPayload::Press(e) = p {

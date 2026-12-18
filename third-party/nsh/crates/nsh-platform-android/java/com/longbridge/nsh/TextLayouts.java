@@ -42,24 +42,35 @@ final class TextLayouts {
     static volatile File cacheDir;
 
     private static final class Face {
-        final int weight;
+        /** The `wght` axis range, or the one weight of a static face. */
+        final int minWeight, maxWeight;
         final boolean italic;
         final Typeface typeface;
-        /** The font's file, for fallback chains of registered fonts. */
+        /** The font's file, for fallback chains and variable instances. */
         final File file;
 
-        Face(int weight, boolean italic, Typeface typeface, File file) {
-            this.weight = weight;
+        Face(int minWeight, int maxWeight, boolean italic, Typeface typeface, File file) {
+            this.minWeight = minWeight;
+            this.maxWeight = maxWeight;
             this.italic = italic;
             this.typeface = typeface;
             this.file = file;
+        }
+
+        boolean variable() {
+            return minWeight < maxWeight;
+        }
+
+        /** The covered weight nearest to `weight`. */
+        int nearest(int weight) {
+            return Math.max(minWeight, Math.min(maxWeight, weight));
         }
     }
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
     /** Registers a font file; returns an error message, or null. */
-    static String registerFont(String family, byte[] data, int weight, boolean italic) {
+    static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {
             File dir = new File(cacheDir, "nsh-fonts");
             dir.mkdirs();
@@ -75,7 +86,7 @@ final class TextLayouts {
                 for (Face face : faces) {
                     if (file.equals(face.file)) return null;
                 }
-                faces.add(new Face(weight, italic, typeface, file));
+                faces.add(new Face(minWeight, maxWeight, italic, typeface, file));
             }
             // Resolutions made before this font existed are stale.
             synchronized (RESOLVED) {
@@ -118,9 +129,11 @@ final class TextLayouts {
             if (face != null) {
                 Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic);
                 if (chained != null) return chained;
+                int nearest = face.nearest(weight);
+                Typeface typeface = face.variable() ? instance(face, nearest) : face.typeface;
                 // Exact faces are used as is; others are synthesized.
-                if (face.weight == weight && face.italic == italic) return face.typeface;
-                return weighted(face.typeface, face.weight, face.italic, weight, italic);
+                if (nearest == weight && face.italic == italic) return typeface;
+                return weighted(typeface, nearest, face.italic, weight, italic);
             }
             Typeface base = installed(names.get(i));
             if (base != null) return weighted(base, 400, false, weight, italic);
@@ -237,7 +250,7 @@ final class TextLayouts {
             Face best = null;
             int bestScore = Integer.MAX_VALUE;
             for (Face f : faces) {
-                int score = Math.abs(f.weight - weight) + (f.italic == italic ? 0 : 1000);
+                int score = Math.abs(f.nearest(weight) - weight) + (f.italic == italic ? 0 : 1000);
                 if (score < bestScore) {
                     best = f;
                     bestScore = score;
@@ -295,8 +308,8 @@ final class TextLayouts {
         // A trailing generic family still sets the system fallback.
         if (others.isEmpty() && system.equals("sans-serif")) return null;
         try {
-            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary));
-            for (Face face : others) builder.addCustomFallback(fontFamily(face));
+            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight));
+            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight));
             builder.setSystemFallback(system);
             builder.setStyle(new android.graphics.fonts.FontStyle(clamp(weight),
                     italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -307,15 +320,32 @@ final class TextLayouts {
         }
     }
 
-    /** A registered face as a font family of one font (Android 10+). */
+    /** A registered face at `weight` as a font family of one font (Android 10+). */
     @TargetApi(29)
-    private static android.graphics.fonts.FontFamily fontFamily(Face face) throws java.io.IOException {
-        android.graphics.fonts.Font font = new android.graphics.fonts.Font.Builder(face.file)
-                .setWeight(clamp(face.weight))
+    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight) throws java.io.IOException {
+        int nearest = face.nearest(weight);
+        android.graphics.fonts.Font.Builder builder = new android.graphics.fonts.Font.Builder(face.file);
+        if (face.variable()) builder.setFontVariationSettings(wght(nearest));
+        android.graphics.fonts.Font font = builder
+                .setWeight(clamp(nearest))
                 .setSlant(face.italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
                         : android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT)
                 .build();
         return new android.graphics.fonts.FontFamily.Builder(font).build();
+    }
+
+    /** A variable face at `weight`: Android alone leaves the `wght` axis at its default. */
+    private static Typeface instance(Face face, int weight) {
+        Typeface typeface = new Typeface.Builder(face.file)
+                .setFontVariationSettings(wght(weight))
+                .setWeight(clamp(weight))
+                .setItalic(face.italic)
+                .build();
+        return typeface != null ? typeface : face.typeface;
+    }
+
+    private static String wght(int weight) {
+        return "'wght' " + weight;
     }
 
     private static int clamp(int weight) {
@@ -323,11 +353,11 @@ final class TextLayouts {
     }
 
     // Span ints: start, end, weight, flags, color, decoration color, family,
-    // font variant bits, decoration style, background color, background
+    // feature settings index, decoration style, background color, background
     // node. Floats: size, line height, letter spacing, decoration thickness,
     // underline offset, background radius.
     private static final int SPAN_INTS = 11;
-    private static final int SPAN_FLOATS = 8;
+    private static final int SPAN_FLOATS = 9;
     private static final int ITALIC = 1;
     private static final int UNDERLINE = 2;
     private static final int STRIKE = 4;
@@ -348,8 +378,17 @@ final class TextLayouts {
         final float density;
         /** How far each paragraph's first line starts in, in pixels. */
         final float indent;
+        /** The paragraph's line height in pixels (its strut's), or 0. */
+        float lineHeightPx;
         /** Natural width (px), computed once. */
         private int desired = -1;
+        /** The last {@link TextLayouts#measure} answers, by pixel width: the
+         * layout measures a text a few times at the same width (its natural
+         * one, a box as wide or wider), and a batch measures it once ahead
+         * (`prepare_batch`). */
+        private final int[] measuredWidths = {-1, -1};
+        private final long[] measuredSizes = new long[2];
+        private int nextMeasured;
         /** Recent layouts by width: measuring and the final layout reuse them. */
         private final StaticLayout[] layouts = new StaticLayout[4];
         private int next;
@@ -408,6 +447,34 @@ final class TextLayouts {
             return TextUtils.indexOf(text, '\n') < 0;
         }
 
+        /** Whether {@link #lineWidth} reads the measured widths (-1: not known yet). */
+        private int measuredLines = -1;
+
+        /**
+         * The width of line {@code line} of {@code l}, a layout of this text,
+         * as {@code getLineWidth}. That shapes the line again, a whole
+         * paragraph's worth on every key while it is edited (#4999); a
+         * {@code PrecomputedText} (Android 10 on) has the widths already. Its
+         * sum of advances is the line's extent where nothing else moves the
+         * line's ends: no first-line margin, tab, justification, letter
+         * spacing (trimmed at a line's edges) or ellipsis.
+         */
+        float lineWidth(Layout l, int line) {
+            if (measuredLines < 0) measuredLines = measuresLines() ? 1 : 0;
+            if (measuredLines == 0 || l.getEllipsisCount(line) > 0) return l.getLineWidth(line);
+            return ((PrecomputedText) text).getWidth(l.getLineStart(line), l.getLineEnd(line));
+        }
+
+        private boolean measuresLines() {
+            if (android.os.Build.VERSION.SDK_INT < 29 || !(text instanceof PrecomputedText)) return false;
+            if (justify || indent != 0 || !singleParagraph() || TextUtils.indexOf(text, '\t') >= 0) return false;
+            if (paint.getLetterSpacing() != 0) return false;
+            Spanned spanned = (Spanned) text;
+            if (spanned.getSpans(0, text.length(), LeadingMarginSpan.class).length > 0) return false;
+            for (FontSpan f : spanned.getSpans(0, text.length(), FontSpan.class)) if (f.spacingPx != 0) return false;
+            return true;
+        }
+
         StaticLayout layout(int widthPx) {
             widthPx = Math.max(0, widthPx);
             for (StaticLayout l : layouts) if (l != null && l.getWidth() == widthPx) return l;
@@ -422,10 +489,52 @@ final class TextLayouts {
          * measurement) at {@code widthPx}, with this text's settings.
          */
         StaticLayout build(CharSequence source, int widthPx) {
+            StaticLayout l = buildOnce(source, widthPx, widthPx);
+            if (maxLines <= 0 || ellipsize != TextUtils.TruncateAt.END) return l;
+            // StaticLayout ends an ellipsized line wherever its measurement
+            // lands, after a space too: "for the catalogue …". An end
+            // ellipsis follows no whitespace, as on every other backend: the
+            // line is laid out again with room for the word and its
+            // ellipsis but not the space after it, so the cut falls at the
+            // end of the word.
+            int line = l.getLineCount() - 1;
+            if (line < 0 || l.getEllipsisCount(line) == 0) return l;
+            int start = l.getLineStart(line);
+            int cut = start + l.getEllipsisStart(line);
+            int word = cut;
+            while (word > start && isSpace(source.charAt(word - 1))) word--;
+            if (word == cut) return l;
+            // The room the cut needs at the word is between the word and an
+            // ellipsis and the same with the first whitespace character:
+            // a few pixels. The ellipsis StaticLayout measures is not
+            // always the paint's, so start from that estimate and step on
+            // the cut's side.
+            int room = (int) Math.ceil(Layout.getDesiredWidth(source, start, word, paint) + paint.measureText("\u2026"));
+            for (int tries = 0; tries < 10; tries++) {
+                StaticLayout again = buildOnce(source, widthPx, room);
+                int last = again.getLineCount() - 1;
+                int at = last == line && again.getEllipsisCount(last) > 0
+                        ? again.getLineStart(last) + again.getEllipsisStart(last) : Integer.MAX_VALUE;
+                if (at == word) return again;
+                room += at < word ? 1 : -1;
+            }
+            // No cut at the word: one inside it would be worse than the whitespace.
+            return l;
+        }
+
+        /** Whitespace, a no-break space too. */
+        private boolean isSpace(char c) {
+            return Character.isWhitespace(c) || Character.isSpaceChar(c);
+        }
+
+        StaticLayout buildOnce(CharSequence source, int widthPx, int ellipsizedPx) {
             // Break strategy and hyphenation match the PrecomputedText params,
             // so the builder reuses its glyph measurements. LineBreaker's
             // constants are the setters' type (Android Lint) and equal
             // Layout's; javac inlines them, so API 26-28 never load the class.
+            // `SameLines` answers positions with these lines but `Layout`'s
+            // own arithmetic: it relies on no line spacing, hyphenation or
+            // indents here (`StaticLayout` keeps those in hidden fields).
             StaticLayout.Builder b = StaticLayout.Builder.obtain(source, 0, source.length(), paint, widthPx)
                     .setAlignment(alignment)
                     .setTextDirection(direction)
@@ -444,29 +553,41 @@ final class TextLayouts {
             if (justify) b.setJustificationMode(LineBreaker.JUSTIFICATION_MODE_INTER_WORD);
             if (maxLines > 0) {
                 b.setMaxLines(maxLines);
-                if (ellipsize != null) b.setEllipsize(ellipsize);
+                if (ellipsize != null) b.setEllipsize(ellipsize).setEllipsizedWidth(Math.max(0, ellipsizedPx));
             }
             return b.build();
         }
 
         /**
          * The layout to ask where characters are in a final layout {@code l}
-         * of this text (see {@link TextLayouts#geometry}): the same spans and
-         * width laid out without the {@code PrecomputedText}, once per final
-         * layout. Kept here, beside {@link #layouts}, so it goes when this
-         * text does; it reads the {@code l} given, which may have left the
-         * recent layouts while a view still shows it.
+         * of this text (see {@link TextLayouts#geometry}): {@code l}'s lines
+         * over the same spans without the {@code PrecomputedText}, once per
+         * final layout. Kept here, beside {@link #layouts}, so it goes when
+         * this text does; it reads the {@code l} given, which may have left
+         * the recent layouts while a view still shows it.
+         *
+         * <p>It takes {@code l}'s lines as they are ({@link SameLines}): laying
+         * the spans out again shaped the whole paragraph a second time, on
+         * every key while it is edited (#4999). A position asked of it shapes
+         * only the runs of its line, as on any layout over plain spans.
+         * Justified text is laid out again: the stretch between words is the
+         * layout's own, which a {@code Layout} outside the platform cannot set.
          */
         Layout geometry(Layout l) {
             synchronized (geometries) {
                 for (int i = 0; i < geometries.length; i++) if (drawn[i] == l) return geometries[i];
             }
-            Layout g = build(new SpannableString(l.getText()), l.getWidth());
-            // Same spans, same width: the same lines. Were they not, offsets
-            // would not mean the same places; the drawn layout answers then.
-            boolean same = g.getLineCount() == l.getLineCount();
-            for (int i = 0; same && i < l.getLineCount(); i++) same = g.getLineStart(i) == l.getLineStart(i);
-            if (!same) g = l;
+            Layout g;
+            if (justify) {
+                g = build(new SpannableString(l.getText()), l.getWidth());
+                // Same spans, same width: the same lines. Were they not, offsets
+                // would not mean the same places; the drawn layout answers then.
+                boolean same = g.getLineCount() == l.getLineCount();
+                for (int i = 0; same && i < l.getLineCount(); i++) same = g.getLineStart(i) == l.getLineStart(i);
+                if (!same) g = l;
+            } else {
+                g = new SameLines(l);
+            }
             synchronized (geometries) {
                 for (int i = 0; i < geometries.length; i++) if (drawn[i] == l) return geometries[i];
                 drawn[nextGeometry] = l;
@@ -475,6 +596,39 @@ final class TextLayouts {
             }
             return g;
         }
+    }
+
+    /**
+     * The lines of a layout over a {@code PrecomputedText}, over a copy of its
+     * spans without the measurement: positions come out of Android's
+     * {@code TextLine} like on any layout over plain spans, measuring the runs
+     * of the line asked (see {@link TextLayouts#geometry}), and no line is
+     * broken or paragraph shaped again. Everything about a line (where it
+     * starts, its height, bidirectional runs, tabs, ellipsis) is the drawn
+     * layout's; alignment, leading margins and tab stops Android reads from
+     * the spans, the same ones.
+     */
+    static final class SameLines extends Layout {
+        private final Layout lines;
+
+        SameLines(Layout lines) {
+            super(new SpannableString(lines.getText()), lines.getPaint(), lines.getWidth(), lines.getAlignment(),
+                    lines.getSpacingMultiplier(), lines.getSpacingAdd());
+            this.lines = lines;
+        }
+
+        @Override public int getLineCount() { return lines.getLineCount(); }
+        @Override public int getLineTop(int line) { return lines.getLineTop(line); }
+        @Override public int getLineDescent(int line) { return lines.getLineDescent(line); }
+        @Override public int getLineStart(int line) { return lines.getLineStart(line); }
+        @Override public int getParagraphDirection(int line) { return lines.getParagraphDirection(line); }
+        @Override public boolean getLineContainsTab(int line) { return lines.getLineContainsTab(line); }
+        @Override public Directions getLineDirections(int line) { return lines.getLineDirections(line); }
+        @Override public int getTopPadding() { return lines.getTopPadding(); }
+        @Override public int getBottomPadding() { return lines.getBottomPadding(); }
+        @Override public int getEllipsisStart(int line) { return lines.getEllipsisStart(line); }
+        @Override public int getEllipsisCount(int line) { return lines.getEllipsisCount(line); }
+        @Override public int getEllipsizedWidth() { return lines.getEllipsizedWidth(); }
     }
 
     /**
@@ -523,7 +677,7 @@ final class TextLayouts {
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
     }
 
-    static Object prepare(String text, int[] ints, float[] floats, String[] families, int align,
+    static Object prepare(String text, int[] ints, float[] floats, String[] strings, int align,
                           int maxLines, int ellipsize, float density, float indent, int shadowColor,
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
@@ -549,22 +703,26 @@ final class TextLayouts {
             int start = ints[o], end = Math.min(ints[o + 1], text.length());
             if (start >= end) continue;
             int weight = ints[o + 2], flags = ints[o + 3], color = ints[o + 4];
-            String family = ints[o + 6] >= 0 ? families[ints[o + 6]] : null;
+            String family = ints[o + 6] >= 0 ? strings[ints[o + 6]] : null;
+            String features = ints[o + 7] >= 0 ? strings[ints[o + 7]] : null;
             float size = floats[i * SPAN_FLOATS] * density;
             float lineHeight = floats[i * SPAN_FLOATS + 1] * density;
             float spacing = floats[i * SPAN_FLOATS + 2] * density;
             float thickness = floats[i * SPAN_FLOATS + 3] * density;
             float offset = floats[i * SPAN_FLOATS + 4] * density;
+            // `verticalAlign` on the spans it is in: its baseline raised by it (negative: lowered).
+            int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
             Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0);
             if (i == 0) {
                 // Base metrics (empty lines, ellipsis) follow the first run.
                 paint.setTextSize(size);
                 paint.setTypeface(typeface);
+                paint.setFontFeatureSettings(features);
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
             s.setSpan(new ForegroundColorSpan(color), start, end, f);
-            s.setSpan(new FontSpan(typeface, spacing, features(ints[o + 7])), start, end, f);
+            s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
             runEnds[runs] = end;
@@ -574,13 +732,16 @@ final class TextLayouts {
             // TextBox draws these.
             if ((flags & (UNDERLINE | STRIKE)) != 0) {
                 s.setSpan(new Decoration((flags & UNDERLINE) != 0, (flags & STRIKE) != 0, ints[o + 5], size,
-                        ints[o + 8], thickness, offset), start, end, f);
+                        ints[o + 8], thickness, offset, shift), start, end, f);
             }
             if ((flags & HIDDEN) != 0) s.setSpan(new Hidden(), start, end, f);
             if ((flags & BACKGROUND) != 0) {
                 measure.setTypeface(typeface);
                 measure.setTextSize(size);
                 measure.getFontMetrics(metrics);
+                // A shifted run's box goes with its glyphs.
+                metrics.ascent -= shift;
+                metrics.descent -= shift;
                 float radius = floats[i * SPAN_FLOATS + 5] * density;
                 float top = floats[i * SPAN_FLOATS + 6] * density;
                 float bottom = floats[i * SPAN_FLOATS + 7] * density;
@@ -596,6 +757,20 @@ final class TextLayouts {
             }
         }
         if (background != null) s.setSpan(background, backgroundStart, backgroundEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        // Shifted runs, after every other line height span (the strut's
+        // too, below): each grows the lines it is on to hold it.
+        java.util.ArrayList<Object[]> shifts = new java.util.ArrayList<>();
+        for (int i = 0; i < spans; i++) {
+            int o = i * SPAN_INTS;
+            int start = ints[o], end = Math.min(ints[o + 1], text.length());
+            int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
+            if (start >= end || shift == 0) continue;
+            measure.setTypeface(typeface(ints[o + 6] >= 0 ? strings[ints[o + 6]] : null, ints[o + 2],
+                    (ints[o + 3] & ITALIC) != 0));
+            measure.setTextSize(Math.round(floats[i * SPAN_FLOATS] * density));
+            Paint.FontMetricsInt font = measure.getFontMetricsInt();
+            shifts.add(new Object[] {new Shift(shift, font.ascent, font.descent), start, end});
+        }
         float strutHeight = strutLineHeight * density;
         if (strutHeight > 0 && text.length() > 0) {
             // After the runs' line heights: it chooses last.
@@ -606,16 +781,20 @@ final class TextLayouts {
             s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs, runStarts, runEnds, runSizes),
                     0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
         }
+        for (Object[] shift : shifts) {
+            s.setSpan(shift[0], (int) shift[1], (int) shift[2], Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         // Attachments (offset, width, height in dp, vertical alignment, how
-        // far below its top its own baseline is in dp or a negative number):
-        // placeholders of their size, placed in their line.
-        for (int i = 0; i + 4 < attachments.length; i += 5) {
+        // far below its top its own baseline is in dp or a negative number,
+        // how far the baseline it stands on is raised in dp): placeholders
+        // of their size, placed in their line.
+        for (int i = 0; i + 5 < attachments.length; i += 6) {
             int at = (int) attachments[i];
             if (at < 0 || at >= text.length()) continue;
             float baseline = attachments[i + 4];
             s.setSpan(new Attachment(Math.round(attachments[i + 1] * density), Math.round(attachments[i + 2] * density),
-                    (int) attachments[i + 3], baseline < 0 ? -1 : Math.round(baseline * density)), at, at + 1,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    (int) attachments[i + 3], baseline < 0 ? -1 : Math.round(baseline * density),
+                    Math.round(attachments[i + 5] * density)), at, at + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         // `encode` packs the writing direction and the layout direction in.
         int writing = (align >> 4) & 3;
@@ -689,6 +868,7 @@ final class TextLayouts {
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
                 truncate, density, Math.max(0.0f, indent) * density, direction);
         if (owner != null) owner.prepared = prepared;
+        if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
         return prepared;
     }
 
@@ -715,18 +895,34 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        for (int i = 0; i < p.measuredWidths.length; i++) {
+            if (p.measuredWidths[i] == width) return p.measuredSizes[i];
+        }
+        long size = measureAt(p, width);
+        p.measuredWidths[p.nextMeasured] = width;
+        p.measuredSizes[p.nextMeasured] = size;
+        p.nextMeasured = (p.nextMeasured + 1) % p.measuredWidths.length;
+        return size;
+    }
+
+    private static long measureAt(Prepared p, int width) {
         StaticLayout layout = p.layout(width);
         // Without an ellipsis StaticLayout ignores maxLines: count the lines
         // here (the view clips the rest).
         int lines = layout.getLineCount();
         if (p.maxLines > 0) lines = Math.min(lines, p.maxLines);
         float max = 0;
-        for (int i = 0; i < lines; i++) max = Math.max(max, layout.getLineWidth(i));
+        for (int i = 0; i < lines; i++) max = Math.max(max, p.lineWidth(layout, i));
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
         float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
-        float h = layout.getLineTop(lines) / p.density;
+        int top = layout.getLineTop(lines);
+        // Lines all on the line height's grid (`linePixels`): the exact
+        // height, as a view of `lines` times the line height, which the
+        // layout lands on device pixels the same way.
+        float h = (p.lineHeightPx >= 1 && lines > 0 && top == Math.round(lines * p.lineHeightPx)
+                ? lines * p.lineHeightPx : top) / p.density;
         return ((long) Float.floatToRawIntBits(w) << 32) | (Float.floatToRawIntBits(h) & 0xffffffffL);
     }
 
@@ -1104,7 +1300,7 @@ final class TextLayouts {
                 for (int i = at; i < next; i++) {
                     char c = text.charAt(i);
                     if (c != '\uFFFC') {
-                        out.append(c);
+                        if (c != '\u2060' || !isPaddingGlue(spanned, text, i)) out.append(c);
                         continue;
                     }
                     int copy = java.util.Arrays.binarySearch(copyAt, i);
@@ -1117,9 +1313,34 @@ final class TextLayouts {
     }
 
     /**
+     * Whether the character at {@code index} is the glue of a span's
+     * padding: a U+2060 WORD JOINER beside an empty attachment, as
+     * `AttributedText::is_padding_glue` in nsh-core. The whole text answers,
+     * not only the copied range: a range can start or end between the glue
+     * and its attachment.
+     */
+    private static boolean isPaddingGlue(Spanned spanned, CharSequence text, int index) {
+        return spanned != null && text.charAt(index) == '\u2060'
+                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1));
+    }
+
+    /** Whether an empty attachment's placeholder is at {@code index}. */
+    private static boolean emptyAttachmentAt(Spanned spanned, int index) {
+        if (index < 0 || index >= spanned.length()) return false;
+        for (Attachment attachment : spanned.getSpans(index, index + 1, Attachment.class)) {
+            if (attachment.height <= 0 && spanned.getSpanStart(attachment) == index
+                    && spanned.getSpanEnd(attachment) == index + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The characters {@code start..end} of a laid out text as a screen
-     * reader takes them: without hidden runs and attachments' placeholders
-     * (the inline views are read on their own).
+     * reader takes them: without hidden runs, attachments' placeholders
+     * (the inline views are read on their own) and the glue of spans'
+     * padding.
      */
     static String shown(CharSequence text, int start, int end) {
         return copied(text, start, end, NO_COPIES, NO_COPY_TEXTS);
@@ -1134,6 +1355,8 @@ final class TextLayouts {
         /** `verticalAlign`: on the baseline, at the font's top, at its bottom, in the middle. */
         static final int BASELINE = 0, TEXT_TOP = 1, TEXT_BOTTOM = 2, MIDDLE = 3;
         final int width, height, align;
+        /** How far the baseline it stands on is raised above the line's (px; negative: lowered). */
+        final int shift;
         /** How far its top is above the baseline (px; negative: below), set by {@link #getSize}. */
         int ascent;
         /** The ascent and descent of the font around it (px, as {@link Paint.FontMetricsInt}), set by {@link #getSize}. */
@@ -1142,13 +1365,14 @@ final class TextLayouts {
         /**
          * `baseline`: how far below its top its own baseline is (px), which
          * stands on the line's (the first baseline of the text in it); negative: it has none, and
-         * stands on its bottom edge.
+         * stands on its bottom edge. `shift`: how far the baseline it stands on is raised (px).
          */
-        Attachment(int width, int height, int align, int baseline) {
+        Attachment(int width, int height, int align, int baseline, int shift) {
             this.width = width;
             this.height = height;
             this.align = align;
-            this.ascent = baseline < 0 ? height : Math.min(baseline, height);
+            this.shift = shift;
+            this.ascent = (baseline < 0 ? height : Math.min(baseline, height)) + shift;
         }
 
         @Override
@@ -1170,6 +1394,7 @@ final class TextLayouts {
                         break;
                     }
                 }
+                ascent += shift;
             }
             Paint.FontMetricsInt own = paint.getFontMetricsInt();
             fontAscent = own.ascent;
@@ -1201,9 +1426,11 @@ final class TextLayouts {
         final float thicknessPx;
         /** Px below the baseline; NaN is the font's. */
         final float offsetPx;
+        /** Px the run's baseline is raised ({@link Shift}): its lines go with its glyphs. */
+        final int shiftPx;
 
         Decoration(boolean underline, boolean strike, int color, float sizePx, int style, float thicknessPx,
-                   float offsetPx) {
+                   float offsetPx, int shiftPx) {
             this.underline = underline;
             this.strike = strike;
             this.color = color;
@@ -1211,6 +1438,52 @@ final class TextLayouts {
             this.style = style;
             this.thicknessPx = thicknessPx;
             this.offsetPx = offsetPx;
+            this.shiftPx = shiftPx;
+        }
+    }
+
+    /**
+     * `verticalAlign` on a nested text (`sub`, `super`, a length): its run's
+     * baseline raised by {@code shiftPx} (negative: lowered). TextLine draws
+     * the glyphs off the baseline by {@link TextPaint#baselineShift}, which
+     * no line metric counts, so as a {@link LineHeightSpan} it grows each
+     * line it is on to hold the run's font where it moved it (set after the
+     * other line height spans, so it chooses last), as CSS grows a line box
+     * for a shifted inline box.
+     */
+    static final class Shift extends MetricAffectingSpan implements LineHeightSpan {
+        final int shiftPx;
+        /** The run's font, as {@link Paint.FontMetricsInt} (ascent negative). */
+        private final int fontAscent, fontDescent;
+
+        Shift(int shiftPx, int fontAscent, int fontDescent) {
+            this.shiftPx = shiftPx;
+            this.fontAscent = fontAscent;
+            this.fontDescent = fontDescent;
+        }
+
+        @Override
+        public void updateMeasureState(TextPaint paint) {
+            paint.baselineShift -= shiftPx;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.baselineShift -= shiftPx;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
+                                 Paint.FontMetricsInt fm) {
+            // StaticLayout asks every line height span of the paragraph.
+            if (text instanceof Spanned) {
+                Spanned spanned = (Spanned) text;
+                if (spanned.getSpanEnd(this) <= start || spanned.getSpanStart(this) >= end) return;
+            }
+            fm.ascent = Math.min(fm.ascent, fontAscent - shiftPx);
+            fm.top = Math.min(fm.top, fm.ascent);
+            fm.descent = Math.max(fm.descent, fontDescent - shiftPx);
+            fm.bottom = Math.max(fm.bottom, fm.descent);
         }
     }
 
@@ -1304,19 +1577,34 @@ final class TextLayouts {
     }
 
     /**
+     * A line {@code heightPx} tall whose top is at {@code v}, in whole pixels: the lines land on the grid of
+     * exact multiples of the line height, rounded (59.72 px lines are 60, 59, 60, ... tall), so that a paragraph
+     * of n lines is {@code round(n * heightPx)} tall, as n views of that height laid out one under another, and
+     * not n times the rounded height (a TextView rounds each line: 22.75 dp at 2.625 is 60 px, 2.8 px more over ten
+     * lines). A line off the grid (under a taller one) takes the nearest pixel.
+     */
+    static int linePixels(float heightPx, int v) {
+        int nearest = Math.max(1, Math.round(heightPx));
+        if (heightPx < 1) return nearest;
+        int line = Math.round(v / heightPx);
+        int pixels = Math.round((line + 1) * heightPx) - v;
+        return pixels >= 1 && pixels >= Math.floor(heightPx) && pixels <= Math.ceil(heightPx) ? pixels : nearest;
+    }
+
+    /**
      * The paragraph's strut: a line of runs no larger than it takes its line box, as on iOS; a line with a larger
      * run or an attachment keeps its runs' {@link ExactLineHeight}s.
      */
     static final class Strut implements LineHeightSpan {
-        private final int ascent, descent, sizePx, runs;
+        private final int fontAscent, fontDescent, sizePx, runs;
+        private final float lineHeightPx;
         private final int[] starts, ends, sizes;
 
         Strut(int fontAscent, int fontDescent, float lineHeightPx, int sizePx, int runs, int[] starts, int[] ends,
               int[] sizes) {
-            int extra = Math.max(1, Math.round(lineHeightPx)) - (fontDescent - fontAscent);
-            int top = extra / 2;
-            this.ascent = fontAscent - top;
-            this.descent = fontDescent + extra - top;
+            this.fontAscent = fontAscent;
+            this.fontDescent = fontDescent;
+            this.lineHeightPx = lineHeightPx;
             this.sizePx = sizePx;
             this.runs = runs;
             this.starts = starts;
@@ -1325,7 +1613,7 @@ final class TextLayouts {
         }
 
         @Override
-        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight,
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
                                  Paint.FontMetricsInt fm) {
             if (fm.descent - fm.ascent <= 0) return;
             if (text instanceof Spanned && ((Spanned) text).getSpans(start, end, Attachment.class).length > 0) return;
@@ -1339,29 +1627,29 @@ final class TextLayouts {
             for (int i = lo; i < runs && starts[i] < end; i++) {
                 if (sizes[i] > sizePx) return;
             }
-            fm.ascent = ascent;
-            fm.top = ascent;
-            fm.descent = descent;
-            fm.bottom = descent;
+            int extra = linePixels(lineHeightPx, v) - (fontDescent - fontAscent);
+            int top = extra / 2;
+            fm.ascent = fontAscent - top;
+            fm.top = fm.ascent;
+            fm.descent = fontDescent + extra - top;
+            fm.bottom = fm.descent;
         }
     }
 
     /** `lineHeight`: every line exactly this tall, extra space split around the glyphs. */
     private static final class ExactLineHeight implements LineHeightSpan {
-        private final int height;
+        private final float height;
 
         ExactLineHeight(float height) {
-            // To the nearest pixel, as a TextView's lineHeight in dp is
-            // (getDimensionPixelSize): rounded up, 21 dp at 2.625 is 56
-            // pixels, a third of a point taller than the design's line.
-            this.height = Math.max(1, Math.round(height));
+            this.height = height;
         }
 
         @Override
-        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight,
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
                                  Paint.FontMetricsInt fm) {
             int current = fm.descent - fm.ascent;
             if (current <= 0) return;
+            int height = linePixels(this.height, v);
             Attachment[] attachments = text instanceof Spanned
                     ? ((Spanned) text).getSpans(start, end, Attachment.class)
                     : null;

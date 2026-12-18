@@ -14,7 +14,14 @@
 //! (`componentRender`), which it inserts into the host; the core places the
 //! holder as the placeholder's only child (`core/components.rs`).
 
-use std::{any::Any, cell::Cell, fmt, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    fmt,
+    rc::Rc,
+};
+
+use rustc_hash::FxHashMap;
 
 use super::{
     AnyElement, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsOwned,
@@ -44,8 +51,78 @@ enum Kind<T> {
         host: NodeId,
         func: Rc<dyn CallbackHandle>,
     },
-    /// A Rust view's closure.
-    Rust(Rc<dyn Fn(&T) -> AnyElement>),
+    /// A Rust view's closure, with what it rendered per key.
+    Rust(Rc<RustFn<T>>),
+}
+
+/// A Rust renderer's closure and the content it made, by key: content
+/// stays while a placeholder of its key is placed with an equal value, and
+/// moves with the key to another placeholder (a dock's panel going to
+/// another group) instead of being made again (#4771).
+struct RustFn<T> {
+    f: Rc<dyn Fn(&T) -> AnyElement>,
+    made: RefCell<FxHashMap<SharedString, Made<T>>>,
+}
+
+/// The content a Rust closure made for a key.
+struct Made<T> {
+    value: T,
+    /// The root its content was made in: signals and effects of the
+    /// content, disposed when the key is released.
+    root: super::Owner,
+    /// The content, made again in the root when what the closure read
+    /// changes.
+    content: super::Memo<Fresh>,
+    /// The placements holding it now.
+    uses: usize,
+}
+
+/// Content just made: never equal to another, so each run notifies.
+#[derive(Clone)]
+struct Fresh(ElNode);
+
+impl PartialEq for Fresh {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+/// Releases what a Rust renderer made for a key no placement holds.
+trait Release {
+    fn release(&self, key: &SharedString);
+}
+
+impl<T: 'static> Release for RustFn<T> {
+    fn release(&self, key: &SharedString) {
+        let mut made = self.made.borrow_mut();
+        if made.get(key).is_some_and(|m| m.uses == 0) {
+            let m = made.remove(key).expect("made");
+            drop(made);
+            m.root.dispose();
+        }
+    }
+}
+
+thread_local! {
+    /// Keys whose last placement went: released after the commit unless
+    /// placed again by then ([`release_unplaced`]). Held strongly: the
+    /// renderer often goes with its last placement (a list's prop), and
+    /// what it made must still be released then.
+    static UNPLACED: RefCell<Vec<(Rc<dyn Release>, SharedString)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// After a commit: releases the content of Rust renderers' keys no
+/// placement holds any more (a key placed by a new placeholder in the same
+/// commit as its old one went keeps its content). Whether one was
+/// released.
+pub(crate) fn release_unplaced() -> bool {
+    let unplaced = UNPLACED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    let any = !unplaced.is_empty();
+    for (renderer, key) in unplaced {
+        renderer.release(&key);
+    }
+    any
 }
 
 impl<T> Clone for Renderer<T> {
@@ -120,7 +197,10 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// A renderer of a Rust view: `f` makes the content for a value.
     pub fn new<E: IntoElement>(f: impl Fn(&T) -> E + 'static) -> Self {
         Self {
-            kind: Kind::Rust(Rc::new(move |value| f(value).into_element())),
+            kind: Kind::Rust(Rc::new(RustFn {
+                f: Rc::new(move |value| f(value).into_element()),
+                made: RefCell::default(),
+            })),
         }
     }
 
@@ -157,18 +237,44 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     ///
     /// The app's JS function renders it after the commit that places it,
     /// and again only when it is placed with a value that differs; it is
-    /// released once no element of the key is placed. A Rust closure runs
-    /// each time this is called.
+    /// released once no element of the key is placed. A Rust closure's
+    /// content is the same: made when its key is placed with a value that
+    /// differs (or what the closure read changed), kept while a placeholder
+    /// of the key is placed, and moved to a placeholder of the key placed
+    /// in the same commit as the last one went.
     pub fn render(&self, key: impl Into<SharedString>, value: T) -> Rendered {
-        let mut node = ElNode::new(Tag::View);
+        self.render_with_tag(Tag::View, false, key, value)
+    }
+
+    /// The content rendered for `value`, under `key` (unique among the
+    /// component's renders of this renderer), inside an inline text span
+    /// (`Tag::Text`) rather than a view: when the app renders `<Text>`, its
+    /// characters flow and wrap seamlessly inside an enclosing `<Text>` block;
+    /// a `<View>` or `<Image>` inside still sits as an inline attachment.
+    #[doc(hidden)]
+    pub fn __render_inline(&self, key: impl Into<SharedString>, value: T) -> Rendered {
+        self.render_with_tag(Tag::Text, true, key, value)
+    }
+
+    fn render_with_tag(
+        &self,
+        tag: Tag,
+        inline: bool,
+        key: impl Into<SharedString>,
+        value: T,
+    ) -> Rendered {
+        let mut node = ElNode::new(tag);
         match &self.kind {
-            Kind::Rust(f) => node.children.push(f(&value).0),
+            Kind::Rust(r) => node
+                .children
+                .push(Self::rust_content(r, key.into(), value).0),
             Kind::Js { prop, host } => {
                 node.attrs.rare_mut().render = Some(RenderAt(Rc::new(RenderPlace {
                     host: *host,
                     prop,
                     key: key.into(),
                     value: Rc::new(value),
+                    inline,
                     func: None,
                 })));
             }
@@ -178,11 +284,78 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     prop,
                     key: key.into(),
                     value: Rc::new(value),
+                    inline,
                     func: Some(func.clone()),
                 })));
             }
         }
         Rendered(node)
+    }
+
+    /// The content of Rust renderer `r` for `key` and `value`, held by the
+    /// current owner (the placement) until it is disposed.
+    fn rust_content(r: &Rc<RustFn<T>>, key: SharedString, value: T) -> AnyElement {
+        // No placement to hold it (a call outside any owner): made on the
+        // spot, nothing kept.
+        if !super::Owner::current_or_detached().is_live() {
+            return (r.f)(&value);
+        }
+        let (content, root) = {
+            let mut made = r.made.borrow_mut();
+            match made.get_mut(&key) {
+                Some(m) if m.value == value && m.root.is_live() => {
+                    m.uses += 1;
+                    (m.content, m.root)
+                }
+                _ => {
+                    // Made outside the borrow: the closure may render
+                    // with this renderer again.
+                    let old = made.remove(&key);
+                    drop(made);
+                    let uses = old.as_ref().map_or(0, |m| m.uses) + 1;
+                    if let Some(old) = old {
+                        old.root.dispose();
+                    }
+                    let f = r.f.clone();
+                    let v = value.clone();
+                    let (root, content) =
+                        super::create_root(move || super::computed(move || Fresh(f(&v).0)));
+                    let replaced = r.made.borrow_mut().insert(
+                        key.clone(),
+                        Made {
+                            value,
+                            root,
+                            content,
+                            uses,
+                        },
+                    );
+                    // The closure rendered this key itself while it ran.
+                    if let Some(replaced) = replaced {
+                        replaced.root.dispose();
+                    }
+                    (content, root)
+                }
+            }
+        };
+        // Strong, as in `UNPLACED`: the placement may go after the
+        // renderer's other holders (the props of the list placing it).
+        let r = r.clone();
+        super::cleanup(move || {
+            let mut made = r.made.borrow_mut();
+            let Some(m) = made.get_mut(&key) else { return };
+            m.uses = m.uses.saturating_sub(1);
+            if m.uses == 0 {
+                drop(made);
+                let r: Rc<dyn Release> = r;
+                UNPLACED.with(|u| u.borrow_mut().push((r, key)));
+            }
+        });
+        let el = content.get().0;
+        // The content's components and regions are made under the
+        // placement, after the closure ran: they see what it provided only
+        // if the placement does, as when the closure ran under it.
+        super::reactive::provide_context_of(&content, root);
+        AnyElement(el)
     }
 
     /// `el` (a view with no children of its own) holding what the renderer
@@ -220,6 +393,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                         value: value.clone(),
                         rev: *rev,
                     }),
+                    inline: false,
                     func,
                 })))
             });
@@ -231,12 +405,12 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             place.with(|place| match place {
                 Some((
                     Renderer {
-                        kind: Kind::Rust(f),
+                        kind: Kind::Rust(r),
                     },
                     _,
                     value,
                     _,
-                )) => Some(f(value)),
+                )) => Some((r.f)(value)),
                 _ => None,
             })
         });
@@ -333,6 +507,9 @@ pub(crate) struct RenderPlace {
     pub(crate) prop: &'static str,
     pub(crate) key: SharedString,
     pub(crate) value: Rc<dyn RenderValue>,
+    /// Whether the placeholder and JS's holder are inline `Tag::Text` spans
+    /// (`Renderer::__render_inline`) rather than `Tag::View` containers.
+    pub(crate) inline: bool,
     /// The function to render with, held by the component
     /// ([`Renderer::__js_fn`]); `None`: the prop's.
     pub(crate) func: Option<Rc<dyn CallbackHandle>>,
@@ -355,7 +532,11 @@ impl PartialEq for RenderAt {
     fn eq(&self, other: &Self) -> bool {
         let (a, b) = (&*self.0, &*other.0);
         Rc::ptr_eq(&self.0, &other.0)
-            || (a.host == b.host && a.prop == b.prop && a.key == b.key && a.value.same(&*b.value))
+            || (a.host == b.host
+                && a.prop == b.prop
+                && a.key == b.key
+                && a.inline == b.inline
+                && a.value.same(&*b.value))
     }
 }
 

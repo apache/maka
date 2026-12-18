@@ -382,20 +382,19 @@ impl Stage {
                 }
                 "discardText" => self.text_at = None,
                 "text" => {
-                    if let Some(at) = self.text_at.take() {
-                        if let Some(text) = args["value"]
+                    if let Some(at) = self.text_at.take()
+                        && let Some(text) = args["value"]
                             .as_str()
                             .filter(|text| !text.trim().is_empty())
-                        {
-                            self.marks.add(Mark {
-                                shape: Shape::Text {
-                                    at,
-                                    text: text.to_owned(),
-                                },
-                                ink: self.ink,
-                            });
-                            self.refresh_marks()?;
-                        }
+                    {
+                        self.marks.add(Mark {
+                            shape: Shape::Text {
+                                at,
+                                text: text.to_owned(),
+                            },
+                            ink: self.ink,
+                        });
+                        self.refresh_marks()?;
                     }
                 }
                 "undo" | "redo" => {

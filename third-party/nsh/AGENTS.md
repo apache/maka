@@ -43,6 +43,23 @@ These pages are references, not recursive instruction imports. `CLAUDE.md` impor
 only this file. Keep automatically loaded instructions small; do not import the
 reference collection wholesale. Paths in the references are repository-relative.
 
+## Core design record (`longbridge/nsh-docs`)
+
+The design behind NSH's core mechanisms lives in the private repository
+[`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs): key algorithms, inner data
+structures and protocols, formats and ABIs, tuning, thresholds and performance analyses, and
+the reasoning and alternatives behind them. This is a required step, not an optional one:
+
+- Before changing an area, read its nsh-docs page (`dev/<page>.md`) when you have access.
+- A change that adds or alters a core mechanism, or an investigation that measures and explains
+  one, updates nsh-docs in the same piece of work, whoever asked for it: commit it straight to
+  the `main` branch of nsh-docs (no pull request) alongside this one. This repository keeps the
+  contributor-level summary
+  ([repository map](docs/dev/repository-map.md#two-homes-for-documentation)).
+- Every pull request fills in `## Design record`: the nsh-docs commit, or
+  `None` with one line on why nothing at that level changed. Contributors without access
+  write `Maintainers`, and the maintainer who merges records it.
+
 ## Constraints to keep in mind
 
 - Follow conventions before adding configuration, scripts or environment overrides.

@@ -51,9 +51,11 @@ pub struct RootInfo {
     pub state: RootConnectionState,
     pub rtt_ms: Option<u32>,
     pub last_error: Option<String>,
+    pub server_connect_failure: Option<String>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
+    pub update_supported: bool,
     pub admission: Option<String>,
     pub host_fs: bool,
     pub endpoints: Vec<String>,
@@ -80,9 +82,13 @@ impl RootInfo {
             },
             rtt_ms: info.rtt_ms,
             last_error: info.last_error,
+            server_connect_failure: info
+                .server_connect_failure
+                .map(|failure| failure.code().into()),
             connected: info.connected,
             connecting: info.connecting,
             mirrored: info.mirrored,
+            update_supported: info.update_supported,
             admission: info.admission,
             host_fs: matches!(info.kind, FleetRootKind::Local | FleetRootKind::Wsl)
                 && local_filesystem,

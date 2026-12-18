@@ -20,76 +20,76 @@
 //! Lease-gated global keyboard remapping protocol, rule compiler, and
 //! platform-independent state machine.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) mod state_machine;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use nsh_engine::JsonValue;
 use nsh_engine::{HostCall, HostChannel};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use serde::Deserialize;
 use serde::Serialize;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_COUNT: usize = 128;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const CHORD_COUNT: usize = 16;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MAX_RULES: usize = 64;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MAX_APP_CONDITIONS_PER_RULE: usize = 32;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MAX_BUNDLE_ID_LEN: usize = 255;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const DEFAULT_ALONE_TIMEOUT_MS: u32 = 250;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MIN_ALONE_TIMEOUT_MS: u32 = 50;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MAX_ALONE_TIMEOUT_MS: u32 = 2000;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_RIGHT_COMMAND: u16 = 0x36; // 54
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_LEFT_COMMAND: u16 = 0x37; // 55
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_LEFT_SHIFT: u16 = 0x38; // 56
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_CAPS_LOCK: u16 = 0x39; // 57
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_LEFT_OPTION: u16 = 0x3A; // 58
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_LEFT_CONTROL: u16 = 0x3B; // 59
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_RIGHT_SHIFT: u16 = 0x3C; // 60
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_RIGHT_OPTION: u16 = 0x3D; // 61
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const KEY_RIGHT_CONTROL: u16 = 0x3E; // 62
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MOD_SHIFT: u8 = 1 << 0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MOD_CONTROL: u8 = 1 << 1;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MOD_OPTION: u8 = 1 << 2;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const MOD_COMMAND: u8 = 1 << 3;
 #[cfg(test)]
 pub(crate) const MOD_ALL: u8 = MOD_SHIFT | MOD_CONTROL | MOD_OPTION | MOD_COMMAND;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn is_modifier_key(key: u16) -> bool {
     state_machine::side_index_for_key(key).is_some()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AppCondition {
     pub(crate) if_bundle_ids: Vec<String>,
     pub(crate) unless_bundle_ids: Vec<String>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl AppCondition {
     fn compile(if_list: Vec<String>, unless_list: Vec<String>) -> Result<Self, String> {
         let if_bundle_ids = normalize_bundle_id_list("frontmostApplicationIf", if_list)?;
@@ -135,7 +135,7 @@ impl AppCondition {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn normalize_bundle_id_list(field: &str, raw: Vec<String>) -> Result<Vec<String>, String> {
     if raw.len() > MAX_APP_CONDITIONS_PER_RULE {
         return Err(format!(
@@ -165,7 +165,7 @@ fn normalize_bundle_id_list(field: &str, raw: Vec<String>) -> Result<Vec<String>
     Ok(normalized)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct KeyMappingRule {
@@ -179,7 +179,7 @@ pub(crate) struct KeyMappingRule {
     pub(crate) frontmost_application_unless: Vec<String>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ModifierRemapRule {
@@ -191,7 +191,7 @@ pub(crate) struct ModifierRemapRule {
     pub(crate) frontmost_application_unless: Vec<String>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct KeyAction {
@@ -200,7 +200,7 @@ pub(crate) struct KeyAction {
     pub(crate) modifiers: u8,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TapHoldRule {
@@ -222,9 +222,9 @@ pub(crate) struct TapHoldRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum StatusCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Inactive,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Active,
     #[cfg(any(target_os = "macos", test))]
     HidMappingUnavailable,
@@ -232,11 +232,11 @@ pub(crate) enum StatusCode {
     PermissionRequired,
     #[cfg(target_os = "macos")]
     SecureInput,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     InvalidRules,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Unavailable,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     Unsupported,
 }
 
@@ -252,7 +252,7 @@ pub(crate) struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn unsupported() -> Self {
         Self {
             supported: false,
@@ -264,7 +264,7 @@ impl StatusSnapshot {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn is_supported_key(key: u16) -> bool {
     // Carbon virtual key codes from HIToolbox/Events.h; excludes volume/media keys
     // and F20 (0x5A) which is reserved as the internal CapsLock HID carrier.
@@ -290,7 +290,7 @@ pub(crate) fn is_supported_key(key: u16) -> bool {
     )
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledChordRule {
     pub(crate) from_key: u16,
@@ -300,7 +300,7 @@ pub(crate) struct CompiledChordRule {
     pub(crate) condition: AppCondition,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledModifierRemap {
     pub(crate) from_key: u16,
@@ -308,17 +308,22 @@ pub(crate) struct CompiledModifierRemap {
     pub(crate) condition: AppCondition,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledTapHoldRule {
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) from_key: u16,
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) to_if_alone: Option<KeyAction>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) to_while_held_sides: u8,
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) alone_timeout_ms: u32,
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) condition: AppCondition,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRuleSet {
     chord_rules: Vec<CompiledChordRule>,
@@ -326,11 +331,13 @@ pub(crate) struct CompiledRuleSet {
     tap_hold_rules: Vec<CompiledTapHoldRule>,
     chord_has_key: [[bool; CHORD_COUNT]; KEY_COUNT],
     remap_has_key: [bool; KEY_COUNT],
+    #[cfg(any(target_os = "macos", test))]
     tap_hold_has_key: [bool; KEY_COUNT],
+    #[cfg(any(target_os = "macos", test))]
     uses_caps_lock: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl Default for CompiledRuleSet {
     fn default() -> Self {
         Self {
@@ -339,13 +346,15 @@ impl Default for CompiledRuleSet {
             tap_hold_rules: Vec::new(),
             chord_has_key: [[false; CHORD_COUNT]; KEY_COUNT],
             remap_has_key: [false; KEY_COUNT],
+            #[cfg(any(target_os = "macos", test))]
             tap_hold_has_key: [false; KEY_COUNT],
+            #[cfg(any(target_os = "macos", test))]
             uses_caps_lock: false,
         }
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn compile_held_sides(
     to_while_held: Option<u8>,
     to_while_held_keys: Option<Vec<u16>>,
@@ -389,7 +398,7 @@ fn compile_held_sides(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl CompiledRuleSet {
     #[cfg(test)]
     pub(crate) fn compile(rules: Vec<KeyMappingRule>) -> Result<Self, String> {
@@ -503,6 +512,7 @@ impl CompiledRuleSet {
                 ));
             }
 
+            #[cfg(any(target_os = "macos", test))]
             if remap.from_key == KEY_CAPS_LOCK {
                 compiled.uses_caps_lock = true;
             }
@@ -588,10 +598,14 @@ impl CompiledRuleSet {
                 }
             }
 
+            #[cfg(any(target_os = "macos", test))]
             if tap_hold.from_key == KEY_CAPS_LOCK {
                 compiled.uses_caps_lock = true;
             }
-            compiled.tap_hold_has_key[usize::from(tap_hold.from_key)] = true;
+            #[cfg(any(target_os = "macos", test))]
+            {
+                compiled.tap_hold_has_key[usize::from(tap_hold.from_key)] = true;
+            }
             compiled.tap_hold_rules.push(CompiledTapHoldRule {
                 from_key: tap_hold.from_key,
                 to_if_alone: tap_hold.to_if_alone,
@@ -608,10 +622,27 @@ impl CompiledRuleSet {
         self.chord_rules.len() + self.modifier_remaps.len() + self.tap_hold_rules.len()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn chord_rules(&self) -> &[CompiledChordRule] {
+        &self.chord_rules
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn modifier_remaps(&self) -> &[CompiledModifierRemap] {
+        &self.modifier_remaps
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn tap_hold_rules(&self) -> &[CompiledTapHoldRule] {
+        &self.tap_hold_rules
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn uses_caps_lock(&self) -> bool {
         self.uses_caps_lock
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn uses_caps_lock_for_app(&self, frontmost_lowercase: Option<&str>) -> bool {
         if !self.uses_caps_lock() {
             return false;
@@ -656,6 +687,7 @@ impl CompiledRuleSet {
         })
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn lookup_tap_hold(
         &self,
         key: u16,
@@ -671,7 +703,7 @@ impl CompiledRuleSet {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApplyRequest {
@@ -685,7 +717,7 @@ struct ApplyRequest {
     tap_hold_rules: Vec<TapHoldRule>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OwnerRequest {
@@ -702,12 +734,21 @@ pub(crate) fn register(host: &HostChannel) {
         });
     }
 
+    #[cfg(windows)]
+    {
+        crate::leases::on_revoke("desktop-key-mapping", |lease, _reason| {
+            if lease.capability == crate::leases::PrivilegedCapability::KeyMapping {
+                crate::windows::key_mapping::revoke_lease(lease.lease_id.clone());
+            }
+        });
+    }
+
     host.handle("desktopKeyMapping.apply", handle_apply);
     host.handle("desktopKeyMapping.status", handle_status);
     host.handle("desktopKeyMapping.deactivate", handle_deactivate);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn handle_apply(call: HostCall) {
     if call.sender().is_closed() {
         call.reject("the engine is closing");
@@ -728,26 +769,42 @@ fn handle_apply(call: HostCall) {
         call.reject("active keyMapping lease is required");
         return;
     }
-    match CompiledRuleSet::compile_v2(
+    let compiled = match CompiledRuleSet::compile_v2(
         request.rules,
         request.modifier_remaps,
         request.tap_hold_rules,
     ) {
-        Ok(compiled) => {
-            crate::appkit::key_mapping::apply_async(request.owner, request.lease_id, compiled, call)
-        }
+        Ok(compiled) => compiled,
         Err(error) => {
+            #[cfg(target_os = "macos")]
             crate::appkit::key_mapping::invalid_rules_async(request.owner, error, call);
+            #[cfg(windows)]
+            crate::windows::key_mapping::invalid_rules_async(request.owner, error, call);
+            return;
         }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::appkit::key_mapping::apply_async(request.owner, request.lease_id, compiled, call);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Err(error) = crate::windows::key_mapping::validate_windows_mvp_rules(&compiled) {
+            crate::windows::key_mapping::invalid_rules_async(request.owner, error, call);
+            return;
+        }
+        crate::windows::key_mapping::apply_async(request.owner, request.lease_id, compiled, call);
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn handle_apply(call: HostCall) {
     call.resolve(serde_json::to_value(StatusSnapshot::unsupported()).unwrap_or(JsonValue::Null));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn handle_status(call: HostCall) {
     let request: OwnerRequest = match serde_json::from_value(call.data().clone()) {
         Ok(request) => request,
@@ -756,15 +813,18 @@ fn handle_status(call: HostCall) {
             return;
         }
     };
+    #[cfg(target_os = "macos")]
     crate::appkit::key_mapping::status_async(request.owner, call);
+    #[cfg(windows)]
+    crate::windows::key_mapping::status_async(request.owner, call);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn handle_status(call: HostCall) {
     call.resolve(serde_json::to_value(StatusSnapshot::unsupported()).unwrap_or(JsonValue::Null));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn handle_deactivate(call: HostCall) {
     let request: OwnerRequest = match serde_json::from_value(call.data().clone()) {
         Ok(request) => request,
@@ -775,10 +835,13 @@ fn handle_deactivate(call: HostCall) {
             return;
         }
     };
+    #[cfg(target_os = "macos")]
     crate::appkit::key_mapping::deactivate_async(request.owner, call);
+    #[cfg(windows)]
+    crate::windows::key_mapping::deactivate_async(request.owner, call);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn handle_deactivate(call: HostCall) {
     call.resolve(serde_json::to_value(StatusSnapshot::unsupported()).unwrap_or(JsonValue::Null));
 }

@@ -1003,7 +1003,9 @@ impl Compiler {
             || json::text_eq(&media.media_type, "image", budget.clone())
                 .await
                 .map_err(failure)?;
-        if prefix(media.media_type.clone(), b"audio/", budget.clone()).await? {
+        if prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
+            || prefix(media.media_type.clone(), b"video/", budget.clone()).await?
+        {
             let encoded = if inspection == MediaInspection::Allocation {
                 u64::MAX
             } else {
@@ -1645,7 +1647,8 @@ async fn output_cache_options(
             tokio::task::coop::consume_budget().await;
         }
         if let ContentRecipe::Media { media, .. } = &part
-            && prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
+            && (prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
+                || prefix(media.media_type.clone(), b"video/", budget.clone()).await?)
         {
             continue;
         }
@@ -1719,9 +1722,11 @@ impl Compiler {
                 mut media,
                 provider_options,
             } => {
-                let audio = prefix(media.media_type.clone(), b"audio/", budget.clone()).await?;
+                let unsupported_media = prefix(media.media_type.clone(), b"audio/", budget.clone())
+                    .await?
+                    || prefix(media.media_type.clone(), b"video/", budget.clone()).await?;
                 media.bytes = SourceBytes::Inline(Bytes::new());
-                if !audio {
+                if !unsupported_media {
                     media.media_type = static_text("application/pdf");
                 }
                 let plan = self
@@ -1735,8 +1740,12 @@ impl Compiler {
                     .await?;
                 (
                     plan,
-                    if audio { None } else { provider_options },
-                    usize::from(!audio),
+                    if unsupported_media {
+                        None
+                    } else {
+                        provider_options
+                    },
+                    usize::from(!unsupported_media),
                 )
             }
         };
@@ -2010,7 +2019,8 @@ async fn validate_output_options(
     while let Some(part) = cursor.next().await.map_err(failure)? {
         if audio_fallback
             && let ContentRecipe::Media { media, .. } = &part
-            && prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
+            && (prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
+                || prefix(media.media_type.clone(), b"video/", budget.clone()).await?)
         {
             continue;
         }

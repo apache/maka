@@ -18,17 +18,12 @@
  */
 
 import { host } from 'maka/host';
-import type { Method, Input, Output } from './host';
+import type { ConnectRoot, ConnectSsh } from './computerConnection';
+import type { Method, Input, Output, RecentModel } from './host';
 import type { PendingRootWrite, RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
 import type { RootInfo, WslEnvironmentInfo } from './scopedRoots';
 
 type Endpoint = 'agent' | 'settings';
-export type ConnectRoot = {
-  rootId: string;
-  endpoint: string;
-  bearer: string;
-  name?: string;
-};
 export type RootSubscription<T> = {
   next(): Promise<T | null>;
   close(): Promise<void>;
@@ -58,8 +53,14 @@ export const activateWsl = (distro: string, overrideRoot?: string | null): Promi
   host.activateWsl(distro, overrideRoot ?? null) as Promise<RootInfo>;
 export const initialWslDistro = (): string | null => host.initialWslDistro ?? null;
 export const connectRoot = (input: ConnectRoot) => host.connectRoot(input) as Promise<RootInfo>;
+export const supportsSsh = (): boolean => host.supportsSsh();
+export const connectSsh = (input: ConnectSsh): Promise<void> => host.connectSsh(input);
 export const pendingRootWrites = (rootId: string) =>
   host.rootPendingWrites(rootId) as Promise<PendingRootWrite[]>;
+export const rootRecentModel = (rootId: string): Promise<RecentModel | null> =>
+  typeof host.rootRecentModel === 'function'
+    ? (host.rootRecentModel(rootId) as Promise<RecentModel | null>)
+    : Promise.resolve(null);
 
 export function mutateRoot<M extends RootWriteMethod>(write: RootWrite<M>) {
   return host.rootMutate(

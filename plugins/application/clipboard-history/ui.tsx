@@ -22,47 +22,70 @@ import type { ApplicationHost } from 'maka/host';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
+  type QuickAction,
   type QuickItem,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { UiError } from '../../../products/maka/workbench/app/text';
 import { search } from '../../shared/quick-search';
-import { DEFAULT_LIMIT, LIMITS, remember, type HistoryEntry, type Limit } from './history';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
+import {
+  botPayloadForEntry,
+  canSendEntryToBot,
+  DEFAULT_LIMIT,
+  isPinned,
+  makeEntryId,
+  PDF_FORMAT,
+  TEXT_FORMAT,
+  type HistoryEntry,
+  type Limit,
+} from './history';
+import { createClipboardStore } from './store';
 import { HistorySettings, type History } from './settings';
 
 const keywords = () => localizedKeywords(['cb', 'clipboard'], 'launcher.keywords.clipboard');
 const POLL_MS = 1000;
-const LIMIT_KEY = 'maka.clipboard-history.limit';
+const UNPINNED_MATCH_OFFSET = 1000;
 
-/** History lives in this process only: clipboard text may be private and must not reach disk. */
+/**
+ * Unpinned history stays in memory only (clipboard text may be private).
+ * Explicitly pinned entries are persisted in Storage within a dedicated 1 MiB budget.
+ */
 function createHistory(): History {
   const entries = signal<readonly HistoryEntry[]>([]);
   const failure = signal<unknown>(null);
   const limit = signal<Limit>(DEFAULT_LIMIT);
-  // A limit chosen before the stored one arrives wins over it.
-  let chosen = false;
-  Storage.getItem(LIMIT_KEY).then(
-    (stored) => {
-      const value = Number(stored);
-      if (!chosen && LIMITS.includes(value as Limit)) limit.set(value as Limit);
-    },
-    (reason) => failure.set(reason),
-  );
-  let saving: Promise<void> = Promise.resolve();
+
+  const store = createClipboardStore({
+    storage: Storage,
+    onEntriesChange: (next) => entries.set(next),
+    onLimitChange: (next) => limit.set(next),
+    onFailureChange: (reason) => failure.set(reason),
+    onBudgetExceeded: () => new UiError('Pinned clipboard storage is full. Unpin an item first.'),
+    onLimitSaved: () => notifyQuickToolsLocalChange('clipboardHistoryLimit'),
+  });
+
+  const stopExternal = subscribeQuickToolsExternalApply((next) => {
+    store.applyExternalLimit(next.clipboardHistoryLimit);
+  });
+  cleanup(stopExternal);
+
   return {
     entries,
     limit,
     failure,
-    setLimit(next) {
-      chosen = true;
-      limit.set(next);
-      entries.set(entries().slice(0, next));
-      const value = String(next);
-      saving = saving
-        .then(() => Storage.setItem(LIMIT_KEY, value))
-        .catch((reason) => failure.set(reason));
+    setWatcherFailure: (reason) => store.setWatcherFailure(reason),
+    rememberEntry: (entry) => store.rememberEntry(entry),
+    setLimit: (next) => store.setLimit(next),
+    togglePin: (id, onError) => {
+      store.togglePin(id, onError);
     },
-    clear: () => entries.set([]),
+    remove: (id) => store.remove(id),
+    clear: () => store.clear(),
   };
 }
 
@@ -70,7 +93,6 @@ function watchClipboard(host: ApplicationHost, history: History) {
   let active = true;
   let seen: number | null = null;
   let reading = false;
-  let readFailure: unknown = null;
   const poll = () => {
     if (reading) return;
     reading = true;
@@ -78,23 +100,22 @@ function watchClipboard(host: ApplicationHost, history: History) {
       .clipboardHistoryChange(seen)
       .then(({ change, entry }) => {
         if (!active) return;
-        if (readFailure !== null && history.failure() === readFailure) history.failure.set(null);
-        readFailure = null;
+        history.setWatcherFailure(null);
         // The first read only learns the position; what was already there is not history.
-        if (seen !== null && entry)
-          history.entries.set(
-            remember(
-              history.entries(),
-              { change, copiedAt: Date.now(), ...entry },
-              history.limit(),
-            ),
-          );
+        if (seen !== null && entry) {
+          const copiedAt = Date.now();
+          history.rememberEntry({
+            id: makeEntryId(copiedAt, change),
+            change,
+            copiedAt,
+            ...entry,
+          });
+        }
         seen = change;
       })
       .catch((reason) => {
         if (!active) return;
-        readFailure = reason;
-        history.failure.set(reason);
+        history.setWatcherFailure(reason);
       })
       .finally(() => {
         reading = false;
@@ -108,9 +129,6 @@ function watchClipboard(host: ApplicationHost, history: History) {
   });
 }
 
-const TEXT = 'public.utf8-plain-text';
-const PDF = 'com.adobe.pdf';
-
 function entryTitle(entry: HistoryEntry): string {
   if (entry.paths.length)
     return entry.paths
@@ -120,9 +138,9 @@ function entryTitle(entry: HistoryEntry): string {
         ),
       )
       .join(' · ');
-  if (entry.format === TEXT) return entry.data.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (entry.format === TEXT_FORMAT) return entry.data.replace(/\s+/g, ' ').trim().slice(0, 200);
   const type =
-    entry.format === PDF
+    entry.format === PDF_FORMAT
       ? 'PDF'
       : `${tr('Image')} · ${entry.format.split('.').pop()!.toUpperCase()}`;
   const bytes =
@@ -137,40 +155,101 @@ function ClipboardHistory(props: {
   host: ApplicationHost;
 }) {
   const { input, history } = props;
+  let alive = true;
+  let sendingToBot = false;
+  cleanup(() => {
+    alive = false;
+  });
+
   watchClipboard(props.host, history);
   effect(() => {
     if (history.failure() !== null) input.report(history.failure());
   });
-  const items = computed(() =>
-    search(history.entries(), input.query(), keywords(), (entry) =>
-      entry.paths.length ? entry.paths : entry.format === TEXT ? [entry.data] : [entryTitle(entry)],
-    ).map(
-      ({ item: entry, match }): QuickItem => ({
-        id: String(entry.change),
+
+  const sendToBot = async (entry: HistoryEntry) => {
+    if (!alive || sendingToBot || !input.stageBotDraft) return;
+    const payload = botPayloadForEntry(entry);
+    if (!payload) return;
+    sendingToBot = true;
+    try {
+      await input.stageBotDraft(payload);
+    } catch (reason) {
+      if (alive) input.report(reason);
+    } finally {
+      sendingToBot = false;
+    }
+  };
+
+  const items = computed(() => {
+    const found = search(history.entries(), input.query(), keywords(), (entry) =>
+      entry.paths.length
+        ? entry.paths
+        : entry.format === TEXT_FORMAT
+          ? [entry.data]
+          : [entryTitle(entry)],
+    );
+    const scoped = input.activeEntry() !== null;
+    const hasPinned = found.some(({ item }) => isPinned(item));
+    return found.map(({ item: entry, match }): QuickItem => {
+      const pinned = isPinned(entry);
+      const actions: QuickAction[] = [
+        {
+          icon: 'pin',
+          title: pinned ? tr('Unpin') : tr('Pin'),
+          shortcut: 'mod+shift+p',
+          run: () => history.togglePin(entry.id, input.report),
+        },
+        ...(input.stageBotDraft && canSendEntryToBot(entry)
+          ? [
+              {
+                icon: 'baka' as const,
+                title: tr('Send to Baka'),
+                shortcut: 'mod+shift+enter',
+                run: () => void sendToBot(entry),
+              },
+            ]
+          : []),
+        {
+          icon: 'trash',
+          startsGroup: true,
+          destructive: true,
+          title: tr('Delete'),
+          shortcut: 'mod+shift+backspace',
+          ...(pinned ? { confirm: tr('Delete pinned clipboard item?') } : {}),
+          run: () => history.remove(entry.id),
+        },
+      ];
+      return {
+        id: entry.id,
         title: entryTitle(entry),
         image: entry.thumbnail ? () => entry.thumbnail ?? undefined : undefined,
         detail: entry.paths.length ? entry.paths.join(' · ') : undefined,
+        pinned,
+        section: hasPinned ? (pinned ? tr('Pinned') : tr('Recent')) : undefined,
         icon:
-          entry.paths.length || entry.format === PDF
+          entry.paths.length || entry.format === PDF_FORMAT
             ? 'file'
-            : entry.format === TEXT
+            : entry.format === TEXT_FORMAT
               ? 'clipboard'
               : 'camera',
         source: tr('Clipboard'),
         action: tr('Copy and close'),
-        match,
+        match: scoped && hasPinned && !pinned ? match + UNPINNED_MATCH_OFFSET : match,
+        actions,
         run: () => void props.host.restoreClipboardEntry(entry).then(input.close, input.report),
-      }),
-    ),
-  );
+      };
+    });
+  });
+
   input.attach({
+    emptyMessage: () => (history.entries().length === 0 ? tr('No clipboard history yet.') : ''),
     items,
     preview(id) {
-      const entry = history.entries().find((it) => String(it.change) === id);
+      const entry = history.entries().find((it) => it.id === id);
       if (!entry) return undefined;
       const format = entry.paths.length
         ? tr('Files')
-        : entry.format === TEXT
+        : entry.format === TEXT_FORMAT
           ? tr('Clipboard text')
           : entry.format.split('.').pop()!.toUpperCase();
       const fields = [{ label: tr('Clipboard format'), value: format }];
@@ -178,6 +257,11 @@ function ClipboardHistory(props: {
         fields.push({
           label: tr('Pixel dimensions'),
           value: entry.dimensions + ' px',
+        });
+      if (isPinned(entry))
+        fields.push({
+          label: tr('Pinned'),
+          value: new Date(entry.pinnedAt!).toLocaleString(currentLocale()),
         });
       fields.push({
         label: tr('Copied at'),
@@ -187,7 +271,7 @@ function ClipboardHistory(props: {
         image: entry.preview ?? undefined,
         text: entry.paths.length
           ? entry.paths.join('\n')
-          : entry.format === TEXT
+          : entry.format === TEXT_FORMAT
             ? entry.data
             : undefined,
         fields,
@@ -199,6 +283,7 @@ function ClipboardHistory(props: {
         title: tr('Clipboard history'),
         icon: 'clipboard',
         keywords: keywords(),
+        maxItems: 'unlimited',
       },
     ],
   });

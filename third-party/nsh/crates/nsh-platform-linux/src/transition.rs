@@ -98,8 +98,16 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     if start {
         // Weak: a deleted view's callback does not keep it.
         let view = view.downgrade();
-        surface.add_frame_callback(move |_, now| match view.upgrade() {
-            Some(view) => tick(&view, now * 1000.0),
+        surface.add_frame_callback(move |surface, now| match view.upgrade() {
+            Some(view) => {
+                let (next, landed) = tick(&view, now * 1000.0, surface.display_frame());
+                if landed {
+                    // An image decoded for a frame on the way to its
+                    // target checks the size it settled at, once.
+                    crate::image::resized(surface, &view);
+                }
+                next
+            }
             None => Next::Done,
         });
     }
@@ -215,6 +223,12 @@ pub(crate) fn text_changed(
     }
 }
 
+/// Whether `view` animates out after its removal, or an ancestor does and
+/// takes it along.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+}
+
 /// True if an ancestor of `view` is animating out (and takes `view` with
 /// it).
 fn ancestor_dying(view: &NshView) -> bool {
@@ -229,31 +243,56 @@ fn ancestor_dying(view: &NshView) -> bool {
 }
 
 /// One frame (`now` in ms, the frame clock's) of `view`'s animations: what
-/// it has left, its next end in seconds.
-fn tick(view: &NshView, now: f64) -> Next {
+/// it has left, its next end in seconds, and whether a layout animation of
+/// its frame landed on this frame. `drawn`: the frame clock's frame
+/// ([`Live::step_frame`]); a deadline's keeps the real time.
+fn tick(view: &NshView, now: f64, drawn: bool) -> (Next, bool) {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
+    let was_draw_extra = view.uses_draw_extra();
 
-    let (step, deadline) = {
+    let (step, deadline, frame_moved, style_placed, old_extra, new_extra, landed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
-            return Next::Done;
+            return (Next::Done, false);
         };
+        let old_frame = s.frame;
+        let moving = live.frame_target().is_some();
+        let old_extra = live.extra();
+        let old_transform = s.style.transform;
+        let old_origin = s.style.transform_origin;
         if inherited {
             live.leave_with_ancestor();
         }
         // Finishing clears `ticking`: returning `Done` removes the
         // callback.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if drawn {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
+        let landed = moving && live.frame_target().is_none();
         let deadline = live.deadline(now);
+        let new_extra = live.extra();
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        let frame_moved = s.frame != old_frame;
+        let style_placed =
+            s.style.transform != old_transform || s.style.transform_origin != old_origin;
+        (
+            step,
+            deadline,
+            frame_moved,
+            style_placed,
+            old_extra,
+            new_extra,
+            landed,
+        )
     };
 
     if step.removed {
@@ -264,22 +303,36 @@ fn tick(view: &NshView, now: f64) -> Next {
             parent.queue_allocate();
             parent.queue_draw();
         }
-        return Next::Done;
+        return (Next::Done, false);
+    }
+    let is_draw_extra = view.uses_draw_extra();
+    if was_draw_extra != is_draw_extra {
+        view.sync_overflow();
     }
     if step.resized {
         view.queue_allocate();
         crate::shader::resized(view);
     }
-    view.moved();
-    match deadline {
+    // Only request a parent layout pass (`moved`) when the frame or the
+    // allocation-time transform changed. Pure opacity/color ticks and
+    // draw-time keyframe transforms (`uses_draw_extra`) only redraw `view`.
+    let old_alloc_extra = if was_draw_extra { None } else { old_extra };
+    let new_alloc_extra = if is_draw_extra { None } else { new_extra };
+    if frame_moved || style_placed || old_alloc_extra != new_alloc_extra {
+        view.moved();
+    } else {
+        view.changed();
+    }
+    let next = match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         // Only keyframes repeating forever: they only draw.
         None => Next::Frame,
-    }
+    };
+    (next, landed)
 }
 
 #[cfg(test)]
-pub(crate) fn step_for_test(view: &NshView, now: f64) {
-    let _ = tick(view, now);
+pub(crate) fn step_for_test(view: &NshView, now: f64) -> bool {
+    tick(view, now, false).1
 }

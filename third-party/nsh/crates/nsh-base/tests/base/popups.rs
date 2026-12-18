@@ -5,7 +5,8 @@
 //! taken back; with reduced motion, or no ending look, it goes at once and
 //! nothing more is sent. On its way out it takes no keys: the focus is the
 //! trigger's again as a menu or popover closes, so Return during its exit
-//! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
+//! chooses nothing in it and opens it again, its keys working as before, and Escape
+//! and back go to what is under it (the app's own Escape, a popover around a menu). A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
 //! a tooltip, except on macOS and iOS, until it leaves (Escape is not the tooltip's), while a
 //! press or a tap that gives the trigger the focus leaves it to the
@@ -23,8 +24,8 @@ use std::{
 };
 
 use nsh_base::{
-    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, menu,
-    menu_item, popover, submenu, tooltip,
+    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, context_menu,
+    menu, menu_item, popover, submenu, tooltip,
 };
 use nsh_core::{
     MountItem, NodeId, Size,
@@ -36,8 +37,9 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 /// What the platform was sent: each view's parent and test id, the
-/// opacities of its styles in order, whether it takes presses, and the
-/// views put in each view in order (the last one on top).
+/// opacities of its styles in order, whether it takes presses, its
+/// accessibility visibility, and the views put in each view in order (the
+/// last one on top).
 #[derive(Default)]
 struct Seen {
     parents: HashMap<NodeId, NodeId>,
@@ -45,6 +47,8 @@ struct Seen {
     test_ids: HashMap<String, NodeId>,
     styles: HashMap<NodeId, Vec<f32>>,
     inert: HashMap<NodeId, bool>,
+    presses: HashMap<NodeId, bool>,
+    accessibility: HashMap<NodeId, (bool, bool)>,
 }
 
 impl Seen {
@@ -105,12 +109,18 @@ fn start_on(root: Root, reduce_motion: bool, os: Os, idiom: Idiom) -> App {
         let mut seen = into.lock().unwrap();
         for item in &batch.items {
             match item {
+                MountItem::Events { id, events } => {
+                    seen.presses.insert(*id, events.contains(EventKind::Press));
+                }
                 MountItem::ViewProps { id, props } => {
                     if let Some(test_id) = &props.test_id {
                         seen.test_ids.insert(test_id.to_string(), *id);
                     }
                     seen.inert
                         .insert(*id, props.pointer_events == PointerEvents::None);
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.accessibility.insert(*id, (named, a.hidden));
                 }
                 MountItem::Insert {
                     parent,
@@ -314,6 +324,129 @@ fn on_a_phone_a_popover_is_above_its_backdrop() {
     );
 }
 
+/// On a touch screen the backdrop takes the pointer's presses outside the
+/// popover, but is hidden from assistive technologies while the popover's
+/// content stays visible to them and pressing outside still closes it.
+#[test]
+fn popover_touch_backdrop_is_hidden_from_assistive_technologies() {
+    #[component]
+    fn TouchPopoverScreen() -> impl IntoElement {
+        let reasons = signal(Vec::<String>::new());
+        view()
+            .pl(px(40.0))
+            .pt(px(60.0))
+            .child(text(move || {
+                format!("Reasons: {}", reasons.get().join(" "))
+            }))
+            .child(
+                popover()
+                    .on_open_change(move |e: &PopoverEvent| {
+                        if let PopoverEvent::OpenChange(open, reason) = e {
+                            reasons.update(|r| r.push(format!("{open}:{reason:?}")));
+                        }
+                    })
+                    .trigger(
+                        view()
+                            .test_id("trigger")
+                            .label("Details")
+                            .w(px(100.0))
+                            .h(px(30.0))
+                            .child(text("Details")),
+                    )
+                    .child(
+                        view()
+                            .test_id("body")
+                            .label("Popover content")
+                            .h(px(40.0))
+                            .child(text("Body")),
+                    ),
+            )
+    }
+
+    let mut app = start_on(
+        nsh_testing::windowed_root::<TouchPopoverScreen>(),
+        false,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+
+    let backdrop = {
+        let seen = app.seen.lock().unwrap();
+        let popup = seen.popup("body");
+        let stack = &seen.stacks[&seen.parents[&popup]];
+        assert!(stack.len() >= 2, "the backdrop and the popup: {stack:?}");
+        assert_eq!(
+            stack.last(),
+            Some(&popup),
+            "the popup on top, taking the presses on it"
+        );
+        let backdrop = stack[stack.len() - 2];
+        assert!(
+            seen.presses.get(&backdrop).copied().unwrap_or(false),
+            "the backdrop takes presses"
+        );
+        assert!(
+            !seen.inert.get(&backdrop).copied().unwrap_or(false),
+            "the backdrop receives pointer events while open"
+        );
+        assert!(
+            seen.accessibility
+                .get(&backdrop)
+                .is_some_and(|&(_, hidden)| hidden),
+            "the touch backdrop is hidden from assistive technologies"
+        );
+        assert!(
+            !seen
+                .accessibility
+                .get(&popup)
+                .is_some_and(|&(_, hidden)| hidden),
+            "the popover popup itself stays visible to assistive technologies"
+        );
+        let unnamed: Vec<_> = seen
+            .presses
+            .iter()
+            .filter(|&(_, &press)| press)
+            .filter(|(id, _)| {
+                !seen
+                    .accessibility
+                    .get(id)
+                    .is_some_and(|&(named, hidden)| named || hidden)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "unnamed views that take presses: {unnamed:?}"
+        );
+        backdrop
+    };
+
+    let body = app
+        .app
+        .screen()
+        .accessibility(Some("id:body"))
+        .unwrap()
+        .expect("popover content remains visible to assistive technologies");
+    assert_eq!(body.label.as_deref(), Some("Popover content"));
+
+    // Pressing the touch backdrop outside the popover still dismisses it.
+    app.app
+        .engine()
+        .control()
+        .dispatch_event(backdrop, EventKind::Press, EventPayload::None);
+    app.app
+        .wait_for_gone("Body", Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        app.app
+            .shows("Reasons: true:TriggerPress false:PressOutside"),
+        "expected PressOutside close from touch backdrop; got {:?}",
+        app.app.screen().texts()
+    );
+}
+
 /// A desktop menu with a submenu, both fading for 200 ms on their way out.
 #[component]
 fn MenuScreen() -> impl IntoElement {
@@ -459,6 +592,230 @@ fn a_menu_opened_again_on_its_way_out_takes_its_keys_again() {
     app.app.press_key("down").unwrap();
     app.app.press_key("enter").unwrap();
     app.app.wait_for("text:chose:[Save]").unwrap();
+}
+
+/// [`KeyMenuScreen`]'s menu, the app counting the Escapes it hears itself
+/// (`on_key`).
+#[component]
+fn EscapeMenuScreen() -> impl IntoElement {
+    let escapes = signal(0u32);
+    on_key("escape", move |_| escapes.update(|n| *n += 1));
+    view()
+        .child(key_menu_screen())
+        .child(text(move || format!("escapes:{}", escapes.get())))
+}
+
+#[test]
+fn a_menu_on_its_way_out_leaves_escape_to_the_app() {
+    let mut app = start(nsh_testing::windowed_root::<EscapeMenuScreen>(), false);
+    app.app.press_key("escape").unwrap();
+    app.app.wait_for("text:escapes:1").unwrap();
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Save").unwrap();
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(app.app.shows("escapes:1"), "the open menu's Escape");
+    // Return on the trigger, which has the focus again, opens it again.
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Save").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:[Save]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Save"), "kept while it goes");
+    app.app.press_key("escape").unwrap();
+    app.app.wait_for("text:escapes:2").unwrap();
+}
+
+/// A popover around a menu fading for 120 ms on its way out, the items
+/// chosen on screen.
+#[component]
+fn MenuInPopoverScreen() -> impl IntoElement {
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        popover()
+            .trigger(
+                view()
+                    .test_id("trigger")
+                    .w(px(100.0))
+                    .h(px(30.0))
+                    .child(text("Details")),
+            )
+            .child(view().child(text("Body")).child(key_menu_screen())),
+    )
+}
+
+#[test]
+fn a_menu_on_its_way_out_leaves_escape_to_the_popover_under_it() {
+    let mut app = start(nsh_testing::windowed_root::<MenuInPopoverScreen>(), false);
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+    app.app.press("id:file").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.press("Save").unwrap();
+    app.app.wait_for("text:chose:[Save]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Save"), "kept while it goes");
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!app.app.shows("Body"), "the popover took the Escape");
+}
+
+/// Two rows, each with a `ContextMenu` fading for 120 ms on its way out,
+/// reporting the items chosen.
+#[component]
+fn ClosingContextMenusScreen() -> impl IntoElement {
+    let chose = signal(Vec::<&'static str>::new());
+    let row_menu = move |id: &'static str, title: &'static str, item_label: &'static str| {
+        context_menu()
+            .popup_class("transition-opacity duration-120")
+            .popup_ending_class("opacity-0")
+            .trigger(
+                view()
+                    .test_id(id)
+                    .w(px(160.0))
+                    .h(px(32.0))
+                    .child(text(title)),
+            )
+            .child(
+                menu_item()
+                    .accessibility_label(item_label)
+                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .child(text(item_label)),
+            )
+    };
+    view()
+        .pt(px(80.0))
+        .pl(px(40.0))
+        .gap(px(12.0))
+        .child(row_menu("row-a", "Row A", "Action A"))
+        .child(row_menu("row-b", "Row B", "Action B"))
+        .child(text(move || {
+            chose.with(|c| format!("chose:[{}]", c.join(",")))
+        }))
+}
+
+#[test]
+fn a_context_menu_on_its_way_out_lets_a_secondary_click_open_a_menu() {
+    let mut app = start(
+        nsh_testing::windowed_root::<ClosingContextMenusScreen>(),
+        false,
+    );
+    // Open Row A's context menu, pick an item so it starts its 120 ms exit.
+    app.app.right_click("id:row-a").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Action A").unwrap();
+    app.app.press("Action A").unwrap();
+    app.app.wait_for("text:chose:[Action A]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Action A"), "kept while it goes");
+
+    // A right click on Row B while Row A's menu is fading out opens Row B's
+    // menu instead of being swallowed as a dismiss of Row A's closing menu.
+    app.app.right_click("id:row-b").unwrap();
+    app.app.wait_for("Action B").unwrap();
+
+    // Pick Action B so Row B's menu fades out, then right-click Row B's own
+    // trigger during its exit: it opens again and stays open past the exit.
+    app.app.press("Action B").unwrap();
+    app.app.wait_for("text:chose:[Action A,Action B]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Action B"), "kept while it goes");
+    app.app.right_click("id:row-b").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(
+        app.app.shows("Action B"),
+        "reopened on its own trigger during its exit"
+    );
+}
+
+/// A popover holding a `ContextMenu` fading for 120 ms on its way out, with
+/// another `ContextMenu` outside the popover.
+#[component]
+fn ContextMenuInPopoverScreen() -> impl IntoElement {
+    let chose = signal(Vec::<&'static str>::new());
+    let row_menu = move |id: &'static str, title: &'static str, item_label: &'static str| {
+        context_menu()
+            .popup_class("transition-opacity duration-120")
+            .popup_ending_class("opacity-0")
+            .trigger(
+                view()
+                    .test_id(id)
+                    .w(px(160.0))
+                    .h(px(32.0))
+                    .child(text(title)),
+            )
+            .child(
+                menu_item()
+                    .accessibility_label(item_label)
+                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .child(text(item_label)),
+            )
+    };
+    view()
+        .pt(px(80.0))
+        .pl(px(40.0))
+        .gap(px(12.0))
+        .child(
+            popover()
+                .trigger(
+                    view()
+                        .test_id("open-popover")
+                        .w(px(120.0))
+                        .h(px(30.0))
+                        .child(text("Details")),
+                )
+                .child(view().child(text("Popover Body")).child(row_menu(
+                    "inner-row",
+                    "Inner Row",
+                    "Inner Action",
+                ))),
+        )
+        .child(row_menu("outer-row", "Outer Row", "Outer Action"))
+        .child(text(move || {
+            chose.with(|c| format!("chose:[{}]", c.join(",")))
+        }))
+}
+
+#[test]
+fn a_context_menu_on_its_way_out_leaves_secondary_clicks_to_the_popover_under_it() {
+    let mut app = start(
+        nsh_testing::windowed_root::<ContextMenuInPopoverScreen>(),
+        false,
+    );
+    app.app.press("id:open-popover").unwrap();
+    app.app.wait_for("Popover Body").unwrap();
+    app.app.right_click("id:inner-row").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Inner Action").unwrap();
+    app.app.press("Inner Action").unwrap();
+    app.app.wait_for("text:chose:[Inner Action]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Inner Action"), "kept while it goes");
+
+    // Right-clicking the inner row while its menu fades out reopens it inside
+    // the still-open popover.
+    app.app.right_click("id:inner-row").unwrap();
+    app.app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(app.app.shows("Popover Body"), "popover stays open");
+    assert!(app.app.shows("Inner Action"), "inner menu reopened");
+
+    // Choose again so the inner menu fades out, then right-click outside the
+    // popover: the open popover still dismisses without opening the outer menu.
+    app.app.press("Inner Action").unwrap();
+    app.app
+        .wait_for("text:chose:[Inner Action,Inner Action]")
+        .unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    app.app.right_click("id:outer-row").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!app.app.shows("Popover Body"), "popover dismissed");
+    assert!(
+        !app.app.shows("Outer Action"),
+        "dismiss click opened no outer menu"
+    );
 }
 
 /// A menu whose `open` the app controls, its trigger a view around a
@@ -637,6 +994,9 @@ fn KeptPopoverScreen() -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -711,6 +1071,9 @@ fn KeptMenuScreen() -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -1152,6 +1515,57 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     app.hover("id:away").unwrap();
     app.run_for(Duration::from_millis(400)).unwrap();
     rest_on(&mut app, "move");
+}
+
+/// Two tools whose tooltips fade in and out over 200 ms.
+#[component]
+fn FadingToolbarScreen() -> impl IntoElement {
+    let tool = |id: &'static str, tip: &'static str| {
+        view()
+            .test_id(id)
+            .w(px(60.0))
+            .h(px(30.0))
+            .tooltip(
+                tooltip()
+                    .starting_class("transition-opacity duration-200 opacity-0")
+                    .ending_class("transition-opacity duration-200 opacity-0")
+                    .child(view().test_id(tip).child(text(tip))),
+            )
+            .child(text(id))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            view()
+                .flex_row()
+                .child(tool("move", "move-tip"))
+                .child(tool("pen", "pen-tip")),
+        )
+        .child(view().test_id("away").h(px(200.0)).child(text("Away")))
+}
+
+/// A tooltip shown at once within the grace period skips its entrance as
+/// it skips its delay: it is in its look from its first frame, rather than
+/// fading in from its starting look while the last one fades out (#4824).
+#[test]
+fn a_tooltip_shown_within_the_grace_period_skips_its_starting_look() {
+    let mut app = start(nsh_testing::windowed_root::<FadingToolbarScreen>(), false);
+    app.app.hover("id:move").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.app.shows("move-tip"), "after its delay");
+    assert!(
+        app.popup_styles("move-tip").contains(&0.0),
+        "the first fades in from its starting look"
+    );
+    app.app.hover("id:pen").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.app.shows("pen-tip"), "at once");
+    let styles = app.popup_styles("pen-tip");
+    assert!(
+        styles.iter().all(|&opacity| opacity == 1.0),
+        "in its look from its first frame, no starting look: {styles:?}"
+    );
 }
 
 #[test]

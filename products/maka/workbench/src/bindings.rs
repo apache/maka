@@ -21,14 +21,19 @@
 
 mod app_icons;
 mod assets;
+mod browser_export;
 mod community;
 mod diagrams;
 mod dictation;
+mod exchange_rates;
 mod file_search;
 mod files;
 mod links;
+mod media_viewer;
+mod message_export;
 mod mutation;
 pub(crate) mod note_assets;
+mod pdf_viewer;
 mod permission_settings;
 mod permission_window;
 mod plugins;
@@ -36,15 +41,18 @@ mod quick_tools;
 mod remote_access;
 mod resources;
 mod roots;
+mod ssh_onboarding;
 mod system_permission;
 mod terminal;
 mod terminal_grid;
+mod terminal_view;
 mod ui_services;
 mod uploads;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
 pub use roots::{ConnectRoot, RootConnectionState, RootInfo, RootKind, RootSubscription};
+pub use ssh_onboarding::{PreparedSshJoin, SshOnboarding, SshOnboardingInput, SshOnboardingServer};
 
 use maka_app_client::{
     Client, FleetClient, MirrorRequest, RootId, RootMutation, ServerEnrollment, Subscription,
@@ -57,7 +65,7 @@ use nsh_core::{JsonValue, element::System};
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
 };
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
@@ -71,6 +79,18 @@ fn absolute_local_path(path: String) -> Result<String, String> {
         Ok(path)
     } else {
         Err("Expected an absolute local path.".into())
+    }
+}
+
+fn require_file_to_open(path: impl AsRef<std::path::Path>) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(meta) if meta.is_dir() => Err("open_path_directory".into()),
+        Ok(_) => Err("open_path_unsupported".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("agent_reveal_missing".into())
+        }
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -167,7 +187,8 @@ pub struct Bindings {
 type RestartReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 type RestartHandler = Box<dyn Fn(RestartReply) + Send + Sync>;
 struct Owner {
-    restart: std::sync::OnceLock<RestartHandler>,
+    restart: OnceLock<RestartHandler>,
+    ssh_onboarding: OnceLock<Arc<dyn SshOnboarding>>,
     fleet: FleetClient,
     filesystem: HostFilesystem,
     local_root_id: String,
@@ -183,6 +204,8 @@ struct Owner {
     initial_wsl_distro: StdMutex<Option<String>>,
     permission_windows:
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
+    pdf_viewer_url: tokio::sync::OnceCell<String>,
+    media_viewer: tokio::sync::OnceCell<Arc<media_viewer::MediaServer>>,
 }
 struct Scope {
     owner: Arc<Owner>,
@@ -347,12 +370,19 @@ impl Bindings {
                 reload: Default::default(),
                 staged_images: Default::default(),
                 restart: Default::default(),
+                ssh_onboarding: Default::default(),
                 guide: Default::default(),
                 desktop_owner: None,
                 initial_wsl_distro: StdMutex::new(None),
                 permission_windows: Default::default(),
+                pdf_viewer_url: tokio::sync::OnceCell::new(),
+                media_viewer: tokio::sync::OnceCell::new(),
             }),
         }
+    }
+
+    pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
+        assert!(self.owner.ssh_onboarding.set(provider).is_ok());
     }
 
     pub fn attach_wsl_provider(
@@ -362,6 +392,14 @@ impl Bindings {
     ) {
         self.owner.fleet.set_wsl_provider(provider);
         *self.owner.initial_wsl_distro.lock().unwrap() = initial_distro;
+    }
+
+    pub fn snapshot_wsl_targets(&self) -> Vec<maka_app_client::WslTargetSnapshot> {
+        self.owner.fleet.snapshot_wsl_targets()
+    }
+
+    pub fn restore_wsl_targets(&self, targets: Vec<maka_app_client::WslTargetSnapshot>) {
+        self.owner.fleet.restore_wsl_targets(targets);
     }
 
     pub fn spawn_wsl_discovery(&self) {
@@ -559,6 +597,7 @@ pub fn ui_registry() -> Registry {
     registry.register::<uploads::AttachmentPicker>();
     registry.class::<dictation::MessageDictation>();
     registry.class::<terminal_grid::TerminalGrid>();
+    registry.register::<terminal_view::TerminalView>();
     registry.class::<uploads::UploadIntake>();
     registry.class::<uploads::StagedFile>();
     registry.class::<ui_services::UiScope>();
@@ -578,8 +617,17 @@ impl Owner {
             &self.client().describe("management").await?.contract,
         )?;
         let value = self.client().query("management", "readUi", input).await?;
-        self.plugins
-            .observe(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
+        let mut catalog: maka_plugin_core::deployment::management::UiCatalog =
+            serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+        self.plugins.observe(catalog.clone());
+        if let Some(desktop) = self
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            desktop.plugins.resolve_remote_ui(&mut catalog);
+            return serde_json::to_value(catalog).map_err(|error| error.to_string());
+        }
         Ok(value)
     }
 
@@ -883,6 +931,19 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn server_update(
+        this: Instance<Self>,
+        instance_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.fleet.server_update(&instance_id, request).await
+        })
+        .await
+    }
+
     pub async fn server_directory(
         this: Instance<Self>,
         scope: String,
@@ -895,7 +956,74 @@ impl ApplicationHost {
                 remote_access::sync_builtin_fleet(&owner).await?;
             }
             let snapshot = owner.fleet.server_directory(scope).await?;
-            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+            let mut directory =
+                serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
+            for (entry, host) in directory["hosts"]
+                .as_array_mut()
+                .expect("directory hosts")
+                .iter_mut()
+                .zip(&snapshot.snapshot.hosts)
+            {
+                entry["updateSupported"] = host
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "host-update")
+                    .into();
+                remote_access::project_host_build(entry, &host.capabilities);
+            }
+            Ok(directory)
+        })
+        .await
+    }
+
+    pub async fn peer_host_update(
+        this: Instance<Self>,
+        root_id: String,
+        admission: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let id = root_id.parse::<RootId>().map_err(|err| err.to_string())?;
+        let admission = Uuid::parse_str(&admission).map_err(|err| err.to_string())?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PeerUpdate {
+            deployment_id: Option<Uuid>,
+            request: maka_host_runtime::application::host::update::Request,
+        }
+        let PeerUpdate {
+            deployment_id,
+            request,
+        } = serde_json::from_value(request).map_err(|err| err.to_string())?;
+        execute(owner.clone(), async move {
+            let (admission, status) = owner
+                .fleet
+                .peer_host_update(&id, admission, deployment_id, request)
+                .await?;
+            Ok(serde_json::json!({ "admission": admission, "status": status }))
+        })
+        .await
+    }
+
+    pub async fn host_update(
+        this: Instance<Self>,
+        scope: String,
+        instance_id: String,
+        root_id: String,
+        peer_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let request = serde_json::from_value(request).map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let status = owner
+                .fleet
+                .server_host_update(scope, &instance_id, &root_id, &peer_id, request)
+                .await?;
+            serde_json::to_value(status).map_err(|error| error.to_string())
         })
         .await
     }
@@ -957,6 +1085,22 @@ impl ApplicationHost {
         .await
     }
 
+    pub fn supports_ssh(&self) -> bool {
+        matches!(self.client, ApplicationClient::Root) && self.owner.ssh_onboarding.get().is_some()
+    }
+
+    pub async fn connect_ssh(
+        this: Instance<Self>,
+        input: SshOnboardingInput,
+    ) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            ssh_onboarding::connect(&owner, input).await
+        })
+        .await
+    }
+
     /// Admit a remote Host with a provisioned WebSocket credential.
     pub async fn connect_root(
         this: Instance<Self>,
@@ -1008,6 +1152,25 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn root_recent_model(
+        this: Instance<Self>,
+        root_id: String,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        if root_id.as_str() == owner.client().source().state_domain {
+            return Self::recent_model(this).await;
+        }
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = owner.fleet.root(&root_id)?.application().await?;
+            serde_json::to_value(client.recent_model().await?).map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     pub async fn root_pending_writes(
         this: Instance<Self>,
         root_id: String,
@@ -1021,7 +1184,10 @@ impl ApplicationHost {
             let mut writes = owner.fleet.pending_mutations(&root_id).await?;
             writes.retain(|write| {
                 write.endpoint == "agent"
-                    && matches!(write.method.as_str(), "create" | "send" | "respond")
+                    && matches!(
+                        write.method.as_str(),
+                        "create" | "send" | "respond" | "openBot"
+                    )
             });
             serde_json::to_value(writes).map_err(|error| error.to_string())
         })
@@ -1127,6 +1293,24 @@ impl ApplicationHost {
         remote_access::control(this, remote_access::Action::Revoke(peer_id)).await
     }
 
+    pub async fn set_server_device_access(
+        this: Instance<Self>,
+        roster_id: String,
+        peer_id: String,
+        allowed: bool,
+    ) -> Result<JsonValue, String> {
+        let roster_id = uuid::Uuid::parse_str(&roster_id).map_err(|error| error.to_string())?;
+        remote_access::control(
+            this,
+            remote_access::Action::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            },
+        )
+        .await
+    }
+
     pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
         remote_access::control(this, remote_access::Action::BuiltinServerStatus).await
     }
@@ -1177,7 +1361,17 @@ impl ApplicationHost {
         execute(owner, community::inspect(repo, locale)).await
     }
 
-    pub async fn installed_applications(this: Instance<Self>) -> Result<Vec<String>, String> {
+    pub async fn exchange_rates(
+        this: Instance<Self>,
+    ) -> Result<exchange_rates::ExchangeRates, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, exchange_rates::fetch()).await
+    }
+
+    pub async fn installed_applications(
+        this: Instance<Self>,
+    ) -> Result<Vec<quick_tools::InstalledApplication>, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::installed_applications()).await
@@ -1341,6 +1535,16 @@ impl ApplicationHost {
         let filesystem = this.with(|host| host.owner.filesystem.clone());
         drop(this);
         nsh_core::element::reveal_path(translate_host_path(&filesystem, path)?).await
+    }
+
+    pub async fn trash_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        let (owner, filesystem) =
+            this.with(|host| (host.owner.clone(), host.owner.filesystem.clone()));
+        drop(this);
+        if matches!(filesystem, HostFilesystem::Remote) {
+            return Err("Requires local Host".into());
+        }
+        execute(owner, quick_tools::trash_local_path(path)).await
     }
 
     pub async fn frontmost_application(this: Instance<Self>) -> Result<Option<String>, String> {
@@ -1511,7 +1715,14 @@ impl ApplicationHost {
     ) -> Result<(), String> {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
-        let path = resolve_local_file_target(owner, source, session_id, path).await?;
+        let path = resolve_local_file_target(owner.clone(), source, session_id, path).await?;
+        let target = path.clone();
+        execute(owner, async move {
+            tokio::task::spawn_blocking(move || require_file_to_open(&target))
+                .await
+                .map_err(|error| format!("File metadata check failed: {error}"))?
+        })
+        .await?;
         nsh_core::element::open_path(path).await
     }
 
@@ -2236,6 +2447,84 @@ impl ApplicationHost {
         .await
     }
 
+    /// Return the read-only loopback URL serving offline bundled PDF.js viewer assets.
+    pub async fn pdf_viewer_url(this: Instance<Self>) -> Result<String, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or(owner);
+        execute(desktop.clone(), async move {
+            desktop
+                .pdf_viewer_url
+                .get_or_try_init(|| async {
+                    let server = pdf_viewer::LoopbackServer::bind().await?;
+                    let url = server.index_url.clone();
+                    let cancel = desktop.stopping.clone();
+                    desktop
+                        .spawn(server.serve(cancel))
+                        .map_err(|_| "Workbench host is shutting down.".to_owned())?;
+                    Ok(url)
+                })
+                .await
+                .cloned()
+        })
+        .await
+    }
+
+    /// Open a token-gated loopback Range media stream for an authorized file or attachment.
+    pub async fn open_media_viewer(
+        this: Instance<Self>,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let req: media_viewer::MediaRequest = serde_json::from_value(request)
+            .map_err(|err| format!("Invalid media viewer request: {err}"))?;
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| owner.clone());
+        execute(owner.clone(), async move {
+            let server = desktop
+                .media_viewer
+                .get_or_try_init(|| async {
+                    let (server, listener) = media_viewer::MediaServer::bind().await?;
+                    let cancel = desktop.stopping.clone();
+                    desktop
+                        .spawn(server.clone().serve(listener, cancel))
+                        .map_err(|_| "Workbench host is shutting down.".to_owned())?;
+                    Ok::<_, String>(server)
+                })
+                .await?
+                .clone();
+            let (token, url) = server.open(owner.client().clone(), req).await?;
+            Ok(serde_json::json!({
+                "token": token,
+                "url": url,
+            }))
+        })
+        .await
+    }
+
+    /// Revoke an active media viewer token and abort any in-flight Range stream.
+    pub async fn close_media_viewer(this: Instance<Self>, token: String) -> Result<(), String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        let desktop = owner
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or(owner);
+        if let Some(server) = desktop.media_viewer.get() {
+            server.close(&token);
+        }
+        Ok(())
+    }
+
     /// Export a compiled Note HTML document to .html or .pdf via the native Save dialog.
     pub async fn export_note_document(
         this: Instance<Self>,
@@ -2245,6 +2534,28 @@ impl ApplicationHost {
     ) -> Result<JsonValue, String> {
         drop(this);
         note_assets::export_note_document(format, suggested_title, html).await
+    }
+
+    /// Export message text as Markdown (.md) or plain text (.txt) via the native Save dialog.
+    pub async fn export_message_text(
+        this: Instance<Self>,
+        format: String,
+        suggested_title: String,
+        content: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        message_export::export_message_text(format, suggested_title, content).await
+    }
+
+    /// Export a message share card as a 2x full-height PNG file or PNG data URL for clipboard copy.
+    pub async fn export_message_image(
+        this: Instance<Self>,
+        mode: String,
+        suggested_title: String,
+        html: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        message_export::export_message_image(mode, suggested_title, html).await
     }
 
     /// Confirm one Settings mutation with an optional request-local secret resource.
@@ -2812,5 +3123,83 @@ impl ScopedSubscription {
             this.with(|item| (item.owner.clone(), item.subscription.clone()));
         drop(this);
         execute(owner, async move { subscription.close().await }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_file_to_open;
+
+    #[test]
+    fn require_file_to_open_allows_regular_file_and_rejects_directories_and_app_bundles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, b"hello").expect("write file");
+        assert_eq!(require_file_to_open(&file), Ok(()));
+
+        let dir = temp.path().join("folder");
+        std::fs::create_dir(&dir).expect("create dir");
+        assert_eq!(
+            require_file_to_open(&dir),
+            Err("open_path_directory".to_owned())
+        );
+
+        for bundle_name in ["Example.app", "UPPER.APP"] {
+            let bundle = temp.path().join(bundle_name);
+            std::fs::create_dir(&bundle).expect("create app bundle dir");
+            assert_eq!(
+                require_file_to_open(&bundle),
+                Err("open_path_directory".to_owned())
+            );
+        }
+
+        let missing = temp.path().join("missing.txt");
+        assert_eq!(
+            require_file_to_open(&missing),
+            Err("agent_reveal_missing".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_file_to_open_follows_symlinks_to_app_bundles_and_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bundle = temp.path().join("Target.app");
+        std::fs::create_dir(&bundle).expect("create app bundle dir");
+        let bundle_link = temp.path().join("AliasToApp");
+        symlink(&bundle, &bundle_link).expect("create symlink to app bundle");
+        assert_eq!(
+            require_file_to_open(&bundle_link),
+            Err("open_path_directory".to_owned())
+        );
+
+        let file = temp.path().join("readme.md");
+        std::fs::write(&file, b"# hi").expect("write file");
+        let file_link = temp.path().join("readme-link.md");
+        symlink(&file, &file_link).expect("create symlink to file");
+        assert_eq!(require_file_to_open(&file_link), Ok(()));
+
+        let broken_link = temp.path().join("broken");
+        symlink(temp.path().join("gone.app"), &broken_link).expect("create broken symlink");
+        assert_eq!(
+            require_file_to_open(&broken_link),
+            Err("agent_reveal_missing".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_file_to_open_rejects_non_regular_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sock_path = temp.path().join("test.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        assert_eq!(
+            require_file_to_open(&sock_path),
+            Err("open_path_unsupported".to_owned())
+        );
     }
 }

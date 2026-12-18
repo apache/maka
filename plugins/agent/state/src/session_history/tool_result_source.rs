@@ -61,6 +61,10 @@ pub enum ToolResultSource {
         body: JsonSource,
         reader: Option<ToolResultReader>,
     },
+    OperationReply {
+        reply: JsonSource,
+        result: Option<JsonSource>,
+    },
     Direct(JsonSource),
     Provider(JsonSource),
 }
@@ -101,8 +105,11 @@ pub enum ToolProjectionSource {
 pub struct JsonProjectionSource(JsonProjection);
 
 enum JsonProjection {
-    Inline(JsonSource),
-    FromOutput(JsonSource),
+    Inline {
+        value: JsonSource,
+        from_operation: bool,
+    },
+    FromInlineOperation(JsonSource),
     FromOperation {
         reply: JsonSource,
         reader: ToolResultReader,
@@ -117,38 +124,52 @@ enum OperationProjectionPart {
 
 impl JsonProjectionSource {
     pub async fn value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        self.read(false, budget).await
+    }
+
+    pub async fn display_value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        self.read(true, budget).await
+    }
+
+    async fn read(self, display: bool, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
         match self.0 {
-            JsonProjection::Inline(value) => Ok(value),
-            JsonProjection::FromOutput(output) => {
-                let (format, value) = output_fields(&output, &budget).await?;
-                if json::text_eq(&format, "json", budget.clone()).await? {
+            JsonProjection::Inline {
+                value,
+                from_operation,
+            } => {
+                if display && from_operation {
+                    maybe_unwrap_operation_reply(value, budget).await
+                } else {
                     Ok(value)
-                } else if json::text_eq(&format, "operation", budget.clone()).await? {
+                }
+            }
+            JsonProjection::FromInlineOperation(value) => {
+                if display {
+                    unwrap_operation_reply(&value, budget).await
+                } else {
                     Ok(
                         required(&value, &["receipt", "outcome", "result", "value"], &budget)
                             .await?
                             .source,
                     )
-                } else {
-                    Err(invalid("shared projection requires a returned JSON value"))
                 }
             }
             JsonProjection::FromOperation {
                 reply,
                 reader,
                 part,
-            } => {
-                let (reply, result) = reader.operation_source(reply, &budget).await?;
-                match part {
-                    OperationProjectionPart::Receipt => Ok(reply),
-                    OperationProjectionPart::Result => {
-                        let result = result.ok_or_else(|| {
-                            invalid("shared projection has no original success value")
-                        })?;
-                        Ok(required(&result, &["value"], &budget).await?.source)
-                    }
+            } => match part {
+                OperationProjectionPart::Receipt => {
+                    reader.read_operation(reply, display, budget).await
                 }
-            }
+                OperationProjectionPart::Result => {
+                    let (_, result) = reader.operation_source(reply, &budget).await?;
+                    let result = result.ok_or_else(|| {
+                        invalid("shared projection has no original success value")
+                    })?;
+                    Ok(required(&result, &["value"], &budget).await?.source)
+                }
+            },
         }
     }
 }
@@ -176,13 +197,15 @@ impl ToolResultSource {
             Self::External { body, reader } => Ok(Some(
                 ToolResultFields::read(body, reader.as_ref(), budget).await?,
             )),
-            Self::Direct(_) | Self::Provider(_) => Ok(None),
+            Self::OperationReply { .. } | Self::Direct(_) | Self::Provider(_) => Ok(None),
         }
     }
 
     pub async fn value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
         match self {
-            Self::Direct(source) | Self::Provider(source) => Ok(source),
+            Self::OperationReply { reply: source, .. }
+            | Self::Direct(source)
+            | Self::Provider(source) => Ok(source),
             source => {
                 source
                     .fields(budget.clone())
@@ -207,32 +230,11 @@ impl ReturnedToolSource {
         default_receipt: &str,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<String> {
-        let [operation] = json::fields(&self.body, &["operation"], budget.clone())
-            .await?
-            .try_into()
-            .expect("one field per requested name");
-        let Some(operation) = operation else {
+        let Some(operation) = json::field(&self.body, &["operation"], budget.clone()).await? else {
             return Ok(default_receipt.to_owned());
         };
-        let [reference] = json::fields(&operation.source, &["reference"], budget.clone())
-            .await?
-            .try_into()
-            .expect("one field per requested name");
-        let reference = present(reference)?;
-        let mut cursor = reference.source.bytes().open(budget.clone());
-        let mut buffer = budget.allocate(8 * 1024).await?;
-        let mut bytes = Vec::new();
-        loop {
-            let read = cursor.read_chunk(buffer).await?;
-            bytes.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
-            buffer = read.buffer;
-            if bytes.len() > 64 * 1024 {
-                return Err(invalid("operation receipt reference exceeds bound"));
-            }
-            if read.eof {
-                break;
-            }
-        }
+        let reference = required(&operation.source, &["reference"], &budget).await?;
+        let bytes = read_bounded_source_bytes(&reference.source, &budget, 64 * 1024).await?;
         let recovery_ref: maka_plugin_core::operation::RecoveryRef = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("invalid operation receipt reference"))?;
         Ok(crate::recall::index::compact_operation_receipt(
@@ -316,6 +318,19 @@ impl ToolResultFields {
         json::usize_value(&value.source, budget).await.map(Some)
     }
 
+    pub(super) async fn is_operation_output(
+        &self,
+        budget: &Arc<dyn SourceBudget>,
+    ) -> io::Result<bool> {
+        match &self.output {
+            OutputSource::Operation { .. } => Ok(true),
+            OutputSource::Inline(output) => {
+                let format = required(output, &["format"], budget).await?.text()?;
+                json::text_eq(&format, "operation", budget.clone()).await
+            }
+        }
+    }
+
     pub async fn projection(
         &self,
         budget: Arc<dyn SourceBudget>,
@@ -358,9 +373,17 @@ impl ToolResultFields {
         let projection = if json::text_eq(&kind, "text", budget.clone()).await? {
             ToolProjectionSource::Text(present(text)?)
         } else if json::text_eq(&kind, "json", budget.clone()).await? {
-            ToolProjectionSource::Json(JsonProjectionSource(JsonProjection::Inline(
-                present(value)?.source,
-            )))
+            let from_operation = match &self.output {
+                OutputSource::Inline(output) => {
+                    let format = required(output, &["format"], &budget).await?.text()?;
+                    json::text_eq(&format, "operation", budget).await?
+                }
+                OutputSource::Operation { .. } => false,
+            };
+            ToolProjectionSource::Json(JsonProjectionSource(JsonProjection::Inline {
+                value: present(value)?.source,
+                from_operation,
+            }))
         } else if json::text_eq(&kind, "content", budget.clone()).await? {
             ToolProjectionSource::Content(present(parts)?.source)
         } else if json::text_eq(&kind, "failure", budget.clone()).await? {
@@ -381,9 +404,17 @@ impl ToolResultFields {
                         .await?,
                 )
             } else {
-                ToolProjectionSource::Json(JsonProjectionSource(JsonProjection::FromOutput(
-                    output.clone(),
-                )))
+                let projection = if json::text_eq(&format, "operation", budget.clone()).await? {
+                    JsonProjection::FromInlineOperation(value)
+                } else if json::text_eq(&format, "json", budget).await? {
+                    JsonProjection::Inline {
+                        value,
+                        from_operation: false,
+                    }
+                } else {
+                    return Err(invalid("shared projection requires a returned JSON value"));
+                };
+                ToolProjectionSource::Json(JsonProjectionSource(projection))
             }
         } else {
             return Err(invalid("unsupported durable projection kind"));
@@ -391,14 +422,29 @@ impl ToolResultFields {
         Ok(Some(projection))
     }
 
+    pub async fn display_value(&self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        self.read_value(true, budget).await
+    }
+
     pub async fn value(&self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        self.read_value(false, budget).await
+    }
+
+    async fn read_value(
+        &self,
+        display: bool,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
         let output = match &self.output {
             OutputSource::Operation { reply, reader } => {
-                return Ok(reader.operation_source(reply.clone(), &budget).await?.0);
+                return reader.read_operation(reply.clone(), display, budget).await;
             }
             OutputSource::Inline(output) => output,
         };
         let (format, value) = output_fields(output, &budget).await?;
+        if display && json::text_eq(&format, "operation", budget.clone()).await? {
+            return unwrap_operation_reply(&value, budget).await;
+        }
         let Some(reader) = &self.cell_reader else {
             return Ok(value);
         };
@@ -672,12 +718,69 @@ impl ToolResultReader {
         reply: &maka_agent_facts::operation::RecordedOperationReply,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<JsonSource> {
+        Ok(self.operation_reply_with_result(reply, budget).await?.0)
+    }
+
+    pub(super) async fn operation_reply_with_result(
+        &self,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<(JsonSource, Option<JsonSource>)> {
         let encoded = serde_json::to_vec(reply).map_err(io::Error::other)?;
         let reply_source = JsonSource::new(SourceBytes::Inline(encoded.into()));
         if maka_agent_facts::operation::result_reference(reply).is_none() {
-            return Ok(reply_source);
+            return Ok((reply_source, None));
         }
-        Ok(self.operation_source(reply_source, &budget).await?.0)
+        self.operation_source(reply_source, &budget).await
+    }
+
+    pub async fn operation_reply_display(
+        &self,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
+        use maka_agent_facts::operation::RecordedOperationResult;
+        use maka_plugin_core::operation::{OperationOutcome, Receipt};
+        fn inline_json(value: &impl serde::Serialize) -> io::Result<JsonSource> {
+            Ok(JsonSource::new(SourceBytes::Inline(
+                serde_json::to_vec(value).map_err(io::Error::other)?.into(),
+            )))
+        }
+        match &reply.receipt {
+            Receipt::NotRecorded => Ok(JsonSource::new(literal(NOT_RECORDED_JSON))),
+            Receipt::Unavailable { diagnostic } => inline_json(diagnostic),
+            Receipt::Recorded { outcome, .. } => match outcome {
+                OperationOutcome::Unresolved => Ok(JsonSource::new(literal(UNRESOLVED_JSON))),
+                OperationOutcome::NotExecuted { .. } => {
+                    Ok(JsonSource::new(literal(NOT_EXECUTED_JSON)))
+                }
+                OperationOutcome::Unknown { diagnostic } => inline_json(diagnostic),
+                OperationOutcome::Returned { result } => match result {
+                    RecordedOperationResult::Success { value } => inline_json(value),
+                    RecordedOperationResult::Failure { diagnostic } => inline_json(diagnostic),
+                    RecordedOperationResult::Referenced { content, is_error } => {
+                        let original = self
+                            .load_referenced_operation_result(content, *is_error, 8 * 1024, &budget)
+                            .await?;
+                        unwrap_operation_result(&original, budget).await
+                    }
+                },
+            },
+        }
+    }
+
+    async fn read_operation(
+        &self,
+        reply: JsonSource,
+        display: bool,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
+        let (reply, result) = self.operation_source(reply, &budget).await?;
+        match (display, result) {
+            (false, _) => Ok(reply),
+            (true, Some(result)) => unwrap_operation_result(&result, budget).await,
+            (true, None) => unwrap_operation_reply(&reply, budget).await,
+        }
     }
 
     pub async fn cell_report(
@@ -748,8 +851,21 @@ impl ToolResultReader {
         reply: &maka_agent_facts::operation::RecordedOperationReply,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<JsonSource> {
-        let reply = self.operation_reply(reply, budget).await?;
-        joined_json(vec![
+        Ok(self
+            .cell_child_receipt_with_result(cell, operation, reply, budget)
+            .await?
+            .0)
+    }
+
+    pub(super) async fn cell_child_receipt_with_result(
+        &self,
+        cell: maka_agent_facts::cells::CellId,
+        operation: uuid::Uuid,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<(JsonSource, Option<JsonSource>)> {
+        let (reply, original) = self.operation_reply_with_result(reply, budget).await?;
+        let receipt = joined_json(vec![
             literal(b"{\"kind\":\"child_observed\",\"cell\":"),
             SourceBytes::Inline(serde_json::to_vec(&cell).map_err(io::Error::other)?.into()),
             literal(b",\"operation\":"),
@@ -761,7 +877,31 @@ impl ToolResultReader {
             literal(b",\"reply\":"),
             reply.into_bytes(),
             literal(b"}"),
-        ])
+        ])?;
+        Ok((receipt, original))
+    }
+
+    async fn load_referenced_operation_result(
+        &self,
+        reference: &ContentRef,
+        is_error: bool,
+        inline_limit: u64,
+        budget: &Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
+        reference.validate().map_err(invalid)?;
+        let original = self.inline_or_source(reference, inline_limit).await?;
+        let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
+        let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
+            return Err(invalid("original operation result has no kind"));
+        };
+        drop(fields);
+        let expected = if is_error { "failure" } else { "success" };
+        if !json::text_eq(&kind.value.text()?, expected, budget.clone()).await? {
+            return Err(invalid(
+                "original operation result differs from its receipt",
+            ));
+        }
+        Ok(original)
     }
 
     pub(super) async fn operation_source(
@@ -800,18 +940,9 @@ impl ToolResultReader {
             budget.clone(),
         )
         .await?;
-        let original = self.inline_or_source(&reference, inline_limit).await?;
-        let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
-        let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
-            return Err(invalid("original operation result has no kind"));
-        };
-        drop(fields);
-        let expected = if is_error { "failure" } else { "success" };
-        if !json::text_eq(&kind.value.text()?, expected, budget.clone()).await? {
-            return Err(invalid(
-                "original operation result differs from its receipt",
-            ));
-        }
+        let original = self
+            .load_referenced_operation_result(&reference, is_error, inline_limit, budget)
+            .await?;
         let reference = required(&reply, &["reference"], budget).await?.source;
         let cleanup = required(&reply, &["receipt", "cleanup"], budget)
             .await?
@@ -1009,14 +1140,17 @@ impl ToolResultReader {
                     .await?;
                 returned = true;
             } else if json::text_eq(&kind, "observed_operation", budget.clone()).await? {
-                source = self
+                let (reply, result) = self
                     .operation_source(present(reply)?.source, &budget)
-                    .await?
-                    .0;
+                    .await?;
+                return Ok(ToolResultSource::OperationReply { reply, result });
             } else if json::text_eq(&kind, "operation", budget.clone()).await? {
                 let result = present(result)?;
                 if result.kind == JsonKind::Null {
-                    source = present(reply)?.source;
+                    return Ok(ToolResultSource::OperationReply {
+                        reply: present(reply)?.source,
+                        result: None,
+                    });
                 } else {
                     let reference = reference_value(result, &budget).await?;
                     source = self
@@ -1054,7 +1188,9 @@ impl ToolResultReader {
                 } else {
                     self.source(&reference).await?
                 };
-            } else if !json::text_eq(&kind, "risk_adjudicated", budget.clone()).await? {
+            } else if !json::text_eq(&kind, "risk_adjudicated", budget.clone()).await?
+                && !json::text_eq(&kind, "provider_outcome_unknown", budget.clone()).await?
+            {
                 return Err(invalid("unsupported canonical accepted tool result"));
             }
         }
@@ -1157,6 +1293,168 @@ async fn checked_hash(
     }
     Ok(())
 }
+const NOT_EXECUTED_JSON: &[u8] = b"\"Operation was not executed before start.\"";
+const UNRESOLVED_JSON: &[u8] = b"\"Operation outcome is unresolved.\"";
+const NOT_RECORDED_JSON: &[u8] = b"\"No operation receipt was recorded.\"";
+const MAX_OPERATION_REFERENCE_BYTES: usize = 16 * 1024;
+
+async fn unwrap_operation_receipt_opt(
+    receipt: &JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<Option<JsonSource>> {
+    if json::kind(receipt, budget.clone()).await? != JsonKind::Object {
+        return Ok(None);
+    }
+    let [kind, outcome, diagnostic] =
+        json::fields(receipt, &["kind", "outcome", "diagnostic"], budget.clone())
+            .await?
+            .try_into()
+            .expect("one field per requested name");
+    let Some(kind) = kind.filter(|v| v.kind == JsonKind::String) else {
+        return Ok(None);
+    };
+    let kind = kind.text()?;
+    if json::text_eq(&kind, "recorded", budget.clone()).await? {
+        let Some(outcome) = outcome.filter(|v| v.kind == JsonKind::Object) else {
+            return Ok(None);
+        };
+        let [out_kind, result, out_diag] = json::fields(
+            &outcome.source,
+            &["kind", "result", "diagnostic"],
+            budget.clone(),
+        )
+        .await?
+        .try_into()
+        .expect("one field per requested name");
+        let Some(out_kind) = out_kind.filter(|v| v.kind == JsonKind::String) else {
+            return Ok(None);
+        };
+        let out_kind = out_kind.text()?;
+        if json::text_eq(&out_kind, "returned", budget.clone()).await? {
+            let Some(result) = result.filter(|v| v.kind == JsonKind::Object) else {
+                return Ok(None);
+            };
+            return unwrap_operation_result_opt(&result.source, budget).await;
+        }
+        if json::text_eq(&out_kind, "unknown", budget.clone()).await? {
+            return Ok(out_diag
+                .filter(|v| v.kind == JsonKind::String)
+                .map(|v| v.source));
+        }
+        if json::text_eq(&out_kind, "not_executed", budget.clone()).await? {
+            return Ok(Some(JsonSource::new(literal(NOT_EXECUTED_JSON))));
+        }
+        if json::text_eq(&out_kind, "unresolved", budget).await? {
+            return Ok(Some(JsonSource::new(literal(UNRESOLVED_JSON))));
+        }
+        return Ok(None);
+    }
+    if json::text_eq(&kind, "not_recorded", budget.clone()).await? {
+        return Ok(Some(JsonSource::new(literal(NOT_RECORDED_JSON))));
+    }
+    if json::text_eq(&kind, "unavailable", budget).await? {
+        return Ok(diagnostic
+            .filter(|v| v.kind == JsonKind::String)
+            .map(|v| v.source));
+    }
+    Ok(None)
+}
+
+async fn unwrap_operation_result_opt(
+    result: &JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<Option<JsonSource>> {
+    let [res_kind, value, res_diag] =
+        json::fields(result, &["kind", "value", "diagnostic"], budget.clone())
+            .await?
+            .try_into()
+            .expect("one field per requested name");
+    let Some(res_kind) = res_kind.filter(|v| v.kind == JsonKind::String) else {
+        return Ok(None);
+    };
+    let res_kind = res_kind.text()?;
+    if json::text_eq(&res_kind, "success", budget.clone()).await? {
+        return Ok(value.map(|v| v.source));
+    }
+    if json::text_eq(&res_kind, "failure", budget).await? {
+        return Ok(res_diag
+            .filter(|v| v.kind == JsonKind::String)
+            .map(|v| v.source));
+    }
+    Ok(None)
+}
+
+pub async fn unwrap_operation_result(
+    result: &JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<JsonSource> {
+    unwrap_operation_result_opt(result, budget)
+        .await?
+        .ok_or_else(|| invalid("operation reply result is malformed"))
+}
+
+pub async fn unwrap_operation_reply(
+    reply: &JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<JsonSource> {
+    let receipt = required(reply, &["receipt"], &budget).await?.source;
+    unwrap_operation_receipt_opt(&receipt, budget)
+        .await?
+        .ok_or_else(|| invalid("operation reply receipt is malformed"))
+}
+
+async fn maybe_unwrap_operation_reply(
+    source: JsonSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<JsonSource> {
+    if json::kind(&source, budget.clone()).await? != JsonKind::Object {
+        return Ok(source);
+    }
+    let mut cursor = json::ObjectCursor::open(source.clone(), budget.clone()).await?;
+    let names = ["reference", "receipt"];
+    let Some((first, Some(first_name))) = cursor.next_named_spans(names.into_iter()).await? else {
+        return Ok(source);
+    };
+    let Some((second, Some(second_name))) = cursor.next_named_spans(names.into_iter()).await?
+    else {
+        return Ok(source);
+    };
+    if first_name == second_name || cursor.next_spans().await?.is_some() {
+        return Ok(source);
+    }
+    drop(cursor);
+    let (reference, receipt) = if first_name == 0 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let ref_range = reference.value_range;
+    if receipt.kind != JsonKind::Object
+        || ref_range.end - ref_range.start > MAX_OPERATION_REFERENCE_BYTES as u64
+    {
+        return Ok(source);
+    }
+    let ref_bytes = read_bounded_source_bytes(
+        &source.slice(ref_range)?,
+        &budget,
+        MAX_OPERATION_REFERENCE_BYTES,
+    )
+    .await?;
+    let Ok(reference) =
+        serde_json::from_slice::<maka_plugin_core::operation::RecoveryRef>(&ref_bytes)
+    else {
+        return Ok(source);
+    };
+    if reference.validate().is_err() {
+        return Ok(source);
+    }
+    let receipt_source = source.slice(receipt.value_range)?;
+    match unwrap_operation_receipt_opt(&receipt_source, budget).await? {
+        Some(unwrapped) => Ok(unwrapped),
+        None => Ok(source),
+    }
+}
+
 async fn read_bounded_source_bytes(
     source: &JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1605,5 +1903,399 @@ impl ByteCursor for Cursor {
                 eof: self.offset == self.source.range.end,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Admission, ContentBlob, DriverDomain, Store};
+    use maka_agent_facts::durable::{
+        AcceptedResult, BlockerId, ModelAttemptId, RiskDecision, RunOrigin, RunOwner, RunSpec,
+        ToolKey, UnixMillis,
+    };
+    use maka_agent_facts::tool_output::{AcceptedToolResult, CellFinalEvidence};
+    use maka_event_log::{
+        RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use serde_json::json;
+
+    struct TestBudget;
+    impl SourceBudget for TestBudget {
+        fn allocate(&self, minimum: usize) -> pull::Allocate<'_> {
+            Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; minimum.max(1)], ())) })
+        }
+    }
+
+    fn dummy_recovery_ref() -> maka_plugin_core::operation::RecoveryRef {
+        maka_plugin_core::operation::RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "a".repeat(64),
+                deployment: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: serde_json::from_value(json!([uuid::Uuid::new_v4()])).unwrap(),
+            export: "test_export".into(),
+            method: "test_method".into(),
+            operation: uuid::Uuid::new_v4(),
+            fingerprint: format!("sha256-{}", "a".repeat(64)),
+            contract: maka_plugin_core::operation::RecoveryContract {
+                name: "test_contract".into(),
+                version: 1,
+                transport: maka_plugin_core::contract::Transport::Local,
+                digest: format!("sha256-{}", "b".repeat(64)),
+            },
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_tool_result_variants_are_all_classified() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_owner = RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": uuid::Uuid::new_v4(), "namespace": [uuid::Uuid::new_v4()]}),
+        )
+        .unwrap();
+        let session = "sess-1";
+        let run = RunId::new();
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let input_text = maka_agent_facts::input::MessageInput::from("hello".to_string());
+        let msg = maka_agent_facts::message::RootSourceMessage {
+            message: maka_agent_facts::input::DeliveredMessage {
+                message_id: format!("m-{}", uuid::Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: maka_agent_facts::message::Placement::CurrentTurn,
+            disposition: maka_agent_facts::message::MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&maka_agent_facts::input::RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let return_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: json!({"ok": true}),
+        })
+        .unwrap();
+        let return_ref = return_blob.reference().clone();
+        let spec = RunSpec {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            session_id: session.into(),
+            owner: owner.clone(),
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: maka_agent_facts::durable::Trigger::Message {
+                message_id: format!("m-{}", uuid::Uuid::new_v4()),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: uuid::Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: serde_json::from_value(json!({
+                "kind": "executor",
+                "selection": { "executor": "codex", "settings": {} },
+                "descriptor": empty.reference(),
+            }))
+            .unwrap(),
+            collaboration: maka_agent_facts::execution::CollaborationMode::Agent,
+            language: maka_agent_facts::language::Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: return_ref.clone(),
+            tool_selection: empty.reference().clone(),
+            input: input.reference().clone(),
+            budget: maka_agent_facts::durable::Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(10),
+                vec![input, empty, return_blob],
+            ))
+            .await
+            .unwrap();
+
+        let history = SessionHistory::new(data, owner, session.into());
+        let cut = history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+        let reader = ToolResultReader::live(&history, &cut, run, &stop);
+
+        let fact = Fact::ToolResultAccepted {
+            tool: ToolKey {
+                attempt: ModelAttemptId::new(),
+                call: "call-1".into(),
+            },
+            result: return_ref.clone(),
+            outcome: AcceptedResult::ProviderOutcomeUnknown,
+        };
+        let budget: Arc<dyn SourceBudget> = Arc::new(TestBudget);
+
+        let variants = vec![
+            AcceptedToolResult::ProviderOutcomeUnknown,
+            AcceptedToolResult::OutcomeUnknown {
+                diagnostic: "timed out".into(),
+            },
+            AcceptedToolResult::RecoveredCell {
+                cell: maka_agent_facts::cells::CellId::new(),
+                evidence: CellFinalEvidence::Completed {
+                    result: return_ref.clone(),
+                },
+            },
+            AcceptedToolResult::Local {
+                result: return_ref.clone(),
+            },
+            AcceptedToolResult::Host {
+                result: return_ref.clone(),
+            },
+            AcceptedToolResult::ObservedOperation {
+                reply: maka_agent_facts::operation::RecordedOperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+            },
+            AcceptedToolResult::Operation {
+                reply: maka_plugin_core::operation::OperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+                result: None,
+            },
+            AcceptedToolResult::Operation {
+                reply: maka_plugin_core::operation::OperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+                result: Some(return_ref.clone()),
+            },
+            AcceptedToolResult::Provider {
+                output: json!({"text": "ok"}),
+                is_error: false,
+                provider_options: None,
+            },
+            AcceptedToolResult::Rejected {
+                diagnostic: "denied".into(),
+            },
+            AcceptedToolResult::RiskAdjudicated {
+                blocker: BlockerId::new(),
+                decision: RiskDecision::CancelBlockedRun {
+                    diagnostic: "risk".into(),
+                },
+            },
+        ];
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ExpectedClass {
+            Returned,
+            OperationReply,
+            Provider,
+            Direct,
+        }
+
+        for variant in variants {
+            let expected = match &variant {
+                AcceptedToolResult::Local { .. }
+                | AcceptedToolResult::Host { .. }
+                | AcceptedToolResult::Operation {
+                    result: Some(_), ..
+                } => ExpectedClass::Returned,
+                AcceptedToolResult::ObservedOperation { .. }
+                | AcceptedToolResult::Operation { result: None, .. } => {
+                    ExpectedClass::OperationReply
+                }
+                AcceptedToolResult::Provider { .. } => ExpectedClass::Provider,
+                AcceptedToolResult::ProviderOutcomeUnknown
+                | AcceptedToolResult::OutcomeUnknown { .. }
+                | AcceptedToolResult::RecoveredCell { .. }
+                | AcceptedToolResult::Rejected { .. }
+                | AcceptedToolResult::RiskAdjudicated { .. } => ExpectedClass::Direct,
+            };
+            let bytes = serde_json::to_vec(&variant).unwrap();
+            let source = JsonSource::new(SourceBytes::Inline(bytes.into()));
+            let classified = reader
+                .classify_result(&fact, &return_ref, source, None, budget.clone())
+                .await
+                .unwrap_or_else(|err| panic!("failed to classify {variant:?}: {err}"));
+            let actual = match classified {
+                ToolResultSource::Returned(_) => ExpectedClass::Returned,
+                ToolResultSource::OperationReply { .. } => ExpectedClass::OperationReply,
+                ToolResultSource::Provider(_) => ExpectedClass::Provider,
+                ToolResultSource::Direct(_) => ExpectedClass::Direct,
+                ToolResultSource::External { .. } => {
+                    panic!("unexpected external class for {variant:?}")
+                }
+            };
+            assert_eq!(
+                actual, expected,
+                "unexpected classification for {variant:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_reply_unwrap_boundary_contracts() {
+        use maka_plugin_core::operation::{OperationReply, Receipt};
+        use serde_json::{Value, to_vec};
+        let budget: Arc<dyn SourceBudget> = Arc::new(TestBudget);
+        let src = |bytes: Vec<u8>| JsonSource::new(SourceBytes::Inline(bytes.into()));
+        let read = async |source: JsonSource| {
+            let bytes = read_bounded_source_bytes(&source, &budget, 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let reply: OperationReply = OperationReply {
+            reference: dummy_recovery_ref(),
+            receipt: Receipt::Unavailable {
+                diagnostic: "offline".into(),
+            },
+        };
+        let raw = json!({"receipt":reply.receipt,"reference":reply.reference});
+        let ordered = src(to_vec(&reply).unwrap());
+        let peeled = maybe_unwrap_operation_reply(ordered, budget.clone())
+            .await
+            .unwrap();
+        assert_eq!(read(peeled).await, "offline");
+
+        let mut oversized = raw.clone();
+        oversized["reference"]["method"] = json!("x".repeat(MAX_OPERATION_REFERENCE_BYTES));
+        let unchanged =
+            maybe_unwrap_operation_reply(src(to_vec(&oversized).unwrap()), budget.clone())
+                .await
+                .unwrap();
+        assert_eq!(read(unchanged).await, oversized);
+
+        for format in ["operation", "json"] {
+            let envelope = src(to_vec(&json!({
+                "schemaVersion": SCHEMA_VERSION, "artifacts": [],
+                "body": {
+                    "output": {"format":format, "value":raw},
+                    "projection": {"kind":"json", "value":raw},
+                    "is_error": true
+                }
+            }))
+            .unwrap());
+            let returned = ToolResultReader::returned(envelope, budget.clone())
+                .await
+                .unwrap();
+            let fields = returned.fields(budget.clone()).await.unwrap().unwrap();
+            let Some(ToolProjectionSource::Json(projection)) =
+                fields.projection(budget.clone()).await.unwrap()
+            else {
+                panic!("expected JSON");
+            };
+            let expected = if format == "operation" {
+                json!("offline")
+            } else {
+                raw.clone()
+            };
+            for output in [
+                fields.display_value(budget.clone()).await,
+                projection.display_value(budget.clone()).await,
+            ] {
+                assert_eq!(read(output.unwrap()).await, expected);
+            }
+            assert_eq!(read(fields.value(budget.clone()).await.unwrap()).await, raw);
+            let archived = fields.projection(budget.clone()).await.unwrap().unwrap();
+            assert_eq!(
+                read(archived.into_json(budget.clone()).await.unwrap()).await,
+                json!({"kind":"json","value":raw})
+            );
+        }
+        struct FailSlice(Option<SourceBytes>);
+        impl ByteCursor for FailSlice {
+            fn read_chunk(&mut self, _: ChargedBuffer) -> pull::ReadSource<'_> {
+                Box::pin(async { Err(io::Error::other("injected read error")) })
+            }
+        }
+        impl ByteSource for FailSlice {
+            fn len(&self) -> Option<u64> {
+                self.0.as_ref().and_then(SourceBytes::len)
+            }
+            fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+                self.0
+                    .as_ref()
+                    .map_or_else(|| Box::new(Self(None)) as _, |bytes| bytes.open(budget))
+            }
+            fn slice(&self, _: Range<u64>) -> io::Result<Arc<dyn ByteSource>> {
+                Ok(Arc::new(Self(None)))
+            }
+        }
+        let failing = JsonSource::new(SourceBytes::Source(Arc::new(FailSlice(Some(
+            src(to_vec(&raw).unwrap()).into_bytes(),
+        )))));
+        assert_eq!(
+            maybe_unwrap_operation_reply(failing, budget.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "injected read error"
+        );
     }
 }

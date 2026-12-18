@@ -249,7 +249,7 @@ pub fn routes() -> Signal<Routes> {
 | `headerTransparent` | `boolean` | `false` | iOS 和 Android：内容延伸到标题栏下方。 |
 | `headerShadowVisible` | `boolean` | `true` | iOS：标题栏下方的细线。设为 `false` 时标题栏没有这条线，同 iOS 26 系统自带的标题栏。Android 的标题栏没有这条线。 |
 | `headerTitleAlign` | `"left" \| "center"` | `"left"` | Android：标题在标题栏里的位置，靠起始边或在两侧按钮之间居中。iOS：系统导航栏总是居中，忽略此值。 |
-| `headerBackgroundOnScroll` | `boolean` | `false` | iOS：配合 `headerTransparent`，内容停在顶端时标题栏是透明的，内容滚到标题栏下面后显示标题栏的背景，同 UIKit 自带的标题栏。标题栏跟随从页面顶端开始、露出最多的那个可见滚动视图。其他平台忽略。 |
+| `headerBackgroundOnScroll` | `boolean` | `false` | iOS 和 Android：配合 `headerTransparent`，内容停在顶端时标题栏是透明的，内容滚到标题栏下面后显示标题栏的背景。标题栏跟随从页面顶端开始、露出最多的那个可见滚动视图。其他平台忽略。 |
 | `headerStyle` | `{ backgroundColor?, color?, tintColor? }` | | iOS 和 Android：标题栏背景色、标题颜色（`color`）和按钮颜色（`tintColor`）。 |
 | `headerClass` | `string` | | 用类名设置同样的颜色：`bg-*`、标题用 `text-*`、按钮用 `tint-*`；`headerStyle` 优先。 |
 | `headerBackVisible` | `boolean` | `true` | iOS 和 Android：显示返回按钮。 |
@@ -260,12 +260,12 @@ pub fn routes() -> Signal<Routes> {
 | `ios={{ headerRightSymbol }}` | `string` | | iOS：在标题栏末尾显示 UIKit 自带的按钮，图标是该名称的 SF Symbol（如 `"slider.horizontal.3"`），代替 `headerRight` 的视图；按下它就是按下 `headerRight` 里第一个可按的视图，VoiceOver 读的也是那个视图的标签。`headerRightSystemItem` 优先；SF Symbols 里没有的名称照常显示 `headerRight`。Android 照常显示 `headerRight`。 |
 | `ios={{ zoomTransition }}` | `string` | | iOS 18 及以上：页面从下层页面里带这个 `sharedElement` / `sharedBounds` 键的视图放大进入，返回时缩回到它，与 UIKit 的 `preferredTransition = .zoom` 相同；滑动返回和捏合都跟手。没有正在显示的对应视图、更早的 iOS 和其他平台上，页面按 `animation` 转场。 |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS：同上，放在标题栏开头，按下即按下 `headerLeft`。 |
-| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS：在标题栏末尾显示多个 UIKit 按钮（第一个在最右侧）。每个按钮展示 `systemItem`、`symbol` 或 `label` 之一（没有系统项和图标时，`label` 是按钮标题；否则是 VoiceOver 标签）；`symbol` 按钮可再加 `title`，显示在同一个按钮里图标的后面（没设 `label` 时 VoiceOver 读它）。iOS 26 起相邻按钮共用一块玻璃胶囊；`sharesBackground: false` 让按钮单独一块（更早的 iOS 忽略它）。可设可选的 `key`（更新时保持同一个 `UIBarButtonItem`；也是它的无障碍标识，测试用 `id:<key>` 按它）、`disabled`、`onPress`（没有菜单时）和 `menu`（`nsh/desktop` 的 [`MenuItem`](../modules/nsh-desktop.md#menu-items)：`onSelect`、`destructive`、`inline`、`symbol`）。非空列表优先于 `headerRightSystemItem` / `headerRightSymbol`，且不把 `headerRight` 的视图放进 iOS 标题栏（Android、桌面和 Web 仍用 `headerRight` 作后备）。空列表表示未设置。 |
+| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS：在标题栏末尾显示多个 UIKit 按钮（第一个在最右侧）。每个按钮展示 `systemItem`、`symbol` 或 `label` 之一（没有系统项和图标时，`label` 是按钮标题；否则是 VoiceOver 标签）；`symbol` 按钮可再加 `title`，显示在同一个按钮里图标的后面（没设 `label` 时 VoiceOver 读它）。iOS 26 起相邻按钮共用一块玻璃胶囊；`sharesBackground: false` 让按钮单独一块（更早的 iOS 忽略它）。`badge` 是按钮角上的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标，即一个小圆点；不设置（默认）则不显示（iOS 26 起；更早的版本在 SF Symbols 有对应角标变体时，让图标按钮显示该变体，例如 `bell` 显示 `bell.badge`，角标为红色，其他按钮不显示角标）。可设可选的 `key`（更新时保持同一个 `UIBarButtonItem`；也是它的无障碍标识，测试用 `id:<key>` 按它）、`disabled`、`onPress`（没有菜单时）和 `menu`（`nsh/desktop` 的 [`MenuItem`](../modules/nsh-desktop.md#menu-items)：`onSelect`、`destructive`、`inline`、`symbol`）。非空列表优先于 `headerRightSystemItem` / `headerRightSymbol`，且不把 `headerRight` 的视图放进 iOS 标题栏（Android、桌面和 Web 仍用 `headerRight` 作后备）。空列表表示未设置。 |
 | `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS：同上，在标题栏开头（第一个在最左侧，有返回按钮时排在它后面）；非空列表优先于 `headerLeftSystemItem` / `headerLeftSymbol`，且不把 `headerLeft` 的视图放进 iOS 标题栏。 |
 | `headerTitle` | `JSX.Element` | | iOS 和 Android：替换标题的视图。 |
 | `headerLargeTitle` | `boolean` | `false` | iOS：大标题，内容滚动时缩进标题栏。 |
 | `headerBackTitle` | `string` | | 返回到本页面的返回按钮上的文字（iOS；Android 的向上箭头把它读给屏幕阅读器）。 |
-| `animation` | `"default" \| "slide" \| "fade" \| "none"` | `"default"` | 页面进入和离开的方式。 |
+| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。 |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS 和 Android：页面在最上层时的状态栏（[状态栏](../modules/nsh-base.md#status-bar)）。 |
 | `popOnSwipe` | `boolean` | `true` | 交互式返回手势（iOS 侧滑返回、Android 预测性返回）会返回。返回按钮无论如何都会返回。 |
 | `popOnBack` | `boolean` | `true` | 每一种返回方式都会弹出页面：返回按钮、Android 返回键、桌面的返回键、浏览器的返回按钮和侧滑。 |
@@ -346,6 +346,29 @@ nav_page()
 ```
 
 Rust 写法：`.header_left_items(vec![HeaderItem::symbol("line.3.horizontal").label("Menu").on_press(open_menu), HeaderItem::symbol_title("sparkle", "Upgrade").shares_background(false).on_press(upgrade)])`。
+
+角标用来提示按钮有新内容，例如铃铛上的未读圆点，也可以显示一段短文字，例如数字。用 signal 设置它，同一个按钮会原地更新：
+
+```tsx
+const unread = signal(0);
+
+<NavPage
+  ios={{
+    headerRightItems: [
+      {
+        key: "inbox",
+        symbol: "bell",
+        label: "Inbox",
+        badge: unread() > 0 ? "" : undefined,
+        onPress: openInbox,
+      },
+      { key: "messages", symbol: "envelope", label: "Messages", badge: "12", onPress: openMessages },
+    ],
+  }}
+/>
+```
+
+Rust 写法：圆点用 `HeaderItem::symbol("bell").label("Inbox").badge("")`，或 `.badge("12")`；不调用 `.badge(..)` 则不显示。iOS 26 起使用系统角标；更早的版本让图标按钮显示该图标的角标变体（`bell.badge`，`bell.fill` 对应 `bell.badge.fill`），角标为红色，文字也显示为圆点；SF Symbols 没有对应变体或按钮不显示图标时不显示角标。
 
 标题栏中的项目就是普通视图，所以可以按压，也是响应式的：
 

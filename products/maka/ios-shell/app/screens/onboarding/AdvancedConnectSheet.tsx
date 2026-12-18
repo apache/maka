@@ -34,7 +34,7 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
-export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
+export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?: () => boolean }) {
   const layout = sheetInsets();
   const uri = signal('');
   const relayUrl = signal('');
@@ -56,12 +56,15 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
   });
 
   const handlePaste = async () => {
-    hapticSelection();
     try {
+      const previous = uri();
       const text = await Clipboard.readText();
-      if (text) uri.set(text.trim());
-    } catch {
-      // Clipboard empty or denied.
+      if (!text || !isAdvancedSheetOpen() || uri() !== previous) return;
+      const next = text.trim();
+      hapticSelection(uri(), next);
+      uri.set(next);
+    } catch (cause) {
+      console.warn('Could not read clipboard', cause);
     }
   };
 
@@ -105,8 +108,9 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
   };
 
   return (
+    // Wait until a parent full-screen modal finishes presenting so UIKit does not race nested modal order.
     <Sheet
-      open={isAdvancedSheetOpen()}
+      open={isAdvancedSheetOpen() && (props.ready?.() ?? true)}
       accessibilityLabel={tr('Pair with Link')}
       detents={['medium', 'large']}
       detent={detent()}
@@ -292,11 +296,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
         </InsetGroup>
 
         <If when={showAdvanced()}>
-          <InsetGroup
-            elevated
-            header={tr('Direct WebSocket')}
-            footer={tr('Connect directly to a Host exposing a WebSocket endpoint.')}
-          >
+          <InsetGroup elevated header={tr('Direct WebSocket')}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                 {tr('Endpoint URL')}

@@ -81,7 +81,7 @@ impl CoveredPrefix {
     async fn matching_tail_start(
         &self,
         prompt: &maka_agent_engine::prepared_prompt::PreparedPrompt,
-    ) -> Result<Option<usize>, RunError> {
+    ) -> Result<usize, RunError> {
         if self.message_count == 0
             || !maka_agent_facts::archive::valid_projection_digest(&self.digest)
         {
@@ -90,22 +90,18 @@ impl CoveredPrefix {
             ));
         }
         let (actual, end) = Self::read(prompt, Some(self.message_count)).await?;
-        Ok((actual == *self).then_some(end))
+        (actual == *self)
+            .then_some(end)
+            .ok_or(RunError::CompactionMismatch)
     }
 }
 
 impl DriverModel {
     async fn compaction_tail_start(
-        &self,
-        reader: &HistorySource<'_>,
         main: &maka_agent_engine::prepared_prompt::PreparedPrompt,
         main_input: &FrozenInput,
-        summary_run: RunId,
-        summary: &RequestSpec,
         summary_input: &FrozenInput,
-    ) -> Result<Option<usize>, RunError> {
-        use maka_agent_facts::model::prompt_source::source::MessageRole;
-
+    ) -> Result<usize, RunError> {
         if !summary_input
             .accepted
             .same_execution_route(&main_input.accepted)
@@ -114,47 +110,12 @@ impl DriverModel {
         {
             return Err(RunError::CompactionMismatch);
         }
-        let covered = summary_input
+        summary_input
             .covered_prefix
             .as_ref()
-            .ok_or_else(|| unsupported("compaction-covered-prefix"))?;
-        if let Some(end) = covered.matching_tail_start(main).await? {
-            return Ok(Some(end));
-        }
-        // Media projection preserves original metadata until the prompt is
-        // frozen. Compare the actual fitted Summary prefix in that case.
-        let frozen = self
-            .restore_frozen(reader, summary_run, summary, summary_input)
-            .await?;
-        let result = async {
-            let (original, end) = CoveredPrefix::read(&frozen, Some(covered.message_count)).await?;
-            if original.message_count != covered.message_count {
-                return Ok(None);
-            }
-            let directory = frozen
-                .recipes()
-                .ok_or_else(|| unsupported("compaction-covered-directory"))?;
-            let mut suffix = directory.open_metadata(end);
-            // Text Summary appends one user-role instruction. It cannot
-            // count as a source message even if the same text occurs in Main.
-            if summary_input.operation != ModelOperation::CodexCompaction
-                && suffix.next().await?.map(|message| message.role) != Some(MessageRole::User)
-            {
-                return Ok(None);
-            }
-            if suffix.next().await?.is_some() {
-                return Ok(None);
-            }
-            original.matching_tail_start(main).await
-        }
-        .await;
-        match frozen.close().await {
-            Ok(()) => result,
-            Err(close) => Err(match result {
-                Ok(_) => self.cleanup.preparation_failed(close),
-                Err(error) => preparation::preparation_cleanup_error(error, close),
-            }),
-        }
+            .ok_or_else(|| unsupported("compaction-covered-prefix"))?
+            .matching_tail_start(main)
+            .await
     }
 
     pub(in crate::owner) async fn validate_handoff_candidate(
@@ -176,19 +137,9 @@ impl DriverModel {
         let prompt = self
             .restore_frozen(&reader, view.run, &main, &main_input)
             .await?;
-        let result = self
-            .compaction_tail_start(
-                &reader,
-                &prompt,
-                &main_input,
-                origin.run,
-                &summary,
-                &summary_input,
-            )
-            .await;
+        let result = Self::compaction_tail_start(&prompt, &main_input, &summary_input).await;
         match (result, prompt.close().await) {
-            (Ok(Some(_)), Ok(())) => Ok(()),
-            (Ok(None), Ok(())) => Err(RunError::CompactionMismatch),
+            (Ok(_), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(close)) => Err(self.cleanup.preparation_failed(close)),
             (Err(error), Err(close)) => Err(preparation::preparation_cleanup_error(error, close)),
@@ -273,7 +224,9 @@ impl DriverModel {
         if frozen.accepted != self.source.accepted {
             return Err(unsupported("adopted-main-model-changed"));
         }
-        let model = self.source.capture().await?;
+        let mut model = self.source.capture().await?;
+        let provenance: Value = reader.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let adapter = self.executor.binding(&model.provider)?;
         if !same_adapter(adapter.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
@@ -281,8 +234,8 @@ impl DriverModel {
             return Err(unsupported("adopted-main-route-changed"));
         }
         if let Some(native) = &compacted.native {
-            let main_context: RequestContextEvidence =
-                reader.decode(view.run, &request.provenance).await?;
+            let main_context: RequestContextEvidence = serde_json::from_value(provenance)
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let compatible = main_context
                 .model_context
                 .and_then(|context| context.codex)
@@ -354,10 +307,7 @@ impl DriverModel {
             None => false,
         };
         let result=async{
-            let start = self
-                .compaction_tail_start(&reader, &original, &frozen, producer, &summary_request, &summary_input)
-                .await?
-                .ok_or(RunError::CompactionMismatch)?;
+            let start = Self::compaction_tail_start(&original, &frozen, &summary_input).await?;
             let bound = driver.bind_step_tools(view, &model, adoption.is_some()).await?;
             let directory=original.recipes().ok_or_else(||unsupported("pending-main-directory"))?;
             let mut provenance:Value=reader.decode(view.run,&request.provenance).await?;
@@ -480,7 +430,6 @@ impl DriverModel {
                     .then(|| ContentBlob::json(&tool_contracts))
                     .transpose()?;
                 let fields=provenance.as_object_mut().ok_or_else(||unsupported("frozen-main-provenance"))?;
-                fields.insert("modelInputPolicy".into(), json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input}));
                 fields.remove("toolContracts");
                 fields.remove("notifications");
                 fields.remove("recoveredCells");
@@ -778,7 +727,7 @@ impl DriverModel {
                     &capture_reader,
                     &capture_view,
                     None,
-                    model.allows_image_input(),
+                    model.input_modalities(),
                     &mut ignored_system,
                     &mut seed_builder,
                     covered_through,
@@ -857,7 +806,7 @@ impl DriverModel {
                 baseline: Some(baseline.clone()),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system,
                 previous_checkpoint_id: Some(checkpoint.to_owned()),

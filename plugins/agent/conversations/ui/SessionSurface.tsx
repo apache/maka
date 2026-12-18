@@ -25,10 +25,15 @@ import {
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
+  handleTextViewLinkContextMenuSelect,
+  textViewLinkContextMenu,
+} from '../../../../products/maka/workbench/app/LinkContextMenu';
+import {
   cleanup,
   untracked,
   computed,
   effect,
+  host as nativeShell,
   inputAction,
   signal,
   Scroll,
@@ -37,6 +42,7 @@ import {
   keymap,
   windowSize,
   platform,
+  Storage,
   type InputRef,
   type ViewRef,
   type Signal,
@@ -47,6 +53,7 @@ import {
   hasOpenModalSurface,
   WindowDialog,
 } from '../../../../products/maka/workbench/app/ModalDialog';
+import { resolveSessionWorkspaceCommands } from './botWorkspaceUi';
 import { CompactComposer } from './CompactComposer';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
@@ -55,6 +62,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  interleavePeerGroups,
+  matchesBotMentionQuery,
   sessionInvocation,
   stripSessionReference,
 } from '../../composer/ui/composerCompletionSyntax';
@@ -63,10 +72,16 @@ import { ComputerStageView } from './ComputerStageView';
 import { createComputerStage, type ComputerSnapshot } from './computerStageController';
 import type { ComputerFrameSource } from './computerFrames';
 import type { UiSubscription } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import {
+  hasComposerContent,
+  type ComposerSessionCandidate,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
-import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
+import type {
+  SelectionAskMode,
+  WorkspacePullRequestTarget,
+} from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   backendName,
   nativeModelSelection,
@@ -86,6 +101,7 @@ import type {
   AgentMarkReadResult,
   AgentSession,
   AgentWorkspaceAccess,
+  HostCapabilities,
   SettingsAssistantPreferences,
   SettingsPreferencesUpdated,
   ModelSelection,
@@ -136,6 +152,7 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  fontWeights,
   Header,
   radius,
   textTooltip,
@@ -143,6 +160,13 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import {
+  clipAccessByRole,
+  draftCreation,
+  draftHostPermissions,
+  draftPermissionChange,
+} from './draftPermissions';
+import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import {
   RecallSearch,
   type RecallAnchor,
@@ -157,6 +181,7 @@ import type {
 } from '../../../../products/maka/workbench/app/composerCommands';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
+import { qualifiedSessionFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
 import {
   dispatchPinnedPromptTemplate,
   insertPromptTemplateDraft,
@@ -198,6 +223,7 @@ import {
   InteractionComposer,
   interactionOutcomeSummary,
 } from '../../../../products/maka/workbench/app/InteractionComposer';
+import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
   createBrowsing,
@@ -214,6 +240,7 @@ import {
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
+import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
 import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
@@ -225,6 +252,11 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
+import { BotActionQueueShelf } from '../../../../products/maka/workbench/app/ComposerDetails';
+import {
+  createBotChoiceDispatcher,
+  type BotOpenChoiceLike,
+} from '../../../../products/maka/workbench/app/botChoicesCore';
 import {
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
@@ -248,6 +280,16 @@ import {
   TerminalInterrupt,
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
+import {
+  capabilityHintsAllowed,
+  sharedCapabilityHintStore,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
+  ensurePredictionPreferences,
+  observePredictionPreferences,
+  predictionPreferences,
+  subscribePredictionPreferences,
+} from '../../../../products/maka/workbench/app/messagePrediction';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
@@ -256,6 +298,8 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
+  isBotFamilySession,
+  runWithConcurrency,
   watchNotifications,
   type BotHead,
   type UnreadSummary,
@@ -291,6 +335,10 @@ type OverlayTarget = {
     }
 );
 type Overlay = OverlayTarget & { instance: number };
+type WorkspaceChange = Pick<
+  Extract<Overlay, { kind: 'change-workspace' }>,
+  'sessionId' | 'revision'
+>;
 function unavailableSession(reason: unknown): boolean {
   return (
     reason === 'agent_session_unavailable' ||
@@ -329,15 +377,6 @@ function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
   );
 }
 
-function clipAccessByRole(
-  access: AgentWorkspaceAccess | null,
-  role: RoleSummary | null,
-): AgentWorkspaceAccess | null {
-  if (!role || role.permissions === 'inherit') return access;
-  if (role.permissions === 'read_only') return 'read_only';
-  return access === 'danger_full_access' ? 'workspace_write' : access;
-}
-
 type PendingDraft = {
   workspace: BrowserWorkspace;
   workspaceLabel: string;
@@ -348,6 +387,7 @@ type PendingDraft = {
   rememberedModel: boolean;
   access: AgentWorkspaceAccess | null;
   requests: boolean | null;
+  hostCapabilities: HostCapabilities;
   modelChosen: boolean;
   files: PendingFile[];
   target: { kind: 'creating'; operationId: string } | { kind: 'session'; sessionId: string } | null;
@@ -368,6 +408,7 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
+  selectionAskMode?(id: string): SelectionAskMode;
   command(id: string): void;
   prompt?(
     sessionId: string,
@@ -456,8 +497,9 @@ export function createConversationUi(
   const error = createText();
   const status = createTransientText();
   const switching = signal(false);
-  const busy = signal(false);
-  const creatingFork = signal(false);
+  const activeControls = signal<ReadonlySet<string>>(new Set());
+  const busy = () => activeControls().size > 0;
+
   const controls = signal<any[]>([]);
   const controlsKnown = signal(false);
   const recovering = signal(false);
@@ -559,13 +601,25 @@ export function createConversationUi(
   // Reads and writes of the Host default run in order, so an earlier read
   // never replaces a later choice.
   let defaultAccessTask = Promise.resolve();
-  const preferences = async () => {
+  const readFreshPreferences = async () => {
     const value = (await host.query(
       'settings',
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
-    if (alive) promptTemplates.observe(value);
+    if (alive) {
+      promptTemplates.observe(value, host.rootId);
+      if (value?.predictions) observePredictionPreferences(value, host.rootId);
+    }
+    return value;
+  };
+  const preferences = async () => {
+    const value = await ensurePredictionPreferences(
+      () =>
+        host.query('settings', 'assistantPreferences', {}) as Promise<SettingsAssistantPreferences>,
+      host.rootId,
+    );
+    if (alive) promptTemplates.observe(value, host.rootId);
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -578,6 +632,27 @@ export function createConversationUi(
       }
     });
   };
+  const hintStore = sharedCapabilityHintStore(Storage);
+  const hintStoreVersion = signal(0);
+  cleanup(hintStore.subscribe(() => hintStoreVersion.set(hintStoreVersion() + 1)));
+  const predictionPrefsVersion = signal(0);
+  cleanup(
+    subscribePredictionPreferences(
+      () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+      host.rootId,
+    ),
+  );
+  effect(() => {
+    predictionPrefsVersion();
+    if (
+      !alive ||
+      selected() !== null ||
+      pendingWorkspace() === null ||
+      predictionPreferences(host.rootId) !== null
+    )
+      return;
+    void preferences().catch(report);
+  });
   // What the draft shows is what its conversation gets: submission applies it
   // even when the Host default changed after it was read.
   const draftAccess = () => pendingAccess() ?? defaultAccess();
@@ -586,7 +661,7 @@ export function createConversationUi(
     defaultAccess.set(access);
     defaultAccessTask = defaultAccessTask.then(async () => {
       try {
-        const current = await preferences();
+        const current = await readFreshPreferences();
         const mode = sandboxModeOfAccess[access];
         if (current.defaultSandboxMode === mode) return;
         const result = settingsValue(
@@ -608,6 +683,14 @@ export function createConversationUi(
   const pendingRole = computed(() => pending()?.role ?? null);
   const pendingRequests = computed(() => pending()?.requests ?? null);
   const pendingBackend = computed(() => pending()?.backend ?? null);
+  const pendingHostCapabilities = computed(() => pending()?.hostCapabilities);
+  const draftHost = computed(() =>
+    draftHostPermissions(
+      isExternalBackend(pendingBackend()) ? 'danger_full_access' : draftAccess(),
+      pendingRole(),
+      isExternalBackend(pendingBackend()) ? {} : (pendingHostCapabilities() ?? {}),
+    ),
+  );
   const pendingBackendLabel = computed(() => pending()?.backendLabel ?? null);
   const pendingModelChosen = computed(() => pending()?.modelChosen ?? false);
   const pendingModelDetails = signal<ModelDetails>({
@@ -683,6 +766,7 @@ export function createConversationUi(
           return;
         }
         if (
+          !result.temporary &&
           pending()?.rememberedModel &&
           selected() === null &&
           !pendingSending() &&
@@ -713,9 +797,17 @@ export function createConversationUi(
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   let editor: ComposerFocusHandle | undefined;
+  let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
-    return owner && owner.sessionId === selected() ? projectComposerSession(owner, host) : null;
+    return owner && owner.sessionId === selected()
+      ? projectComposerSession(
+          owner,
+          host,
+          () => shell()?.roomDirectory,
+          () => botSession() ?? null,
+        )
+      : null;
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -735,7 +827,7 @@ export function createConversationUi(
   } | null = null;
   cleanup(() => {
     alive = false;
-    pendingReveal?.reject(new UiError('Conversation navigation was cancelled.'));
+    pendingReveal?.resolve();
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
@@ -839,6 +931,18 @@ export function createConversationUi(
       controlsKnown.set(true);
     }
   };
+  const switchCoordinator = createSessionSwitchCoordinator({
+    onActiveChange: (active) => {
+      if (alive) switching.set(active);
+    },
+    onPreempt: () => {
+      if (pendingReveal !== null) {
+        const stale = pendingReveal;
+        pendingReveal = null;
+        stale.resolve();
+      }
+    },
+  });
   const switchSession = async (
     id: string,
     source: ActionContext = {
@@ -846,14 +950,16 @@ export function createConversationUi(
       instance: overlay()?.instance ?? null,
     },
     anchor?: RecallAnchor,
+    options?: { preempt?: boolean },
   ): Promise<boolean> => {
+    const preempt = options?.preempt ?? false;
     const current = () =>
       alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
-    if (!current() || switching() || reloading()) return false;
+    if (!current() || reloading() || (!preempt && switching())) return false;
     const priorFork = forkNotice();
     const owner = handle();
     const sourceOverlay = overlay();
-    if (selected() === id) {
+    if (!preempt && selected() === id) {
       if (owner?.sessionId !== id) return false;
       if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
         forkNotice.set(null);
@@ -861,38 +967,65 @@ export function createConversationUi(
       if (anchor) await owner.reveal(anchor, current);
       return true;
     }
-    switching.set(true);
-    try {
-      const revealed = anchor
-        ? new Promise<void>((resolve, reject) => {
-            pendingReveal = {
+    return switchCoordinator.runTarget(id, async (isLatest) => {
+      const stillLatest = () => alive && isLatest();
+      const revealCurrent = () =>
+        stillLatest() && selected() === id && (overlay() === null || overlay() === sourceOverlay);
+      let armedReveal: {
+        request: NonNullable<typeof pendingReveal>;
+        promise: Promise<void>;
+      } | null = null;
+      try {
+        if (anchor && handle()?.sessionId !== id) {
+          let request!: NonNullable<typeof pendingReveal>;
+          const promise = new Promise<void>((resolve, reject) => {
+            request = {
               sessionId: id,
               anchor,
-              current: () =>
-                alive && selected() === id && (overlay() === null || overlay() === sourceOverlay),
+              current: revealCurrent,
               resolve,
               reject,
             };
-          })
-        : null;
-      const committed = await shell()!.openSession(id);
-      if (!committed) return false;
-      if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
-        forkNotice.set(null);
+          });
+          pendingReveal = request;
+          armedReveal = { request, promise };
+        }
+        const committed = await shell()!.openSession(id);
+        if (!committed || !stillLatest()) return false;
+        if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
+          forkNotice.set(null);
+        }
+        if (source.sessionId === null && pendingWorkspace())
+          pendingDraftGeneration.set(pendingDraftGeneration() + 1);
+        if (overlay() === sourceOverlay) overlay.set(null);
+        status.set('');
+        if (anchor) {
+          if (armedReveal !== null && pendingReveal === armedReveal.request) {
+            pendingReveal = null;
+            const mounted = handle();
+            if (mounted?.sessionId === id) {
+              await mounted.reveal(anchor, revealCurrent);
+            } else {
+              armedReveal.request.resolve();
+            }
+          } else if (armedReveal !== null) {
+            await armedReveal.promise;
+          } else {
+            const mounted = handle();
+            if (mounted?.sessionId === id) {
+              await mounted.reveal(anchor, revealCurrent);
+            }
+          }
+        }
+        return stillLatest() && selected() === id;
+      } catch (reason) {
+        if (stillLatest() && (current() || (selected() === id && overlay() === null)))
+          report(reason);
+        return false;
+      } finally {
+        if (armedReveal !== null && pendingReveal === armedReveal.request) pendingReveal = null;
       }
-      if (source.sessionId === null && pendingWorkspace())
-        pendingDraftGeneration.set(pendingDraftGeneration() + 1);
-      if (overlay() === sourceOverlay) overlay.set(null);
-      status.set('');
-      if (revealed) await revealed;
-      return alive && selected() === id;
-    } catch (reason) {
-      if (current() || (alive && selected() === id && overlay() === null)) report(reason);
-      return false;
-    } finally {
-      if (pendingReveal?.sessionId === id) pendingReveal = null;
-      if (alive) switching.set(false);
-    }
+    });
   };
   const controlLabels: Readonly<Partial<Record<string, MessageKey>>> = {
     changeGoal: 'Update goal',
@@ -904,6 +1037,7 @@ export function createConversationUi(
     editQueue: 'Edit queued message',
     fork: 'Fork conversation',
     markBotRead: 'Mark conversation as read',
+    respondBotChoice: 'Submit decision',
     markRead: 'Mark conversation as read',
     metadata: 'Update conversation',
     openBot: 'Open Baka',
@@ -913,7 +1047,6 @@ export function createConversationUi(
     setCompactionPrompt: 'Save compaction instructions',
     setSystemPrompt: 'Save session prompt',
     stop: 'Stop response',
-    stopComputerApp: 'Stop computer access',
     trustProjectMcp: 'Update project MCP access',
     declineProjectMcp: 'Update project MCP access',
   };
@@ -950,8 +1083,19 @@ export function createConversationUi(
     'setCompactionPrompt',
     'setSystemPrompt',
   ];
+  const controlKey = (method: string, input: any): string => {
+    const sid = input.sessionId ?? '';
+    if (revisionControls.includes(method)) return `revision:${sid}`;
+    if (method === 'respond') return `respond:${sid}:${input.requestId ?? ''}`;
+    if (method === 'continueRun') return `continueRun:${sid}:${input.sourceRunId ?? ''}`;
+    return `${method}:${sid}`;
+  };
+  const isControlActive = (method: string, input: any): boolean =>
+    activeControls().has(controlKey(method, input));
+  const isRevisionControlActive = (sessionId: string): boolean =>
+    activeControls().has(`revision:${sessionId}`);
   const control: Control = async (method, input) => {
-    const urgent = method === 'stop' || method === 'stopComputerApp';
+    const urgent = method === 'stop';
     if (!urgent && !controlsKnown()) throw new ActionPending();
     const originals: any[] = urgent ? await host.pendingControls() : controls();
     const unresolved = originals.find(
@@ -963,14 +1107,15 @@ export function createConversationUi(
         (method !== 'continueRun' ||
           (original.correlation.sourceRunId === input.sourceRunId &&
             original.correlation.sourceHighWater === input.sourceHighWater)) &&
-        (method !== 'stopComputerApp' || original.correlation.operationId === input.operationId) &&
         (method !== 'respond' || original.correlation.requestId === input.requestId),
     );
-    if (unresolved || (!urgent && busy())) throw new ActionPending();
+    const key = controlKey(method, input);
+    if (unresolved || (!urgent && activeControls().has(key))) throw new ActionPending();
     const pendingCreation = method === 'create' && pendingSending() && pendingWorkspace() !== null;
     if (!urgent) {
-      busy.set(true);
-      creatingFork.set(method === 'fork');
+      const next = new Set(activeControls());
+      next.add(key);
+      activeControls.set(next);
     }
     try {
       let result: any;
@@ -1011,8 +1156,9 @@ export function createConversationUi(
         report(reason);
       });
       if (!urgent && alive) {
-        busy.set(false);
-        creatingFork.set(false);
+        const next = new Set(activeControls());
+        next.delete(key);
+        activeControls.set(next);
       }
     }
   };
@@ -1035,33 +1181,48 @@ export function createConversationUi(
     if (current.focusOnClose === 'composer') owner.focus();
     return true;
   };
+  const browseSessions = async (sessionId: string | null) => {
+    const stage = workspace();
+    const owner = stage?.stageSessionId?.();
+    const previous = overlay();
+    if (owner && stage?.shown() && stage.confirmLeaveSession) {
+      const current = () =>
+        alive &&
+        !reloading() &&
+        selected() === sessionId &&
+        workspace() === stage &&
+        stage.stageSessionId?.() === owner &&
+        overlay() === previous &&
+        !!shell()?.visible();
+      if (!(await stage.confirmLeaveSession(owner, current)) || !current()) return;
+    }
+    resources.hide();
+    status.set('');
+    browserFocus.set(true);
+    if (previous?.kind === 'sessions') return;
+    if (shell()?.sidebarDocked() || isCompactViewport()) {
+      overlay.set(null);
+      sidebarExpanded.set(true);
+      return;
+    }
+    overlay.set({ kind: 'sessions', sessionId, instance: ++overlayInstance });
+  };
   const open = (request: OverlayTarget) => {
     const { sessionId } = request;
     if (!alive || selected() !== sessionId) return;
     const target: OverlayTarget =
-      request.kind === 'models' && sessionId === null ? { kind: 'settings', sessionId } : request;
+      request.kind === 'models' && sessionId === null
+        ? { kind: 'settings', sessionId, page: 'connections' }
+        : request;
     if (target.kind === 'settings') {
       overlay.set(null);
       shell()?.openSettings(target.model, target.page);
       return;
     }
     if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
-    if (target.kind === 'sessions') {
-      resources.hide();
-      status.set('');
-      if (overlay()?.kind === 'sessions') {
-        browserFocus.set(true);
-        return;
-      }
-      if (shell()?.sidebarDocked() || isCompactViewport()) {
-        overlay.set(null);
-        sidebarExpanded.set(true);
-        browserFocus.set(true);
-        return;
-      }
-    }
+    if (target.kind === 'sessions') return void browseSessions(sessionId).catch(report);
     status.set('');
-    browserFocus.set(target.kind === 'sessions');
+    browserFocus.set(false);
     overlay.set({ ...target, instance: ++overlayInstance });
   };
   const toggleModels = ({
@@ -1084,12 +1245,13 @@ export function createConversationUi(
       handle()?.sessionId === sessionId &&
       closeOverlay(instance)
     )
-      open({ kind: 'settings', sessionId });
+      open({ kind: 'settings', sessionId, page: 'connections' });
   };
   const chooseModel = async (
     owner: ConversationHandle,
     instance: number,
     backend: ModelBackend,
+    label?: string | null,
   ) => {
     if (
       !alive ||
@@ -1098,6 +1260,7 @@ export function createConversationUi(
       overlay()?.instance !== instance
     )
       throw new UiError('This model selection is no longer open.');
+    const rememberForRoot = owner.empty() && owner.sessionId !== botSession() && !side;
     const result = await control('selectBackend', {
       sessionId: owner.sessionId,
       backend,
@@ -1106,6 +1269,7 @@ export function createConversationUi(
       throw new UiError('Model selection rejected: {reason}', {
         reason: result.reason ?? result.kind,
       });
+    if (rememberForRoot) rememberModel(backend, label ?? null);
     await owner.refresh();
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
@@ -1188,6 +1352,8 @@ export function createConversationUi(
           pendingRole() !== null ||
           pendingAccess() !== null ||
           pendingRequests() !== null ||
+          pendingHostCapabilities()?.desktop === false ||
+          pendingHostCapabilities()?.browser === false ||
           pendingModelChosen())
       ) {
         overlay.set(null);
@@ -1204,6 +1370,7 @@ export function createConversationUi(
         rememberedModel: false,
         access: null,
         requests: null,
+        hostCapabilities: {},
         modelChosen: false,
         files: [],
         target: null,
@@ -1282,20 +1449,21 @@ export function createConversationUi(
     }
   };
   const chooseSessionWorkspace = async (owner: ConversationHandle) => {
+    if (owner.sessionId === botSession()) return;
     try {
       const { session } = await owner.refresh();
       if (handle() === owner && !session.archived)
-        open({ kind: 'change-workspace', sessionId: owner.sessionId, revision: session.revision });
+        await openWorkspacePicker(owner.sessionId, {
+          sessionId: owner.sessionId,
+          revision: session.revision,
+        });
     } catch (reason) {
       report(reason);
     }
   };
   const busyWorkspaceMessage =
     'Stop the current run and clear any queued messages before changing workspaces.';
-  const changeSessionWorkspace = async (
-    target: Extract<Overlay, { kind: 'change-workspace' }>,
-    path: string,
-  ) => {
+  const changeSessionWorkspace = async (target: WorkspaceChange, path: string) => {
     const owner = handle();
     if (!alive || !owner || owner.sessionId !== target.sessionId || selected() !== target.sessionId)
       return;
@@ -1339,6 +1507,45 @@ export function createConversationUi(
       }
     }
   };
+  const pickingWorkspaceFolder = signal(false);
+  let projectActionBusy = () => false;
+  const openWorkspacePicker = async (sessionId: string | null, change?: WorkspaceChange) => {
+    if (!alive || selected() !== sessionId || pickingWorkspaceFolder() || projectActionBusy())
+      return;
+    if (!ownTitleBar || host.localFolderPicker === false) {
+      open(change ? { kind: 'change-workspace', ...change } : { kind: 'workspaces', sessionId });
+      return;
+    }
+    if (shell()?.connectionLost() || recovering()) return;
+    if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
+    status.set('');
+    browserFocus.set(false);
+    pickingWorkspaceFolder.set(true);
+    try {
+      const folderParams = host.wslDistro ? { wslDistro: host.wslDistro } : {};
+      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+        timeout: 0,
+      });
+      if (!path || !alive || selected() !== sessionId) return;
+      if (change) {
+        await changeSessionWorkspace(change, path);
+        return;
+      }
+      if (!(await confirmAutomationsLeave()) || !alive || selected() !== sessionId) return;
+      closeAutomations();
+      await create({ kind: 'directory', path }, sessionId, path);
+    } catch (reason) {
+      if (alive)
+        error.set(
+          errorText(
+            reason,
+            'This folder is unavailable or cannot be opened. Choose another location or retry.',
+          ),
+        );
+    } finally {
+      if (alive) pickingWorkspaceFolder.set(false);
+    }
+  };
   const newConversation = (sessionId: string | null) => {
     if (!alive || selected() !== sessionId) return;
     withAutomationsLeave(() => {
@@ -1346,7 +1553,7 @@ export function createConversationUi(
       closeAutomations();
       if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
       else if (pendingWorkspace()) focusComposer();
-      else open({ kind: 'workspaces', sessionId });
+      else void openWorkspacePicker(sessionId);
     });
   };
   const removeSelected = async (sessionId: string) => {
@@ -1452,16 +1659,41 @@ export function createConversationUi(
       pendingWorkspace() === workspace &&
       pendingDraftGeneration() === generation;
     const confirmation = () => `${generation}/${pending()?.revision ?? 0}`;
+    const pendingHintDismissed = signal(false);
     return {
       id: `pending/${generation}`,
-      completion: projectComposerCompletion(host, { kind: 'draft', workspace }),
+      prediction: {
+        current: () => {
+          predictionPrefsVersion();
+          hintStoreVersion();
+          if (pendingHintDismissed() || !owns()) return null;
+          if (!capabilityHintsAllowed(predictionPreferences(host.rootId), 'workspace')) return null;
+          return hintStore.pick('workspace', `pending/${generation}`, tr);
+        },
+        dismiss: (sourceTurnId: string) => {
+          pendingHintDismissed.set(true);
+          hintStore.retire(sourceTurnId);
+        },
+      },
+      completion: projectComposerCompletion(
+        host,
+        { kind: 'draft', workspace },
+        () => shell()?.roomDirectory,
+        () => botSession() ?? null,
+      ),
       draft: pendingText,
       workspace: pendingWorkspaceLabel,
       backend: pendingBackend,
       modelDetails: pendingModelDetails,
       permissions: {
         id: `pending/${generation}`,
-        access: draftAccess,
+        access: () => clipAccessByRole(draftAccess(), pendingRole()),
+        host: draftHost,
+        selectHost: (name: keyof HostCapabilities, value: boolean) => {
+          if (!owns() || pendingSending() || draftHost().hostCapabilityCeiling?.[name] === false)
+            return;
+          updatePending({ hostCapabilities: { ...draftHost().hostCapabilities, [name]: value } });
+        },
         requestPermissions: pendingRequests,
         pending: pendingSending,
         selectAccess: (access: AgentWorkspaceAccess) => {
@@ -1471,7 +1703,10 @@ export function createConversationUi(
               currentRole !== null &&
               currentRole.permissions !== 'inherit' &&
               currentRole.permissions !== access;
-            updatePending({ access, ...(roleDeviated ? { role: null } : {}) });
+            updatePending({
+              access,
+              ...(roleDeviated ? { role: null } : {}),
+            });
             rememberDefaultAccess(access);
           }
         },
@@ -1514,6 +1749,7 @@ export function createConversationUi(
         const files = staged.map((item) => item.file);
         const access = clipAccessByRole(draftAccess(), role);
         const requests = pendingRequests();
+        const { hostCapabilities } = draftHost();
         if (
           !owns() ||
           !workspace ||
@@ -1585,24 +1821,15 @@ export function createConversationUi(
             }
             const reusingSession = id !== null;
             if (!id) {
-              const createWorkspace =
-                role?.workspace === 'worktree' &&
-                (workspace.kind === 'directory' || workspace.kind === 'project')
-                  ? ({ kind: 'isolated_git', path: workspace.path } as const)
-                  : workspace;
-              const result = await control('create', {
-                title: tr('New conversation'),
-                automaticTitle: true,
-                labels: [],
-                workspace: createWorkspace,
-                backend,
-                ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-              });
+              const result = await control(
+                'create',
+                draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+              );
               if (result.kind !== 'created')
                 throw new UiError('Conversation creation rejected: {reason}', {
                   reason: result.reason ?? result.kind,
                 });
-              if (role) rememberUsedRole(role.slug);
+              if (role) rememberUsedRole(role.slug, host.rootId);
               id = result.session.id as string;
             }
             requireUnchangedDraft();
@@ -1619,21 +1846,14 @@ export function createConversationUi(
                 sessionId: id,
               });
               const session = observed.session;
-              const settings = {
-                access: effectiveAccess ?? session.permissions.access,
-                requestPermissions: requests ?? session.permissions.requestPermissions,
-              };
-              const permissionsChanged =
-                settings.access !== session.permissions.access ||
-                settings.requestPermissions !== session.permissions.requestPermissions;
-              if (permissionsChanged) {
-                const changed = await control('metadata', {
-                  sessionId: id,
-                  expectedRevision: session.revision,
-                  title: session.title,
-                  labels: session.labels,
-                  permissions: { settings, revokeGrants: false },
-                });
+              const change = draftPermissionChange(
+                session,
+                effectiveAccess,
+                requests,
+                hostCapabilities,
+              );
+              if (change) {
+                const changed = await control('metadata', change);
                 if (changed.kind !== 'committed')
                   throw new UiError('Sandbox settings rejected: {reason}', {
                     reason: changed.reason ?? changed.kind,
@@ -1683,12 +1903,20 @@ export function createConversationUi(
   cleanup(() => {
     prefills.clear();
   });
+  const confirmRemoval = async (id: string, origin: string | null) => {
+    const stage = workspace();
+    const current = () =>
+      alive && !reloading() && !switching() && selected() === origin && workspace() === stage;
+    if (!current()) return false;
+    if (stage?.confirmLeaveSession && !(await stage.confirmLeaveSession(id, current))) return false;
+    return current();
+  };
   const changeBrowsedSession = async (
     action: SessionAction,
     origin: string | null,
     prefill?: { text: string; send: boolean },
   ): Promise<boolean> => {
-    if (!alive || selected() !== origin || switching() || busy())
+    if (!alive || switching() || isRevisionControlActive(action.session.id))
       throw new UiError('This conversation action is no longer current.');
     const owner = handle();
     if (action.kind === 'remove') {
@@ -1702,10 +1930,10 @@ export function createConversationUi(
         throw new UiError(
           'The draft is not ready to save. Return to the conversation before deleting it.',
         );
+      if (!(await confirmRemoval(action.session.id, origin))) return false;
     }
-    if (!alive || selected() !== origin || handle() !== owner)
-      throw new UiError('This conversation action is no longer current.');
-    const source = { sessionId: origin, instance: overlay()?.instance ?? null };
+    if (!alive) throw new UiError('This conversation action is no longer current.');
+    const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
     if (result.kind === 'removed') {
       await removeSelected(result.sessionId);
@@ -1736,12 +1964,12 @@ export function createConversationUi(
     if (
       !alive ||
       !(shell()?.visible() ?? false) ||
-      overlay() ||
       !owner ||
       !owner.connected() ||
       selected() !== sessionId ||
       owner.sessionId !== sessionId ||
-      owner.run() !== runId
+      owner.run() !== runId ||
+      !runId
     )
       return;
     void owner.stop(runId).catch(report);
@@ -1756,15 +1984,20 @@ export function createConversationUi(
     selected() === context.sessionId &&
     (context.sessionId === null || handle()?.sessionId === context.sessionId) &&
     (context.instance === null ? overlay() === null : closeOverlay(context.instance));
-  const interrupt = createTerminalInterrupt({
-    session: handle,
-    blocked: () => overlay() !== null || !(shell()?.visible() ?? false),
-    report,
-    dismissOverlay: () => {
-      const current = overlay();
-      return current !== null ? closeOverlay(current.instance) : (shell()?.dismissRoute() ?? false);
-    },
-  });
+  const terminalInterrupt =
+    platform.idiom === 'terminal'
+      ? createTerminalInterrupt({
+          session: handle,
+          blocked: () => overlay() !== null || !(shell()?.visible() ?? false),
+          report,
+          dismissOverlay: () => {
+            const current = overlay();
+            return current !== null
+              ? closeOverlay(current.instance)
+              : (shell()?.dismissRoute() ?? false);
+          },
+        })
+      : null;
   const commandSessions = (context: ActionContext) => {
     if (closeCommand(context)) open({ kind: 'search', sessionId: context.sessionId });
   };
@@ -1790,23 +2023,34 @@ export function createConversationUi(
     () =>
       (!side && platform.idiom !== 'terminal') ||
       (Boolean(botSession()) && selected() === botSession()),
+    () => selected(),
   );
   const connectionLost = computed(() => shell()?.connectionLost() ?? false);
   const isBotSession = computed(() => {
     const botId = botSession();
     return Boolean(botId) && selected() === botId;
   });
+  const sessionWorkspaceUi = computed(() =>
+    resolveSessionWorkspaceCommands({
+      isBotSession: isBotSession(),
+      hasHandle: handle() !== null,
+      hasWorkspace: workspace() !== null,
+      workspaceUnavailable: Boolean(handle()?.workspaceUnavailable()),
+    }),
+  );
   effect(() => {
     const bot = isBotSession();
     const lost = connectionLost();
-    if (!bot || lost) return;
+    if (lost || (side && !bot)) return;
     untracked(() => {
-      void preferences().catch(() => undefined);
+      void Promise.resolve(host.hasService('settings'))
+        .then((available) => (alive && available ? preferences() : undefined))
+        .catch(() => undefined);
     });
   });
-  const activeBotWorkers = computed(() => {
+  const allActiveBotWorkers = computed(() => {
     const botId = botSession();
-    if (!botId || selected() !== botId) return [];
+    if (!botId) return [];
     return activeWorkers(
       botWorkers.sessions(),
       botId,
@@ -1814,8 +2058,23 @@ export function createConversationUi(
       botWorkers.receipts(),
     );
   });
+  const activeBotWorkers = computed(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return allActiveBotWorkers();
+  });
+  const localWaitingBotWorkersCount = computed(
+    () => allActiveBotWorkers().filter((worker) => worker.activity === 'waiting').length,
+  );
+  // Waiting workers surface in BotActionQueueShelf so they are not duplicated in BotWorkerPills.
+  const pillBotWorkers = computed(() =>
+    activeBotWorkers().filter((worker) => worker.activity !== 'waiting'),
+  );
+  const botChoiceActions = createBotChoiceDispatcher((method, payload) =>
+    host.control(method, payload),
+  );
   const pinnedBotTemplates = computed(() =>
-    isBotSession() ? pinnedPromptTemplates(promptTemplates.templates()) : [],
+    isBotSession() ? pinnedPromptTemplates(promptTemplates.templates(host.rootId)) : [],
   );
   const pinnedPromptSendTarget = () => {
     const owner = handle();
@@ -2061,14 +2320,16 @@ export function createConversationUi(
     }
     let cancelled = false;
     void host
-      .query('agent', 'observe', { sessionId: id })
-      .then((observed) => {
+      .query('agent', 'sessionMetadata', { sessionIds: [id] })
+      .then((page) => {
         if (!alive || cancelled) return;
+        const meta = page.sessions[0];
+        if (!meta) return;
         selectedAncestors.set(
-          observed.session.ancestorIds?.length
-            ? observed.session.ancestorIds
-            : observed.session.parentSessionId
-              ? [observed.session.parentSessionId]
+          meta.ancestorIds?.length
+            ? meta.ancestorIds
+            : meta.parentSessionId
+              ? [meta.parentSessionId]
               : [],
         );
       })
@@ -2095,6 +2356,10 @@ export function createConversationUi(
   const commandBot = (context: ActionContext) => {
     const sessionId = context.sessionId;
     if (!closeCommand(context)) return;
+    if (!side && effectiveFleet()?.openBotOn) {
+      effectiveFleet()!.openBotOn!();
+      return;
+    }
     withAutomationsLeave(() => {
       if (!alive) return;
       closeAutomations();
@@ -2178,7 +2443,8 @@ export function createConversationUi(
     await browsing.refresh();
   };
   const commandWorkspace = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'workspaces', sessionId: context.sessionId });
+    if (context.sessionId && context.sessionId === botSession()) return;
+    if (closeCommand(context)) void openWorkspacePicker(context.sessionId);
   };
   const commandModels = (context: ActionContext) => {
     if (!closeCommand(context)) return;
@@ -2189,9 +2455,11 @@ export function createConversationUi(
     open({ kind: 'models', sessionId: context.sessionId });
   };
   const commandSettings = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'settings', sessionId: context.sessionId });
+    if (closeCommand(context))
+      open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
   };
   const commandFiles = (context: ActionContext) => {
+    if (context.sessionId && context.sessionId === botSession()) return;
     if (closeCommand(context) && context.sessionId)
       resources.openFiles({ sessionId: context.sessionId });
   };
@@ -2211,6 +2479,11 @@ export function createConversationUi(
     sourceSessionId = sessionId,
   ) => {
     if (!alive || selected() !== sessionId || overlay()) return;
+    const remote = qualifiedSessionFromLink(target);
+    if (remote) {
+      await shell()?.roomDirectory?.openAgent(remote.rootId, remote.sessionId);
+      return;
+    }
     try {
       await requireWorkspace().openLink(sessionId, target, restoreFocus, sourceSessionId);
     } catch (reason) {
@@ -2269,6 +2542,7 @@ export function createConversationUi(
       const files = pendingFiles().map((item) => item.file);
       const access = clipAccessByRole(draftAccess(), role);
       const requests = pendingRequests();
+      const { hostCapabilities } = draftHost();
       const owns = () =>
         alive &&
         selected() === null &&
@@ -2302,42 +2576,21 @@ export function createConversationUi(
         let id = pendingCreated();
         const reusingSession = id !== null;
         if (!id) {
-          const createWorkspace =
-            role?.workspace === 'worktree' &&
-            (workspace.kind === 'directory' || workspace.kind === 'project')
-              ? ({ kind: 'isolated_git', path: workspace.path } as const)
-              : workspace;
-          const result = await control('create', {
-            title: tr('New conversation'),
-            automaticTitle: true,
-            labels: [],
-            workspace: createWorkspace,
-            backend,
-            ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-          });
+          const result = await control(
+            'create',
+            draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+          );
           if (result.kind !== 'created')
             throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
-          if (role) rememberUsedRole(role.slug);
+          if (role) rememberUsedRole(role.slug, host.rootId);
           id = result.session.id as string;
         }
         requireOwner();
         const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
-        const settings = {
-          access: effectiveAccess ?? session.permissions.access,
-          requestPermissions: requests ?? session.permissions.requestPermissions,
-        };
-        if (
-          settings.access !== session.permissions.access ||
-          settings.requestPermissions !== session.permissions.requestPermissions
-        ) {
-          const changed = await control('metadata', {
-            sessionId: id,
-            expectedRevision: session.revision,
-            title: session.title,
-            labels: session.labels,
-            permissions: { settings, revokeGrants: false },
-          });
+        const change = draftPermissionChange(session, effectiveAccess, requests, hostCapabilities);
+        if (change) {
+          const changed = await control('metadata', change);
           if (changed.kind !== 'committed')
             throw new Error(`Goal conversation permission update rejected: ${changed.kind}`);
         }
@@ -2488,7 +2741,11 @@ export function createConversationUi(
   });
   const bindKeys = (input?: ComposerFocusHandle, into?: (() => void)[]) => {
     if (input) {
-      unbindEditorKeys.push(input.bindKey('ctrl+c', interrupt.interrupt, { fallback: true }));
+      if (terminalInterrupt) {
+        unbindEditorKeys.push(
+          input.bindKey('ctrl+c', terminalInterrupt.interrupt, { fallback: true }),
+        );
+      }
       unbindEditorKeys.push(
         input.bindKey('mod+[', () => {
           if (overlay() === null) handle()?.stepSibling?.(-1);
@@ -2529,15 +2786,15 @@ export function createConversationUi(
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
     bindKeys();
+    effect(() => {
+      const fleetBotId = effectiveFleet()?.catalog.botStates().get(host.rootId)?.sessionId;
+      if (alive && fleetBotId && botSession() !== fleetBotId) botSession.set(fleetBotId);
+    });
     if (ownTitleBar) {
-      // Browser paging and project selection do not narrow app-wide alerts.
-      const sessions = createScopedCatalog(host, () => ({ kind: 'all' }), {
+      // Track only active or unread sessions app-wide instead of paginating every idle root.
+      const activeOrUnread = createScopedCatalog(host, () => ({ kind: 'all' }), {
         kind: 'agent',
-        rootsOnly: true,
-      });
-      const waiting = createScopedCatalog(host, () => ({ kind: 'all' }), {
-        kind: 'agent',
-        filter: 'needs_you',
+        filter: 'active_or_unread',
         rootsOnly: false,
       });
       const botHead = watchBotHead(host);
@@ -2545,48 +2802,42 @@ export function createConversationUi(
         const head = botHead();
         if (alive && head) botSession.set(head.sessionId ?? null);
       });
-      notificationCatalogs = [sessions, waiting];
+      notificationCatalogs = [activeOrUnread];
       notificationBotHeadRef.set(() => botHead());
-      const notificationSessions = computed(() => {
-        if (!sessions.ready() || !waiting.ready()) return null;
-        const rows = new Map(sessions().map((row) => [row.id, row]));
-        for (const child of waiting()) if (!rows.has(child.id)) rows.set(child.id, child);
-        return [...rows.values()];
-      });
+      const notificationSessions = computed(() =>
+        activeOrUnread.ready() ? activeOrUnread() : null,
+      );
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() => (sessions.ready() ? sessions() : null));
-      const pressed = signal<string | null>(null);
-      effect(() => {
-        const id = pressed();
-        const surface = shell();
-        if (!id || !surface || reloading()) return;
-        pressed.set(null);
-        untracked(() => {
-          withAutomationsLeave(() => {
-            void surface
-              .openSession(id)
-              .then((opened) => {
-                if (opened) {
-                  closeAutomations();
-                  overlay.set(null);
-                  if (resources.fullscreen()) resources.setFullscreen(false);
-                }
-              })
-              .catch(report);
-          });
-        });
+      notificationRootSessionsRef.set(() => {
+        if (!activeOrUnread.ready()) return null;
+        const rows = activeOrUnread();
+        const botId = botHead()?.sessionId ?? botSession() ?? null;
+        const parents = botId
+          ? new Map(rows.map((row) => [row.id, row.parentSessionId ?? null]))
+          : undefined;
+        return rows.filter(
+          (row) =>
+            (row.parentSessionId === null || row.pinned) &&
+            !isBotFamilySession(row, botId, parents),
+        );
       });
       watchNotifications({
         sessions: notificationSessions,
         bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
-        open: (id) => pressed.set(id),
+        rootId: host.rootId,
         readSession: (sessionId) =>
           host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
+    } else if (!side) {
+      const botHead = watchBotHead(host);
+      effect(() => {
+        const head = botHead();
+        if (alive && head) botSession.set(head.sessionId ?? null);
+      });
+      notificationBotHeadRef.set(() => botHead());
     }
   }
-  let projectActionBusy = () => false;
   const recoverControls = async () => {
     if (recovering() || projectActionBusy()) return;
     recovering.set(true);
@@ -2659,7 +2910,7 @@ export function createConversationUi(
             });
           if (original.method === 'openBot' && result.kind === 'opened') {
             botSession.set(result.sessionId);
-            await switchSession(result.sessionId);
+            await switchSession(result.sessionId, { sessionId: selected(), instance: null });
           }
           if (original.method === 'create' && original.id === pendingCreateAttempt()) {
             updatePending({
@@ -2669,8 +2920,11 @@ export function createConversationUi(
                   : null,
             });
           } else if (original.method === 'create' && result.kind === 'created') {
-            await switchSession(result.session.id);
-            if (selected() === result.session.id && !result.session.backend)
+            const opened = await switchSession(result.session.id, {
+              sessionId: selected(),
+              instance: null,
+            });
+            if (opened && selected() === result.session.id && !result.session.backend)
               open({
                 kind: 'models',
                 sessionId: result.session.id,
@@ -2719,6 +2973,15 @@ export function createConversationUi(
       report(reason);
     }
   };
+  const openAttachment = (attachment: AttachmentFilePreview) => {
+    if (!alive || selected() !== attachment.sessionId || overlay()) return;
+    browserFocus.set(false);
+    try {
+      requireWorkspace().openAttachment?.(attachment);
+    } catch (reason) {
+      report(reason);
+    }
+  };
   const closeSidebar = () => {
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
@@ -2757,6 +3020,7 @@ export function createConversationUi(
     expanded: sidebarShown(),
     hidden: overlay()?.kind === 'sessions' && !foreground,
     toggle: inputAction(toggleSidebar, { sessionId, expanded: sidebarShown() }),
+    sidebarHover: shell()?.sidebarHover,
     close: shell()?.closePane,
   });
   // The bindings above take the same keys first; the menu shows and offers them.
@@ -2772,7 +3036,9 @@ export function createConversationUi(
       latest: () => window.command('latest'),
       nextSession: () => stepSession(1),
       previousSession: () => stepSession(-1),
-      settings: () => invokeOwn('settings'),
+      settings: () => {
+        if (shell() && !reloading()) open({ kind: 'settings', sessionId: selected() });
+      },
       openUpdates: () => {
         overlay.set(null);
         shell()?.openSettings(undefined, 'general');
@@ -2794,7 +3060,7 @@ export function createConversationUi(
   const expandedProjects = signal<ReadonlySet<string>>(new Set());
   const stepSession = (step: 1 | -1) => {
     const current = overlay();
-    if (switching() || busy() || (current && current.kind !== 'sessions')) return;
+    if (current && current.kind !== 'sessions') return;
     const visible = visibleWorkspaceSessions();
     const mode =
       platform.idiom !== 'terminal' && browsing.filter() === 'all'
@@ -2807,7 +3073,8 @@ export function createConversationUi(
       attachBubbles: platform.idiom !== 'terminal' && browsing.filter() === 'all',
     });
     const rendered = new Set(groups.flatMap((group) => group.sessions));
-    const anchor = rendered.has(selected() ?? '') ? selected() : selectedRoot();
+    const currentId = switchCoordinator.targetId() ?? selected();
+    const anchor = rendered.has(currentId ?? '') ? currentId : selectedRoot();
     const rows = browserOrder(
       groups,
       collapsedGroups(),
@@ -2822,45 +3089,66 @@ export function createConversationUi(
     let at = index === -1 ? 0 : index + step;
     while (at >= 0 && at < rows.length && sides.has(rows[at])) at += direction;
     const next = rows[at];
-    if (next && next !== selected()) void selectBrowsed(next, selected());
+    if (next && next !== currentId) void selectBrowsed(next, selected());
   };
   // A listed side question opens as its card beside the conversation it was asked from, so
-  // the user stays there. One whose conversation was removed opens as a conversation: null.
-  const openBrowsedSide = async (
+  // the user stays there. If the parent was removed, App falls back to opening the side question
+  // as a standalone conversation under the same navigation generation.
+  const openBrowsedSide = (
     id: string,
     source: ActionContext,
-  ): Promise<'opened' | 'blocked' | null> => {
+    options?: { preempt?: boolean },
+  ): Promise<'opened' | 'opened-standalone' | 'blocked'> | null => {
     const branch = browsing.sessions().find((session) => session.id === id)?.branch;
     const open = shell()?.openSideQuestion;
     if (!branch?.side || !open) return null;
     const parent = branch.sessionId;
+    const preempt = options?.preempt ?? false;
     const current = () =>
       alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
-    if (!current() || switching() || reloading()) return 'blocked';
+    if (!current() || reloading() || (!preempt && switching())) return Promise.resolve('blocked');
     const sourceOverlay = overlay();
-    switching.set(true);
-    try {
-      if (parent !== selected() && !browsing.sessions().some((session) => session.id === parent)) {
-        try {
-          await host.query('agent', 'observe', { sessionId: parent });
-        } catch (reason) {
-          if (unavailableSession(reason)) return null;
-          throw reason;
-        }
-        if (!current()) return 'blocked';
+    return switchCoordinator.run(async (isLatest) => {
+      const stillLatest = () => alive && isLatest();
+      try {
+        if (!(await open(id, parent)) || !stillLatest()) return 'blocked';
+        const currentSelected = selected();
+        if (currentSelected !== parent && currentSelected !== id) return 'blocked';
+        if (overlay() === sourceOverlay) overlay.set(null);
+        status.set('');
+        return currentSelected === id ? 'opened-standalone' : 'opened';
+      } catch (reason) {
+        if (stillLatest() && current()) report(reason);
+        return 'blocked';
       }
-      if (!(await open(id, parent)) || !alive || selected() !== parent) return 'blocked';
-      if (overlay() === sourceOverlay) overlay.set(null);
-      status.set('');
-      return 'opened';
-    } catch (reason) {
-      if (current()) report(reason);
-      return 'blocked';
-    } finally {
-      if (alive) switching.set(false);
-    }
+    });
   };
-  const openAutomations = (sessionFilter: string | null = null) => {
+  const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
+  const effectiveFleet = () =>
+    navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const fromHead = notificationBotHead()?.openChoices;
+    if (fromHead) return fromHead;
+    return effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
+  });
+  const activeBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return botOpenChoices();
+  });
+  const ensureLocalSurface = async (): Promise<boolean> => {
+    const fleet = navigationFleet();
+    if (!fleet || fleet.localRootId === null || fleet.activeRootId() === fleet.localRootId) {
+      return true;
+    }
+    return Boolean(await shell()?.openSession(null));
+  };
+  const openLocalOverlay = (build: () => OverlayTarget) => {
+    void ensureLocalSurface().then((ready) => {
+      if (ready && alive) open(build());
+    });
+  };
+  const openOwnAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
@@ -2871,38 +3159,58 @@ export function createConversationUi(
     }
     automationsView.set({ sessionId: sessionFilter });
   };
+  const openAutomations = (sessionFilter: string | null = null) => {
+    if (side) return;
+    const fleet = effectiveFleet();
+    if (fleet?.openAutomationsOn) {
+      fleet.openAutomationsOn(host.rootId, sessionFilter);
+      return;
+    }
+    void ensureLocalSurface().then((ready) => {
+      if (!ready || !alive) return;
+      openOwnAutomations(sessionFilter);
+    });
+  };
   let automationsLastSelected = selected();
   effect(() => {
     const next = selected();
     if (next !== automationsLastSelected) {
       automationsLastSelected = next;
-      automationsView.set(null);
+      closeAutomations();
     }
   });
-  const commitSelectBrowsed = async (id: string, origin: string | null) => {
+  const commitSelectBrowsed = async (
+    id: string,
+    origin: string | null,
+  ): Promise<boolean | 'superseded'> => {
     const current = overlay();
     const instance = current?.kind === 'sessions' ? current.instance : null;
-    if (automationsOpen() && id === selected()) {
-      closeAutomations();
-      if (instance !== null) closeOverlay(instance);
-      browserFocus.set(false);
-      handle()?.focus();
-      return true;
-    }
     const source = { sessionId: origin, instance: current?.instance ?? null };
-    const side = await openBrowsedSide(id, source);
-    if (side === 'blocked') return false;
-    if (side === null && (!(await switchSession(id, source)) || !alive || selected() !== id))
-      return false;
+    const sideAttempt = openBrowsedSide(id, source, { preempt: true });
+    let claimedSequence = switchCoordinator.sequence();
+    const side = sideAttempt === null ? null : await sideAttempt;
+    if (side === 'blocked') {
+      return switchCoordinator.sequence() !== claimedSequence ? 'superseded' : false;
+    }
+    if (side === null) {
+      const attempt = switchSession(id, source, undefined, { preempt: true });
+      claimedSequence = switchCoordinator.sequence();
+      if (!(await attempt) || !alive || selected() !== id) {
+        return switchCoordinator.sequence() !== claimedSequence ? 'superseded' : false;
+      }
+    }
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null) handle()?.focus();
+    if (side === null || side === 'opened-standalone') handle()?.focus();
     return true;
   };
-  const selectBrowsed = async (id: string, origin: string | null) => {
+  const selectBrowsed = async (
+    id: string,
+    origin: string | null,
+  ): Promise<boolean | 'superseded'> => {
     if (automationsOpen() && automationsLeaveGuard) {
-      let deferred: Promise<boolean> | null = null;
+      let deferred: Promise<boolean | 'superseded'> | null = null;
       const immediate = automationsLeaveGuard(() => {
         deferred = commitSelectBrowsed(id, origin);
       });
@@ -2921,6 +3229,7 @@ export function createConversationUi(
       target.sessionId,
       { sessionId: origin, instance },
       target.anchor,
+      { preempt: true },
     );
     if (!opened || !alive || selected() !== target.sessionId) return false;
     closeAutomations();
@@ -2965,12 +3274,19 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || busy() || removingProject(),
+    blocked: () =>
+      connectionLost() || recovering() || removingProject() || pickingWorkspaceFolder(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
-    openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
+    openPicker: () =>
+      openLocalOverlay(() => ({ kind: 'workspaces', sessionId: selected(), purpose: 'project' })),
     openRestore: ({ project, location }) =>
-      open({ kind: 'restore_project', sessionId: selected(), project, location }),
+      openLocalOverlay(() => ({
+        kind: 'restore_project',
+        sessionId: selected(),
+        project,
+        location,
+      })),
     notifyError: (message) =>
       toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
@@ -2982,13 +3298,13 @@ export function createConversationUi(
     overlay()?.kind === 'rename_project' ||
     overlay()?.kind === 'remove_project';
   const openRenameProject = (project: AgentProject) => {
-    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
-    open({ kind: 'rename_project', sessionId: selected(), project });
+    if (!alive || connectionLost() || recovering() || projectActionBusy()) return;
+    openLocalOverlay(() => ({ kind: 'rename_project', sessionId: selected(), project }));
   };
   const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
-    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
+    if (!alive || connectionLost() || recovering() || projectActionBusy()) return;
     if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
-      open({ kind: 'remove_project', sessionId: selected(), target });
+      openLocalOverlay(() => ({ kind: 'remove_project', sessionId: selected(), target }));
       return;
     }
     const project = target.project;
@@ -2998,7 +3314,12 @@ export function createConversationUi(
         const active = await listActiveGroupSessions(host, target);
         if (!alive) return;
         if (active.length > 0) {
-          open({ kind: 'remove_project', sessionId: selected(), target, initialSessions: active });
+          openLocalOverlay(() => ({
+            kind: 'remove_project',
+            sessionId: selected(),
+            target,
+            initialSessions: active,
+          }));
           return;
         }
         await archiveProject(host, project);
@@ -3019,11 +3340,9 @@ export function createConversationUi(
   };
   const markingRead = signal(false);
   const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
-    const messageId = session.tailMessageId;
-    if (!messageId) return;
+    if (!session.tailMessageId) return;
     const reply = await host.control('markRead', {
       sessionId: session.id,
-      messageId,
     });
     const result = returned('markRead', reply.reply) as AgentMarkReadResult;
     if (result.kind === 'rejected') {
@@ -3041,7 +3360,6 @@ export function createConversationUi(
     if (targets.length === 0 && !bot) return;
     markingRead.set(true);
     void (async () => {
-      let firstError: unknown = null;
       const tasks: Array<() => Promise<void>> = targets.map(
         (session) => () => markOneSessionRead(session),
       );
@@ -3051,18 +3369,7 @@ export function createConversationUi(
           returned('markBotRead', reply.reply);
         });
       }
-      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
-        for (;;) {
-          const task = tasks.shift();
-          if (!task || !alive) return;
-          try {
-            await task();
-          } catch (reason) {
-            if (firstError === null) firstError = reason;
-          }
-        }
-      });
-      await Promise.all(workers);
+      const firstError = await runWithConcurrency(tasks, 4, () => alive);
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {
@@ -3089,12 +3396,17 @@ export function createConversationUi(
       : undefined;
     runMarkRead(botRow ? [...summary.sessions, botRow] : summary.sessions, summary.bot);
   };
+  let sidebarScrollY = 0;
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
     browsing,
     selected,
-    switching: () => switching() || busy(),
+    initialScrollY: () => sidebarScrollY,
+    onScrollYChange: (y) => {
+      sidebarScrollY = y;
+    },
+    switching,
     focusRequest: browserFocus,
     focusHandled: () => browserFocus.set(false),
     attach: () => {},
@@ -3103,6 +3415,9 @@ export function createConversationUi(
     },
     close: closeSidebar,
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
+    get sidebarHover() {
+      return shell()?.sidebarHover;
+    },
     selectSession: selectBrowsed,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
@@ -3142,11 +3457,18 @@ export function createConversationUi(
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
     botWorkers: botWorkers.sessions,
+    botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
-    settings: (sessionId) => invokeCommand({ id: 'settings', sessionId }),
-    search: (sessionId) => invokeCommand({ id: 'sessions', sessionId }),
+    settings: (sessionId) => {
+      if (shell() && !reloading()) open({ kind: 'settings', sessionId });
+    },
+    search: () => {
+      void ensureLocalSurface().then((ready) => {
+        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
+      });
+    },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
     openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
@@ -3198,32 +3520,36 @@ export function createConversationUi(
     },
   });
   createPendingRecovery({
-    pending: () => !controlsKnown() || controls().length > 0,
+    pending: () => shell() !== null && (!controlsKnown() || controls().length > 0),
     blocked: () => recovering() || busy() || projectActionBusy(),
     recover: recoverControls,
   });
-  // Whether the Host has no model connection or enabled external agent, read
-  // each time the composer is shown again (back from Settings, too) or the
-  // deployment catalog changes: the start pane then asks for one.
-  const noConnections = signal(false);
+  const connectionStatus = signal<'unknown' | 'connected' | 'missing'>('unknown');
+  const noConnections = computed(() => connectionStatus() === 'missing');
   let connectionRead = 0;
-  effect(() => {
-    if (overlay() !== null || reloading() || !(shell()?.visible() ?? false)) return;
-    runtime.source();
+  const refreshConnections = () => {
     const read = ++connectionRead;
     void (async () => {
       const result = await host.query('settings', 'connections', { kind: 'start' });
       if (!alive || read !== connectionRead || result.kind === 'changed') return;
       if (result.connections.length > 0 || result.next !== null) {
-        noConnections.set(false);
+        connectionStatus.set('connected');
         return;
       }
       const external = await host.query('agent', 'externalAgents', { inspect: true });
       if (!alive || read !== connectionRead) return;
-      noConnections.set(
-        external.state.kind === 'disabled' || !external.runtimes.some((item) => item.enabled),
+      connectionStatus.set(
+        external.state.kind === 'disabled' || !external.runtimes.some((item) => item.enabled)
+          ? 'missing'
+          : 'connected',
       );
     })().catch(() => undefined);
+  };
+  refreshConnections();
+  effect(() => {
+    if (overlay() !== null || reloading() || !(shell()?.visible() ?? false)) return;
+    runtime.source();
+    refreshConnections();
   });
   const composerTarget = context.configuration.composer as UiTarget;
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
@@ -3330,6 +3656,7 @@ export function createConversationUi(
     const id = selected();
     if (id === null) return;
     const observed = await host.query('agent', 'observe', { sessionId: id });
+    if (!(await confirmRemoval(id, id))) return;
     const removed = await control('changeSession', {
       sessionId: id,
       expectedRevision: observed.session.revision,
@@ -3353,6 +3680,7 @@ export function createConversationUi(
     botSessionId: () => botSession() ?? null,
     botHead: notificationBotHead,
   };
+  let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
     title: () =>
       automationsOpen()
@@ -3373,6 +3701,9 @@ export function createConversationUi(
           sessionId: selected(),
           expanded: sidebarShown(),
         }),
+      get hover() {
+        return shell()?.sidebarHover;
+      },
     },
     appendToDraft(text) {
       const owner = handle();
@@ -3389,6 +3720,7 @@ export function createConversationUi(
       const stripped = stripSessionReference(draft, sessionId);
       if (stripped !== draft) owner.changeDraft(stripped);
     },
+    hasUnsavedDraft: () => handle()?.hasUnsavedDraft() ?? false,
     async flushDraft() {
       const owner = handle();
       return owner ? owner.flushDraft() : true;
@@ -3400,6 +3732,10 @@ export function createConversationUi(
     floatingComposer: () =>
       selected() === null ? null : (
         <StageFloatingComposer
+          hidden={workspace()?.editingSelection?.()}
+          attachFocus={(focus) => {
+            focusStageDraft = focus;
+          }}
           title={() => handle()?.title() ?? tr('New conversation')}
           session={composerSession}
           stop={() => stopAction()()}
@@ -3430,6 +3766,10 @@ export function createConversationUi(
                           <TextView
                             selectable
                             markdown={item().text}
+                            contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                            onContextMenuSelect={(event) =>
+                              handleTextViewLinkContextMenuSelect(event)
+                            }
                             styles={{
                               root: { ...bodyTextStyle, color: C.text },
                               paragraph: bodyTextStyle,
@@ -3446,6 +3786,11 @@ export function createConversationUi(
           }}
         />
       ),
+    revealConversation() {
+      closeAutomations();
+      overlay.set(null);
+      if (resources.fullscreen()) resources.setFullscreen(false);
+    },
     async kind(sessionId) {
       const known = untracked(() =>
         resolveKnownSessionKind(sessionId, {
@@ -3454,6 +3799,9 @@ export function createConversationUi(
         }),
       );
       if (known !== null) return known;
+      const meta = (await host.query('agent', 'sessionMetadata', { sessionIds: [sessionId] }))
+        .sessions[0];
+      if (meta) return meta.kind;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
     async openBot() {
@@ -3466,7 +3814,16 @@ export function createConversationUi(
       if (result.created) await browsing.refresh();
       return result.sessionId;
     },
-    async leave() {
+    openAutomations(sessionFilter = null) {
+      openOwnAutomations(sessionFilter);
+    },
+    closeAutomations() {
+      if (automationsView() !== null) automationsView.set(null);
+    },
+    automationsOpen,
+    async leave(current = () => true) {
+      if (!current()) return false;
+      const generation = ++leaveGeneration;
       if (
         (pendingSending() && pendingHandoff() === null) ||
         pendingCreateUncertain() ||
@@ -3477,6 +3834,16 @@ export function createConversationUi(
       const origin = selected();
       const originalOverlay = overlay();
       const visible = shell()?.visible();
+      const stage = workspace();
+      const canLeave = () =>
+        alive &&
+        generation === leaveGeneration &&
+        current() &&
+        handle() === owner &&
+        selected() === origin &&
+        overlay() === originalOverlay &&
+        workspace() === stage &&
+        shell()?.visible() === visible;
       let shouldCloseAutomations = false;
       if (automationsOpen() && automationsLeaveGuard) {
         if (!(await confirmAutomationsLeave())) return false;
@@ -3486,14 +3853,16 @@ export function createConversationUi(
         await owner.captureScrollPosition();
         if (!(await owner.flushDraft())) return false;
       }
-      const ok =
-        alive &&
-        handle() === owner &&
-        selected() === origin &&
-        overlay() === originalOverlay &&
-        shell()?.visible() === visible;
-      if (ok && shouldCloseAutomations) closeAutomations();
-      return ok;
+      if (!canLeave()) return false;
+      if (
+        origin &&
+        stage?.confirmLeaveSession &&
+        !(await stage.confirmLeaveSession(origin, canLeave))
+      )
+        return false;
+      if (!canLeave()) return false;
+      if (shouldCloseAutomations) closeAutomations();
+      return true;
     },
   };
   const computerSource = computed<ComputerFrameSource | null>(() => {
@@ -3534,6 +3903,10 @@ export function createConversationUi(
     visible: computerVisible,
     report: (reason) => console.warn('Computer Stage:', reason),
   });
+  const selectionAskMode = (): SelectionAskMode => {
+    const owner = handle();
+    return owner && owner.sessionId === selected() ? owner.selectionAskMode() : 'unavailable';
+  };
   const deliverPrompt = (input: {
     text?: string;
     quotes?: QuoteRef[];
@@ -3563,7 +3936,8 @@ export function createConversationUi(
           prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n';
         owner.changeDraft(prev + sep + text);
       }
-      owner.focus();
+      if (resources.fullscreen() && focusStageDraft) focusStageDraft();
+      else owner.focus();
       return true;
     }
     if (!owner.connected()) return false;
@@ -3573,6 +3947,9 @@ export function createConversationUi(
   };
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
+    confirmLeaveSession: (id: string, current?: () => boolean) =>
+      workspace()?.confirmLeaveSession?.(id, current) ?? Promise.resolve(true),
+    selectionConversation: () => workspace()?.selectionConversation?.() ?? null,
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
     async leaveAutomations(beforeConfirm?: () => void) {
@@ -3601,6 +3978,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
     command: invokeOwn,
@@ -3609,12 +3987,17 @@ export function createConversationUi(
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
       bind(input.shell);
+      const nextFleet = (input.fleet ?? input.shell.fleet) as WorkspaceBrowserProps['fleet'];
+      if (navigationFleet() !== nextFleet) navigationFleet.set(nextFleet);
       return (
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
+          visible={() => shell()?.visible() ?? true}
           openRooms={input.openRooms}
-          openComputers={input.openComputers}
+          modeSwitch={input.modeSwitch}
+          fleet={nextFleet}
+          pinSidebar={input.pinSidebar}
         />
       );
     },
@@ -3630,6 +4013,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
           get docked() {
@@ -3705,7 +4089,7 @@ export function createConversationUi(
               dismissOnPress: false,
               onPress: () => {
                 void openBrowsed({ id: currentFork.source, origin: selected() }).then((opened) => {
-                  if (opened && alive && forkNotice()?.id === currentFork.id) {
+                  if (opened === true && alive && forkNotice()?.id === currentFork.id) {
                     forkNotice.set(null);
                   }
                 });
@@ -3740,7 +4124,7 @@ export function createConversationUi(
               dismissOnPress: false,
               onPress: () => {
                 void openBrowsed({ id: recovered.id, origin: selected() }).then((opened) => {
-                  if (opened && alive && recoveredFork()?.id === recovered.id) {
+                  if (opened === true && alive && recoveredFork()?.id === recovered.id) {
                     recoveredFork.set(null);
                   }
                 });
@@ -3757,7 +4141,7 @@ export function createConversationUi(
       });
 
       const shelfStatus = (): ComposerShelfStatus | null => {
-        if (connectionLost()) return null;
+        if (connectionLost() || appUpdater.isInstalling()) return null;
         const current = handle();
         const retryMeta = current?.attachmentMetadataFailed()
           ? {
@@ -3806,7 +4190,7 @@ export function createConversationUi(
 
       const request = (
         <View style={{ minHeight: 0, flexShrink: 1 }}>
-          <If when={handle()?.workspaceUnavailable()}>
+          <If when={sessionWorkspaceUi().showWorkspaceUnavailableBanner}>
             <InlineCallout
               tone="warning"
               message={tr('The workspace for this task is unavailable.')}
@@ -3864,7 +4248,13 @@ export function createConversationUi(
                         openBeside={shell()?.openBeside}
                         focusComposer={focusComposer}
                         confirming={() =>
-                          connectionLost() || !owner.connected() || busy() || !controlsKnown()
+                          connectionLost() ||
+                          !owner.connected() ||
+                          !controlsKnown() ||
+                          isControlActive('respond', {
+                            sessionId: owner.sessionId,
+                            requestId: entry().requestId,
+                          })
                         }
                       />
                     )}
@@ -4003,7 +4393,7 @@ export function createConversationUi(
                 session={composerSession}
                 stop={() => stopAction()()}
                 expand={input.compact!.expand}
-                chooseModel={() => shell()?.openSettings()}
+                chooseModel={() => shell()?.openSettings(undefined, 'connections')}
                 attach={(node) => {
                   compactInput = node;
                 }}
@@ -4051,6 +4441,85 @@ export function createConversationUi(
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                    botHeaderSlot={
+                      side || input.compact !== undefined
+                        ? undefined
+                        : () => {
+                            const fleet = effectiveFleet();
+                            if (
+                              !isBotSession() ||
+                              !fleet?.openBotOn ||
+                              (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
+                            ) {
+                              return undefined;
+                            }
+                            return (
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      color: C.text,
+                                      flexShrink: 1,
+                                      minWidth: 0,
+                                      fontWeight:
+                                        platform.idiom === 'terminal'
+                                          ? fontWeights.medium
+                                          : fontWeights.semibold,
+                                    },
+                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                  ]}
+                                >
+                                  {tr('Baka')}
+                                </Text>
+                                <ComputerSwitcher
+                                  title={tr('Baka')}
+                                  testID="bot-computer-switcher"
+                                  roots={() => effectiveFleet()?.roots() ?? []}
+                                  wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
+                                  activeRootId={() => host.rootId}
+                                  activatingDistro={() =>
+                                    effectiveFleet()?.activatingBotWsl?.() ?? null
+                                  }
+                                  onSelectRoot={(nextRootId) =>
+                                    effectiveFleet()?.openBotOn?.(nextRootId)
+                                  }
+                                  onActivateWsl={(distro) =>
+                                    effectiveFleet()?.activateWslForBot?.(distro)
+                                  }
+                                  badgeForRoot={(candidateRootId) => {
+                                    const currentFleet = effectiveFleet();
+                                    if (!currentFleet) return null;
+                                    if (candidateRootId === host.rootId) {
+                                      if (unreadSummary().bot !== null) return 'unread';
+                                      return botWorkers
+                                        .sessions()
+                                        .some((s) => !s.archived && s.activity !== 'idle')
+                                        ? 'active'
+                                        : null;
+                                    }
+                                    const bot = currentFleet.catalog
+                                      .botStates()
+                                      .get(candidateRootId);
+                                    if (!bot) return null;
+                                    if (bot.unread) return 'unread';
+                                    return bot.workers.some(
+                                      (s) => !s.archived && s.activity !== 'idle',
+                                    )
+                                      ? 'active'
+                                      : null;
+                                  }}
+                                />
+                              </View>
+                            );
+                          }
+                    }
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
                     onTurnNavActive={(active) => transcriptNavActive.set(active)}
@@ -4060,6 +4529,7 @@ export function createConversationUi(
                     client={host.session(id())}
                     connectionLost={connectionLost}
                     botSession={botSession}
+                    botChoiceActions={botChoiceActions}
                     visible={() => selected() === id() && paneVisible() && !automationsOpen()}
                     foreground={foreground}
                     control={control}
@@ -4076,7 +4546,7 @@ export function createConversationUi(
                     changeSession={async (action) => {
                       await changeBrowsedSession(action, id());
                     }}
-                    sessionActionBusy={() => switching() || busy()}
+                    sessionActionBusy={() => switching() || isRevisionControlActive(id())}
                     openBeside={shell()?.openBeside}
                     besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
                     // A fork made to edit or regenerate opens in the window: a side
@@ -4187,6 +4657,7 @@ export function createConversationUi(
                       previewHandle.shown() ? (workspace()?.activeContext?.(id()) ?? null) : null
                     }
                     previewImage={previewImage}
+                    openAttachment={openAttachment}
                     previewTerminal={(ref, restoreFocus) =>
                       previewTerminal(id(), ref, restoreFocus)
                     }
@@ -4278,21 +4749,31 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <BotWorkerPills
-                      workers={activeBotWorkers}
-                      pinnedTemplates={pinnedBotTemplates}
-                      onActivatePinnedTemplate={activatePinnedPrompt}
-                      canSendPinnedTemplate={canSendPinnedPrompt}
-                      canInsertPinnedTemplate={canInsertPinnedPrompt}
-                      pinnedSendBlockMessage={pinnedSendBlockMessage}
-                      open={openBotWorker}
-                      reference={referenceBotWorker}
-                      canReference={() => Boolean(handle()?.editable())}
-                      measureDropTarget={() =>
-                        measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                      }
-                      onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                    />
+                    <View style={{ alignSelf: 'stretch' }}>
+                      <BotWorkerPills
+                        workers={pillBotWorkers}
+                        pinnedTemplates={pinnedBotTemplates}
+                        onActivatePinnedTemplate={activatePinnedPrompt}
+                        canSendPinnedTemplate={canSendPinnedPrompt}
+                        canInsertPinnedTemplate={canInsertPinnedPrompt}
+                        pinnedSendBlockMessage={pinnedSendBlockMessage}
+                        open={openBotWorker}
+                        reference={referenceBotWorker}
+                        canReference={() => Boolean(handle()?.editable())}
+                        measureDropTarget={() =>
+                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
+                        }
+                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
+                      />
+                      <BotActionQueueShelf
+                        sessionId={() => (isBotSession() ? (botSession() ?? null) : null)}
+                        openChoices={activeBotOpenChoices}
+                        waitingWorkers={activeBotWorkers}
+                        onSubmitChoice={botChoiceActions.submit}
+                        onDismissChoice={botChoiceActions.dismiss}
+                        onOpenWorker={(worker) => openBotWorker(worker.id)}
+                      />
+                    </View>
                   }
                   blocked={reloading}
                   active={() =>
@@ -4323,7 +4804,9 @@ export function createConversationUi(
                         disabled={() => pendingSending() || pendingFileBusy()}
                         select={(role) => {
                           if (pendingSending()) return;
-                          const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
+                          const patch: Partial<Omit<PendingDraft, 'revision'>> = {
+                            role,
+                          };
                           if (role.backendDisplay?.backend) {
                             patch.backend = role.backendDisplay.backend;
                             patch.backendLabel = role.backendDisplay.label;
@@ -4348,20 +4831,23 @@ export function createConversationUi(
                           const currentAccess = isExternalBackend(pendingBackend())
                             ? null
                             : draftAccess();
-                          stageRoleNavigation({
-                            kind: 'create',
-                            prefill: {
-                              backend: pendingBackend(),
-                              permissions:
-                                rolePerm && rolePerm !== 'inherit'
-                                  ? rolePerm
-                                  : currentAccess === 'read_only'
-                                    ? 'read_only'
-                                    : currentAccess === 'workspace_write'
-                                      ? 'workspace_write'
-                                      : 'inherit',
+                          stageRoleNavigation(
+                            {
+                              kind: 'create',
+                              prefill: {
+                                backend: pendingBackend(),
+                                permissions:
+                                  rolePerm && rolePerm !== 'inherit'
+                                    ? rolePerm
+                                    : currentAccess === 'read_only'
+                                      ? 'read_only'
+                                      : currentAccess === 'workspace_write'
+                                        ? 'workspace_write'
+                                        : 'inherit',
+                              },
                             },
-                          });
+                            host.rootId,
+                          );
                           shell()?.openSettings(undefined, 'roles');
                         }}
                       />
@@ -4389,7 +4875,7 @@ export function createConversationUi(
                           manage={({ instance }) => {
                             if (pendingModelInstance() !== instance) return;
                             pendingModelInstance.set(null);
-                            shell()?.openSettings();
+                            shell()?.openSettings(undefined, 'connections');
                           }}
                           select={async (_instance, backend, label) => {
                             if (pendingSending()) return;
@@ -4432,7 +4918,9 @@ export function createConversationUi(
                               toggle={toggleModels}
                               close={(instance) => closeModels(owner, instance)}
                               manage={manageModels}
-                              select={(instance, backend) => chooseModel(owner, instance, backend)}
+                              select={(instance, backend, label) =>
+                                chooseModel(owner, instance, backend, label)
+                              }
                             />
                           );
                         }}
@@ -4443,6 +4931,7 @@ export function createConversationUi(
                     id: 'workspace',
                     sessionId: selected(),
                   })}
+                  hideWorkspace={() => sessionWorkspaceUi().hideComposerWorkspace}
                   usageLimits={
                     platform.idiom === 'terminal' ? undefined : (
                       <ComposerUsageLimits
@@ -4465,7 +4954,9 @@ export function createConversationUi(
                         recent={recentWorkspaces}
                         open={recentOpen}
                         changed={(open) => recentOpen.set(open)}
-                        disabled={() => pendingSending() || pendingFileBusy()}
+                        disabled={() =>
+                          pendingSending() || pendingFileBusy() || pickingWorkspaceFolder()
+                        }
                         choose={(item) => {
                           recentOpen.set(false);
                           void create(
@@ -4496,12 +4987,63 @@ export function createConversationUi(
                   withAutomationsLeave(() => automationsView.set({ sessionId: null }))
                 }
                 browserHeader={() => browserHeader(selected())}
+                titleSlot={() => {
+                  const fleet = effectiveFleet();
+                  if (
+                    !fleet?.openAutomationsOn ||
+                    (fleet.roots().length <= 1 && fleet.wslEnvs().length === 0)
+                  ) {
+                    return undefined;
+                  }
+                  return (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            color: C.text,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            fontWeight:
+                              platform.idiom === 'terminal'
+                                ? fontWeights.medium
+                                : fontWeights.semibold,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {tr('Automations')}
+                      </Text>
+                      <ComputerSwitcher
+                        title={tr('Automations')}
+                        testID="automations-computer-switcher"
+                        roots={() => effectiveFleet()?.roots() ?? []}
+                        wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
+                        activeRootId={() => host.rootId}
+                        activatingDistro={() =>
+                          effectiveFleet()?.activatingAutomationsWsl?.() ?? null
+                        }
+                        onSelectRoot={(nextRootId) =>
+                          effectiveFleet()?.openAutomationsOn?.(nextRootId, null)
+                        }
+                        onActivateWsl={(distro) =>
+                          effectiveFleet()?.activateWslForAutomations?.(distro)
+                        }
+                      />
+                    </View>
+                  );
+                }}
                 commands={() => invokeOwn('commands')}
                 registerLeaveGuard={(guard) => {
                   automationsLeaveGuard = guard;
                 }}
                 openConversation={(id) => {
-                  closeAutomations();
                   void commitSelectBrowsed(id, selected());
                 }}
               />
@@ -4531,12 +5073,15 @@ export function createConversationUi(
                         const activeWs = browsing
                           .sessions()
                           .find((session) => session.id === current.sessionId)?.workspace;
-                        stageRoleNavigation({
-                          kind: 'edit',
-                          slug,
-                          location: location ?? undefined,
-                          workspace: location?.startsWith('project:') ? activeWs : undefined,
-                        });
+                        stageRoleNavigation(
+                          {
+                            kind: 'edit',
+                            slug,
+                            location: location ?? undefined,
+                            workspace: location?.startsWith('project:') ? activeWs : undefined,
+                          },
+                          host.rootId,
+                        );
                         shell()?.openSettings(undefined, 'roles');
                       }}
                       close={() => closeOverlay(current.instance)}
@@ -4601,6 +5146,7 @@ export function createConversationUi(
                       >
                         <WorkspaceBrowser
                           {...browserProps}
+                          fleet={effectiveFleet()}
                           close={() => closeOverlay(current.instance)}
                         />
                       </View>
@@ -4611,7 +5157,7 @@ export function createConversationUi(
                     <ProjectRestoreDialog
                       project={current.project}
                       location={current.location}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       close={() => closeOverlay(current.instance)}
                       restored={async (project) => {
                         await browsing.refresh();
@@ -4624,7 +5170,7 @@ export function createConversationUi(
                   return (
                     <ProjectRenameDialog
                       project={current.project}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       close={() => closeOverlay(current.instance)}
                       renamed={async () => {
                         await browsing.refresh();
@@ -4637,7 +5183,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
                       }}
@@ -4698,7 +5244,7 @@ export function createConversationUi(
                 );
               }}
             </Each>
-            <TerminalInterrupt state={interrupt} />
+            {terminalInterrupt && <TerminalInterrupt state={terminalInterrupt} />}
           </View>
         </viewRuntimeContext.Provider>
       );
@@ -4707,7 +5253,10 @@ export function createConversationUi(
       if (!shell() || reloading()) return false;
       // A side pane holds one open conversation; navigation belongs to the main pane.
       if (side && ['new', 'workspace', 'browse', 'sessions'].includes(id)) return false;
-      if (id === 'files') return handle() !== null && workspace() !== null;
+      if (id === 'workspace' || id === 'files') {
+        const policy = sessionWorkspaceUi();
+        return id === 'workspace' ? policy.allowWorkspaceCommand : policy.allowFilesCommand;
+      }
       if (id === 'bot') return true;
       if (id === 'goal') return handle()?.goal.view()?.enabled ?? pendingWorkspace() !== null;
       if (['compact', 'latest', 'history-focus', 'activity-focus'].includes(id))
@@ -4802,7 +5351,29 @@ export function createConversationUi(
 function projectComposerCompletion(
   host: Host,
   target: AgentCompletionTarget,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
+  currentBotSessionId?: () => string | null,
 ): ComposerCompletionSource {
+  const placeholderBotCandidate = (options: {
+    id: string;
+    rootId?: string;
+    rootName?: string;
+    resolveSessionId?: () => Promise<string | null>;
+  }): ComposerSessionCandidate =>
+    ({
+      id: options.id,
+      kind: 'agent',
+      title: tr('Baka'),
+      updatedAt: 0,
+      pinned: false,
+      activity: 'idle',
+      workspace: { path: '' },
+      ...(options.rootId ? { rootId: options.rootId } : {}),
+      ...(options.rootName ? { rootName: options.rootName } : {}),
+      isBot: true,
+      ...(options.resolveSessionId ? { resolveSessionId: options.resolveSessionId } : {}),
+    }) as ComposerSessionCandidate;
+
   return {
     files:
       target.kind === 'draft' && target.workspace === null
@@ -4814,11 +5385,81 @@ function projectComposerCompletion(
               ...(directory ? { directory } : {}),
             }),
     async sessions(query) {
-      const [rooms, conversations] = await Promise.all([
+      const directory = roomDirectory?.();
+      const currentRootId = host.rootId || directory?.rootId();
+      const allRoots = directory?.roots() ?? [];
+      const currentRoot = currentRootId
+        ? allRoots.find((root) => root.rootId === currentRootId)
+        : undefined;
+      const peerRoots = allRoots.filter(
+        (root) =>
+          root.rootId !== currentRootId && root.connected && root.endpoints.includes('agent'),
+      );
+      const ownBotId =
+        currentBotSessionId?.() ??
+        (currentRootId ? (directory?.botSessionId?.(currentRootId) ?? null) : null);
+      const botCandidates: ComposerSessionCandidate[] = [];
+      const ownComputerLabel = peerRoots.length > 0 ? currentRoot?.name : undefined;
+      if (
+        (ownBotId || (currentRootId && directory?.openBot)) &&
+        matchesBotMentionQuery(query, ownComputerLabel)
+      ) {
+        botCandidates.push(
+          placeholderBotCandidate({
+            id: ownBotId ?? '',
+            rootName: ownComputerLabel,
+            resolveSessionId:
+              ownBotId || !currentRootId || !directory?.openBot
+                ? undefined
+                : () => directory.openBot!(currentRootId),
+          }),
+        );
+      }
+      const peerBotIds = new Map<string, string>();
+      for (const root of peerRoots) {
+        const peerBotId = directory?.botSessionId?.(root.rootId) ?? null;
+        if (peerBotId) peerBotIds.set(root.rootId, peerBotId);
+        if ((peerBotId || directory?.openBot) && matchesBotMentionQuery(query, root.name)) {
+          botCandidates.push(
+            placeholderBotCandidate({
+              id: peerBotId ?? '',
+              rootId: root.rootId,
+              rootName: root.name,
+              resolveSessionId:
+                peerBotId || !directory?.openBot
+                  ? undefined
+                  : () => directory.openBot!(root.rootId),
+            }),
+          );
+        }
+      }
+      const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
+        ...peerRoots.map(async (root) => {
+          try {
+            const found = await directory!.searchAgents(root.rootId, query);
+            const peerBotId = peerBotIds.get(root.rootId) ?? null;
+            return found
+              .filter((session) => session.id !== peerBotId)
+              .map((session) => ({
+                ...session,
+                rootId: root.rootId,
+                rootName: root.name,
+              }));
+          } catch {
+            return [];
+          }
+        }),
       ]);
-      return [...rooms, ...conversations];
+      const filteredLocalConversations = ownBotId
+        ? conversations.filter((session) => session.id !== ownBotId)
+        : conversations;
+      const mergedConversations = interleavePeerGroups(
+        [filteredLocalConversations, ...peerLists],
+        12,
+      );
+      return [...botCandidates, ...rooms, ...mergedConversations];
     },
     async notes(query) {
       try {
@@ -4861,6 +5502,8 @@ function projectComposerCompletion(
 function projectComposerSession(
   owner: ConversationHandle,
   host: Host,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
+  currentBotSessionId?: () => string | null,
 ): ComposerSession<JSX.Element> {
   return {
     sessionId: owner.sessionId,
@@ -4870,8 +5513,12 @@ function projectComposerSession(
     editSend: owner.editSend,
     checkSend: owner.checkSend,
     dismissSend: owner.dismissSend,
-    computerAccess: owner.computerAccess,
-    completion: projectComposerCompletion(host, { kind: 'session', sessionId: owner.sessionId }),
+    completion: projectComposerCompletion(
+      host,
+      { kind: 'session', sessionId: owner.sessionId },
+      roomDirectory,
+      currentBotSessionId,
+    ),
     checklist: {
       read: (offset, limit) =>
         host.query('agent', 'checklist', {
@@ -4916,9 +5563,8 @@ function projectComposerSession(
     setQuoteNote: owner.setQuoteNote,
     focusedQuote: owner.focusedQuote,
     focusQuote: owner.focusQuote,
-    askSideWithQuotes: owner.askSideWithQuotes,
-    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
+    openAttachment: owner.openAttachment,
     editable: owner.editable,
     loading: owner.loading,
     sendBlock: owner.sendBlock,

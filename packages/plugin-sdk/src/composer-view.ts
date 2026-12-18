@@ -20,7 +20,6 @@
 import type {
   AgentAttachmentImageRead,
   AgentChecklist,
-  AgentComputerApps,
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
@@ -34,6 +33,7 @@ import type {
   AgentToolImageRead,
   AgentWorkspacePermissions,
   AgentWorkspaceAccess,
+  HostCapabilities,
   ClientDraftAttachment,
   AgentBackendPreference,
   AgentModelChoice,
@@ -174,7 +174,11 @@ export interface ComposerPermissions {
   snapshot(): AgentSession | null;
   pending(): boolean;
   error(): string;
-  select(input: { session: AgentSession; settings: AgentWorkspacePermissions }): Promise<void>;
+  select(input: {
+    session: AgentSession;
+    settings: AgentWorkspacePermissions;
+    capability?: { name: keyof HostCapabilities; value: boolean };
+  }): Promise<void>;
 }
 
 export interface PendingComposerPermissions {
@@ -182,6 +186,8 @@ export interface PendingComposerPermissions {
   access(): AgentWorkspaceAccess | null;
   requestPermissions(): boolean | null;
   pending(): boolean;
+  host(): Pick<AgentSession, 'hostCapabilities' | 'hostCapabilityCeiling'>;
+  selectHost(name: keyof HostCapabilities, value: boolean): void;
   selectAccess(access: AgentWorkspaceAccess): void;
   selectRequests(request: boolean): void;
 }
@@ -209,11 +215,6 @@ export interface ComposerProjectMcp {
   dismiss(): void;
 }
 
-export interface ComposerComputerAccess {
-  snapshot(): AgentComputerApps;
-  stop(operationId: string): Promise<void>;
-}
-
 /** A suggested draft is separate from the text the user is editing. */
 export interface ComposerPrediction {
   current(): { sourceTurnId: string; text: string } | null;
@@ -231,6 +232,13 @@ export interface ComposerNoteCandidate {
   readonly uri: string;
 }
 
+export type ComposerSessionCandidate = AgentSession & {
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly isBot?: boolean;
+  readonly resolveSessionId?: () => Promise<string | null>;
+};
+
 export interface ComposerCompletionSource {
   files:
     | ((
@@ -242,7 +250,7 @@ export interface ComposerCompletionSource {
     query: string;
     backend: AgentBackendPreference;
   }): Promise<ServiceMethods['agent']['skillCandidates']['output']>;
-  sessions(query: string): Promise<AgentSession[]>;
+  sessions(query: string): Promise<ComposerSessionCandidate[]>;
   notes?(query: string): Promise<readonly ComposerNoteCandidate[]>;
   roles?(query: string): Promise<ServiceMethods['agent']['roles']['output']['roles']>;
   pathLabel(path: WorkspacePath): string;
@@ -278,10 +286,6 @@ export interface ComposerSession<Element = unknown> {
   focusedQuote?(): number | null;
   /** Focus or clear inline comment editing for a draft quote. */
   focusQuote?(index: number | null): void;
-  /** Open a side question seeded with the current draft quotes, when supported. */
-  askSideWithQuotes?(): void;
-  /** Whether a side question can currently be anchored for the draft quotes. */
-  canAskSideWithQuotes?(): boolean;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;
@@ -290,10 +294,15 @@ export interface ComposerSession<Element = unknown> {
   readonly projectMcp: ComposerProjectMcp;
   readonly checklist: ComposerChecklistSource;
   readonly goal?: ComposerGoal;
-  readonly computerAccess: ComposerComputerAccess;
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;
+  openAttachment?(attachment: {
+    readonly sessionId: string;
+    readonly source: AgentAttachmentImageRead['source'];
+    readonly name: string;
+    restoreFocus?(): boolean;
+  }): void;
   editable(): boolean;
   loading(): boolean;
   sendBlock(): ComposerSendBlock | null;
@@ -358,6 +367,7 @@ export interface ComposerViewInput<Element = unknown> {
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;
+    readonly prediction?: ComposerPrediction;
     readonly completion: ComposerCompletionSource;
     draft(): string;
     workspace(): string;
@@ -387,6 +397,8 @@ export interface ComposerViewInput<Element = unknown> {
   shelfStatus?(): ComposerShelfStatus | null;
   stopAction(): () => void;
   chooseWorkspace(): void;
+  /** Hides workspace controls in empty/hero composer states (e.g. for Bot sessions). */
+  hideWorkspace?(): boolean;
   /** Optional product-owned directory switcher, in the existing composer location. */
   readonly workspacePicker?: Element;
   /** Optional product-owned usage limits indicator rendered in the composer toolbar. */

@@ -38,6 +38,7 @@ maka-goal.workspace = true
 maka-agent-facts.workspace = true
 maka-operation-id.workspace = true
 maka-agent-ports.workspace = true
+agent-client-protocol.workspace = true
 maka-external-agent.workspace = true
 maka-tool-catalog.workspace = true
 maka-capabilities.workspace = true
@@ -58,6 +59,7 @@ maka-files-native.workspace = true
 maka-assistant.workspace = true
 maka-config.workspace = true
 maka-event-log.workspace = true
+maka-docx-preview.workspace = true
 maka-fs-tools.workspace = true
 maka-model.workspace = true
 maka-process.workspace = true
@@ -102,4 +104,4 @@ maka-packages.workspace = true
 maka-processes-native.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
 maka-settings-native.workspace = true
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }

@@ -80,6 +80,10 @@ export function mountSelect(root: HTMLElement): SelectApi {
   };
 
   trigger.addEventListener('click', () => (isOpen() ? close() : open()));
+  // Safari does not focus a clicked button, so the list would see focus leave before the click closes it.
+  trigger.addEventListener('mousedown', (e) => {
+    if (isOpen()) e.preventDefault();
+  });
   trigger.addEventListener('keydown', (e) => {
     if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
       e.preventDefault();

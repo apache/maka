@@ -39,6 +39,17 @@ pub fn read(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// The text of the file at `path`, as [`read`]: `None` only when it is not
+/// there. Every other failure (not UTF-8 or UTF-16, no permission, a
+/// directory) is the error it is, not an absent file.
+pub fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match read(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn not_utf8(e: std::str::Utf8Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, e)
 }
@@ -74,10 +85,13 @@ fn utf16(bytes: &[u8], le: bool) -> std::io::Result<String> {
 pub const ENTRY: &str = "App.tsx";
 
 /// The entry `dir`'s `nsh.json` names (`"entry"`), joined to `dir`: `None`
-/// when it has no `nsh.json` or names no entry, an error when `"entry"` is
-/// not a relative path inside `dir` (a string with no `..`).
+/// when it has no `nsh.json` or names no entry, an error when the file is
+/// there but cannot be read or when `"entry"` is not a relative path inside
+/// `dir` (a string with no `..`).
 pub fn config_entry(dir: &Path) -> Result<Option<PathBuf>, String> {
-    let Ok(text) = read(&dir.join(CONFIG)) else {
+    let path = dir.join(CONFIG);
+    let Some(text) = read_optional(&path).map_err(|e| format!("nsh.json: cannot be read: {e}"))?
+    else {
         return Ok(None);
     };
     // An `nsh.json` that is not JSON is reported where it is read.
@@ -118,7 +132,7 @@ pub fn config_entry(dir: &Path) -> Result<Option<PathBuf>, String> {
 /// for a test file (`.nsh/test/<file>.run.js`), is so built with its app's
 /// theme, translations and the rest of its `nsh.json`, as the app is.
 pub fn app_dir(dir: &Path) -> PathBuf {
-    let has_config = |d: &Path| d.join(CONFIG).is_file();
+    let has_config = |d: &Path| d.join(CONFIG).exists();
     let has_entry = |d: &Path| {
         std::fs::read_dir(d).is_ok_and(|entries| {
             entries.filter_map(Result::ok).any(|e| {
@@ -131,12 +145,19 @@ pub fn app_dir(dir: &Path) -> PathBuf {
     if has_config(dir) {
         return dir.to_owned();
     }
-    if let Some(root) = dir.ancestors().skip(1).find(|d| has_config(d))
-        && let Ok(Some(entry)) = config_entry(root)
-        && let Some(entry_dir) = entry.parent()
-        && canonical(dir).starts_with(canonical(entry_dir))
-    {
-        return root.to_owned();
+    if let Some(root) = dir.ancestors().skip(1).find(|d| has_config(d)) {
+        // A config that is there but does not read may name this entry:
+        // the app is read as its directory's so the error is reported, never
+        // as one without the capabilities and restrictions it declares.
+        if read_optional(&root.join(CONFIG)).is_err() {
+            return root.to_owned();
+        }
+        if let Ok(Some(entry)) = config_entry(root)
+            && let Some(entry_dir) = entry.parent()
+            && canonical(dir).starts_with(canonical(entry_dir))
+        {
+            return root.to_owned();
+        }
     }
     if has_entry(dir) {
         return dir.to_owned();
@@ -169,12 +190,13 @@ pub fn config_dir_of(entry: &Path) -> PathBuf {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    if dir.join(CONFIG).is_file() {
+    if dir.join(CONFIG).exists() {
         return dir.to_owned();
     }
     let app = app_dir(dir);
     match config_entry(&app) {
         Ok(Some(named)) if canonical(&named) == canonical(entry) => app,
+        Err(_) => app,
         _ => dir.to_owned(),
     }
 }
@@ -242,6 +264,42 @@ mod tests {
             assert!(config_entry(&dir).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_config_is_not_an_absent_one() {
+        let dir = temp("unreadable");
+        assert_eq!(config_entry(&dir), Ok(None));
+        let missing = dir.join(CONFIG);
+        assert_eq!(read_optional(&missing).unwrap(), None);
+        std::fs::write(dir.join(CONFIG), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        assert!(
+            config_entry(&dir).unwrap_err().contains("nsh.json"),
+            "{}",
+            config_entry(&dir).unwrap_err()
+        );
+        assert_eq!(
+            read_optional(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(dir.join(CONFIG)).unwrap();
+        std::fs::create_dir(dir.join(CONFIG)).unwrap();
+        assert!(config_entry(&dir).is_err());
+        assert!(read_optional(&missing).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_config_above_the_entry_stays_the_apps_config() {
+        let root = temp("unreadable-above");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let entry = app.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(root.join(CONFIG), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        assert_eq!(app_dir(&app), root);
+        assert_eq!(config_dir_of(&entry), root);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

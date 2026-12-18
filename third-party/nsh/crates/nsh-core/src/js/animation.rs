@@ -33,55 +33,55 @@ const CURVES: &[CurveSpec] = &[
         name: "quad",
         param: None,
         make: |_| Curve::Quad,
-        doc: "`t²`.",
+        doc: crate::decl!("`t²`."),
     },
     CurveSpec {
         name: "cubic",
         param: None,
         make: |_| Curve::Cubic,
-        doc: "`t³`.",
+        doc: crate::decl!("`t³`."),
     },
     CurveSpec {
         name: "poly",
         param: Some(("n", 2.0)),
         make: Curve::Poly,
-        doc: "`tⁿ`.",
+        doc: crate::decl!("`tⁿ`."),
     },
     CurveSpec {
         name: "sin",
         param: None,
         make: |_| Curve::Sin,
-        doc: "Sinusoidal.",
+        doc: crate::decl!("Sinusoidal."),
     },
     CurveSpec {
         name: "circle",
         param: None,
         make: |_| Curve::Circle,
-        doc: "Circular.",
+        doc: crate::decl!("Circular."),
     },
     CurveSpec {
         name: "exp",
         param: None,
         make: |_| Curve::Exp,
-        doc: "Exponential.",
+        doc: crate::decl!("Exponential."),
     },
     CurveSpec {
         name: "elastic",
         param: Some(("bounciness", 1.0)),
         make: Curve::Elastic,
-        doc: "Springy overshoot.",
+        doc: crate::decl!("Springy overshoot."),
     },
     CurveSpec {
         name: "back",
         param: Some(("s", 1.70158)),
         make: Curve::Back,
-        doc: "Pulls back before going; `s` is the overshoot.",
+        doc: crate::decl!("Pulls back before going; `s` is the overshoot."),
     },
     CurveSpec {
         name: "bounce",
         param: None,
         make: |_| Curve::Bounce,
-        doc: "Bounces at the end.",
+        doc: crate::decl!("Bounces at the end."),
     },
 ];
 
@@ -402,7 +402,13 @@ pub(crate) fn transition<I: HostInput>(
         curve,
         property,
         duration_ms,
-        delay_ms: field(part, "delay", cx).unwrap_or(0.0),
+        delay_ms: field::<f32, _>(part, "delay", cx).map_or(0.0, |delay| {
+            if delay.is_finite() {
+                delay.max(0.0)
+            } else {
+                0.0
+            }
+        }),
     }
 }
 
@@ -484,6 +490,9 @@ const PRESETS: &[(&str, LayoutAnimation)] = &[
 /// The declarations of the easing and layout animation types (`nsh/animated`
 /// declares the values: `Easing`, `LayoutAnimation`).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     let mut types = TsTypes::default();
     let layout = <LayoutAnimation as HostValue>::ts_type(&mut types);
     let names = |list: &mut dyn Iterator<Item = &str>| {

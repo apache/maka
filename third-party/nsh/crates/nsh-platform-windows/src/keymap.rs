@@ -95,12 +95,12 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if cfg!(feature = "dev") && keystroke.is_some_and(|k| k.reloads(Os::Windows)) {
         return false;
     }
-    if crate::text_input::composing_focused(surface) {
-        return false;
-    }
-    let editing = crate::text_input::focused(surface).is_some();
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
+    if crate::text_input::composing_focused_in(surface, window) {
+        return false;
+    }
+    let editing = crate::text_input::focused_in(surface, window).is_some();
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
@@ -189,7 +189,7 @@ fn typed(
 }
 
 /// `VK_PROCESSKEY`: a key the input method took.
-const VK_PROCESSKEY: u16 = 0xE5;
+pub(crate) const VK_PROCESSKEY: u16 = 0xE5;
 
 /// The text of a `WM_CHAR`'s UTF-16 unit: none for a control character
 /// (Ctrl+A's 0x01, Return) or half of a surrogate pair (a character
@@ -247,12 +247,29 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
         alt: m.alt,
         shift: m.shift,
         cmd: m.meta,
-        alt_graph: false,
+        alt_graph: crate::keyboard::alt_graph(event),
     };
-    Some(Keystroke {
-        modifiers,
-        key: key_of(event.vk)?,
-    })
+    virtual_keystroke(event.vk, modifiers)
+}
+
+/// The keystroke of virtual key code `vk` with `modifiers` held, as a
+/// binding names it. Bindings name keys by the US layout's characters, so
+/// a character typed with Shift there is `shift+` its key: the keypad's
+/// `+` and `*` are `shift+=` and `shift+8`, as on the main keyboard
+/// (`"+"` is no valid binding).
+pub(crate) fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
+    let key = match key_of(vk)? {
+        Key::Char('+') => {
+            modifiers.shift = true;
+            Key::Char('=')
+        }
+        Key::Char('*') => {
+            modifiers.shift = true;
+            Key::Char('8')
+        }
+        key => key,
+    };
+    Some(Keystroke { modifiers, key })
 }
 
 /// The key of virtual key code `vk` (`VK_*`).
@@ -271,6 +288,21 @@ mod tests {
         assert_eq!(super::key_of(0x74), Some(Key::F(5)));
         assert_eq!(super::key_of(0xBF), Some(Key::Char('/')));
         assert_eq!(super::key_of(0x10), None);
+    }
+
+    /// The keypad's operators match the bindings the main keyboard's
+    /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/`
+    /// and `.` are themselves (#4408).
+    #[test]
+    fn keypad_operators_match_their_bindings() {
+        use nsh_core::keymap::{Keystroke, Modifiers};
+        let stroke = |vk| super::virtual_keystroke(vk, Modifiers::default());
+        let parse = |s| Some(Keystroke::parse_with(s, false).unwrap());
+        assert_eq!(stroke(0x6B), parse("shift+="));
+        assert_eq!(stroke(0x6A), parse("shift+8"));
+        assert_eq!(stroke(0x6D), parse("-"));
+        assert_eq!(stroke(0x6F), parse("/"));
+        assert_eq!(stroke(0x6E), parse("."));
     }
 
     /// A `WM_CHAR` unit's text keeps its case and layout; control
@@ -296,5 +328,85 @@ mod tests {
         assert!(super::typed_modifiers(m(true, true)).alt_graph);
         assert!(!super::typed_modifiers(m(true, false)).alt_graph);
         assert!(!super::typed_modifiers(m(false, true)).alt_graph);
+    }
+
+    #[test]
+    fn alt_graph_key_does_not_fire_ctrl_alt_shortcut_or_drop_char() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use std::sync::Arc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let binding = KeyBinding::new(
+            7,
+            Keystroke::parse("ctrl+alt+0", Os::Windows).unwrap(),
+            When::Always,
+            false,
+        );
+        super::set(surface, Arc::new(Keymap::new(vec![binding])));
+
+        let event = crate::input::KeyEvent {
+            vk: 0x30, // '0'
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            },
+            scan: 0x0B,
+            extended: false,
+            sys: false,
+            translated: true,
+            time: None,
+        };
+
+        // AltGr+0 (e.g. `}` on DE/Nordic or `@` on FR) must neither fire `ctrl+alt+0`
+        // nor drop its queued `WM_CHAR`.
+        let hwnd = super::keyboard_window(surface);
+        // SAFETY: posts a test WM_CHAR to this thread's own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));
+        }
+        let consumed =
+            crate::keyboard::with_alt_graph_for_test(true, || super::key(surface, &event));
+        assert!(!consumed);
+        assert!(surface.take_events().is_empty());
+        let mut msg = MSG::default();
+        // SAFETY: drains the posted WM_CHAR from this thread's queue.
+        let still_queued =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
+        assert!(still_queued, "AltGr WM_CHAR must not be dropped by keymap");
+        assert_eq!(msg.wParam.0, '}' as usize);
+
+        // Genuine Ctrl+LeftAlt+0 (alt_graph == false) still fires the shortcut and drops its char.
+        // SAFETY: posts a test WM_CHAR to this thread's own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('0' as usize), LPARAM(0));
+        }
+        let consumed =
+            crate::keyboard::with_alt_graph_for_test(false, || super::key(surface, &event));
+        assert!(consumed);
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(7.0)),
+            )]
+        );
+        // SAFETY: verifies the shortcut's translated WM_CHAR was removed.
+        let leftover =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
+        assert!(!leftover);
     }
 }

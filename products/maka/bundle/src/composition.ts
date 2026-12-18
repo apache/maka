@@ -44,7 +44,12 @@ export const packageNames = [
   'quick-notes',
   'quick-qa',
   'notes',
+  'channel-discord',
   'channel-wechat',
+  'channel-telegram',
+  'channel-feishu',
+  'channel-slack',
+  'channel-dingtalk',
   'screenshot',
   'symbols',
   'dictation',
@@ -85,7 +90,12 @@ export const instanceNames = [
   'quick-notes-ui',
   'quick-qa-ui',
   'notes-ui',
+  'channel-discord-ui',
   'channel-wechat-ui',
+  'channel-telegram-ui',
+  'channel-feishu-ui',
+  'channel-slack-ui',
+  'channel-dingtalk-ui',
   'screenshot-ui',
   'symbols-ui',
   'dictation-ui',
@@ -163,7 +173,12 @@ const defaultUi = {
   'quick-notes-ui': { package: 'quick-notes', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
+  'channel-discord-ui': { package: 'channel-discord', views: {} },
   'channel-wechat-ui': { package: 'channel-wechat', views: {} },
+  'channel-telegram-ui': { package: 'channel-telegram', views: {} },
+  'channel-feishu-ui': { package: 'channel-feishu', views: {} },
+  'channel-slack-ui': { package: 'channel-slack', views: {} },
+  'channel-dingtalk-ui': { package: 'channel-dingtalk', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
   'symbols-ui': { package: 'symbols', views: {} },
   'dictation-ui': { package: 'dictation', views: {} },
@@ -265,8 +280,43 @@ function settingsComposition(configuration: CompositionConfiguration) {
       settings: node('settings', {
         locale: configuration.locale,
       }),
+      'channel-discord': node(
+        'channel-discord',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
       'channel-wechat': node(
         'channel-wechat',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-telegram': node(
+        'channel-telegram',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-feishu': node(
+        'channel-feishu',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-slack': node(
+        'channel-slack',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
+      'channel-dingtalk': node(
+        'channel-dingtalk',
         {},
         {
           channelRuntime: [local('settings', 'ChannelRuntime')],
@@ -363,9 +413,29 @@ export function composition(configuration: CompositionConfiguration): Applicatio
   source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   source.host.instances['quick-notes-ui']!.bindings = selectUiBindings(bindings, ['notes']);
   source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['channel-discord-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    discord: [{ kind: 'instance' as const, path: ['channel-discord'], export: 'discord' }],
+  };
   source.host.instances['channel-wechat-ui']!.bindings = {
     ...selectUiBindings(bindings, ['settings']),
     wechat: [{ kind: 'instance' as const, path: ['channel-wechat'], export: 'wechat' }],
+  };
+  source.host.instances['channel-telegram-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    telegram: [{ kind: 'instance' as const, path: ['channel-telegram'], export: 'telegram' }],
+  };
+  source.host.instances['channel-feishu-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    feishu: [{ kind: 'instance' as const, path: ['channel-feishu'], export: 'feishu' }],
+  };
+  source.host.instances['channel-slack-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    slack: [{ kind: 'instance' as const, path: ['channel-slack'], export: 'slack' }],
+  };
+  source.host.instances['channel-dingtalk-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    dingtalk: [{ kind: 'instance' as const, path: ['channel-dingtalk'], export: 'dingtalk' }],
   };
   return source;
 }
@@ -393,8 +463,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   ];
   if (computerMethods.length && !configuration.computer)
     throw new Error('Computer tools require an explicit native installation');
-  if (computerMethods.some((method) => !['evaluate', 'reset'].includes(method)))
-    throw new Error('Model Computer tools select only evaluate and reset');
+  if (computerMethods.some((method) => !['desktop', 'browser'].includes(method)))
+    throw new Error('Model Computer tools select only desktop and browser');
   if (computerMethods.length)
     host.instances['workspace-computer'] = node('workspace-computer', {
       ...configuration.computer,
@@ -589,36 +659,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   host.instances.notes = node('notes', {});
   host.instances.gateway!.bindings!.notes = [local('notes', 'notes')];
   Object.assign(endpoints, {
-    notes: expose(
-      'gateway',
-      'notes',
-      [
-        'list',
-        'search',
-        'read',
-        'readAsset',
-        'readAssetChunk',
-        'resolveAsset',
-        'create',
-        'edit',
-        'patch',
-        'moveNote',
-        'moveFolder',
-        'createFolder',
-        'deleteFolder',
-        'delete',
-        'storeAsset',
-        'importAsset',
-        'beginAssetUpload',
-        'appendAssetChunk',
-        'finishAssetUpload',
-        'abortAssetUpload',
-        'listAssets',
-        'deleteAssets',
-        'watch',
-      ],
-      true,
-    ),
+    notes: expose('gateway', 'notes', Object.keys(contracts.notes.interface.methods), true),
   });
   host.instances.gateway!.bindings!.agent = [local('agent', 'agent')];
   if (computerMethods.length) {
@@ -650,7 +691,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       decisions_api: expose(
         'gateway',
         'decisions_api',
-        ['snapshot', 'status', 'save', 'credential', 'evaluate'],
+        Object.keys(contracts.workspaceDecisionsApi.interface.methods),
         true,
       ),
     });

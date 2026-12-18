@@ -316,7 +316,9 @@ export function createSettingsOperations(host: Host) {
               }
               if (
                 original.endpoint === 'agent' &&
-                ['updateGlobalInstructions', 'saveRole', 'deleteRole'].includes(original.method)
+                ['updateGlobalInstructions', 'saveRole', 'deleteRole', 'changeMemory'].includes(
+                  original.method,
+                )
               ) {
                 // Editors preserve their drafts when an original receipt reports a conflict.
                 await notifyRecovered(original, value, afterKnown);

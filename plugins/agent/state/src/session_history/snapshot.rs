@@ -257,13 +257,15 @@ impl SessionHistory {
     }
     pub async fn snapshot(&self, cut: &HistoryCut, run: RunId) -> Result<Snapshot, StoreError> {
         let (id, manifest) = self
-            .data
-            .query(read::Open(self.namespace.clone(), cut.clone(), run))
+            .query_hot(read::Open(self.namespace.clone(), cut.clone(), run))
             .await?;
         Ok(self.bind_adopted_snapshot(id, manifest, run))
     }
 }
 impl Snapshot {
+    pub(super) fn store_instance_id(&self) -> Option<u64> {
+        self.data.store_instance_id()
+    }
     pub fn id(&self) -> SnapshotId {
         self.id
     }
@@ -387,19 +389,37 @@ impl Snapshot {
     pub(super) async fn tool_positions(
         &self,
         tool_use_id: &str,
-        after: Option<(u64, u64)>,
+        bound: Option<(u64, u64)>,
+        reverse: bool,
         min_admission: u64,
         limit: u32,
     ) -> Result<Vec<maka_agent_facts::history_snapshot::SnapshotPosition>, StoreError> {
         self.data
             .query(read::ToolPositions(
                 self.clone(),
-                tool_use_id.to_owned(),
-                after,
-                min_admission,
-                limit,
+                super::sql::ToolPositionWindow {
+                    id: tool_use_id.to_owned(),
+                    bound,
+                    reverse,
+                    admission: min_admission,
+                    limit,
+                },
             ))
             .await
+    }
+    pub(super) async fn resolve_tools(
+        &self,
+        request: super::tool_stages::Request,
+    ) -> Result<super::tool_stages::Output, StoreError> {
+        self.data
+            .query(read::ToolStages(self.clone(), request))
+            .await
+    }
+    pub(super) async fn items(
+        &self,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        self.data.query(read::Items(self.clone(), sequences)).await
     }
     pub(super) async fn position_is_compact(
         &self,
@@ -485,7 +505,13 @@ impl Snapshot {
     pub(super) async fn executor_view(
         &self,
         run: RunId,
-    ) -> Result<(crate::fold::RunView, ExecutorTranscript), StoreError> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::fold::RunView>,
+            std::sync::Arc<ExecutorTranscript>,
+        ),
+        StoreError,
+    > {
         self.data.query(read::ExecutorView(self.clone(), run)).await
     }
     pub async fn terminated(
@@ -653,6 +679,27 @@ impl Snapshot {
             ))
             .await
     }
+    pub async fn artifact_chunk(
+        &self,
+        owner: RunOwner,
+        session: String,
+        run: Option<RunId>,
+        id: String,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Option<crate::artifacts::ArtifactChunk>, StoreError> {
+        self.data
+            .query(read::ArtifactChunkQuery(
+                self.clone(),
+                owner,
+                session,
+                run,
+                id,
+                offset,
+                limit,
+            ))
+            .await
+    }
     pub async fn with_artifact<T: Send + 'static>(
         &self,
         owner: RunOwner,
@@ -683,8 +730,9 @@ fn read_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
 }
 fn content_id(c: &Connection, reference: &ContentRef) -> Result<i64, StoreError> {
     reference.validate().map_err(invalid)?;
-    c.query_row(
+    c.prepare_cached(
         "SELECT id FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?",
+    )?.query_row(
         params![reference.digest, bind_u64(reference.bytes)?],
         |r| r.get(0),
     )
@@ -697,16 +745,14 @@ fn pin(
     reference: &ContentRef,
     run: Option<RunId>,
 ) -> Result<(), StoreError> {
-    let row = content_id(c, reference)?;
-    c.execute(
-        "INSERT OR IGNORE INTO agent_history_snapshot_pins VALUES(?,?)",
-        params![id.to_string(), row],
-    )?;
+    pin_row(c, id, content_id(c, reference)?, run)
+}
+fn pin_row(c: &Connection, id: SnapshotId, row: i64, run: Option<RunId>) -> Result<(), StoreError> {
+    c.prepare_cached("INSERT OR IGNORE INTO agent_history_snapshot_pins VALUES(?,?)")?
+        .execute(params![id.to_string(), row])?;
     if let Some(run) = run {
-        c.execute(
-            "INSERT OR IGNORE INTO agent_history_snapshot_run_refs VALUES(?,?,?)",
-            params![id.to_string(), run.to_string(), row],
-        )?;
+        c.prepare_cached("INSERT OR IGNORE INTO agent_history_snapshot_run_refs VALUES(?,?,?)")?
+            .execute(params![id.to_string(), run.to_string(), row])?;
     }
     Ok(())
 }

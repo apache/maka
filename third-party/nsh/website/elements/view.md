@@ -179,9 +179,9 @@ view()
 | `onPinch` | `.on_pinch` | `PinchEvent` | A touchpad pinched over the view (or a view inside it): `position`, `pagePosition`, `delta` (the change of scale since the last event), `phase` (`"start"`, `"move"`, `"end"`) and `modifiers`; macOS, Linux, the GPUI backend and Safari, from the start of a pinch to its end ([touchpad pinches](./index.md#wheel)). |
 | `onMouseUp` | `.on_mouse_up` | `MouseEvent` | A mouse button was released over the view (or a view inside it): `button`, `position`, `pagePosition` and `modifiers`; desktops, the terminal and the web, never iOS or Android. A release outside the view is not reported (no pointer capture). |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
-| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[] }` (`FileDragEvent`) | A local-file drag entered the active desktop destination with its offered file list and their types. |
-| `onFileDragLeave` | `.on_file_drag_leave` | none | A local-file drag left the active desktop destination. |
-| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], pagePosition? }` (`FileDropEvent`) | Local files or directories were dropped on the destination (desktops, iOS, Android and the Web). |
+| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
+| `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
+| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | A drag bound with `pan` started / ended; `cancelled` is true when the system cancels it. |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | A pinch bound with `pinch` started / ended. |
@@ -245,6 +245,16 @@ then the view hears `onFileDragLeave`. NSH leaves the copies there, where the sy
 upload what the app keeps. A drag that offers only text or links is no file drag and stays with text inputs; a drag
 of files over a text input inside the view goes to the view.
 
+Views with `onFileDrop` also receive web links dragged from a browser in `links` on both `onFileDragEnter` and
+`onFileDrop` (Rust: `FileDragEvent::links` and `FileDropEvent::links`). `uris` holds local `file:` URLs only. Only
+absolute `http:` and `https:` URLs with a host qualify as links. Native Shell ignores other schemes (`javascript:`,
+`data:`, `ftp:`), relative URLs and plain text. When a dragged item offers both a file (a local file, promised file or
+image data) and a URL, it arrives as that file only. Separate items in the same drag each arrive in their own field, in
+the drag's order. macOS (AppKit), Linux (GTK), Windows (Win32) and the Web deliver links (`links` is empty on iOS,
+Android and the GPUI backend for now). On Linux and Windows, an image dragged out of a browser arrives as its link. On
+the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
+`onFileDragEnter` reports an empty `links` array on the Web.
+
 ```tsx tabs
 const hint = signal("");
 const files = signal<string[]>([]);
@@ -256,7 +266,7 @@ const files = signal<string[]>([]);
   }}
   onFileDragLeave={() => hint.set("")}
   onFileDrop={(event) => {
-    files.set(event.uris);
+    files.set([...event.uris, ...event.links]);
     hint.set("");
   }}
   style={{ minHeight: 160, padding: 24 }}
@@ -279,7 +289,7 @@ view()
     })
     .on_file_drag_leave(move || hint.set(String::new()))
     .on_file_drop(move |event: &FileDropEvent| {
-        files.set(event.uris.clone());
+        files.set(event.uris.iter().chain(&event.links).cloned().collect());
         hint.set(String::new());
     })
     .child(text(move || if hint.get().is_empty() { "Drop files here".into() } else { hint.get() }))

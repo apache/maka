@@ -14,6 +14,8 @@ mod component;
 mod dev;
 mod dev_port;
 mod entry;
+mod extension;
+mod icon_resize;
 mod init;
 mod linux_pkg;
 mod linux_store;
@@ -32,6 +34,7 @@ mod publish_windows;
 mod run;
 mod runner_link;
 mod runtime;
+mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -135,6 +138,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Clone)]
+#[allow(clippy::large_enum_variant)] // one per run of the CLI, parsed once
 enum Command {
     /// Create an app: in TSX, in Rust, or in TSX with a Rust crate of its
     /// own (`--template`). Generates the app's entry points, configuration
@@ -197,6 +201,10 @@ enum Command {
         /// runner and development hosts optimized (`--release`).
         #[arg(long)]
         release: bool,
+        /// Write an LCOV report for the app's JavaScript and TypeScript
+        /// sources used by headless tests.
+        #[arg(long)]
+        coverage: bool,
         /// Print every mount batch of the apps the tests open, under the
         /// step it came in, and the time of every commit.
         #[arg(long)]
@@ -281,6 +289,11 @@ enum Command {
         /// The `tsc` to run instead of the pinned TypeScript 7.
         #[arg(long, env = "NSH_TSC")]
         tsc: Option<PathBuf>,
+        /// `json`: print every diagnostic (type errors, the source checks'
+        /// warnings, what stopped the check) as one JSON document on
+        /// stdout, with stable codes and positions, for agents and CI.
+        #[arg(long, value_enum, default_value_t)]
+        format: check::Format,
         /// Further arguments for `tsc` (after `--`).
         #[arg(last = true)]
         args: Vec<String>,
@@ -322,6 +335,18 @@ enum Command {
         /// Serve hot reload to hosts you start yourself.
         #[arg(long, conflicts_with_all = ["target", "device"])]
         server_only: bool,
+        /// Apply each build as soon as it is ready, as hot reload did
+        /// before the update prompt: desktop hosts then show no "Update
+        /// ready · Reload" and a change to the app's Rust code restarts the
+        /// app at once. Off by default, so typing in a form or editing
+        /// alongside an agent is not interrupted; Cmd+R (Ctrl+R) applies a
+        /// waiting build either way.
+        #[arg(
+            long,
+            env = "NSH_AUTO_RELOAD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        auto_reload: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -402,6 +427,24 @@ enum Command {
         /// Default: signed ad hoc.
         #[arg(long)]
         sign: Option<String>,
+        /// An extension package's entry (or directory) to run on top of the
+        /// app, as an installed one runs (repeatable): built and served with
+        /// the app, the app reloaded when it changes. The app declares the
+        /// API it offers (`nsh.json` `"extensions"`).
+        #[arg(long = "extension", value_name = "ENTRY")]
+        extensions: Vec<PathBuf>,
+        /// Apply each build as soon as it is ready, as hot reload did
+        /// before the update prompt: desktop hosts then show no "Update
+        /// ready · Reload" and a change to the app's Rust code restarts the
+        /// app at once. Off by default, so typing in a form or editing
+        /// alongside an agent is not interrupted; Cmd+R (Ctrl+R) applies a
+        /// waiting build either way.
+        #[arg(
+            long,
+            env = "NSH_AUTO_RELOAD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        auto_reload: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -449,6 +492,15 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
     },
+    /// Build, for `nsh run` on this machine, the app whose Rust is
+    /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
+    /// background).
+    #[command(hide = true)]
+    Prebuild {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Remove nshm from the app in this directory (or the nearest one above
     /// it): from `nsh.json` `"dependencies"`, `nsh.lock` and its crate's
     /// `[dependencies]`. Their installed copies stay in `~/.nsh/nshms`.
@@ -461,7 +513,9 @@ enum Command {
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
     /// those named), as `cargo update` does. A requirement on nsh's own
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
-    /// to this nsh's version, as that is the only one to take.
+    /// to this nsh's version, as that is the only one to take; so are the
+    /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
@@ -581,6 +635,22 @@ enum Command {
         /// this CLI's version); older runtimes refuse it.
         #[arg(long, value_name = "VERSION")]
         min_runtime: Option<String>,
+        /// Build an extension package of a host app instead of an app's
+        /// package: the entry's default export is the `activate` the host
+        /// calls with its API (`docs/dev/extensions.md`).
+        #[arg(long)]
+        extension: bool,
+        /// The host app's id (default: `--app`'s).
+        #[arg(long, requires = "extension", value_name = "APP_ID")]
+        host: Option<String>,
+        /// The host API the extension is built for, `MAJOR.MINOR` (default:
+        /// what `--app` offers, its `nsh.json` `"extensions": { "api" }`).
+        #[arg(long, requires = "extension", value_name = "MAJOR.MINOR")]
+        api: Option<String>,
+        /// The host app's directory: its crates' native modules stay
+        /// imports of the extension, and it gives `--host` and `--api`.
+        #[arg(long, requires = "extension", value_name = "DIR")]
+        app: Option<PathBuf>,
     },
     /// Map the positions in a reported error stack (`bundle.js:LINE:COL`)
     /// to the app's sources, with a package's source map.
@@ -816,9 +886,6 @@ struct PackageArgs {
     /// Not for an app with Rust components or wasm-bindgen glue.
     #[arg(long)]
     shared_runtime: bool,
-    /// Web only: which precompressed sidecars to write (`all`, `gzip`, or `none`).
-    #[arg(long, value_enum)]
-    precompress: Option<web::Precompress>,
 }
 
 /// `nsh component`'s actions.
@@ -849,6 +916,21 @@ enum ComponentAction {
 }
 
 impl Command {
+    /// Whether the command builds or runs an app, whose components are
+    /// this executable's own ([`Self::entry_mut`]).
+    fn runs_an_app(&self) -> bool {
+        matches!(
+            self,
+            Command::Build { .. }
+                | Command::Test { .. }
+                | Command::Check { .. }
+                | Command::Dev { .. }
+                | Command::Run { .. }
+                | Command::Publish { .. }
+                | Command::Package(_)
+        )
+    }
+
     /// The entry argument of the commands that build an app.
     fn entry_mut(&mut self) -> Option<&mut PathBuf> {
         match self {
@@ -865,6 +947,7 @@ impl Command {
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
+            | Command::Prebuild { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -890,18 +973,90 @@ fn main() -> ExitCode {
     let cli = Cli::parse_from(args);
     ui::init(cli.verbose);
     logger::init();
+    if cli.command.runs_an_app() {
+        warn_of_stale_checkout();
+    }
+    let json_check = matches!(
+        cli.command,
+        Command::Check {
+            format: check::Format::Json,
+            ..
+        }
+    );
+    if json_check {
+        check::collect();
+    }
     let result = run(cli.command);
+    if json_check {
+        ui::exit_if_stopped();
+        return check::finish(&result);
+    }
     // A signal stopped the command (`ui::Stoppable`): it ends as the signal
     // would have, and what failed as it stopped (a tool it interrupted) is
     // no news.
     ui::exit_if_stopped();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             ui::report(&e);
             ExitCode::FAILURE
         }
     }
+}
+
+/// Warns when the executable is older than the checkout it was built from:
+/// the components of a TSX app are the CLI's own (`nsh/base` and the rest
+/// of `nsh-*`), and an app that has none builds no crate, so a command
+/// left behind runs the sources as they were built and nothing says so.
+/// Only a build from a checkout knows a revision (the build script's
+/// stamp), and only a checkout answers for its current one; anything else
+/// (an installed build, no git) stays silent. The comparison is of the
+/// committed revisions: sources edited without a commit leave `HEAD` where
+/// it was, and the stamp cannot carry a worktree's dirt (it refreshes only
+/// when cargo rebuilds the crate), so those stay silent too.
+fn warn_of_stale_checkout() {
+    const BUILT: &str = env!("NSH_GIT_SHA_FULL");
+    let exe = std::env::current_exe().ok();
+    let Some(dir) = exe.as_deref().and_then(checkout_of) else {
+        return;
+    };
+    let Ok(output) = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let now = String::from_utf8_lossy(&output.stdout);
+    let now = now.trim();
+    if stale(BUILT, now) {
+        ui::warn(format!(
+            "this nsh was built from {} but its checkout is at {}: a TSX app's components are the CLI's own, so this command runs them as they were built; rebuild nsh-cli",
+            &BUILT[..7],
+            &now[..7]
+        ));
+    }
+}
+
+/// The checkout an executable was built from, when it runs out of a
+/// `target` directory of one: the nearest ancestor holding `.git` and
+/// `crates/nsh-cli`, as the build script judged its checkout.
+fn checkout_of(exe: &Path) -> Option<&Path> {
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists() && dir.join("crates/nsh-cli").is_dir())
+}
+
+/// Whether a build of the revision `built` is behind the checkout at `now`:
+/// both revisions name one (`unknown` is a build without a revision, as a
+/// release archive's) and they differ.
+fn stale(built: &str, now: &str) -> bool {
+    let names_a_revision =
+        |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    !built.eq_ignore_ascii_case(now) && names_a_revision(built) && names_a_revision(now)
 }
 
 /// `--limits`' value ([`nsh_core::js::HostLimits::parse`]).
@@ -960,7 +1115,7 @@ fn no_limits_for_rust(
     Ok(())
 }
 
-fn run(mut command: Command) -> anyhow::Result<()> {
+fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     if let Command::Publish {
         store: Some(store), ..
     } = command
@@ -1007,7 +1162,8 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             PublishStore::Doctor {
                 store: DoctorStore::Windows(app),
             } => publish_windows::doctor(&app),
-        };
+        }
+        .map(|()| ExitCode::SUCCESS);
     }
     // A package given to `nsh publish` has no app to resolve or build.
     if let Command::Publish {
@@ -1022,10 +1178,13 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         source_map,
         strip_debug,
         min_runtime,
+        extension,
+        ..
     } = &command
         && sign::is_package(entry)
     {
         let build_flags = [
+            ("--extension", *extension),
             ("--id", id.is_some()),
             ("--app-version", version.is_some()),
             ("--build", build.is_some()),
@@ -1038,11 +1197,30 @@ fn run(mut command: Command) -> anyhow::Result<()> {
                 "{flag} applies to a build: a package signed again keeps its contents as they are"
             );
         }
-        return sign::resign(entry, key, cert, out.clone());
+        return sign::resign(entry, key, cert, out.clone()).map(|()| ExitCode::SUCCESS);
     }
     let mut types = true;
     // The app a test's path is part of.
-    if let Command::Test { path, entry, .. } = &mut command {
+    if let Command::Test {
+        path,
+        entry,
+        coverage,
+        release,
+        target,
+        attach,
+        ..
+    } = &mut command
+    {
+        if *coverage {
+            let conflicts = [
+                ("--release", *release),
+                ("--target", target.is_some()),
+                ("--attach", attach.is_some()),
+            ];
+            if let Some((flag, _)) = conflicts.iter().find(|(_, set)| *set) {
+                anyhow::bail!("--coverage cannot be used with {flag}");
+            }
+        }
         *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
         *entry = test::app_entry(path)?;
     }
@@ -1117,6 +1295,8 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             package::read_config(entry)?;
         }
         check::warn_locales(entry);
+        check::warn_fs_roots(entry);
+        check::warn_classes(entry);
     }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)
@@ -1129,22 +1309,13 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             ui::path(entry)
         );
     }
-    // Only commands that build this machine's headless runner, host or
-    // runner after the describing program share one build with it; the
-    // others (a bundle, a check, a package or a host for another target)
-    // build only the describing program for this machine.
-    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
-    let unify = match &command {
-        Command::Test { .. } => true,
-        Command::Run { target, .. } => here(*target),
-        Command::Dev {
-            target,
-            server_only: false,
-            ..
-        } => here(*target),
-        Command::Package(args) => Some(args.target) == package::PackageTarget::desktop(),
-        _ => false,
-    };
+    // Only commands that also build a `dev` program for this machine
+    // (the headless runner, this machine's development host, or a Rust
+    // app's debug runner) share one build with the describing program;
+    // the others (`nsh build`, `nsh check`, `nsh package`, whose runners
+    // use `runner` rather than `dev`, or a host for another target)
+    // build only the describing program (with `DESCRIBE_PROFILE`).
+    let unify = shares_dev_build(&command);
     // A Rust app's root reports what the package names and versions it.
     if let Command::Package(args) = &command {
         rust_app::set_package_identity(rust_app::PackageIdentity {
@@ -1169,9 +1340,42 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    let app = match command.entry_mut() {
-        Some(entry) => rust_app::of(entry, unify, target)?,
-        None => None,
+    // A TSX app whose Rust nshm the development host serves runs on it
+    // as is, with no Rust to build, and packages for macOS on Apple
+    // silicon by relinking the prebuilt runner that has them as parts
+    // (`runtime_nshm`).
+    let on_host = match &command {
+        Command::Run { .. } | Command::Dev { .. } => {
+            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
+        }
+        Command::Package(args) => {
+            args.target == package::PackageTarget::Macos
+                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
+                && runtime_nshm::runner_serves().is_some()
+        }
+        _ => false,
+    };
+    let served = match command.entry_mut() {
+        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
+        _ => None,
+    };
+    // An extension's native modules are its host's: the crates of the app
+    // `--app` names describe them.
+    let host = match &command {
+        Command::Publish {
+            extension: true,
+            app: Some(dir),
+            ..
+        } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
+        _ => None,
+    };
+    let app = match (served, command.entry_mut()) {
+        (Some(sets), _) => {
+            set_app_sets(sets, Vec::new());
+            None
+        }
+        (None, Some(entry)) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
+        (None, None) => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
@@ -1199,13 +1403,13 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     if let Command::Check { entry, .. } = &command {
         check::cargo_check(&app)?;
         if !check::has_typescript(entry) {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         // A restart follows a change to the app's Rust, its `Cargo.toml`
         // among what a session watches: what its crates declare is read
@@ -1236,7 +1440,21 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     }
 }
 
-fn dispatch(command: Command) -> anyhow::Result<()> {
+fn shares_dev_build(command: &Command) -> bool {
+    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
+    match command {
+        Command::Test { .. } => true,
+        Command::Run { target, .. } => here(*target),
+        Command::Dev {
+            target,
+            server_only: false,
+            ..
+        } => here(*target),
+        _ => false,
+    }
+}
+
+fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
     match command {
         Command::Init {
             dir,
@@ -1255,13 +1473,19 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             out,
             release,
             split,
-        } => build::build(&entry, &out, release, split),
-        Command::Check { entry, tsc, args } => check::check(&entry, tsc.as_deref(), &args),
+        } => {
+            check::advise(&entry);
+            build::build(&entry, &out, release, split)
+        }
+        Command::Check {
+            entry, tsc, args, ..
+        } => check::check(&entry, tsc.as_deref(), &args),
         Command::Test {
             path,
             entry,
             filter,
             release,
+            coverage,
             trace,
             fps,
             junit,
@@ -1273,23 +1497,26 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             display,
             foreground,
             attach,
-        } => test::test(
-            &path,
-            &entry,
-            filter,
-            release,
-            trace,
-            fps,
-            junit.as_deref(),
-            jobs,
-            target,
-            browser.as_deref(),
-            web_host,
-            device.as_deref(),
-            display.map(|n| n as usize),
-            foreground,
-            attach,
-        ),
+        } => {
+            return test::test(
+                &path,
+                &entry,
+                filter,
+                release,
+                coverage,
+                trace,
+                fps,
+                junit.as_deref(),
+                jobs,
+                target,
+                browser.as_deref(),
+                web_host,
+                device.as_deref(),
+                display.map(|n| n as usize),
+                foreground,
+                attach,
+            );
+        }
         Command::Dev {
             entry,
             port,
@@ -1299,8 +1526,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             target,
             device,
             server_only,
+            auto_reload,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            dev::set_auto_reload(auto_reload);
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
                 let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
@@ -1347,8 +1576,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 device,
                 asset_url,
                 shared_runtime,
-                precompress,
             } = *args;
+            check::advise(&entry);
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
             config.version = version.or(config.version);
@@ -1377,7 +1606,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
-                precompress,
                 development: false,
             })
         }
@@ -1396,8 +1624,17 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             background,
             points_per_cell,
             sign,
+            extensions,
+            auto_reload,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            dev::set_auto_reload(auto_reload);
+            extension::set_dev_entries(
+                extensions
+                    .iter()
+                    .map(|e| entry::resolve(e))
+                    .collect::<anyhow::Result<_>>()?,
+            );
             run::run(
                 &entry,
                 dev_listen(port, target, false, None),
@@ -1431,6 +1668,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             &std::env::current_dir()?,
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
+        Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
@@ -1479,6 +1717,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             source_map,
             strip_debug,
             min_runtime,
+            extension,
+            host,
+            api,
+            app,
         } => {
             let mut config = package::read_config(&entry)?;
             config.id = id.or(config.id);
@@ -1496,6 +1738,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 config,
                 source_map: source_map.unwrap_or(sign::SourceMapOut::Package),
                 strip_debug,
+                extension: extension.then_some(extension::HostArgs { host, api, app }),
             })
         }
         Command::Symbolicate { map, input } => sign::symbolicate(&map, input.as_deref()),
@@ -1512,7 +1755,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             packages,
             out,
         } => sign::revoke_list(&root, extend.as_deref(), sequence, &keys, &packages, &out),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -1521,7 +1765,82 @@ mod command_tests {
 
     use clap::Parser as _;
 
-    use super::{Cli, Command, run::Target};
+    use super::{Cli, Command, checkout_of, run::Target, stale};
+
+    #[test]
+    fn extensions_publish_and_run_parse() {
+        let signing = ["--key", "k.secret", "--cert", "k.cert"];
+        let publish = |flags: &[&str]| {
+            Cli::try_parse_from(
+                ["nsh", "publish", "Tools.tsx"]
+                    .iter()
+                    .chain(&signing)
+                    .chain(flags),
+            )
+        };
+        let cli = publish(&["--extension", "--host", "com.example.app", "--api", "1.2"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                extension: true,
+                host: Some(ref host),
+                api: Some(ref api),
+                app: None,
+                ..
+            } if host == "com.example.app" && api == "1.2"
+        ));
+        assert!(matches!(
+            publish(&["--extension", "--app", "../app"])
+                .unwrap()
+                .command,
+            Command::Publish {
+                app: Some(_),
+                host: None,
+                ..
+            }
+        ));
+        // The host's flags are an extension's.
+        for flags in [
+            &["--host", "com.example.app"][..],
+            &["--api", "1.2"],
+            &["--app", "."],
+        ] {
+            assert!(publish(flags).is_err(), "{flags:?}");
+        }
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "run",
+            "--extension",
+            "../tools",
+            "--extension",
+            "../report/Report.tsx",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run { ref extensions, .. } if extensions.len() == 2
+        ));
+    }
+
+    #[test]
+    fn auto_reload_is_off_unless_asked_for() {
+        let auto_reload = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { auto_reload, .. } | Command::Dev { auto_reload, .. } => auto_reload,
+            _ => unreachable!(),
+        };
+        // `NSH_AUTO_RELOAD` (read by clap) takes 1/0 as well as true/false.
+        let from_env = std::env::var("NSH_AUTO_RELOAD").ok();
+        let expected = matches!(from_env.as_deref(), Some("1" | "true" | "yes" | "on"));
+        assert_eq!(auto_reload(&["nsh", "run"]), expected);
+        assert_eq!(auto_reload(&["nsh", "dev"]), expected);
+        assert!(auto_reload(&["nsh", "run", "--auto-reload"]));
+        assert!(auto_reload(&[
+            "nsh",
+            "dev",
+            "--auto-reload",
+            "--server-only"
+        ]));
+    }
 
     #[test]
     fn publish_macos_and_the_mac_app_store_package_parse() {
@@ -1942,25 +2261,93 @@ mod command_tests {
     }
 
     #[test]
-    fn package_precompress_flag_defaults_to_none_and_accepts_all_gzip_and_none() {
-        use crate::web::Precompress;
-        let default = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
-        assert!(matches!(
-            default.command,
-            Command::Package(ref args) if args.precompress.is_none()
-        ));
-        for (flag, expected) in [
-            ("all", Precompress::All),
-            ("gzip", Precompress::Gzip),
-            ("none", Precompress::None),
-        ] {
-            let parsed =
-                Cli::try_parse_from(["nsh", "package", "--target", "web", "--precompress", flag])
-                    .unwrap();
-            assert!(matches!(
-                parsed.command,
-                Command::Package(ref args) if args.precompress == Some(expected)
-            ));
+    fn packages_do_not_share_a_dev_build_with_describe() {
+        for target in ["macos", "linux", "windows", "ios", "android", "web"] {
+            let cli = Cli::try_parse_from(["nsh", "package", "--target", target]).unwrap();
+            assert!(
+                !super::shares_dev_build(&cli.command),
+                "nsh package --target {target} builds with --profile runner, not dev"
+            );
         }
+        let test = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(super::shares_dev_build(&test.command));
+        let dev = Cli::try_parse_from(["nsh", "dev"]).unwrap();
+        assert!(super::shares_dev_build(&dev.command));
+        let run = Cli::try_parse_from(["nsh", "run"]).unwrap();
+        assert!(super::shares_dev_build(&run.command));
+        let run_web = Cli::try_parse_from(["nsh", "run", "--target", "web"]).unwrap();
+        assert!(!super::shares_dev_build(&run_web.command));
+        let server_only = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
+        assert!(!super::shares_dev_build(&server_only.command));
+    }
+
+    #[test]
+    fn an_app_command_is_one_that_runs_the_components() {
+        // The arguments each parse requires (`package` a target, `publish`
+        // its signing key and certificate).
+        let runs: [(&str, &[&str]); 7] = [
+            ("build", &[]),
+            ("test", &[]),
+            ("check", &[]),
+            ("dev", &[]),
+            ("run", &[]),
+            ("package", &["--target", "windows"]),
+            (
+                "publish",
+                &["Tools.tsx", "--key", "k.secret", "--cert", "k.cert"],
+            ),
+        ];
+        for (name, args) in runs {
+            let cli = Cli::try_parse_from(["nsh", name].iter().chain(args)).unwrap();
+            assert!(cli.command.runs_an_app(), "nsh {name} runs an app");
+        }
+        // The arguments each parse requires (`keygen` a key's name,
+        // `component` one of its subcommands; the rest parse bare).
+        let none: [(&str, &[&str]); 4] = [
+            ("init", &[]),
+            ("keygen", &["my-key"]),
+            ("component", &["list"]),
+            ("update", &[]),
+        ];
+        for (name, args) in none {
+            let cli = Cli::try_parse_from(["nsh", name].iter().chain(args)).unwrap();
+            assert!(!cli.command.runs_an_app(), "nsh {name} runs none");
+        }
+    }
+
+    #[test]
+    fn the_tests_own_binary_sits_in_the_checkouts_target() {
+        // A path in the checkout's `target`, as the executable's is when
+        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
+        // walk is over the path given, not where this test runs from).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let exe = manifest
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/debug/nsh-under-test.exe");
+        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
+        assert!(
+            dir.join("Cargo.toml").is_file(),
+            "{} is the checkout",
+            dir.display()
+        );
+        assert!(dir.join("crates/nsh-cli").is_dir());
+    }
+
+    #[test]
+    fn a_checkout_is_behind_only_when_both_revisions_name_one_and_differ() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        assert!(stale(a.as_str(), b.as_str()));
+        assert!(!stale(a.as_str(), a.as_str()));
+        // Same revision, whatever case an answer spelled it in.
+        assert!(!stale(a.to_ascii_uppercase().as_str(), a.as_str()));
+        // `unknown` is a build without a revision (a release archive's).
+        assert!(!stale("unknown", b.as_str()));
+        assert!(!stale(a.as_str(), "unknown"));
+        // A short answer is no revision to compare with.
+        assert!(!stale("abc123", b.as_str()));
+        assert!(!stale(a.as_str(), "def456"));
     }
 }

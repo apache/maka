@@ -18,3 +18,75 @@ test("a secondary click outside an overlay only closes it: no menu opens", async
   expect(app.shows("Outside: 60 154")).toBe(true);
   expect(app.shows("Menus: 0")).toBe(true);
 });
+
+test("on a desktop it closes the overlay wherever it lands outside it", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.rightClick("id:button");
+  expect(app.shows("Outside: 282 30")).toBe(true);
+});
+
+test("a desktop app with no window of its own closes the overlay too", async () => {
+  const app = await open("./Root.tsx", { platform: "macos" });
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 0")).toBe(true);
+});
+
+test("on the web it closes the overlay through the view listening", async () => {
+  const app = await open("./Root.tsx", { platform: "web" });
+  // A secondary button's press is no press there: a view listening to
+  // neither hears nothing.
+  await app.rightClick("id:button");
+  expect(app.shows("Outside: none")).toBe(true);
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 0")).toBe(true);
+});
+
+test("the keyboard asks the view listening for its menu while an overlay is shown", async () => {
+  const app = await open("./Root.tsx", { platform: "linux" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("shift+f10");
+  expect(app.shows("Menus: 1")).toBe(true);
+  expect(app.shows("Outside: none")).toBe(true);
+});
+
+test("a menu a press outside leaves open lets the row's menu open in one secondary click", async () => {
+  const app = await open("./FilterMenu.tsx", { platform: "macos" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.rightClick("id:row");
+  await app.waitFor("Menus: 1");
+  expect(app.shows("Cancels: 1")).toBe(true);
+  await app.waitFor("Newest", { state: "gone" });
+});
+
+test("a primary press outside such a menu is only reported", async () => {
+  const app = await open("./FilterMenu.tsx", { platform: "macos" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.press("id:row");
+  await app.waitFor("Cancels: 1");
+  expect(app.shows("Newest")).toBe(true);
+});
+
+test("on the web such a menu lets the row listening open its menu in one secondary click", async () => {
+  const app = await open("./FilterMenu.tsx", { platform: "web" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.rightClick("id:row");
+  await app.waitFor("Menus: 1");
+  expect(app.shows("Cancels: 1")).toBe(true);
+  await app.waitFor("Newest", { state: "gone" });
+});
+
+test("a popover a press outside leaves open lets the row's menu open in one secondary click", async () => {
+  const app = await open("./FilterPopover.tsx", { platform: "macos" });
+  await app.press("id:filter");
+  await app.waitFor("Newest");
+  await app.rightClick("id:row");
+  await app.waitFor("Menus: 1");
+  expect(app.shows("Cancels: 1")).toBe(true);
+  await app.waitFor("Newest", { state: "gone" });
+});

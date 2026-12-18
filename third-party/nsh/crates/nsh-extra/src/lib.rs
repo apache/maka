@@ -87,6 +87,57 @@ fn native(registry: &mut Registry) {
     let _ = registry;
 }
 
+/// Each module of the features on, registering what [`native`] registers
+/// for it: the prebuilt release runner reaches each through a gate of its
+/// own (`nsh_part_extra_<module>`, `crates/nsh-macos-app/src/main.rs`), so
+/// `nsh package` links only the modules an app turns on. Keep in step with
+/// [`native`].
+#[doc(hidden)]
+pub mod parts {
+    #[allow(unused_imports)]
+    use nsh_core::element::Registry;
+
+    #[cfg(feature = "camera")]
+    pub fn camera(registry: &mut Registry) {
+        registry.module::<super::camera::Camera>();
+    }
+
+    #[cfg(feature = "location")]
+    pub fn location(registry: &mut Registry) {
+        registry.module::<super::location::Location>();
+    }
+
+    #[cfg(feature = "photos")]
+    pub fn photos(registry: &mut Registry) {
+        registry.module::<super::photos::Photos>();
+        registry.register::<super::photos::PhotosPicker>();
+    }
+
+    #[cfg(feature = "push")]
+    pub fn push(registry: &mut Registry) {
+        super::push::install(registry);
+        registry.module::<super::push::Push>();
+    }
+
+    #[cfg(feature = "share")]
+    pub fn share(registry: &mut Registry) {
+        use super::share;
+        registry.module::<share::Share>().fake(
+            share::fake::NAME,
+            std::sync::Arc::new(share::FakeShare::default()),
+        );
+    }
+
+    #[cfg(feature = "speech")]
+    pub fn speech(registry: &mut Registry) {
+        use super::speech;
+        registry.module::<speech::Speech>().fake(
+            speech::fake::NAME,
+            std::sync::Arc::new(speech::FakeSpeech::default()),
+        );
+    }
+}
+
 /// The native components of the features on, registered for each view the
 /// hosts nsh builds make: the system's photo picker ([`photos::PhotosPicker`]).
 #[cfg(feature = "photos")]

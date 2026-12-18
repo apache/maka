@@ -60,6 +60,8 @@ mod scheduler;
 pub use scheduler::*;
 mod bot;
 pub use bot::*;
+mod quick_tools;
+pub use quick_tools::*;
 mod recall;
 pub use imports::*;
 pub use recall::*;
@@ -78,11 +80,10 @@ pub use session_tools::*;
 
 mod interaction;
 pub use interaction::*;
-mod computer_apps;
-pub use computer_apps::*;
 mod permissions;
 pub use maka_agent_facts::configuration::ModelSelection;
 pub use maka_agent_facts::message::WithdrawalResult;
+pub use maka_sandbox::workspace::HostCapabilities;
 pub use permissions::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -200,7 +201,7 @@ pub enum ToolResult {
     Json,
     /// A subscription that streams image data and can return JSON at completion.
     Image,
-    /// Session-owned Computer REPL output, retained with its original receipt.
+    /// Session-owned Computer output, retained with its original receipt.
     Computer,
 }
 
@@ -302,6 +303,8 @@ pub enum SessionFilter {
     All,
     Archived,
     NeedsYou,
+    Active,
+    ActiveOrUnread,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -313,15 +316,41 @@ pub enum SessionPosition {
         cursor: String,
     },
     After {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
     Before {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionMetadataRead")]
+pub struct SessionMetadataRead {
+    pub session_ids: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataItem")]
+pub struct SessionMetadataItem {
+    pub id: String,
+    pub kind: SessionKind,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub ancestor_ids: Vec<String>,
+    pub archived: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataPage")]
+pub struct SessionMetadataPage {
+    pub sessions: Vec<SessionMetadataItem>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -336,6 +365,8 @@ pub enum SessionKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreate")]
 pub struct Create {
+    #[serde(default = "HostCapabilities::all")]
+    pub host_capabilities: HostCapabilities,
     /// Immutable memory privacy boundary; descendants inherit it.
     #[serde(default)]
     pub incognito: bool,
@@ -481,6 +512,8 @@ pub struct Workspace {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentMetadata")]
 pub struct Metadata {
+    #[serde(default)]
+    pub host_capabilities: Option<HostCapabilities>,
     /// Omission preserves the conversation's position in the catalog.
     #[serde(default)]
     pub pinned: Option<bool>,
@@ -619,6 +652,10 @@ pub use maka_agent_facts::executor::BackendPreference;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentModelChoice")]
 pub struct ModelChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     /// Provider preset behind this connection, independent of its editable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
@@ -684,8 +721,14 @@ pub struct ModelRead {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "AgentModelResult")]
 pub enum ModelResult {
-    Ready { choice: Box<ModelChoice> },
-    Unavailable { message: String },
+    Ready {
+        choice: Box<ModelChoice>,
+    },
+    Unavailable {
+        message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        temporary: bool,
+    },
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -878,8 +921,9 @@ pub struct Attachment {
 pub struct MarkRead {
     #[schemars(length(min = 1))]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub message_id: String,
+    pub message_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -919,6 +963,10 @@ pub struct DataSource {
 #[schemars(rename = "AgentSession")]
 pub struct Session {
     #[serde(default)]
+    pub host_capabilities: HostCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<HostCapabilities>,
+    #[serde(default)]
     pub incognito: bool,
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -957,7 +1005,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub has_unread: bool,
-    /// Whether at least one direct unarchived child conversation is currently working.
+    /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
@@ -1031,6 +1079,8 @@ pub enum SessionActivity {
 pub struct SessionPage {
     pub revision: String,
     pub needs_you_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
     #[schemars(length(max = 32))]
     pub sessions: Vec<Session>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
@@ -1079,7 +1129,7 @@ pub enum CompletionRegistration {
     /// The notification watch was persisted; delivery remains best effort.
     Registered,
 }
-#[derive(Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentSendRejection")]
 pub enum SendRejection {
@@ -1135,7 +1185,16 @@ pub enum DeliveryFact {
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
         /// The model/executor completed; this says nothing about tool business success.
         completed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
+    /// Primary streaming transport fell back to HTTP for subsequent attempts in this run.
+    TransportFallback {
+        step_id: maka_agent_facts::durable::StepId,
+        attempt_id: maka_agent_facts::durable::ModelAttemptId,
+    },
+    /// Stop or cancellation was requested for this run.
+    StopRequested,
     PartCommitted {
         step_id: maka_agent_facts::durable::StepId,
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
@@ -1319,6 +1378,16 @@ pub struct Run {
     pub run_id: maka_agent_facts::durable::RunId,
     pub turn_id: String,
     pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RunRecovery>,
+}
+/// Live recovery state while an active run is retrying after an interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRunRecovery")]
+pub enum RunRecovery {
+    Interrupted,
+    TransportFallback,
 }
 /// Execution kind frozen at admission, independent of the next-turn preference.
 #[derive(Clone, Copy, Debug, Serialize, JsonSchema, Deserialize)]
@@ -1373,9 +1442,6 @@ pub enum DeliveryPage {
     },
     Interactions {
         pending: PendingInteractions,
-    },
-    ComputerApps {
-        apps: ComputerApps,
     },
 }
 
@@ -1663,6 +1729,10 @@ pub struct History {
     pub view: maka_agent_ports::session::history::HistoryView,
     #[serde(default)]
     pub thought: Option<Cursor>,
+    /// Sequence fence at which the caller's tail WorkGroup was last summarized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub work_through: Option<u64>,
 }
 pub use maka_agent_ports::session::history::Position as HistoryPosition;
 pub use maka_agent_ports::session::history::Prompt as HistoryPrompt;
@@ -2324,6 +2394,17 @@ pub struct AttachmentIsImageRead {
     pub id: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentAttachmentDescriptor")]
+pub struct AttachmentDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub bytes: u64,
+    pub is_image: bool,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentAttachmentImageRead")]
@@ -2334,7 +2415,7 @@ pub struct AttachmentImageRead {
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -2377,7 +2458,9 @@ pub enum AttachmentImagePage {
         offset: u64,
         #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
         total_bytes: u64,
-        #[schemars(regex(pattern = "^image/(png|jpeg|gif|webp|avif)$"))]
+        #[schemars(regex(
+            pattern = "^(image/(png|jpeg|gif|webp|avif)|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$"
+        ))]
         mime_type: String,
         #[schemars(regex(pattern = "^sha256:[a-f0-9]{64}$"))]
         digest: String,
@@ -2424,8 +2507,8 @@ pub fn contract() -> Contract {
                 ("memorySource".into(), method::<MemorySourceSelection, MemoryEvidenceReference>(MethodMode::Query)),
                 ("memoryEvidence".into(), method::<MemoryEvidenceRead, MemoryEvidencePage>(MethodMode::Query)),
                 ("memoryHistory".into(), method::<MemoryHistoryRead, MemoryHistoryPage>(MethodMode::Query)),
+                ("memorySection".into(), method::<MemorySectionRead, MemoryPage>(MethodMode::Query)),
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
-                ("pendingMemories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
                 ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
@@ -2513,6 +2596,14 @@ pub fn contract() -> Contract {
                     method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
                 ),
                 (
+                    "respondBotChoice".into(),
+                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                ),
+                (
+                    "dismissBotChoice".into(),
+                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),
@@ -2543,6 +2634,14 @@ pub fn contract() -> Contract {
                 (
                     "catalog".into(),
                     method::<List, SessionPage>(MethodMode::Subscription),
+                ),
+                (
+                    "sessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Query),
+                ),
+                (
+                    "watchSessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Subscription),
                 ),
                 (
                     "recall".into(),
@@ -2652,6 +2751,10 @@ pub fn contract() -> Contract {
                     method::<AttachmentIsImageRead, bool>(MethodMode::Query),
                 ),
                 (
+                    "attachmentDescriptor".into(),
+                    method::<AttachmentIsImageRead, Option<AttachmentDescriptor>>(MethodMode::Query),
+                ),
+                (
                     "attachmentImage".into(),
                     method::<AttachmentImageRead, AttachmentImagePage>(MethodMode::Query),
                 ),
@@ -2727,6 +2830,22 @@ pub fn contract() -> Contract {
                 (
                     "readFile".into(),
                     method::<FileRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
+                    "readRemoteImage".into(),
+                    method::<RemoteImageRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
+                    "readFileRange".into(),
+                    method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
+                ),
+                (
+                    "readDocxPreview".into(),
+                    method::<DocxPreviewRead, DocxPreviewResult>(MethodMode::Query),
+                ),
+                (
+                    "previewSpreadsheet".into(),
+                    method::<SpreadsheetPreviewRead, SpreadsheetPreviewResult>(MethodMode::Query),
                 ),
                 (
                     "context".into(),
@@ -2921,14 +3040,6 @@ pub fn contract() -> Contract {
                 ),
                 ("stop".into(), method::<Stop, Stopped>(MethodMode::Mutation)),
                 (
-                    "computerApps".into(),
-                    method::<SessionRead, ComputerApps>(MethodMode::Query),
-                ),
-                (
-                    "stopComputerApp".into(),
-                    method::<StopComputerApp, Stopped>(MethodMode::Mutation),
-                ),
-                (
                     "markRead".into(),
                     method::<MarkRead, MarkReadResult>(MethodMode::Mutation),
                 ),
@@ -2966,6 +3077,18 @@ pub fn contract() -> Contract {
                 (
                     "respond".into(),
                     method::<InteractionRespond, InteractionResult>(MethodMode::Mutation),
+                ),
+                (
+                    "quickToolsConnect".into(),
+                    method::<QuickToolsConnect, QuickToolsClientEvent>(MethodMode::Subscription),
+                ),
+                (
+                    "quickToolsSync".into(),
+                    method::<QuickToolsSync, QuickToolsSyncResult>(MethodMode::Query),
+                ),
+                (
+                    "quickToolsApplyResult".into(),
+                    method::<QuickToolsApplyReply, QuickToolsApplyAck>(MethodMode::Query),
                 ),
                 (
                     "sessionList".into(),

@@ -71,6 +71,9 @@ thread_local! {
     static OPEN: RefCell<Vec<Rc<Popup>>> = const { RefCell::new(Vec::new()) };
     /// [`POPUP_CSS`] was given to the display.
     static STYLED: Cell<bool> = const { Cell::new(false) };
+    /// The shadow rooms a style was given to the display for
+    /// ([`shadow_class`]).
+    static SHADOWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -110,6 +113,12 @@ struct Popup {
     request: Cell<Option<(Bounds<Points>, Size<Points>)>>,
     /// The side it was asked to go on.
     asked: Cell<Placement>,
+    /// Part of the gap to its anchor went in the offset, which a flip does
+    /// not mirror ([`layout`]).
+    rest: Cell<bool>,
+    /// It is asked for the other side of the core's, where the compositor
+    /// flipped it, until its anchor moves.
+    flipped: Cell<Option<Placement>>,
     /// The room around the frame the popup has on each axis.
     margin: Cell<(f32, f32)>,
     /// Where it was last told it went and the size it is shown at, as the
@@ -221,6 +230,11 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
     // already mirrored in a right-to-left layout.
     popover.set_direction(gtk::TextDirection::Ltr);
     popover.set_child(Some(&painter));
+    // The painter draws the overlay's shadow past its edges, in the
+    // popover's shadow round its contents ([`shadow_class`]).
+    if let Some(contents) = painter.parent() {
+        contents.set_overflow(gtk::Overflow::Visible);
+    }
     popover.set_parent(root);
     let popup = Rc::new(Popup {
         surface: surface.key(),
@@ -232,6 +246,8 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
         painter,
         request: Cell::new(None),
         asked: Cell::new(Placement::Bottom),
+        rest: Cell::new(false),
+        flipped: Cell::new(None),
         margin: Cell::new((0.0, 0.0)),
         told: Cell::new(None),
     });
@@ -288,23 +304,42 @@ fn place(popup: &Popup) {
     let (mx, my) = margin(&s);
     drop(s);
     // The drawing follows the frame wherever the core put it.
-    popup.margin.set((mx, my));
+    if popup.margin.replace((mx, my)) != (mx, my) {
+        shadow_class(&popup.popover, mx as i32);
+    }
+    // The painter is the frame; the shadow round it is the popover's
+    // ([`shadow_class`]), which the painter draws in past its own edges.
     popup
         .painter
-        .set_offset(mx - frame.origin.x.0, my - frame.origin.y.0);
+        .set_offset(-frame.origin.x.0, -frame.origin.y.0);
+    // At least a point: the compositor takes no popup whose frame is
+    // empty (before the overlay is laid out).
     popup.painter.set_size(
-        (frame.size.width.0 + mx * 2.0).ceil() as i32,
-        (frame.size.height.0 + my * 2.0).ceil() as i32,
+        frame.size.width.0.max(1.0).ceil() as i32,
+        frame.size.height.0.max(1.0).ceil() as i32,
     );
     let request = Some((anchor.bounds, frame.size));
     if popup.request.get() == request {
         return;
     }
+    if popup.request.get().is_some_and(|r| r.0 != anchor.bounds) {
+        popup.flipped.set(None);
+    }
     popup.request.set(request);
-    popup.asked.set(anchor.placement);
-    let (rect, offset) = layout(anchor.bounds, anchor.placement, frame, (mx, my));
+    // Asked again for the side the compositor flipped it to when the
+    // offset held part of the gap ([`layout`]).
+    let (placement, frame) = match popup.flipped.get() {
+        Some(side) if side != anchor.placement => mirror(anchor.bounds, anchor.placement, frame),
+        _ => (anchor.placement, frame),
+    };
+    popup.asked.set(placement);
+    // The room is the popup's shadow to the compositor ([`shadow_class`]):
+    // it places, flips and slides the frame alone, so the popover's start
+    // is the frame's.
+    let (rect, offset, rest) = frame_rect(anchor.bounds, placement, frame);
+    popup.rest.set(rest);
     let p = &popup.popover;
-    match anchor.placement {
+    match placement {
         Placement::Top | Placement::Bottom => {
             p.set_halign(gtk::Align::Start);
             p.set_valign(gtk::Align::Fill);
@@ -314,7 +349,7 @@ fn place(popup: &Popup) {
             p.set_halign(gtk::Align::Fill);
         }
     }
-    p.set_position(match anchor.placement {
+    p.set_position(match placement {
         Placement::Top => gtk::PositionType::Top,
         Placement::Bottom => gtk::PositionType::Bottom,
         Placement::Left => gtk::PositionType::Left,
@@ -325,56 +360,78 @@ fn place(popup: &Popup) {
     p.present();
 }
 
+/// The rectangle and offset a popup of `frame` is asked for: its room is
+/// shadow to the compositor ([`shadow_class`]), so none of it is counted.
+fn frame_rect(
+    anchor: Bounds<Points>,
+    placement: Placement,
+    frame: Bounds<Points>,
+) -> (gdk::Rectangle, (i32, i32), bool) {
+    layout(anchor, placement, frame, (0.0, 0.0))
+}
+
 /// The anchor rectangle and offset that put a popup of `frame` (in the
 /// root view's coordinates, `margin` around it) where the core placed it
 /// against `anchor` on side `placement`, with the popover's start aligned
-/// with the rectangle's start. The gap to the anchor is in the rectangle,
-/// so a compositor that flips the popup to the other side keeps it.
+/// with the rectangle's start, and whether part of the gap had to go in
+/// the offset.
+///
+/// The rectangle is the anchor shrunk by the same amount at both ends on
+/// the placement's axis (the popup's margin less the gap; grown when the
+/// gap is the larger), so its far end is the popup's edge on `placement`
+/// and its near end the popup's edge on the other side: a compositor that
+/// flips the popup keeps the gap. An anchor too short for that keeps a
+/// point and the rest goes in the offset, which a Wayland compositor does
+/// not mirror when it flips ([`placed`] asks for the other side then).
 fn layout(
     anchor: Bounds<Points>,
     placement: Placement,
     frame: Bounds<Points>,
     (mx, my): (f32, f32),
-) -> (gdk::Rectangle, (i32, i32)) {
-    let (ax, ay) = (anchor.origin.x.0, anchor.origin.y.0);
-    let (aw, ah) = (anchor.size.width.0, anchor.size.height.0);
-    let (left, top) = (frame.origin.x.0 - mx, frame.origin.y.0 - my);
-    let right = frame.origin.x.0 + frame.size.width.0 + mx;
-    let bottom = frame.origin.y.0 + frame.size.height.0 + my;
-    // The rectangle grown by the gap toward the popup's side (shrunk when
-    // the popup's margin reaches over the anchor), at least a point.
-    let (x, y, w, h) = match placement {
-        Placement::Bottom => {
-            let h = ah + (top - (ay + ah));
-            (ax, ay, aw, h)
-        }
-        Placement::Top => {
-            let gap = ay - bottom;
-            (ax, ay - gap, aw, ah + gap)
-        }
-        Placement::Right => {
-            let w = aw + (left - (ax + aw));
-            (ax, ay, w, ah)
-        }
-        Placement::Left => {
-            let gap = ax - right;
-            (ax - gap, ay, aw + gap, ah)
-        }
+) -> (gdk::Rectangle, (i32, i32), bool) {
+    let vertical = !placement.is_horizontal();
+    let (a0, alen, c0, clen) = if vertical {
+        let (x, y) = (anchor.origin.x.0, anchor.origin.y.0);
+        (y, anchor.size.height.0, x, anchor.size.width.0)
+    } else {
+        let (x, y) = (anchor.origin.x.0, anchor.origin.y.0);
+        (x, anchor.size.width.0, y, anchor.size.height.0)
     };
-    // What the rectangle could not take of a gap (a margin past the
-    // anchor's far side) goes in the offset.
-    let (w, dx) = if w < 1.0 { (1.0, w - 1.0) } else { (w, 0.0) };
-    let (h, dy) = if h < 1.0 { (1.0, h - 1.0) } else { (h, 0.0) };
-    let (x, y) = match placement {
-        Placement::Top => (x, y - dy),
-        Placement::Left => (x - dx, y),
-        _ => (x, y),
+    let (f0, flen, fc, m, mc) = if vertical {
+        (
+            frame.origin.y.0,
+            frame.size.height.0,
+            frame.origin.x.0,
+            my,
+            mx,
+        )
+    } else {
+        (
+            frame.origin.x.0,
+            frame.size.width.0,
+            frame.origin.y.0,
+            mx,
+            my,
+        )
     };
-    let (ox, oy) = match placement {
-        Placement::Bottom => (left - ax, dy),
-        Placement::Top => (left - ax, -dy),
-        Placement::Right => (dx, top - ay),
-        Placement::Left => (-dx, top - ay),
+    let after = matches!(placement, Placement::Bottom | Placement::Right);
+    let gap = if after {
+        f0 - (a0 + alen)
+    } else {
+        a0 - (f0 + flen)
+    };
+    let shrink = m - gap;
+    let fits = shrink.min(((alen - 1.0) / 2.0).floor());
+    let rest = shrink - fits;
+    let start = (a0 + fits).round();
+    let end = (a0 + alen - fits).round().max(start + 1.0);
+    let main = if after { -rest } else { rest };
+    // The popover's start is the rectangle's start on the other axis.
+    let cross = fc - mc - c0;
+    let (x, y, w, h, ox, oy) = if vertical {
+        (c0, start, clen, end - start, cross, main)
+    } else {
+        (start, c0, end - start, clen, main, cross)
     };
     (
         gdk::Rectangle::new(
@@ -384,7 +441,41 @@ fn layout(
             h.round().max(1.0) as i32,
         ),
         (ox.round() as i32, oy.round() as i32),
+        rest.round() != 0.0,
     )
+}
+
+/// `frame`, placed on `placement` of `anchor`, moved to the other side at
+/// the same gap, and that side.
+fn mirror(
+    anchor: Bounds<Points>,
+    placement: Placement,
+    frame: Bounds<Points>,
+) -> (Placement, Bounds<Points>) {
+    let mut f = frame;
+    let (ax, ay) = (anchor.origin.x.0, anchor.origin.y.0);
+    let (aw, ah) = (anchor.size.width.0, anchor.size.height.0);
+    let (fw, fh) = (frame.size.width.0, frame.size.height.0);
+    let (fx, fy) = (frame.origin.x.0, frame.origin.y.0);
+    let side = match placement {
+        Placement::Bottom => {
+            f.origin.y = px(ay - (fy - (ay + ah)) - fh);
+            Placement::Top
+        }
+        Placement::Top => {
+            f.origin.y = px(ay + ah + (ay - (fy + fh)));
+            Placement::Bottom
+        }
+        Placement::Right => {
+            f.origin.x = px(ax - (fx - (ax + aw)) - fw);
+            Placement::Left
+        }
+        Placement::Left => {
+            f.origin.x = px(ax + aw + (ax - (fx + fw)));
+            Placement::Right
+        }
+    };
+    (side, f)
 }
 
 /// The room around overlay `s`'s frame its popup has on each axis: its
@@ -406,7 +497,49 @@ fn margin(s: &crate::view::ViewState) -> (f32, f32) {
             y = y.max(b.offset_y.0.abs() + reach);
         }
     }
-    ((x + MOTION_ROOM).ceil(), (y + MOTION_ROOM).ceil())
+    // The same on both axes: the popover's shadow (`shadow_class`) is.
+    let m = (x.max(y) + MOTION_ROOM).ceil();
+    (m, m)
+}
+
+/// Tells GTK, and through it the compositor, that the room `m` round a
+/// popup's frame is shadow: GTK takes a popover's shadow from its contents'
+/// `box-shadow` (its window geometry on Wayland, the rectangle an X11 popup
+/// is kept on screen by), and the room the painter draws the overlay's own
+/// shadow in is not one. Without it the compositor placed the whole
+/// surface: a menu whose shadow reached past the screen's edge slid in by
+/// it, its frame away from its trigger's start (Noop's account menu, at the
+/// left of the screen, went 44 points right of its trigger).
+///
+/// The contents take a see-through shadow `m` wide (GTK puts them, and the
+/// painter in them, `m` in from the surface's edges) and do not clip, so the
+/// painter draws the overlay's shadow in that room.
+fn shadow_class(popover: &gtk::Popover, m: i32) {
+    for class in popover.css_classes() {
+        if class.starts_with("nsh-popup-shadow-") {
+            popover.remove_css_class(&class);
+        }
+    }
+    let class = format!("nsh-popup-shadow-{m}");
+    let new = SHADOWS.with_borrow_mut(|s| {
+        let new = !s.contains(&m);
+        if new {
+            s.push(m);
+        }
+        new
+    });
+    if new {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&format!(
+            "popover.{class} > contents {{ box-shadow: 0 0 0 {m}px transparent; }}"
+        ));
+        gtk::style_context_add_provider_for_display(
+            &popover.display(),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 3,
+        );
+    }
+    popover.add_css_class(&class);
 }
 
 /// The compositor placed `popup`: where its overlay went (the side it
@@ -438,11 +571,10 @@ fn placed(popup: &Popup) {
     else {
         return;
     };
-    let (mx, my) = popup.margin.get();
-    let x =
-        gdk_popup.position_x() as f32 + px_ as f32 + painter_at.x() + mx - nx as f32 - root_at.x();
-    let y =
-        gdk_popup.position_y() as f32 + py_ as f32 + painter_at.y() + my - ny as f32 - root_at.y();
+    // The painter is the frame, the shadow's width in from the surface's
+    // start.
+    let x = gdk_popup.position_x() as f32 + px_ as f32 + painter_at.x() - nx as f32 - root_at.x();
+    let y = gdk_popup.position_y() as f32 + py_ as f32 + painter_at.y() - ny as f32 - root_at.y();
     let side = |g: gdk::Gravity, vertical: bool| {
         use gdk::Gravity as G;
         match vertical {
@@ -461,13 +593,20 @@ fn placed(popup: &Popup) {
     let origin = point(px(x.round()), px(y.round()));
     // The compositor shrinks a popup the screen has no room for
     // (`resize_x`, `resize_y`): the frame's share of what it gave is the
-    // overlay's room there. The popover lays the painter out from the
-    // surface's start whichever side was cut, so the frame keeps what is
-    // past its start: a cut that takes only the margin on one side (a
-    // shadow reaching past the screen's edge) leaves the frame whole, and
-    // counting both margins would shrink the overlay again on every
-    // configure.
+    // overlay's room there. The compositor cuts the frame (the shadow is
+    // not its to cut) and GTK keeps the shadow on both sides, so the frame
+    // is what the surface has past the painter's start, less the shadow on
+    // the far side.
+    // Flipped with part of the gap in the offset: the gap is wrong on this
+    // side, so it is asked for this side instead.
+    if placement != popup.asked.get() && popup.rest.get() && popup.flipped.get().is_none() {
+        popup.flipped.set(Some(placement));
+        popup.request.set(None);
+        place(popup);
+        return;
+    }
     let frame = view.state().frame;
+    let (mx, my) = popup.margin.get();
     let shown = size(
         px(room(
             gdk_surface.width() as f32,
@@ -491,8 +630,8 @@ fn placed(popup: &Popup) {
     }
     // The shadow lets the pointer through: only the frame takes it.
     let rect = cairo::RectangleInt::new(
-        (px_ as f32 + painter_at.x() + mx).round() as i32,
-        (py_ as f32 + painter_at.y() + my).round() as i32,
+        (px_ as f32 + painter_at.x()).round() as i32,
+        (py_ as f32 + painter_at.y()).round() as i32,
         frame.size.width.0.ceil() as i32,
         frame.size.height.0.ceil() as i32,
     );
@@ -506,8 +645,9 @@ fn placed(popup: &Popup) {
     });
 }
 
-/// The length of an overlay's frame (`frame` long, `margin` past the
-/// painter's start at `painter_at`) a popup surface `surface` long shows.
+/// The length of an overlay's frame (`frame` long, starting at the
+/// painter's start `painter_at`, `margin` of shadow past its end) a popup
+/// surface `surface` long shows.
 fn room(surface: f32, painter_at: f32, margin: f32, frame: f32) -> f32 {
     (surface - painter_at - margin).min(frame)
 }
@@ -557,6 +697,19 @@ pub(crate) fn root_point(root: &NshView, event: &gdk::Event) -> Option<(f32, f32
     )?;
     let (ox, oy) = popup.painter.offset();
     Some((p.x() - ox, p.y() - oy))
+}
+
+/// Whether `event` happened on the popup of one of `root`'s overlays (not
+/// on its window, nor on another popover such as a hosted widget's list).
+pub(crate) fn on_popup_of(root: &NshView, event: &gdk::Event) -> bool {
+    let Some(target) = event.surface() else {
+        return false;
+    };
+    OPEN.with_borrow(|o| {
+        o.iter().any(|p| {
+            p.popover.surface().as_ref() == Some(&target) && p.root.upgrade().as_ref() == Some(root)
+        })
+    })
 }
 
 /// Whether any popup is open on this thread: the root views' drawing
@@ -733,19 +886,17 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_in_the_margin_leaves_the_frame_its_room() {
-        // A 44-point menu with 66 points of shadow round it, its surface
-        // 13 short where the shadow reached past the screen's edge: the
-        // frame is whole, so the overlay keeps its room (it shrank by 13
-        // on every configure when both margins were taken off).
-        assert_eq!(room(163.0, 0.0, 66.0, 44.0), 44.0);
-        assert_eq!(room(176.0, 0.0, 66.0, 44.0), 44.0);
+    fn a_whole_frame_keeps_its_room() {
+        // A 44-point menu with 66 points of shadow on each side, the
+        // painter 66 in: the surface is the frame and both shadows.
+        assert_eq!(room(176.0, 66.0, 66.0, 44.0), 44.0);
     }
 
     #[test]
-    fn a_cut_past_the_margin_takes_from_the_frame() {
-        // 300 points of menu where the screen has room for 200 of surface.
-        assert_eq!(room(200.0, 0.0, 66.0, 300.0), 134.0);
+    fn a_frame_the_compositor_cut_takes_what_is_left() {
+        // 300 points of menu the compositor cut to 200 of frame: GTK keeps
+        // the 66 of shadow on both sides of it.
+        assert_eq!(room(332.0, 66.0, 66.0, 300.0), 200.0);
     }
 
     #[test]
@@ -754,21 +905,75 @@ mod tests {
         // with 20 of room around it.
         let anchor = rect(100.0, 50.0, 80.0, 30.0);
         let frame = rect(100.0, 88.0, 120.0, 60.0);
-        let (r, o) = layout(anchor, Placement::Bottom, frame, (20.0, 20.0));
-        // The popup's top (68) is the rectangle's bottom: grown by the gap
-        // less the margin (it reaches 12 over the trigger).
-        assert_eq!((r.x(), r.y(), r.width(), r.height()), (100, 50, 80, 18));
-        assert_eq!(o, (-20, 0));
-        // Above: the popup's bottom (50 - 8 + 20 = 62) is the rectangle's
-        // top.
+        let (r, o, rest) = layout(anchor, Placement::Bottom, frame, (20.0, 20.0));
+        // The rectangle is the trigger less 12 (20 of margin, 8 of gap) at
+        // both ends: the popup's top (68) is its bottom, and flipped the
+        // popup's bottom is its top (62), the menu's 8 above the trigger.
+        assert_eq!((r.x(), r.y(), r.width(), r.height()), (100, 62, 80, 6));
+        assert_eq!((o, rest), ((-20, 0), false));
+        // Asked above: the same rectangle.
         let frame = rect(100.0, -18.0, 120.0, 60.0);
-        let (r, o) = layout(anchor, Placement::Top, frame, (20.0, 20.0));
-        assert_eq!((r.y(), r.y() + r.height()), (62, 80));
+        let (r, o, _) = layout(anchor, Placement::Top, frame, (20.0, 20.0));
+        assert_eq!((r.y(), r.y() + r.height()), (62, 68));
         assert_eq!(o, (-20, 0));
         // Beside, at the trigger's top.
         let frame = rect(184.0, 50.0, 120.0, 60.0);
-        let (r, o) = layout(anchor, Placement::Right, frame, (10.0, 10.0));
-        assert_eq!((r.x(), r.x() + r.width()), (100, 174));
+        let (r, o, _) = layout(anchor, Placement::Right, frame, (10.0, 10.0));
+        assert_eq!((r.x(), r.x() + r.width()), (106, 174));
         assert_eq!(o, (0, -10));
+    }
+
+    #[test]
+    fn a_popup_starts_at_its_frame_not_its_shadow() {
+        // Noop's account menu: a trigger at the window's left, 10 in, the
+        // menu above it at its start with 57 of shadow room. The room is
+        // the popup's shadow to the compositor, so the rectangle and offset
+        // are the frame's own: the popover starts on the trigger's start,
+        // not 57 left of it, where a compositor slid it back on screen and
+        // the menu went right of its trigger.
+        let anchor = rect(10.0, 754.0, 268.0, 36.0);
+        for (align_x, width) in [(10.0, 266.0), (12.0, 264.0), (-30.0, 340.0)] {
+            let frame = rect(align_x, 520.0, width, 228.0);
+            let (r, o, rest) = frame_rect(anchor, Placement::Top, frame);
+            assert!(!rest);
+            assert_eq!(r.x() + o.0, align_x as i32);
+            assert_eq!(r.y() - o.1, 748);
+        }
+    }
+
+    #[test]
+    fn a_flipped_menu_keeps_its_gap_from_the_trigger() {
+        // A 36-point trigger at the window's bottom, the menu 6 below it
+        // with 20 of room around it. The compositor puts a flipped popup's
+        // bottom at the rectangle's top: the menu's bottom must be 6 above
+        // the trigger, not the margin above it.
+        let anchor = rect(8.0, 800.0, 200.0, 36.0);
+        let frame = rect(8.0, 842.0, 220.0, 180.0);
+        let m = 20.0;
+        let (r, o, rest) = layout(anchor, Placement::Bottom, frame, (m, m));
+        assert!(!rest);
+        assert_eq!((r.y() + r.height() + o.1) as f32 + m, 842.0);
+        assert_eq!((r.y() + o.1) as f32 - m, 794.0);
+    }
+
+    #[test]
+    fn a_short_trigger_puts_the_rest_in_the_offset_and_asks_the_other_side() {
+        // Noop's account menu: a 36-point trigger, 6 of gap, 37 of shadow
+        // room. The rectangle keeps a point, the rest goes in the offset
+        // (right below), and the flipped side is asked for itself.
+        let anchor = rect(8.0, 800.0, 200.0, 36.0);
+        let frame = rect(8.0, 842.0, 220.0, 180.0);
+        let m = 37.0;
+        let (r, o, rest) = layout(anchor, Placement::Bottom, frame, (m, m));
+        assert!(rest);
+        assert_eq!((r.y() + r.height() + o.1) as f32 + m, 842.0);
+        let (side, f) = mirror(anchor, Placement::Bottom, frame);
+        assert_eq!(side, Placement::Top);
+        assert_eq!(f.origin.y.0 + f.size.height.0, 794.0);
+        let (r, o, _) = layout(anchor, side, f, (m, m));
+        assert_eq!((r.y() + o.1) as f32 - m, 794.0);
+        // And back.
+        let (side, f) = mirror(anchor, side, f);
+        assert_eq!((side, f.origin.y.0), (Placement::Bottom, 842.0));
     }
 }

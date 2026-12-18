@@ -19,7 +19,12 @@
 
 mod attachments;
 pub mod bridge;
+#[cfg(not(target_os = "ios"))]
+mod dictation_unavailable;
 mod identity;
+#[cfg(target_os = "ios")]
+mod launch;
+mod media;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
 
@@ -31,7 +36,11 @@ pub fn ios_bundle() -> Bundle {
     let mut caps = Capabilities::default();
     caps.clipboard = true;
     caps.picker = true;
+    caps.share = true;
+    caps.speech = true;
     caps.status_bar = true;
+    caps.notifications = true;
+    caps.application = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
     caps.open_url = Some(open_url);
@@ -51,7 +60,12 @@ fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Regist
     vec![
         nsh_base::registry(),
         nsh_system_controls::registry(),
+        nsh_extra::registry(),
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
+        #[cfg(target_os = "ios")]
+        bridge::dictation::registry(bridge),
+        #[cfg(not(target_os = "ios"))]
+        dictation_unavailable::registry(),
     ]
 }
 
@@ -98,19 +112,12 @@ pub fn run() {
                 .join("Maka")
         });
     let host = HostChannel::new();
-    let bridge = runtime
-        .block_on(bridge::HostBridge::attach(
-            host.clone(),
-            support_dir.clone(),
-            runtime.handle().clone(),
-        ))
-        .expect("start iOS Host bridge");
-    if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
-        bridge.queue_onboarding_uri(uri);
-    }
-    nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
+    bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
+        launch::register(components);
+        bridge::preview::register(components);
         scanner::register(components);
+        components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(
@@ -121,5 +128,172 @@ pub fn run() {
             support_dir: Some(support_dir),
             ..AppOptions::default()
         },
+    );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use nsh_testing::DialogAnswer;
+    use serde_json::json;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new("tests/shareReply.tsx"),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut bundle = ios_bundle();
+    let caps = bundle.policy.declared.as_ref().unwrap();
+    assert!(caps.fs.read.is_empty());
+    assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    let mut app = nsh_testing::Headless::start(EngineConfig {
+        ui_sets: ui_sets(None),
+        ..EngineConfig::new(bundle)
+    })
+    .unwrap();
+    app.wait_for("text:ready").unwrap();
+    app.set_clipboard(Some("sentinel".into()));
+    let fake = "nsh-extra/share";
+    let reply = "role:button[Share or export full reply…]";
+    let image = "Preview full reply as image";
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(reply).unwrap();
+    app.wait_for("text:closed 1").unwrap();
+    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), json!([]));
+
+    // Inspect each document while the system owns the sheet. Opening the
+    // next sheet dismisses the previous one in NSH's fake.
+    app.call_fake(fake, "hold", &[]).unwrap();
+    let plain = "Hello world\n\nlabel\n\nSummary\n\n完毕";
+    let batch = "role:button[Batch]";
+    let mut paths = Vec::new();
+    for (button, action, name, expected) in [
+        (
+            batch,
+            "Export Markdown (.md)",
+            "message.md",
+            "```\na*b\n- user\n  2) next\n```\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+        ),
+        (
+            reply,
+            "Export Markdown (.md)",
+            "message.md",
+            "**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+        ),
+        (reply, "Export plain text (.txt)", "message.txt", plain),
+        (
+            "role:button[Selection]",
+            "Export plain text (.txt)",
+            "message.txt",
+            "world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===",
+        ),
+        (
+            "role:button[Selection]",
+            "Export Markdown (.md)",
+            "message.md",
+            "```\nworld\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===\n```",
+        ),
+    ] {
+        app.on_dialog(move |dialog| {
+            assert!(dialog.sheet);
+            assert_eq!(
+                dialog.buttons.iter().any(|b| b.text == image),
+                button == reply
+            );
+            DialogAnswer::Press(action.into())
+        });
+        app.press(button).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let path = loop {
+            let shares = app.call_fake(fake, "shares", &[]).unwrap();
+            let request = &shares[paths.len()];
+            if let Some(path) = request["files"][0].as_str() {
+                assert_eq!(
+                    request,
+                    &json!({"title":null,"text":null,"url":null,"files":[path],"anchored":false})
+                );
+                break Path::new(path).to_owned();
+            }
+            assert!(Instant::now() < deadline, "No file for {action}: {shares}");
+            app.wait(Duration::from_millis(10)).unwrap();
+        };
+        assert_eq!(path.file_name().unwrap(), name);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        paths.push(path);
+    }
+    app.call_fake(fake, "answer", &[json!({"action":"dismissed"})])
+        .unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
+    app.press(reply).unwrap();
+    app.wait_for("text:closed 7").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
+    let shares = app.call_fake(fake, "shares", &[]).unwrap();
+    assert_eq!(
+        shares[5],
+        json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
+    );
+    for path in paths {
+        assert!(!path.parent().unwrap().try_exists().unwrap());
+    }
+
+    app.on_dialog(move |dialog| {
+        assert!(!dialog.buttons.iter().any(|b| b.text == image));
+        DialogAnswer::Dismiss
+    });
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 8: 2").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 9: 2").unwrap();
+    let shares = app.call_fake(fake, "shares", &[]).unwrap();
+    assert_eq!(
+        shares[6]["text"],
+        format!("a*b\n- user\n  2) next\n\n{plain}")
+    );
+
+    app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 10: 2").unwrap();
+    app.call_fake(fake, "answer", &[json!({"action":"shared"})])
+        .unwrap();
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 11: done").unwrap();
+
+    let before_preview = app.call_fake(fake, "shares", &[]).unwrap();
+    app.on_dialog(move |_| DialogAnswer::Press(image.into()));
+    app.press(reply).unwrap();
+    app.wait_for("text:Preview 1: Hello world label Summary 完毕")
+        .unwrap();
+    app.press("role:button[Single pick]").unwrap();
+    app.wait_for("text:Preview 2: Hello world label Summary 完毕")
+        .unwrap();
+    app.wait_for("text:picked: 1").unwrap();
+    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), before_preview);
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
+
+    app.press("role:button[Clear]").unwrap();
+    app.wait_for("text:0 selected").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(batch).unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.press("role:button[Copy]").unwrap();
+    app.wait_for_gone("role:button[Copy]", Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some(format!("a*b\n- user\n  2) next\n\n{plain}").as_str())
     );
 }

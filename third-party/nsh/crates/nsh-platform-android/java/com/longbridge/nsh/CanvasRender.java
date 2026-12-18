@@ -72,7 +72,11 @@ final class CanvasRender {
             byte[] result = bytes;
             int kind = failure;
             String message = error;
-            mounter.host.post(() -> mounter.canvasImage(id, result, kind, message));
+            // The host view may have detached while the worker painted.
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                painter.keepImages(java.util.Collections.emptyList());
+                mounter.canvasImage(id, result, kind, message);
+            });
         });
         // Each image once, failed ones left out (the drawing skips them, as a canvas skips images not loaded).
         java.util.LinkedHashSet<String> wanted = new java.util.LinkedHashSet<>(uris);
@@ -85,14 +89,14 @@ final class CanvasRender {
             // At their natural size, as a canvas on screen loads them.
             Images.Image cached = mounter.images.request(uri, 0, 0, (image, failure) -> {
                 if (image != null) {
-                    painter.images.put(uri, image);
+                    painter.putImage(uri, image);
                 } else {
                     android.util.Log.w("nsh", "offscreen canvas image failed: " + failure);
                 }
                 if (--waiting[0] == 0) job.run();
             });
             if (cached != null) {
-                painter.images.put(uri, cached);
+                painter.putImage(uri, cached);
                 if (--waiting[0] == 0) job.run();
             }
         }

@@ -18,7 +18,11 @@
  */
 
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
-import { host, platform, signal, Storage, View, type JSX } from 'nsh';
+import { cleanup, host, platform, signal, Storage, View, type JSX } from 'nsh';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
 import {
   SettingsBody,
   SettingsButton,
@@ -93,6 +97,16 @@ export function createSettings(): ScreenshotSettings {
     },
     (reason) => failure.set(reason),
   );
+  const stopExternal = subscribeQuickToolsExternalApply((next) => {
+    changed = true;
+    current.set({
+      ...current(),
+      color: next.screenshot.color,
+      size: next.screenshot.size,
+      pictureBoxes: next.screenshot.pictureBoxes,
+    });
+  });
+  cleanup(stopExternal);
   let saving: Promise<void> = Promise.resolve();
   return {
     current,
@@ -102,8 +116,13 @@ export function createSettings(): ScreenshotSettings {
       const next = { ...current(), ...patch };
       current.set(next);
       const value = JSON.stringify(next);
+      const touchedWhitelisted =
+        patch.color !== undefined || patch.size !== undefined || patch.pictureBoxes !== undefined;
       saving = saving
-        .then(() => Storage.setItem(KEY, value))
+        .then(async () => {
+          await Storage.setItem(KEY, value);
+          if (touchedWhitelisted) notifyQuickToolsLocalChange('screenshot');
+        })
         .catch((reason) => failure.set(reason));
     },
   };

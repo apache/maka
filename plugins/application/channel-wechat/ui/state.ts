@@ -23,6 +23,7 @@ import { pairingQr } from '../../../../products/maka/workbench/app/pairingQr';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   DEFAULT_ILINK_BASE_URL,
+  ILINK_CONTEXT_EXPIRED_DETAIL,
   WECHAT_CHANNEL_KIND,
   WECHAT_PACKAGE_ID,
   type AccountProfilesOutput,
@@ -39,6 +40,7 @@ export interface WechatPairingRecord {
   readonly decision: PairingDecision;
   readonly generation: number;
   readonly replyDelivered: boolean;
+  readonly proactiveEnabled: boolean;
   readonly updatedAt: number;
 }
 
@@ -123,6 +125,44 @@ export function accountBotId(
   if (live) return live;
   const cfgBotId = typeof account.config?.botId === 'string' ? account.config.botId.trim() : '';
   return cfgBotId || null;
+}
+
+export type AccountStatusTone = 'success' | 'warning' | 'danger' | 'secondary' | 'muted';
+
+export interface AccountStatusDisplay {
+  readonly key: WechatMessageKey;
+  readonly params?: Record<string, string | number>;
+  readonly tone: AccountStatusTone;
+}
+
+export function accountStatusDisplay(account: WechatChannelAccount): AccountStatusDisplay {
+  if (!account.enabled) {
+    return { key: 'status.disabled', tone: 'muted' };
+  }
+  switch (account.status) {
+    case 'connected':
+      if (account.statusDetail === ILINK_CONTEXT_EXPIRED_DETAIL) {
+        return { key: 'status.context_expired', tone: 'warning' };
+      }
+      return { key: 'status.connected', tone: 'success' };
+    case 'connecting':
+      return { key: 'status.connecting', tone: 'secondary' };
+    case 'reconnecting':
+      return { key: 'status.reconnecting', tone: 'secondary' };
+    case 'session_expired':
+      return { key: 'status.session_expired', tone: 'danger' };
+    case 'awaiting_login':
+      return { key: 'status.awaiting_login', tone: 'secondary' };
+    case 'stopped':
+      return {
+        key: account.credentialConfigured ? 'status.stopped' : 'status.awaiting_login',
+        tone: 'muted',
+      };
+    case 'error':
+      return { key: 'status.error', tone: 'danger' };
+    default:
+      return { key: 'status.unknown', params: { status: account.status }, tone: 'secondary' };
+  }
 }
 
 export function accountDisplayLabel(
@@ -669,6 +709,34 @@ export function createWechatSettingsStore(
     }
   };
 
+  const setPairingProactive = async (
+    account: WechatChannelAccount,
+    pairing: WechatPairingRecord,
+    enabled: boolean,
+  ): Promise<void> => {
+    if (busy() || disposed || pairing.decision !== 'approved') return;
+    clearError();
+    busy.set(true);
+    try {
+      const res = await mutateSettings<ChannelUpdated>('channelPair', {
+        id: account.id,
+        expectedRevision: account.revision,
+        conversationId: pairing.conversationId,
+        senderId: pairing.senderId,
+        decision: 'approved',
+        proactiveEnabled: enabled,
+      });
+      if (res.kind !== 'applied') {
+        errorKey.set(res.kind === 'conflict' ? 'error.conflict' : 'error.pairFailed');
+      }
+      await load(true);
+    } catch {
+      if (!disposed) errorKey.set('error.pairFailed');
+    } finally {
+      if (!disposed) busy.set(false);
+    }
+  };
+
   const copyQrLink = async (link: string): Promise<void> => {
     try {
       await Clipboard.writeText(link);
@@ -831,6 +899,7 @@ export function createWechatSettingsStore(
     toggleAccountEnabled,
     removeAccount,
     decidePairing,
+    setPairingProactive,
     copyQrLink,
     mount,
     unmount,

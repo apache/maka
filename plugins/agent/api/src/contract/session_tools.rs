@@ -41,6 +41,8 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSummary")]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub host_capabilities: super::HostCapabilities,
     pub id: String,
     pub kind: SessionKind,
     pub title: String,
@@ -89,6 +91,7 @@ impl From<Session> for SessionSummary {
             backend: session.backend,
             has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
+            host_capabilities: session.host_capabilities,
             labels: session.labels,
             pinned: session.pinned,
             archived: session.archived,
@@ -230,6 +233,20 @@ pub struct SessionReadInput {
     pub row: Option<SessionRowLookup>,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionAttachmentEntry")]
+pub struct SessionAttachmentEntry {
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: AttachmentKind,
+    /// Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionRunOverview")]
@@ -244,6 +261,9 @@ pub struct SessionRunOverview {
     pub reply_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
+    /// Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionAttachmentEntry>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -279,6 +299,8 @@ pub struct AgentTranscriptEntry {
     pub total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_citation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SessionAttachmentEntry>,
     pub text: String,
 }
 
@@ -443,6 +465,12 @@ pub struct SessionForkFrom {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
+    /// Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+    #[serde(
+        default = "super::HostCapabilities::all",
+        skip_serializing_if = "super::HostCapabilities::is_all"
+    )]
+    pub host_capabilities: super::HostCapabilities,
     /// Root that will own the new Session. Workspace paths are resolved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_root: Option<String>,

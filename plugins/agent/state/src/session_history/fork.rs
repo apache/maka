@@ -19,15 +19,18 @@
 
 use super::*;
 use crate::store::invalid;
-use maka_agent_facts::session::ForkPosition;
+use maka_agent_facts::{cells::CellView, session::ForkPosition};
 use maka_plugin_core::operation::OperationCleanup;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
 
+pub(crate) const FORK_ADMITTED_RUNS_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence";
+pub(crate) const FORK_RUN_END_SQL: &str = "SELECT max(f.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence JOIN agent_session_history h ON h.sequence=f.sequence WHERE f.run=? AND h.namespace_id=? AND h.kind<>?";
+pub(crate) const FORK_VALIDATE_BASELINE_SQL: &str = "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')";
+
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        self.data
-            .query(ForkCut(self.namespace.clone(), position))
+        self.query_hot(ForkCut(self.namespace.clone(), position))
             .await
     }
 }
@@ -95,14 +98,9 @@ pub(in crate::session_history) fn ranges(
     else {
         return Ok(vec![]);
     };
-    let mut statement = c.prepare_cached(
-        "SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' ORDER BY sequence",
-    )?;
+    let mut statement = c.prepare_cached(FORK_ADMITTED_RUNS_SQL)?;
     let mut rows = statement.query(params![namespace_id])?;
-    let mut last = c.prepare_cached(
-        "SELECT max(sequence) FROM agent_session_history INDEXED BY agent_session_history_run
-         WHERE run=? AND namespace_id=? AND kind<>?",
-    )?;
+    let mut last = c.prepare_cached(FORK_RUN_END_SQL)?;
     let mut ranges = vec![];
     while let Some(row) = rows.next()? {
         let run = sql::identity(row.get(0)?)?;
@@ -174,16 +172,17 @@ fn validate_ranges(
                     || attempt.cleanup != OperationCleanup::Confirmed
             })
             || view.tools.values().any(crate::fold::tool_pending)
-            || view.cells.values().any(|cell| match view.terminal {
-                Some(Terminal::Completed) => cell.settlement_pending(),
-                _ => cell.pending(),
-            })
+            || view
+                .cells
+                .values()
+                .any(|cell| cell_blocks_fork(cell, view.terminal.as_ref()))
             || view.external.as_ref().is_some_and(|task| {
-                (task.closed.is_none()
-                    && !view.closed_native_process()
-                    && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
-                    || task.cleanup != OperationCleanup::Confirmed
-                    || task.effects.values().any(|effect| effect.unsettled())
+                task.admitted
+                    && ((task.closed.is_none()
+                        && !view.closed_native_process()
+                        && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
+                        || task.cleanup != OperationCleanup::Confirmed
+                        || task.effects.values().any(|effect| effect.unsettled()))
             })
         {
             return Err(invalid(
@@ -192,6 +191,14 @@ fn validate_ranges(
         }
     }
     Ok(())
+}
+
+fn cell_blocks_fork(cell: &CellView, terminal: Option<&Terminal>) -> bool {
+    match terminal {
+        Some(Terminal::Cancelled | Terminal::Failed) => cell.has_unsettled_effects(),
+        Some(Terminal::Completed) => cell.settlement_pending(),
+        None => true,
+    }
 }
 
 pub struct GuardedFork<S> {
@@ -242,12 +249,16 @@ impl<S: Statement> Statement for GuardedFork<S> {
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(c)?;
+        let owner = serde_json::to_string(&self.history.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.history.session)?;
         if let Some(marker) = self.baseline {
             validate_baseline(c, &self.history, &self.cut, marker)?;
         } else {
             validate_current(c, &self.history, &self.cut)?;
         }
-        self.statement.execute(c)
+        let mut prepared = self.statement.execute(c)?;
+        prepared.changed |= thawed;
+        Ok(prepared)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)
@@ -291,11 +302,96 @@ pub(in crate::session_history) fn validate_baseline(
     else {
         return Err(rusqlite::Error::QueryReturnedNoRows.into());
     };
-    let through=c.query_row("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND run=? AND kind='run_terminated'",params![namespace_id,marker.to_string()],|row|sql::read_u64(row,0))?;
+    let through = c.query_row(
+        FORK_VALIDATE_BASELINE_SQL,
+        params![namespace_id, marker.to_string()],
+        |row| sql::read_u64(row, 0),
+    )?;
     if through != cut.through_sequence {
         return Err(invalid(
             "fork baseline guard is not its actual complete marker fence",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        cells::{CellEvent, CellOwner},
+        tool_call::ToolSettlement,
+        tools::ToolSemantics,
+    };
+
+    #[test]
+    fn interrupted_cell_needs_a_known_child_outcome_but_no_delivery_to_a_stopped_model() {
+        let owner = CellOwner::Agent {
+            link: AgentStepLink {
+                run: RunId::new(),
+                step: StepId::new(),
+                attempt: ModelAttemptId::new(),
+            },
+            call: "call".into(),
+        };
+        let cell = owner.cell_id().unwrap();
+        let content = crate::ContentBlob::json(&"value").unwrap();
+        let evidence = || content.reference().clone();
+        let mut view = CellView::started(&CellEvent::Started {
+            cell,
+            owner,
+            source: evidence(),
+        })
+        .unwrap();
+        assert!(cell_blocks_fork(&view, None));
+        view.apply(&CellEvent::VmCleanupUnconfirmed {
+            cell,
+            binding: None,
+            diagnostic: "unconfirmed".into(),
+        })
+        .unwrap();
+        assert!(cell_blocks_fork(&view, Some(&Terminal::Cancelled)));
+        let operation = uuid::Uuid::new_v4();
+        view.apply(&CellEvent::ChildPrepared {
+            cell,
+            operation,
+            name: "Read".into(),
+            semantics: ToolSemantics::Parallel,
+            input: evidence(),
+            resources: vec![],
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildAdmitted { cell, operation })
+            .unwrap();
+        view.apply(&CellEvent::Interrupted {
+            cell,
+            report: evidence(),
+        })
+        .unwrap();
+        for settlement in [ToolSettlement::Unknown, ToolSettlement::Returned] {
+            view.apply(&CellEvent::LocalChildReturned {
+                cell,
+                operation,
+                result: evidence(),
+                is_error: false,
+                settlement,
+            })
+            .unwrap();
+            assert!(view.pending());
+            for terminal in [Terminal::Cancelled, Terminal::Failed] {
+                assert_eq!(
+                    cell_blocks_fork(&view, Some(&terminal)),
+                    settlement == ToolSettlement::Unknown
+                );
+            }
+        }
+        view.apply(&CellEvent::FinalNotificationQueued {
+            cell,
+            notification: FactId::new(),
+            content: evidence(),
+        })
+        .unwrap();
+        assert!(view.pending());
+        assert!(!cell_blocks_fork(&view, Some(&Terminal::Cancelled)));
+    }
 }

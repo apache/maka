@@ -90,6 +90,20 @@ fn the_shorthand_puts_the_family_before_the_system_stack() {
         ..style(None)
     };
     assert!(css_font(&italic).starts_with("italic 700 14px "));
+    let caps = ResolvedTextStyle {
+        font_variant: nsh_core::FontVariant(nsh_core::FontVariant::SMALL_CAPS),
+        ..italic
+    };
+    assert!(css_font(&caps).starts_with("italic small-caps 700 14px "));
+    // An explicit smcp setting must not also request synthetic small caps.
+    for value in [0, 1] {
+        let explicit = ResolvedTextStyle {
+            font_feature_settings: nsh_core::FontFeatureSettings::new(&[(*b"smcp", value)])
+                .unwrap(),
+            ..caps
+        };
+        assert!(css_font(&explicit).starts_with("italic 700 14px "));
+    }
     assert_eq!(css_font(&style(Some(" "))), system);
 }
 

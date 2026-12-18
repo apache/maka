@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import { safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -31,6 +31,7 @@ import {
   hostById,
   hostCheckMessage,
   hostConnectionState,
+  hostConnectionErrorDetail,
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
@@ -40,10 +41,10 @@ import {
   removeSavedHost,
   retrySavedHostNow,
   renameSavedHost,
-  showToast,
 } from '../../state/hostPool';
+import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
-import { spacing, type } from '../../theme/tokens';
+import { type } from '../../theme/tokens';
 import {
   ActionButton,
   BannerNotice,
@@ -57,6 +58,7 @@ import {
 export function DeviceDetailScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenNotes: (rootId: string) => void;
   settings?: JSX.Element;
 }) {
   const insets = safeAreaInsets();
@@ -80,7 +82,9 @@ export function DeviceDetailScreen(props: {
   const reconnecting = () => hostReconnectNotice(props.rootId);
   const connectionError = () => {
     const state = connState();
-    return state.status === 'error' && !reconnecting() ? state.error : undefined;
+    return state.status === 'error' && !reconnecting()
+      ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+      : undefined;
   };
 
   const subtitle = () => {
@@ -95,12 +99,9 @@ export function DeviceDetailScreen(props: {
       .filter(Boolean)
       .join(' · ');
   };
-  const copyText = (value: string, label: string) => {
-    if (!value) return;
-    hapticSelection();
-    void Clipboard.writeText(value);
-    showToast(tr('{label} copied', { label }));
-  };
+  const copy = createTextCopy();
+  const copyText = (value: string, label: string) =>
+    void copy(value, tr('{label} copied', { label }));
 
   const handleConnect = async (withRelayToken = false) => {
     busy.set(true);
@@ -180,6 +181,8 @@ export function DeviceDetailScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 20,
             paddingBottom: Math.max(insets().bottom, 20) + 28,
@@ -382,6 +385,19 @@ export function DeviceDetailScreen(props: {
               </If>
             </InsetGroup>
 
+            <If when={conn()?.endpoints.includes('notes')}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Notes')}
+                  value={tr('Read-only')}
+                  chevron
+                  onPress={() => {
+                    const current = conn();
+                    if (current) props.onOpenNotes(current.rootId);
+                  }}
+                />
+              </InsetGroup>
+            </If>
             {props.settings}
             {/* Diagnostics (collapsed by default on Settings detail) */}
             <InsetGroup header={tr('Diagnostics')}>

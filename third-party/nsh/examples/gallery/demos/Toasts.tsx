@@ -63,7 +63,7 @@ export function Toasts() {
           updateToast("upload", { kind: "error", title: "Upload failed", description: `${done - 1} of ${photos} uploaded`, action: "Retry", duration: 8000 });
           return;
         }
-        // Dismissed (its cross, a swipe, back): the upload stops.
+        // Dismissed (its cross, a swipe, Escape): the upload stops.
         if (!updateToast("upload", { description: `${done} of ${photos}`, progress: done / photos })) return log("upload cancelled");
         if (done < photos) setTimeout(step, 700);
         else setTimeout(() => updateToast("upload", { kind: "success", title: `${photos} photos uploaded`, description: "Added to Trip photos", action: "View", duration: 4000 }), 300);

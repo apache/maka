@@ -362,28 +362,17 @@ impl PickedFile {
 /// The size in pixels the header of an image's bytes says (before any
 /// orientation), `None` when they are no image it knows.
 pub fn image_size(bytes: &[u8]) -> Option<Size<DevicePixels>> {
-    let size = imagesize::blob_size(bytes).ok()?;
+    let (width, height) = crate::image::header::blob_size(bytes)?;
     Some(Size::new(
-        DevicePixels(size.width as i32),
-        DevicePixels(size.height as i32),
+        DevicePixels(width as i32),
+        DevicePixels(height as i32),
     ))
 }
 
 /// The media type an image's bytes start with, if they are a format it
 /// knows.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    use imagesize::ImageType;
-    Some(match imagesize::image_type(bytes).ok()? {
-        ImageType::Jpeg => "image/jpeg",
-        ImageType::Png => "image/png",
-        ImageType::Gif => "image/gif",
-        ImageType::Webp => "image/webp",
-        ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
-        ImageType::Heif(_) => "image/heic",
-        ImageType::Tiff => "image/tiff",
-        ImageType::Bmp => "image/bmp",
-        _ => return None,
-    })
+    crate::image::header::image_mime(bytes)
 }
 
 /// The media type a file's name says (its extension), if it is an image's.

@@ -111,33 +111,29 @@ impl JsValue for RowClass {
 pub(super) fn row_classes(
     rows: impl Fn() -> Rows + 'static,
     class: impl Fn() -> Option<RowClass> + 'static,
-) -> Signal<Option<Arc<[SharedString]>>> {
-    let out = signal(None::<Arc<[SharedString]>>);
-    // A newer run wins over the answers of an older one.
-    let generation = stored(0u64);
-    effect(move || {
-        let (rows, class) = (rows(), class());
-        let run = generation.get() + 1;
-        generation.replace(run);
-        match class {
-            None => out.set(None),
-            Some(RowClass::All(class)) => out.set(Some(vec![class; rows.len()].into())),
-            Some(RowClass::Rust(f)) => out.set(Some((0..rows.len()).map(|i| f(i)).collect())),
-            Some(RowClass::Js(f)) => {
-                let answers: Vec<_> = (0..rows.len())
+) -> Memo<Option<Arc<[SharedString]>>> {
+    super::series::read_rows(
+        rows,
+        class,
+        |class, rows| match class {
+            RowClass::All(class) => Some(vec![class.clone(); rows.len()].into()),
+            RowClass::Rust(f) => Some((0..rows.len()).map(|i| f(i)).collect()),
+            RowClass::Js(_) => None,
+        },
+        |class, rows| {
+            let answers: Vec<_> = match class {
+                RowClass::Js(f) => (0..rows.len())
                     .filter_map(|i| rows.row(i).map(|row| f.call_async((row, i as u32))))
-                    .collect();
-                spawn(async move {
-                    let mut classes = Vec::with_capacity(answers.len());
-                    for answer in answers {
-                        classes.push(answer.await.unwrap_or_default());
-                    }
-                    if generation.get() == run {
-                        out.set(Some(classes.into()));
-                    }
-                });
+                    .collect(),
+                _ => Vec::new(),
+            };
+            async move {
+                let mut classes = Vec::with_capacity(answers.len());
+                for answer in answers {
+                    classes.push(answer.await.unwrap_or_default());
+                }
+                classes.into()
             }
-        }
-    });
-    out
+        },
+    )
 }

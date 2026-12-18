@@ -1,0 +1,20 @@
+---
+import BaseLayout from '../../../layouts/BaseLayout.astro';
+import Nav from '../../../components/Nav.astro';
+import Releases from '../../../components/Releases.astro';
+import SiteFooter from '../../../components/SiteFooter.astro';
+import { url } from '../../../lib/site';
+---
+
+<BaseLayout
+  lang="zh-CN"
+  title="升级指南"
+  description="升级 Native Shell 时要改什么：每个正式版本的 Breaking Changes 及替代写法。"
+  alternates={{ en: '/releases/upgrade', 'zh-CN': '/zh-CN/releases/upgrade' }}
+>
+  <Nav lang="zh-CN" currentPath={Astro.url.pathname} langHref={url('releases/upgrade')} />
+  <main id="main">
+    <Releases lang="zh-CN" upgrade />
+  </main>
+  <SiteFooter lang="zh-CN" />
+</BaseLayout>

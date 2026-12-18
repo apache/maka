@@ -150,20 +150,13 @@ impl Owner {
         {
             return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
         }
-        if let Some(latest) = self
+        if self
             .durable
-            .latest_run(session_id.clone())
+            .latest_run_is_active(session_id.clone())
             .await
             .map_err(|error| error.to_string())?
         {
-            let latest = self
-                .durable
-                .frontier(latest)
-                .await
-                .map_err(|error| error.to_string())?;
-            if latest.terminal.is_none() {
-                return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
-            }
+            return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
         }
         Ok(ContinuationReadiness::Ready {
             source: actual,
@@ -255,6 +248,9 @@ impl Owner {
                 conversation: Default::default(),
                 replay_cache: Default::default(),
                 handoffs: self.prompt_handoffs.clone(),
+                video_view_enabled: basis.allowed_tools.as_deref().is_none_or(|allowed| {
+                    allowed.iter().any(|name| name == super::video_view::NAME)
+                }),
                 preview,
             });
             original_model

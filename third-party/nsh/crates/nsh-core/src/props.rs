@@ -60,6 +60,9 @@ pub enum AccessibilityRole {
     Summary,
     /// An alert.
     Alert,
+    /// A status message: advisory information that is not urgent enough
+    /// to be an [`Alert`](Self::Alert).
+    Status,
     /// A checkbox.
     Checkbox,
     /// A combo box.
@@ -250,6 +253,23 @@ pub struct AccessibilityValue {
     pub now: Option<f32>,
     /// A textual description of the value; wins over the range.
     pub text: Option<Arc<str>>,
+    /// The selection in [`AccessibilityValue::text`], as UTF-16 offsets
+    /// (start, end), of an input that stands for text it does not hold:
+    /// an editor's keyboard sink, whose own text and selection are the
+    /// keyboard's context, not the document. With it the platform reports
+    /// the element as the text box its parent view is (its frame), this
+    /// selection, and [`AccessibilityValue::text_selection_rects`] as the
+    /// bounds of the selected range (nsh#5292).
+    ///
+    /// The editors' channel to the platform inputs, not app API.
+    #[doc(hidden)]
+    pub text_selection: Option<(u32, u32)>,
+    /// Where [`AccessibilityValue::text_selection`] is drawn, relative to
+    /// the element's own origin (the sink moves with the caret and the
+    /// scroll, so scrolling changes neither): the caret's rect for an
+    /// empty selection, else one rect per line of it.
+    #[doc(hidden)]
+    pub text_selection_rects: Arc<[crate::geometry::Bounds<crate::geometry::Points>]>,
 }
 
 /// How changes of an element are announced (Android `accessibilityLiveRegion`).
@@ -315,10 +335,12 @@ pub struct Accessibility {
     /// option, a list's cursor row. Resolved by the core from the element
     /// the app names; `None` when it names none or that element is gone.
     pub active_descendant: Option<crate::NodeId>,
-    /// `accessibilityControls`: the view (its native id) whose content
-    /// this one controls (ARIA's `aria-controls`): a combo box's listbox,
-    /// a tab's panel. Resolved as [`Accessibility::active_descendant`].
-    pub controls: Option<crate::NodeId>,
+    /// `accessibilityControls`: the live views (their native ids) whose
+    /// content this one controls, in declaration order with duplicates
+    /// removed (ARIA's `aria-controls`): a combo box's listbox, a
+    /// disclosure button's direct rows. Resolved as
+    /// [`Accessibility::active_descendant`].
+    pub controls: Vec<crate::NodeId>,
     /// `accessibilityDescribedBy`: the view (its native id) whose text
     /// describes this one (ARIA's `aria-describedby`): a field's error
     /// line. Resolved as [`Accessibility::active_descendant`]; its text is
@@ -428,10 +450,11 @@ pub enum AccessibilityProp {
     /// list's cursor row. Screen readers read it as it changes.
     #[prop(js = "accessibilityActiveDescendant", with = crate::js::host_values::active_descendant, reset = AccessibilityProp::ActiveDescendant(None), ts = "ViewRef | null")]
     ActiveDescendant(Option<crate::element::ElementTarget>),
-    /// `accessibilityControls`: the element whose content this one
-    /// controls (ARIA's `aria-controls`): a combo box's listbox.
-    #[prop(js = "accessibilityControls", with = crate::js::host_values::accessibility_controls, reset = AccessibilityProp::Controls(None), ts = "ViewRef | null")]
-    Controls(Option<crate::element::ElementTarget>),
+    /// `accessibilityControls`: the elements whose content this one
+    /// controls, in declaration order (ARIA's `aria-controls`): a combo
+    /// box's listbox, a disclosure button's direct rows.
+    #[prop(js = "accessibilityControls", with = crate::js::host_values::accessibility_controls, reset = AccessibilityProp::Controls(Vec::new()), ts = "ViewRef | readonly ViewRef[] | null")]
+    Controls(Vec<crate::element::ElementTarget>),
     /// `accessibilityDescribedBy`: the element whose text describes this
     /// one (ARIA's `aria-describedby`): a field's error or help line,
     /// placed apart from it. Screen readers read that text after the
@@ -512,6 +535,13 @@ pub struct ViewProps {
     pub pan_activation: Option<PanActivation>,
     /// A vertical pan cooperates with descendant scroll views on iOS.
     pub pan_scroll_handoff: bool,
+    /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
+    #[doc(hidden)]
+    pub sheet_scroll_handoff: bool,
+    /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
+    /// which takes the context menu of a link inside it on the web.
+    #[doc(hidden)]
+    pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`
     /// leaves it to the views around it.
     pub window_drag: Option<bool>,

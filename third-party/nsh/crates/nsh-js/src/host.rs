@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
     sync::{
         Arc,
@@ -13,7 +14,8 @@ use nsh_core::{
     platform::Environment, selection::ListItemKey, time::Instant,
 };
 use rquickjs::{
-    AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value, function::Opt,
+    AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value,
+    function::{Args, Opt, Rest},
     qjs,
 };
 
@@ -32,6 +34,9 @@ use crate::{
 /// Receives JS errors: uncaught exceptions ([`Host::set_error_handler`])
 /// or unhandled promise rejections ([`Host::set_rejection_handler`]).
 pub type ErrorHandler = Box<dyn Fn(&JsError)>;
+/// Told that an extension's activation failed
+/// ([`Host::set_extension_failure_handler`]): its id and what it threw.
+pub type ExtensionFailureHandler = Rc<dyn Fn(&str, &str)>;
 type ExitHandler = Rc<dyn Fn(i32)>;
 
 /// State shared between the host and the native functions installed in JS.
@@ -42,6 +47,7 @@ pub(crate) struct Shared {
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
+    pub(crate) menu_releases: std::cell::OnceCell<crate::desktop::MenuReleases>,
     /// Native animation nodes and composites collected meanwhile.
     pub(crate) animation_releases: RefCell<Vec<nsh_core::animation::AnimationOp>>,
     timers: RefCell<Timers>,
@@ -92,6 +98,9 @@ pub(crate) struct Shared {
     pub(crate) fonts: RefCell<Vec<String>>,
     /// `requestAnimationFrame` callbacks waiting for the next frame.
     frames: RefCell<Vec<(u32, Persistent<Function<'static>>)>>,
+    /// The callbacks of the frame being run that have not run yet, so that a
+    /// callback of this frame can still cancel a later one.
+    running_frames: RefCell<std::collections::VecDeque<(u32, Persistent<Function<'static>>)>>,
     next_frame_id: std::cell::Cell<u32>,
     /// Measures one line of text for `measureText` (the engine's text
     /// engine).
@@ -141,6 +150,14 @@ pub struct Host {
     budget: Budget,
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
+    coverage: RefCell<Option<crate::CoverageSink>>,
+    /// The runtime, for its collection threshold (`JS_GetGCThreshold`).
+    raw_rt: *mut qjs::JSRuntime,
+    /// Calls into JS during which QuickJS collected by itself (its
+    /// allocation threshold was crossed; one per call, however many it
+    /// held) since [`Host::take_auto_gcs`], and the longest such call (an
+    /// upper bound of the pause).
+    auto_gcs: Cell<(u32, Duration)>,
 }
 
 /// How a VM is set up.
@@ -217,7 +234,11 @@ impl Host {
             Ok(())
         })
         .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
+        // SAFETY: the context is live; its runtime outlives it.
+        let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
         Ok(Host {
+            raw_rt,
+            auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
             rt: RefCell::new(Some(rt)),
             scheduler,
@@ -228,6 +249,7 @@ impl Host {
             budget,
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
+            coverage: RefCell::new(None),
         })
     }
 
@@ -270,7 +292,27 @@ impl Host {
         }
         self.entry_depth.set(self.entry_depth.get() + 1);
         let running = self.budget.run(phase);
+        let outer = self.entry_depth.get() == 1;
+        let watch = (outer && self.rt.borrow().is_some()).then(|| {
+            // SAFETY: the live runtime of this host.
+            (
+                unsafe { qjs::JS_GetGCThreshold(self.raw_rt) },
+                Instant::now(),
+            )
+        });
         let result = f();
+        if let Some((before, start)) = watch {
+            // QuickJS resets the threshold after each collection it starts
+            // by itself (to 1.5 times the live heap); nothing else in a call
+            // into JS sets it.
+            // SAFETY: as above.
+            if self.rt.borrow().is_some()
+                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != before
+            {
+                let (count, longest) = self.auto_gcs.get();
+                self.auto_gcs.set((count + 1, longest.max(start.elapsed())));
+            }
+        }
         drop(running);
         // The app may have caught running out (it is an `InternalError`):
         // the VM stops all the same.
@@ -284,6 +326,12 @@ impl Host {
         Some(result)
     }
 
+    /// Collects test coverage before this VM is retired.
+    #[doc(hidden)]
+    pub fn set_coverage_sink(&mut self, sink: Option<crate::CoverageSink>) {
+        *self.coverage.get_mut() = sink;
+    }
+
     /// Retire native work and JS together while retaining the core's rendered
     /// snapshot and already queued operations. Never called under a JS entry.
     fn stop_work(&self) {
@@ -293,7 +341,12 @@ impl Host {
         self.evaluations.borrow_mut().clear();
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
+        self.shared.running_frames.borrow_mut().clear();
         if self.cx.is_live() {
+            if let Some(sink) = self.coverage.borrow_mut().take() {
+                let _running = self.budget.run(Phase::Load);
+                self.cx.with(|cx| sink.collect(cx));
+            }
             self.cx.with(|cx| crate::state::uninstall(&cx));
             self.cx.retire();
         }
@@ -549,6 +602,32 @@ impl Host {
         });
     }
 
+    /// Gives the VM the extension packages of this run (`nsh/extensions`'
+    /// `Extensions.list()`): those its launcher loaded, whose code the host
+    /// gives as chunks named [`nsh_core::js::extension_chunk`] (with
+    /// [`Host::add_chunk_bytecode`] for a verified package's bytecode), and
+    /// those it did not (`ExtensionState::Incompatible`). Call it before
+    /// evaluating the bundle. `Extensions.activate(api)` imports the loaded
+    /// ones.
+    pub fn set_extensions(&self, extensions: Vec<nsh_core::runtime::ExtensionInfo>) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }.set(extensions)
+        });
+    }
+
+    /// Sets what is told that an extension's activation failed: its default
+    /// export threw or its promise rejected. It gets the extension's id and
+    /// what it threw (message and stack, as the VM has them). Without one,
+    /// failures are logged.
+    pub fn set_extension_failure_handler(&self, handler: ExtensionFailureHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_failure_handler(handler)
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].
@@ -606,6 +685,28 @@ impl Host {
                     crate::window::platform_event(cx.as_raw().as_ptr(), id, window);
                     return;
                 }
+                let raw = cx.as_raw().as_ptr();
+                // Nodes hold their handlers natively: check before allocating
+                // JS payload objects for unhandled events.
+                let handler = crate::dom::handler(raw, id, event);
+                // An interrupted push can still send its opening end after
+                // removal. Only the closing end retires the callbacks.
+                if event == EventKind::TransitionEnd
+                    && let EventPayload::Map(fields) = payload
+                    && fields.iter().any(|(key, value)| {
+                        *key == "closing" && matches!(value, PayloadValue::Bool(true))
+                    })
+                {
+                    crate::dom::forget_transition(raw, id);
+                }
+                let Some(handler) = handler else {
+                    return;
+                };
+                // SAFETY: an owned function value of this context.
+                let handler = unsafe { Value::from_raw(cx.clone(), handler) };
+                let Some(f) = handler.into_function() else {
+                    return;
+                };
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
@@ -619,10 +720,7 @@ impl Host {
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
                         rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set(
-                                "size",
-                                payload_object(&cx, &EventPayload::Map(fields.clone()))?,
-                            )?;
+                            o.set("size", map_object(&cx, fields)?)?;
                             Ok(o.into_value())
                         })
                     }
@@ -651,21 +749,17 @@ impl Host {
                     {
                         video_load(&cx, fields)
                     }
+                    // `onCompositionChange({ composing, text })`: backend-only
+                    // sink fields (such as macOS's marked-text offset) stay
+                    // internal and do not reach JS.
+                    (EventKind::CompositionChange, EventPayload::Map(fields)) => {
+                        composition_change(&cx, fields)
+                    }
                     _ => payload_object(&cx, payload),
                 };
-                let raw = cx.as_raw().as_ptr();
                 let result = payload.and_then(|payload| {
-                    // Nodes hold their handlers natively.
-                    let Some(handler) = crate::dom::handler(raw, id, event) else {
-                        return Ok(());
-                    };
                     grant_user_files(raw, event, payload_in);
-                    // SAFETY: an owned function value of this context.
-                    let handler = unsafe { Value::from_raw(cx.clone(), handler) };
-                    match handler.into_function() {
-                        Some(f) => f.call::<_, ()>((payload,)),
-                        None => Ok(()),
-                    }
+                    f.call::<_, ()>((payload,))
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -891,7 +985,15 @@ impl Host {
     /// Drains pending promise jobs (the runtime modules' work runs as core
     /// tasks, whose results arrive through the core).
     pub fn run_system(&self) {
-        self.guarded(Phase::Call, || self.run_jobs());
+        self.guarded(Phase::Call, || {
+            if let Some(queue) = self.shared.menu_releases.get() {
+                for screen in queue.screens.try_iter() {
+                    self.cx
+                        .with(|cx| crate::desktop::release_menus(cx.as_raw().as_ptr(), screen));
+                }
+            }
+            self.run_jobs();
+        });
     }
 
     /// Whether JS work is still pending in this VM: evaluations, timers or
@@ -938,7 +1040,16 @@ impl Host {
             // Each callback, with the microtasks it queues, has a budget of its own.
             let ran = self.guarded(Phase::Call, || {
                 self.cx.with(|cx| {
-                    let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>(()));
+                    let result = (|| {
+                        let args = callback
+                            .args
+                            .into_iter()
+                            .map(|a| a.restore(&cx))
+                            .collect::<rquickjs::Result<Vec<_>>>()?;
+                        let mut call = Args::new(cx.clone(), args.len());
+                        call.push_args(args)?;
+                        call.apply::<()>(&callback.function.restore(&cx)?)
+                    })();
                     self.report(&cx, result);
                 });
                 self.run_jobs();
@@ -1253,18 +1364,37 @@ impl Host {
     /// current `performance.now()`. Callbacks requested meanwhile wait for
     /// the next frame.
     pub fn run_frame(&self) {
+        self.run_frame_at(nsh_core::time::now());
+    }
+
+    /// Runs the `requestAnimationFrame` callbacks queued so far, each with
+    /// the `performance.now()` of `at`, when the display frame began (not
+    /// when this runs). Callbacks requested meanwhile wait for the next
+    /// frame.
+    pub fn run_frame_at(&self, at: nsh_core::time::Instant) {
         self.guarded(Phase::Call, || {
             let callbacks = std::mem::take(&mut *self.shared.frames.borrow_mut());
             if callbacks.is_empty() {
                 return;
             }
+            *self.shared.running_frames.borrow_mut() = callbacks.into();
             self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
                     performance.get::<_, Function>("now")?.call(())
                 })()
                 .unwrap_or(0.0);
-                for (_, callback) in callbacks {
+                // performance.now() and `at` are on the same clock: step
+                // back by how long ago the frame began.
+                let late = nsh_core::time::now().saturating_duration_since(at);
+                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
+                // Popped one at a time, with the borrow released before the
+                // call: a callback may cancel the ones after it.
+                loop {
+                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                    else {
+                        break;
+                    };
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
                 }
@@ -1325,6 +1455,12 @@ impl Host {
         })
     }
 
+    /// The collections QuickJS ran by itself since the last call, and the
+    /// longest call into JS that held one (the pause is inside it).
+    pub fn take_auto_gcs(&self) -> (u32, Duration) {
+        self.auto_gcs.take()
+    }
+
     /// Runs the cycle collector. Call when idle so released nodes are
     /// reported promptly.
     pub fn collect_garbage(&self) {
@@ -1371,6 +1507,20 @@ fn mark_handled(cx: &Ctx<'_>, promise: &rquickjs::Promise<'_>) {
     unsafe { qjs::JS_PromiseMarkAsHandled(cx.as_raw().as_ptr(), promise.as_raw()) };
 }
 
+/// An input's `onCompositionChange` payload: `{ composing, text }`.
+fn composition_change<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        if matches!(*key, "composing" | "text") {
+            obj.set(*key, payload_value(cx, value)?)?;
+        }
+    }
+    Ok(obj.into_value())
+}
+
 /// A video's `onLoad` payload: `{ duration, size: { width, height } }`.
 fn video_load<'js>(
     cx: &Ctx<'js>,
@@ -1398,6 +1548,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1438,15 +1589,24 @@ fn text_selection<'js>(
 
 /// The JS object handed to event handlers.
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
-    let obj = rquickjs::Object::new(cx.clone())?;
-    match payload {
+    // Payloads that are not an object of their own fields return before
+    // one is made, rather than allocating one to drop.
+    let obj = match payload {
         EventPayload::None => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Value(value) => return payload_value(cx, value),
-        EventPayload::Map(fields) => {
-            for (key, value) in fields {
-                obj.set(*key, payload_value(cx, value)?)?;
-            }
-        }
+        EventPayload::Map(fields) => return map_object(cx, fields),
+        // Handled natively (`crate::window`).
+        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
+        EventPayload::Json(value) => return json_value(cx, value),
+        _ => rquickjs::Object::new(cx.clone())?,
+    };
+    match payload {
+        // Returned above.
+        EventPayload::None
+        | EventPayload::Value(_)
+        | EventPayload::Map(_)
+        | EventPayload::Window(_)
+        | EventPayload::Json(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1485,6 +1645,9 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("modifiers", modifiers_object(cx, &event.modifiers)?)?;
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
+            obj.set("timestamp", event.timestamp)?;
+            obj.set("cancelled", event.cancelled)?;
+            obj.set("isComposing", event.is_composing)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -1525,18 +1688,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -1618,13 +1792,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::CanvasImage { id, .. } => obj.set("id", *id)?,
         // And sounds' and players' events (their objects' listeners).
         EventPayload::Audio { id, .. } => obj.set("id", *id)?,
-        // Handled natively (`crate::window`).
-        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Native { name, data } => {
             obj.set("name", &**name)?;
             obj.set("data", json_value(cx, data)?)?;
         }
-        EventPayload::Json(value) => return json_value(cx, value),
         EventPayload::TextLayout(lines) => {
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
@@ -1747,6 +1918,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
     Ok(obj.into_value())
 }
 
+/// A map payload's fields as one object, in their order.
+fn map_object<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        obj.set(*key, payload_value(cx, value)?)?;
+    }
+    Ok(obj.into_value())
+}
+
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
     // SAFETY: a context reference; the value's ownership moves out.
@@ -1816,17 +1999,29 @@ fn bounds_object<'js>(
     Ok(obj)
 }
 
+/// The fields of a JS `Modifiers` object (GPUI's names) with their values
+/// in `m`: the one mapping for every event that carries modifiers, the
+/// rquickjs builder here and the raw one of touch events.
+pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CStr, bool); 5] {
+    [
+        (c"control", m.ctrl),
+        (c"alt", m.alt),
+        (c"shift", m.shift),
+        (c"platform", m.cmd),
+        (c"altGraph", m.alt_graph),
+    ]
+}
+
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
 fn modifiers_object<'js>(
     cx: &Ctx<'js>,
     m: &nsh_core::keymap::Modifiers,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
     let obj = rquickjs::Object::new(cx.clone())?;
-    obj.set("control", m.ctrl)?;
-    obj.set("alt", m.alt)?;
-    obj.set("shift", m.shift)?;
-    obj.set("platform", m.cmd)?;
-    obj.set("altGraph", m.alt_graph)?;
+    for (key, value) in modifier_fields(m) {
+        // The keys are ASCII literals: borrowed, never replaced.
+        obj.set(&*key.to_string_lossy(), value)?;
+    }
     Ok(obj)
 }
 
@@ -1920,7 +2115,40 @@ declare class DOMException extends Error {
 }
 "#;
 
-fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
+/// `setTimeout` / `setInterval`: queues `callback`, which is later called
+/// with the extra arguments (`args`) the app gave.
+fn add_timer<'js>(
+    shared: &Shared,
+    callback: Function<'js>,
+    delay: Option<f64>,
+    args: Vec<Value<'js>>,
+    repeat: bool,
+) -> u32 {
+    let Some(delay) = timer_delay(delay.unwrap_or(0.0)) else {
+        return shared.timers.borrow_mut().next_id();
+    };
+    let ctx = callback.ctx().clone();
+    let callback = crate::timers::Callback {
+        args: args
+            .into_iter()
+            .map(|a| Persistent::save(&ctx, a))
+            .collect(),
+        function: Persistent::save(&ctx, callback),
+    };
+    shared.timers.borrow_mut().add(callback, delay, repeat)
+}
+
+fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
@@ -1933,15 +2161,8 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             name,
             Function::new(
                 cx.clone(),
-                move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    let ms = delay.0.unwrap_or(0.0);
-                    let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                        ms / 1000.0
-                    } else {
-                        0.0
-                    });
-                    let callback = Persistent::save(&callback.ctx().clone(), callback);
-                    s.timers.borrow_mut().add(callback, delay, repeat)
+                move |callback: Function<'js>, delay: Opt<f64>, args: Rest<Value<'js>>| -> u32 {
+                    add_timer(&s, callback, delay.0, args.0, repeat)
                 },
             )?,
         )?;
@@ -1963,6 +2184,7 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
         Function::new(cx.clone(), move |id: Opt<Value<'_>>| {
             if let Some(id) = handle_id(id) {
                 s.frames.borrow_mut().retain(|(i, _)| *i != id);
+                s.running_frames.borrow_mut().retain(|(i, _)| *i != id);
             }
         })?,
     )?;
@@ -2011,6 +2233,24 @@ mod tests {
 
     use super::*;
 
+    /// Cyclic garbage made in one call into JS crosses QuickJS's own
+    /// threshold, and the host counts that collection.
+    #[test]
+    fn records_collections_quickjs_runs_by_itself() {
+        let host = Host::new().unwrap();
+        assert_eq!(host.take_auto_gcs().0, 0);
+        host.eval_script(
+            "cycles.js",
+            "for (let i = 0; i < 50000; i++) { const a = {}; const b = { a }; a.b = b; }",
+        )
+        .unwrap();
+        let (count, longest) = host.take_auto_gcs();
+        assert!(count > 0, "no collection recorded");
+        assert!(longest > Duration::ZERO);
+        // Taken: the next call starts from zero.
+        assert_eq!(host.take_auto_gcs().0, 0);
+    }
+
     /// A bundle names the release it is built for; one that names none, or
     /// one the runtime cannot read, is the first compatible release's.
     #[test]
@@ -2033,6 +2273,68 @@ mod tests {
         assert_eq!(host.target(), Release(0, 11, 3));
         // Per VM: another host keeps its own.
         assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
+
+    /// An interval keeps its rate when the engine wakes late: the next run
+    /// is due an interval after this one was due, not after it ran; one
+    /// run later than a whole interval starts again from then, without a
+    /// burst of catch-up runs.
+    #[test]
+    fn an_interval_keeps_its_rate_when_runs_wake_late() {
+        let host = Host::new().unwrap();
+        host.eval_source("globalThis.runs = 0; setInterval(() => globalThis.runs++, 33);")
+            .unwrap();
+        let ms = Duration::from_millis;
+        let first = host.next_timer().unwrap();
+        host.run_timers(first + ms(5));
+        assert_eq!(host.next_timer(), Some(first + ms(33)));
+        host.run_timers(first + ms(33) + ms(40));
+        assert_eq!(host.next_timer(), Some(first + ms(33) + ms(40) + ms(33)));
+        let runs: i32 = host.cx.with(|cx| cx.globals().get("runs").unwrap());
+        assert_eq!(runs, 2);
+    }
+
+    /// Nodes inserted before what follows them link in O(1) without scanning
+    /// siblings, and arrive in exact order between `before` and `after`.
+    #[test]
+    fn rows_inserted_before_a_last_child_link_in_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { append, element, insert, text } from "nsh:rt";
+            const view = element("view");
+            append(view, text("before"));
+            const after = text("after");
+            append(view, after);
+            insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut children = Vec::new();
+        let mut texts = std::collections::HashMap::new();
+        for op in ops {
+            match op {
+                nsh_core::Op::CreateText { id, text } => {
+                    texts.insert(id, text);
+                }
+                nsh_core::Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                } => {
+                    let pos = before
+                        .and_then(|b| children.iter().position(|&c| c == b))
+                        .unwrap_or(children.len());
+                    children.insert(pos, child);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(children.len(), 402);
+        assert_eq!(texts[&children[0]], "before");
+        assert_eq!(texts[&children[1]], "0");
+        assert_eq!(texts[&children[400]], "399");
+        assert_eq!(texts[&children[401]], "after");
     }
 
     #[test]
@@ -2104,6 +2406,52 @@ effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{user.error() ?? ""}}
         // Three loads in all: none for the unset source.
         host.eval_source("if (loads.length !== 3) throw new Error(`${loads.length} loads`);")
             .unwrap();
+    }
+
+    #[test]
+    fn resource_function_source_skips_reload_when_value_is_unchanged() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ resource, signal }} from "nsh";
+const route = signal("settings");
+const loads = [];
+globalThis.route = route;
+globalThis.loads = loads;
+globalThis.r = resource(
+  () => route().startsWith("settings"),
+  (active, info) => new Promise((resolve) => {{
+    loads.push({{ active, resolve, info }});
+    report(`load ${{loads.length}}:${{active}}:${{info.refetching}}`);
+    info.signal.addEventListener("abort", () => report(`abort ${{loads.length}}`));
+  }}),
+);
+const throwing = (() => {{
+  try {{
+    resource(() => {{ throw new Error("bad source"); }}, () => 1);
+    return "no-throw";
+  }} catch (e) {{
+    return String(e);
+  }}
+}})();
+report(throwing);"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["load 1:true:false", "Error: bad source"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Route changes while derived boolean stays `true`: neither aborts nor reloads.
+        assert!(step(r#"route.set("settings/badges");"#).is_empty());
+        // Explicit refetch still reloads and aborts the previous in-flight load.
+        assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
+        // Changing to `false` aborts without starting a load; back to `true` loads again.
+        assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
@@ -2797,6 +3145,33 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
+        });
+    }
+
+    #[test]
     fn paste_payload_hands_files_over_as_file_objects() {
         let host = Host::new().unwrap();
         let mut paste = nsh_core::PasteEvent::new("hi");
@@ -3047,6 +3422,132 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.Collator` and `localeCompare` sort as the language does: accents
+    /// with their letter, the language's own letters, numbers by value,
+    /// and only the levels `sensitivity` asks for (#5729).
+    #[test]
+    fn collates_strings() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "sv"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(typeof Intl.Collator);
+            report(["z", "ä", "a"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["z", "ä", "a"].sort((a, b) => a.localeCompare(b, "de")).join(" "));
+            report(["ö", "z", "å", "ä"].sort(new Intl.Collator("sv").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de").compare).join(" "));
+            report(["b", "B", "a", "A"].sort(new Intl.Collator("de", {{ caseFirst: "upper" }}).compare).join(" "));
+            report(["Datei 10", "Datei 2", "Datei 1"].sort(new Intl.Collator("de", {{ numeric: true }}).compare).join(" | "));
+            report(["Datei 10", "Datei 2"].sort((a, b) => a.localeCompare(b, "de-u-kn")).join(" | "));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "base" }}));
+            report("a".localeCompare("A", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("ä", "de", {{ sensitivity: "accent" }}));
+            report("a".localeCompare("b"));
+            report(JSON.stringify(new Intl.Collator("de", {{ numeric: true, sensitivity: "base" }}).resolvedOptions()));
+            report(Intl.Collator.supportedLocalesOf(["sv", "xx"]).join());
+            try {{ new Intl.Collator("de", {{ sensitivity: "all" }}); }} catch (e) {{ report(e.name); }}
+            try {{ String.prototype.localeCompare.call(null, "a"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "function",
+                "a ä z",
+                "a ä z",
+                "z å ä ö",
+                "a A b B",
+                "A a B b",
+                "Datei 1 | Datei 2 | Datei 10",
+                "Datei 2 | Datei 10",
+                "0",
+                "0",
+                "-1",
+                "-1",
+                r#"{"locale":"de","usage":"sort","sensitivity":"base","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"false"}"#,
+                "sv",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
+    /// `Intl.ListFormat` reads any iterable (or `undefined` as empty),
+    /// rejects non-iterables, and closes the iterator when an element is
+    /// not a string primitive (ECMA-402 `StringListFromIterable`).
+    #[test]
+    fn formats_lists_iterables() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = () => new Intl.ListFormat("en");
+            const throws = (fn) => {{
+              try {{ fn(); return "no-throw"; }} catch (e) {{ return e.name; }}
+            }};
+            report(en().format(new Set(["a", "b"])));
+            report(JSON.stringify(en().format()));
+            report(JSON.stringify(en().format(undefined)));
+            report(String(en().formatToParts().length));
+            report(String(en().formatToParts(undefined).length));
+            report(en().format(["x", "y"].values()));
+            report(en().format((function*() {{ yield "p"; yield "q"; }})()));
+            report(en().format("ab"));
+            report(JSON.stringify(en().formatToParts("ab")));
+            report(throws(() => en().format(null)));
+            report(throws(() => en().format(42)));
+            report(throws(() => en().format({{ length: 1, 0: "a" }})));
+            report(throws(() => en().formatToParts(null)));
+            report(throws(() => en().format([new String("a")])));
+            let closed = false;
+            const bad = {{
+              [Symbol.iterator]() {{
+                let i = 0;
+                return {{
+                  next() {{
+                    return i++ === 0
+                      ? {{ value: "a", done: false }}
+                      : {{ value: 123, done: false }};
+                  }},
+                  return() {{
+                    closed = true;
+                    return {{ done: true }};
+                  }},
+                }};
+              }},
+            }};
+            report(throws(() => en().format(bad)) + ":" + closed);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "a and b",
+                r#""""#,
+                r#""""#,
+                "0",
+                "0",
+                "x and y",
+                "p and q",
+                "a and b",
+                r#"[{"type":"element","value":"a"},{"type":"literal","value":" and "},{"type":"element","value":"b"}]"#,
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError:true",
+            ]
+        );
+    }
+
     /// A host with the language data of `languages`, registered as the
     /// bundle's `i18n` registers it (`nsh-i18n`).
     fn host_with_languages(languages: &[&str]) -> Host {
@@ -3150,6 +3651,43 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.NumberFormat`'s units are written in the language's words,
+    /// with its plural, and join as browsers join them (#5484).
+    #[test]
+    fn units_use_other_languages() {
+        let host = host_with_languages(&["zh", "ja", "de", "ru"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const unit = (tag, unit, unitDisplay = "long") =>
+              new Intl.NumberFormat(tag, {{ style: "unit", unit, unitDisplay }});
+            const join = (tag, style, items) =>
+              new Intl.ListFormat(tag, {{ type: "unit", style }}).format(items);
+            report(join("zh-CN", "long", [unit("zh-CN", "hour").format(1), unit("zh-CN", "minute").format(5)]));
+            report(join("ja", "narrow", [
+              unit("ja", "hour", "narrow").format(1),
+              unit("ja", "minute", "narrow").format(5),
+              unit("ja", "second", "narrow").format(30),
+            ]));
+            report([1, 2].map((n) => unit("de", "hour").format(n)).join(" | "));
+            report([1, 2, 5, 1.5].map((n) => unit("ru", "hour").format(n)).join(" | "));
+            report(JSON.stringify(unit("zh-CN", "hour").formatToParts(1)));
+            report(JSON.stringify(unit("ru", "hour").formatToParts(-5)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1小时5分钟",
+                "1h5m30s",
+                "1 Stunde | 2 Stunden",
+                "1 час | 2 часа | 5 часов | 1,5 часа",
+                r#"[{"type":"integer","value":"1"},{"type":"unit","value":"小时"}]"#,
+                r#"[{"type":"minusSign","value":"-"},{"type":"integer","value":"5"},{"type":"literal","value":" "},{"type":"unit","value":"часов"}]"#,
+            ]
+        );
+    }
+
     /// The shipped languages write their own patterns and plural forms.
     #[test]
     fn relative_times_use_other_languages() {
@@ -3212,6 +3750,120 @@ const report = (v) => text(String(v));
                 r#"[{"type":"literal","value":"yesterday"}]"#,
                 "en,short,auto,latn",
                 "0 days ago / in 0 days / in 1.5 days",
+            ]
+        );
+    }
+
+    /// `resolvedOptions().numberingSystem` names a language's own digits
+    /// where a class reports it.
+    #[test]
+    fn resolved_options_report_the_numbering_system() {
+        let host = host_with_languages(&["fa", "de"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.DateTimeFormat("de").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("de").resolvedOptions().numberingSystem);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["arabext", "arabext", "latn", "latn"]);
+    }
+
+    /// A tag's numbering system (`-u-nu-`) is honored where CLDR has its
+    /// digits: `NumberFormat`, `DateTimeFormat` and `RelativeTimeFormat`
+    /// write them, report the tag with the system, and ignore one browsers
+    /// spell by rules. The values are Node 26's (ICU 78.3), on the Gregorian
+    /// calendar and in UTC.
+    #[test]
+    fn a_tags_numbering_system_is_honored() {
+        let host = host_with_languages(&["fa", "de", "ko", "vi"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const nf = (tag, options) => new Intl.NumberFormat(tag, options);
+            const date = new Date(Date.UTC(2026, 0, 5, 14, 3, 7));
+            const dt = (tag, options) => new Intl.DateTimeFormat(tag, {{ timeZone: "UTC", ...options }}).format(date);
+            const resolved = (f) => [f.resolvedOptions().locale, f.resolvedOptions().numberingSystem].join(" ");
+            // Persian with Latin digits: Latin separators, a space after the currency.
+            report(nf("fa-u-nu-latn").format(1234567.89));
+            report(nf("fa-u-nu-latn", {{ style: "percent" }}).format(0.5));
+            report(nf("fa-u-nu-latn", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report((1234567.89).toLocaleString("fa-u-nu-latn"));
+            // CLDR root's `arab` where a language has no symbols of its own, and the
+            // language's symbols with any other system's digits.
+            report(nf("en-US-u-nu-arab").format(1234567.89));
+            report(nf("en-US-u-nu-arab", {{ notation: "scientific" }}).format(12345));
+            report(nf("en-US-u-nu-arab", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report(nf("de-DE-u-nu-beng").format(1234567.89));
+            // A system browsers spell by rules is ignored, as `fa`'s keyword with
+            // several values is.
+            report(nf("en-US-u-nu-roman").format(1234567.89));
+            report(resolved(nf("en-US-u-nu-roman")));
+            report(resolved(nf("fa-u-nu-latn-arab")));
+            // Dates take the digits; names keep theirs.
+            report(dt("fa-u-nu-latn", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("fa-u-nu-arab", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("en-US-u-nu-arab", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("ko-u-nu-fullwide", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("vi-u-nu-fullwide", {{ day: "numeric", month: "long" }}));
+            report(dt("fa-u-nu-arab", {{ hour: "numeric", minute: "numeric", second: "numeric", fractionalSecondDigits: 3 }}));
+            report(date.toLocaleDateString("fa-u-nu-arab", {{ timeZone: "UTC" }}));
+            report(date.toLocaleTimeString("fa-u-nu-latn", {{ timeZone: "UTC" }}));
+            // The classes that honor the system report the tag with it.
+            report(resolved(nf("fa-u-nu-latn")));
+            report(resolved(nf("fa-IR-u-nu-arabext")));
+            report(resolved(new Intl.DateTimeFormat("fa-u-nu-latn")));
+            report(resolved(new Intl.RelativeTimeFormat("fa-u-nu-latn")));
+            report(new Intl.ListFormat("fa-u-nu-latn").resolvedOptions().locale);
+            report(new Intl.RelativeTimeFormat("fa-u-nu-latn").format(-3, "day"));
+            report(new Intl.RelativeTimeFormat("en-US-u-nu-arab").format(-3, "day"));
+            // The canonical tag keeps the keyword.
+            report(JSON.stringify(Intl.getCanonicalLocales("FA-u-nu-LATN")));
+            report(JSON.stringify(Intl.getCanonicalLocales("en-US-u-nu-roman")));
+            report(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["fa-u-nu-latn"])));
+            // A sign's mark is a literal of its own, as the currency's is.
+            report(JSON.stringify(nf("fa").formatToParts(-1234.5)));
+            report(JSON.stringify(nf("en-US-u-nu-arab", {{ style: "percent" }}).formatToParts(0.5)));
+            report(JSON.stringify(new Intl.DateTimeFormat("ko-u-nu-fullwide", {{ timeZone: "UTC", year: "numeric", month: "long", day: "numeric" }}).formatToParts(date)));
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1,234,567.89",
+                "50%",
+                "\u{200e}$\u{a0}1,234.50",
+                "1,234,567.89",
+                "١٬٢٣٤٬٥٦٧٫٨٩",
+                "١٫٢٣٥اس٤",
+                "١٬٢٣٤٫٥٠\u{a0}$",
+                "১.২৩৪.৫৬৭,৮৯",
+                "1,234,567.89",
+                "en-US latn",
+                "fa arabext",
+                "2026/1/5",
+                "٢٠٢٦/١/٥",
+                "January ٥, ٢٠٢٦",
+                "２０２６년 1월 ５일",
+                "５ tháng 1",
+                "١٤:٠٣:٠٧٫٠٠٠",
+                "٢٠٢٦/١/٥",
+                "14:03:07",
+                "fa-u-nu-latn latn",
+                "fa-IR-u-nu-arabext arabext",
+                "fa-u-nu-latn latn",
+                "fa-u-nu-latn latn",
+                "fa",
+                "3 روز پیش",
+                "٣ days ago",
+                "[\"fa-u-nu-latn\"]",
+                "[\"en-US-u-nu-roman\"]",
+                "[\"fa-u-nu-latn\"]",
+                "[{\"type\":\"literal\",\"value\":\"\u{200e}\"},{\"type\":\"minusSign\",\"value\":\"−\"},{\"type\":\"integer\",\"value\":\"۱\"},{\"type\":\"group\",\"value\":\"٬\"},{\"type\":\"integer\",\"value\":\"۲۳۴\"},{\"type\":\"decimal\",\"value\":\"٫\"},{\"type\":\"fraction\",\"value\":\"۵\"}]",
+                "[{\"type\":\"integer\",\"value\":\"٥٠\"},{\"type\":\"percentSign\",\"value\":\"٪\"},{\"type\":\"literal\",\"value\":\"\u{61c}\"}]",
+                r#"[{"type":"year","value":"２０２６"},{"type":"literal","value":"년 "},{"type":"month","value":"1월"},{"type":"literal","value":" "},{"type":"day","value":"５"},{"type":"literal","value":"일"}]"#,
             ]
         );
     }
@@ -3562,6 +4214,32 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["micro,a,b"]);
     }
 
+    /// A frame's callbacks get the time the display frame began, all the
+    /// same, however late the engine gets to the frame (#5377).
+    #[test]
+    fn animation_frames_get_the_frame_time_not_the_run_time() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.times = [];
+            globalThis.before = performance.now();
+            requestAnimationFrame((t) => times.push(t));
+            requestAnimationFrame((t) => times.push(t));
+            "#,
+        )
+        .unwrap();
+        let frame_began = nsh_core::time::now();
+        // The engine thread is busy elsewhere before it handles the frame.
+        std::thread::sleep(Duration::from_millis(80));
+        host.run_frame_at(frame_began);
+        host.eval_source(&format!(
+            "{REPORT}const late = performance.now() - times[0];\n\
+             report(`${{times.length}} ${{times[0] === times[1]}} ${{times[0] >= before && times[0] <= before + 20}} ${{late >= 70}}`);"
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["2 true true true"]);
+    }
+
     #[test]
     fn clearing_ids_that_name_no_timer_is_ignored() {
         let host = Host::new().unwrap();
@@ -3593,6 +4271,100 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
+    }
+
+    /// A frame callback cancels a later callback of the same frame: it does
+    /// not run, as when the cancel comes between frames.
+    #[test]
+    fn a_frame_callback_cancels_a_later_one_of_the_same_frame() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            let later;
+            requestAnimationFrame(() => { log.push("first"); cancelAnimationFrame(later); });
+            later = requestAnimationFrame(() => log.push("cancelled"));
+            requestAnimationFrame(() => log.push("third"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["first,third"]);
+    }
+
+    #[test]
+    fn large_and_non_finite_timer_delays_do_not_panic() {
+        let host = Host::new().unwrap();
+        let start = Instant::now();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            globalThis.huge = [
+                setTimeout(() => log.push("huge1"), 1e308),
+                setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
+                setTimeout(() => log.push("huge3"), 1e22),
+                setInterval(() => log.push("huge4"), 1e308),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+            "#,
+        )
+        .unwrap();
+        // `1e22` ms fits a `Duration`, and the time it is due fits an `Instant`
+        // only where the clock holds one that far: Windows does, Linux and
+        // macOS do not. Where it fits, the timer is queued for that time, and
+        // cancelled here: the loop below waits for every timer left.
+        if let Some(far) = start.checked_add(Duration::from_secs_f64(1e22 / 1000.0)) {
+            assert!(host.next_timer().is_some_and(|at| at >= far));
+            host.eval_source("clearTimeout(huge[2]);").unwrap();
+        }
+        // Unrepresentable delays are skipped instead of panicking or waking the loop.
+        assert!(host.next_timer().is_none());
+        host.eval_source(
+            r#"
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
+    }
+
+    #[test]
+    fn timers_pass_their_extra_arguments_to_the_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            setTimeout((...a) => log.push("timeout:" + a.join("/")), 0, 1, "two", 3);
+            setTimeout((...a) => log.push("none:" + a.length), 0);
+            let n = 0;
+            const i = setInterval((...a) => {
+                log.push("interval:" + a.join("/"));
+                if (++n == 2) clearInterval(i);
+            }, 1, "x", "y");
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["timeout:1/two/3,none:0,interval:x/y,interval:x/y"]
+        );
     }
 
     fn sandboxed(limits: Limits) -> Host {
@@ -3643,6 +4415,67 @@ const report = (v) => text(String(v));
             .count();
         assert_eq!(created, 1);
         assert!(host.fatal().is_none());
+    }
+
+    #[test]
+    fn a_popped_page_hears_its_interrupted_push_and_closing_transition_across_gc() {
+        use nsh_core::navigation::transition_payload;
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"import { component, text } from "nsh:rt";
+            import { mount } from "nsh";
+            import { createNavStack, NavPage, NavStack } from "nsh/base";
+            const nav = createNavStack(["root", "detail"]);
+            globalThis.popDetail = () => nav.pop();
+            mount(() => component(NavStack, {
+                state: nav,
+                children: route => component(NavPage, {
+                    onTransitionStart: e => text(route + ":start:" + e.closing),
+                    onTransitionEnd: e => text(route + ":end:" + e.closing),
+                }),
+            }));"#,
+        )
+        .unwrap();
+        let detail = ops(&host)
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::Screen,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(false),
+        );
+        host.eval_source("popDetail();").unwrap();
+        host.collect_garbage();
+        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(false));
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(true),
+        );
+        host.collect_garbage();
+        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        assert_eq!(
+            reported(&host),
+            [
+                "detail:start:false",
+                "detail:end:false",
+                "detail:start:true",
+                "detail:end:true",
+            ]
+        );
     }
 
     #[test]
@@ -3816,6 +4649,19 @@ const report = (v) => text(String(v));
             .is_err()
         );
         assert!(host.fatal().unwrap().contains("more than 1000 changes"));
+    }
+
+    #[test]
+    fn running_out_of_node_ids_stops_the_vm() {
+        let host = sandboxed(Limits::default());
+        host.with_raw(|cx| crate::dom::set_next_id(cx, u32::MAX - 3));
+        // Two ids are left (MAX - 3, MAX - 1); the third element stops it
+        // with an error instead of a panic across the FFI entry point.
+        let result = host.eval_source(
+            r#"import { element } from "nsh:rt"; for (let i = 0; i < 3; i++) element("view");"#,
+        );
+        assert!(result.is_err());
+        assert!(host.fatal().unwrap().contains("NSH node ids ran out"));
     }
 
     #[test]
@@ -4179,5 +5025,280 @@ const report = (v) => text(String(v));
         assert_eq!(errors.borrow().len(), 1, "{:?}", errors.borrow());
         assert!(errors.borrow()[0].contains("limited to 16 MB"));
         assert_eq!(rejections(&logs::take()), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn dispatch_event_without_handler_allocates_no_payload_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element } from "nsh:rt";
+            globalThis.node = element("view");
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            point(px(10.0), px(20.0)),
+            point(px(110.0), px(120.0)),
+            nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            Some(nsh_core::MouseButton::Left),
+        ));
+        let scroll = EventPayload::Scroll(point(px(0.0), px(42.0)));
+
+        let (bytes_before, objs_before) = host.heap_usage();
+        for _ in 0..1_000 {
+            host.dispatch_event(id, EventKind::MouseMove, &mouse);
+            host.dispatch_event(id, EventKind::Scroll, &scroll);
+            host.dispatch_event(999_998, EventKind::MouseMove, &mouse);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+        assert_eq!(
+            objs_after, objs_before,
+            "unhandled events must not allocate JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "unhandled events must not grow the JS heap"
+        );
+
+        // Once a handler is attached, the event payload is constructed and delivered.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.seen = "";
+            prop(globalThis.node, "onMouseMove", (e) => {
+                globalThis.seen = `${e.position.x},${e.pagePosition.y},${e.modifiers.shift}`;
+            });
+            "#,
+        )
+        .unwrap();
+        host.dispatch_event(id, EventKind::MouseMove, &mouse);
+        let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
+        assert_eq!(seen, "10,120,true");
+    }
+
+    #[test]
+    fn payloads_without_their_own_fields_convert_without_an_object() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let json = |payload: &EventPayload| -> String {
+                let value = payload_object(&cx, payload).unwrap();
+                cx.globals().set("payload", value).unwrap();
+                cx.eval("payload === undefined ? 'undefined' : JSON.stringify(payload)")
+                    .unwrap()
+            };
+            assert_eq!(json(&EventPayload::None), "undefined");
+            assert_eq!(json(&EventPayload::Value(PayloadValue::Number(7.5))), "7.5");
+            assert_eq!(
+                json(&EventPayload::Value(PayloadValue::Str("ok".into()))),
+                r#""ok""#
+            );
+            assert_eq!(
+                json(&EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(320.0)),
+                    ("height", PayloadValue::Number(48.5)),
+                    ("label", PayloadValue::Str("x".into())),
+                ])),
+                r#"{"width":320,"height":48.5,"label":"x"}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Json(
+                    serde_json::json!({ "detent": "large", "n": [1, 2] })
+                )),
+                r#"{"detent":"large","n":[1,2]}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Window(Box::new(
+                    nsh_core::desktop::WindowEvent::TitleBar(nsh_core::geometry::Edges::default())
+                ))),
+                "undefined"
+            );
+        });
+    }
+
+    #[test]
+    fn handled_events_get_undefined_json_and_a_nested_content_size() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onFocus", (...args) => {
+                globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
+            });
+            prop(node, "onDetentChange", (e) => {
+                globalThis.seen.push(`detent:${e.detent}`);
+            });
+            prop(node, "onContentSizeChange", (e) => {
+                globalThis.seen.push(
+                    `size:${Object.keys(e)}:${Object.keys(e.size)}:${e.size.width}x${e.size.height}`,
+                );
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(id, EventKind::Focus, &EventPayload::None);
+        host.dispatch_event(
+            id,
+            EventKind::DetentChange,
+            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(48.5)),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    #[test]
+    fn composition_change_exposes_only_composing_and_text() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("input");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onCompositionChange", (e) => {
+                globalThis.seen.push(JSON.stringify(e));
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str("a".into())),
+                ("start", PayloadValue::Number(0.0)),
+            ]),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            r#"{"composing":true,"text":"a"}|{"composing":false,"text":""}"#
+        );
+    }
+
+    /// Micro-benchmark for handled events whose payload is no object of its
+    /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
+    /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_handled_event_payloads() {
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const WARM: usize = 1_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.count = 0;
+            const count = () => {
+                globalThis.count += 1;
+            };
+            for (const name of ["onFocus", "onDetentChange", "onContentSizeChange"]) {
+                prop(node, name, count);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let none = EventPayload::None;
+        let json = EventPayload::Json(serde_json::json!({ "detent": "large" }));
+        let size = EventPayload::Map(vec![
+            ("width", PayloadValue::Number(320.0)),
+            ("height", PayloadValue::Number(48.5)),
+        ]);
+        let cases = [
+            ("focus (none)", EventKind::Focus, &none),
+            ("detentChange (json)", EventKind::DetentChange, &json),
+            (
+                "contentSizeChange (map)",
+                EventKind::ContentSizeChange,
+                &size,
+            ),
+        ];
+        for (name, kind, payload) in cases {
+            for _ in 0..WARM {
+                host.dispatch_event(id, kind, payload);
+            }
+            let t0 = Instant::now();
+            for _ in 0..N {
+                host.dispatch_event(id, kind, payload);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / N as f64;
+            println!("{N} handled {name}: {ns:.1} ns/event");
+        }
+        let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
+        assert_eq!(count, (cases.len() * (N + WARM)) as f64);
     }
 }

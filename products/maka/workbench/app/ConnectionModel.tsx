@@ -32,6 +32,7 @@ import {
 import { CatalogModelAssociation } from './CatalogModelAssociation';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { tr } from './locale';
+import { effortLabel } from './modelSelection';
 import { renderText } from './text';
 import {
   SettingsBody,
@@ -209,10 +210,14 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
               value: '',
               title: fallback(
                 'Provider default',
-                inherited(model().defaults?.defaultThinkingLevel),
+                inherited(
+                  model().defaults?.defaultThinkingLevel
+                    ? effortLabel(model().defaults!.defaultThinkingLevel!)
+                    : null,
+                ),
               ),
             },
-            ...supported().map((level) => ({ value: level, title: level })),
+            ...supported().map((level) => ({ value: level, title: effortLabel(level) })),
           ]}
           change={(value) =>
             owner.defaultThinking({
@@ -223,7 +228,9 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
         />
         <SettingsSwitch
           label={tr('Use provider reasoning efforts')}
-          description={inherited(model().defaults?.thinkingLevels.join(', ') || tr('None'))}
+          description={inherited(
+            model().defaults?.thinkingLevels.map(effortLabel).join(', ') || tr('None'),
+          )}
           checked={model().thinkingLevels === null}
           disabled={disabled()}
           onPress={() =>
@@ -247,7 +254,7 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                 <Button
                   disabled={disabled()}
                   selected={supported().includes(level())}
-                  accessibilityLabel={tr('Support effort {level}', { level: level() })}
+                  accessibilityLabel={tr('Support effort {level}', { level: effortLabel(level()) })}
                   onPress={inputAction(owner.toggleThinking, {
                     ...owner.modelAction(),
                     level: level(),
@@ -276,7 +283,7 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                       color: C.text,
                     }}
                   >
-                    {level()}
+                    {effortLabel(level())}
                   </Text>
                 </Button>
               )}

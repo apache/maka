@@ -142,6 +142,7 @@ impl Statement for AdoptSnapshot {
             contents: self.contents.clone(),
             queue: None,
             guard: None,
+            goal_completion_owner: None,
         };
         let (commit, _) = crate::sql::admit(c, admission)?;
         c.execute(
@@ -151,6 +152,11 @@ impl Statement for AdoptSnapshot {
                 self.source.id.to_string(),
                 adoption.admitted.to_string()
             ],
+        )?;
+        crate::session_catalog::refresh_activity_at(
+            c,
+            &serde_json::to_string(&self.target.owner)?,
+            &self.target.session,
         )?;
         let done = Change {
             id: adoption.installed,

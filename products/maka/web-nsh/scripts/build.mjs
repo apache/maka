@@ -30,6 +30,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPdfViewerAssets } from '../../workbench/scripts/build-pdf-viewer.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const appDir = resolve(scriptDir, '..');
@@ -156,17 +157,19 @@ if (!process.env.NSH_BIN) {
 const rawInputsPath = inputsOut ?? join(outDir, '.nsh-bundle-inputs.json');
 env.NSH_BUNDLE_INPUTS_OUT = rawInputsPath;
 
-// products/maka/web/build.rs embeds only .gz sidecars and discards .br;
-// skip Brotli 11 precompression here to avoid >1 minute of unused work per build.
-const pkg = spawnSync(
-  nshBin,
-  ['package', appDir, '--target', 'web', '--precompress', 'gzip', '-o', outDir],
-  {
-    stdio: 'inherit',
-    env,
-  },
-);
+const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDir], {
+  stdio: 'inherit',
+  env,
+});
 if (pkg.status !== 0) process.exit(pkg.status ?? 1);
+
+const bundleDir = join(outDir, 'Maka');
+const assetRoot = existsSync(bundleDir) ? bundleDir : outDir;
+const { inputs: pdfInputs } = await buildPdfViewerAssets({
+  outDir: join(assetRoot, 'pdf-viewer'),
+  includeClassicWorker: true,
+  gzip: true,
+});
 
 let bundledInputs = [];
 if (existsSync(rawInputsPath)) {
@@ -175,6 +178,11 @@ if (existsSync(rawInputsPath)) {
     throw new Error(`Expected array of bundled input paths in ${rawInputsPath}`);
   }
   bundledInputs = parsed;
+}
+bundledInputs = [...new Set([...bundledInputs, ...pdfInputs])].sort();
+if (inputsOut) {
+  mkdirSync(dirname(inputsOut), { recursive: true });
+  writeFileSync(inputsOut, `${JSON.stringify(bundledInputs, null, 2)}\n`, 'utf8');
 }
 if (watchOut) {
   mkdirSync(dirname(watchOut), { recursive: true });

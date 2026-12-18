@@ -1,8 +1,8 @@
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
 Fork: https://github.com/maka-agent/cua
-Revision: 30defb12ca5ade93a301ad06d389b2af80fb1a0a
-The pinned fork includes the upstream 0.38 driver and retains Maka cursor
+Revision: 168c8320360074958c539cbd0a649f5786a37127
+The pinned fork includes the upstream driver and retains Maka cursor
 ownership and overlay adaptations.
 Linked as pinned Cargo Git dependencies. No Cua perception extension or model
 artifacts are included. Transitive dependencies retain their own licenses.

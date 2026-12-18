@@ -329,7 +329,8 @@ export const configurations = {
         required: ['import'],
       },
       AgentExternalConfiguration: {
-        description: "Explicit opt-in to the three CLIs' native full-access tools and permissions.",
+        description:
+          "Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.",
         type: 'object',
         properties: {
           runtimes: {
@@ -343,6 +344,22 @@ export const configurations = {
           commands: {
             $ref: '#/$defs/AgentNativeCommands',
             default: {},
+          },
+          acpAgents: {
+            type: 'object',
+            additionalProperties: {
+              $ref: '#/$defs/AgentCustomAcpAgent',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+              not: {
+                enum: ['antigravity', 'codex', 'claude'],
+              },
+            },
           },
         },
         additionalProperties: false,
@@ -428,6 +445,50 @@ export const configurations = {
         additionalProperties: false,
         required: ['executable'],
       },
+      AgentCustomAcpAgent: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          enabled: {
+            type: 'boolean',
+            default: true,
+          },
+          executable: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          args: {
+            type: 'array',
+            items: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: [],
+          },
+          env: {
+            type: 'object',
+            additionalProperties: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              pattern:
+                '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+            },
+          },
+        },
+        additionalProperties: false,
+        required: ['name', 'executable'],
+      },
       AgentWorkspacePermissions: {
         type: 'object',
         properties: {
@@ -442,8 +503,6 @@ export const configurations = {
         required: ['access', 'requestPermissions'],
       },
       AgentWorkspaceAccess: {
-        description:
-          'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
         type: 'string',
         enum: ['read_only', 'workspace_write', 'danger_full_access'],
       },
@@ -568,7 +627,7 @@ export const configurations = {
             const: 'image',
           },
           {
-            description: 'Session-owned Computer REPL output, retained with its original receipt.',
+            description: 'Session-owned Computer output, retained with its original receipt.',
             type: 'string',
             const: 'computer',
           },

@@ -2,6 +2,8 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! A reference link or image uses the first matching definition in the
+//! document and is written with an inline destination and title.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -10,7 +12,10 @@
 //! is written as a pipe table; any other is written as its HTML, which
 //! reads back as it was.
 
-use std::{cell::Cell, collections::BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashMap},
+};
 
 use markdown::mdast;
 use serde_json::Value;
@@ -190,6 +195,7 @@ impl DocFormat for MarkdownFormat {
         let reader = Reader {
             schema,
             names: &self.names,
+            definitions: link_definitions(&roots),
             depth: Cell::new(0),
         };
         let mut blocks = Vec::new();
@@ -250,28 +256,48 @@ fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
             roots.push(parse(&input[start..end])?);
             start = end;
         }
-        if !roots.iter().any(|root| defines(root)) {
+        if !roots.iter().any(|root| definitions(root).next().is_some()) {
             return Ok(roots);
         }
     }
     Ok(vec![parse(input)?])
 }
 
-/// Whether `node` holds a link's or a footnote's definition.
-fn defines(node: &mdast::Node) -> bool {
+/// Link and footnote definitions in document order, including those in containers.
+fn definitions(node: &mdast::Node) -> impl Iterator<Item = &mdast::Node> {
     let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
-        if matches!(
-            node,
-            mdast::Node::Definition(_) | mdast::Node::FootnoteDefinition(_)
-        ) {
-            return true;
+    std::iter::from_fn(move || {
+        while let Some(node) = stack.pop() {
+            match node {
+                mdast::Node::FootnoteDefinition(note) => stack.extend(note.children.iter().rev()),
+                mdast::Node::Definition(_) => {}
+                mdast::Node::Root(_)
+                | mdast::Node::Blockquote(_)
+                | mdast::Node::List(_)
+                | mdast::Node::ListItem(_) => {
+                    stack.extend(node.children().into_iter().flatten().rev());
+                    continue;
+                }
+                _ => continue,
+            }
+            return Some(node);
         }
-        if let Some(children) = node.children() {
-            stack.extend(children);
+        None
+    })
+}
+
+fn link_definitions(roots: &[Mdast]) -> HashMap<&str, &mdast::Definition> {
+    let mut links = HashMap::new();
+    // read_mdast returns multiple parts only when none has definitions.
+    if let [root] = roots {
+        for node in definitions(root) {
+            if let mdast::Node::Definition(def) = node {
+                // CommonMark uses the first definition of an identifier.
+                links.entry(def.identifier.as_str()).or_insert(def);
+            }
         }
     }
-    false
+    links
 }
 
 /// Where `text` can be split into parts of at least `size` bytes, the
@@ -408,6 +434,7 @@ fn html_end(line: &str) -> Option<&'static str> {
 struct Reader<'a> {
     schema: &'a Schema,
     names: &'a MarkdownNames,
+    definitions: HashMap<&'a str, &'a mdast::Definition>,
     /// How many `blocks` / `inlines` are being read around the current
     /// node ([`MAX_DEPTH`]).
     depth: Cell<usize>,
@@ -428,6 +455,29 @@ impl Reader<'_> {
         self.schema
             .node(name, Some(attrs), Fragment::from(content), Vec::new())
             .map_err(|e| FormatError::Schema(e.to_string()))
+    }
+
+    fn filled_node(
+        &self,
+        name: &str,
+        attrs: Attrs,
+        content: Vec<Node>,
+    ) -> Result<Node, FormatError> {
+        let ty = self
+            .schema
+            .node_type(name)
+            .ok_or_else(|| FormatError::Schema(format!("unknown node type {name}")))?;
+        let fragment = Fragment::from(content);
+        let node = if ty.valid_content(&fragment) {
+            ty.create(Some(attrs), fragment, Vec::new())
+                .map_err(|e| FormatError::Schema(e.to_string()))?
+        } else {
+            ty.create_and_fill(Some(attrs), fragment, Vec::new())
+                .ok_or_else(|| FormatError::Schema(format!("cannot fill {name}")))?
+        };
+        ty.check_attrs(node.attrs())
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        Ok(node)
     }
 
     fn mark(&self, name: &str, attrs: Attrs) -> Option<Mark> {
@@ -478,8 +528,18 @@ impl Reader<'_> {
             }
             mdast::Node::Blockquote(q) => {
                 let inner = self.blocks(&q.children)?;
-                if self.has_node(&n.blockquote) {
-                    out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
+                if let Some(quote) = self.schema.node_type(&n.blockquote) {
+                    // A quote containing only a definition has no visible blocks.
+                    if inner.is_empty() {
+                        let empty = quote
+                            .create_and_fill(None, Fragment::empty(), Vec::new())
+                            .ok_or_else(|| {
+                                FormatError::Schema(format!("cannot fill empty {}", n.blockquote))
+                            })?;
+                        out.push(empty);
+                    } else {
+                        out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
+                    }
                 } else {
                     out.extend(inner);
                 }
@@ -531,18 +591,18 @@ impl Reader<'_> {
                         }
                         run = Some(checked.is_some());
                         let children = item.children().map(Vec::as_slice).unwrap_or(&[]);
-                        let mut inner = self.blocks(children)?;
-                        if inner.is_empty() {
-                            inner.push(self.paragraph(Vec::new())?);
-                        }
-                        items.push(match checked {
+                        let inner = self.blocks(children)?;
+                        // List and task items may start with a non-paragraph block or be
+                        // empty while schemas like the starter require `paragraph block*`.
+                        let (item_name, item_attrs) = match checked {
                             Some(done) => {
                                 let mut a = Attrs::new();
                                 a.insert(n.task_checked.clone(), Value::Bool(done));
-                                self.node(&n.task_item, a, inner)?
+                                (&n.task_item, a)
                             }
-                            None => self.node(&n.list_item, Attrs::new(), inner)?,
-                        });
+                            None => (&n.list_item, Attrs::new()),
+                        };
+                        items.push(self.filled_node(item_name, item_attrs, inner)?);
                     }
                     let list = if run == Some(true) {
                         &n.task_list
@@ -695,14 +755,16 @@ impl Reader<'_> {
                 out.extend(self.inlines(&d.children, &marks));
             }
             mdast::Node::Link(l) => {
-                let mut attrs = Attrs::new();
-                attrs.insert("href".into(), Value::from(l.url.as_str()));
-                attrs.insert(
-                    "title".into(),
-                    l.title.as_deref().map_or(Value::Null, Value::from),
-                );
-                let marks = self.with_mark(marks, &n.link, attrs);
+                let marks = self.link_marks(marks, &l.url, l.title.as_deref());
                 out.extend(self.inlines(&l.children, &marks));
+            }
+            mdast::Node::LinkReference(l) => {
+                if let Some(def) = self.definitions.get(l.identifier.as_str()) {
+                    let marks = self.link_marks(marks, &def.url, def.title.as_deref());
+                    out.extend(self.inlines(&l.children, &marks));
+                } else {
+                    out.extend(self.inlines(&l.children, marks));
+                }
             }
             mdast::Node::Break(_) => {
                 match self
@@ -714,25 +776,49 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::Image(i) => {
-                let mut attrs = Attrs::new();
-                attrs.insert("src".into(), Value::from(i.url.as_str()));
-                attrs.insert("alt".into(), Value::from(i.alt.as_str()));
-                attrs.insert(
-                    "title".into(),
-                    i.title.as_deref().map_or(Value::Null, Value::from),
-                );
-                match self
-                    .schema
-                    .node(&n.image, Some(attrs), Fragment::empty(), marks.to_vec())
-                {
-                    Ok(node) if self.has_node(&n.image) => out.push(node),
-                    _ => out.extend(self.text(&i.alt, marks.to_vec())),
+                self.image(&i.alt, &i.url, i.title.as_deref(), marks, out);
+            }
+            mdast::Node::ImageReference(i) => {
+                if let Some(def) = self.definitions.get(i.identifier.as_str()) {
+                    self.image(&i.alt, &def.url, def.title.as_deref(), marks, out);
+                } else {
+                    out.extend(self.text(&i.alt, marks.to_vec()));
                 }
             }
             other => match other.children() {
                 Some(children) => out.extend(self.inlines(children, marks)),
                 None => out.extend(self.text(&other.to_string(), marks.to_vec())),
             },
+        }
+    }
+
+    fn link_marks(&self, marks: &[Mark], url: &str, title: Option<&str>) -> Vec<Mark> {
+        let mut attrs = Attrs::new();
+        attrs.insert("href".into(), Value::from(url));
+        attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        self.with_mark(marks, &self.names.link, attrs)
+    }
+
+    fn image(
+        &self,
+        alt: &str,
+        url: &str,
+        title: Option<&str>,
+        marks: &[Mark],
+        out: &mut Vec<Node>,
+    ) {
+        let mut attrs = Attrs::new();
+        attrs.insert("src".into(), Value::from(url));
+        attrs.insert("alt".into(), Value::from(alt));
+        attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        match self.schema.node(
+            &self.names.image,
+            Some(attrs),
+            Fragment::empty(),
+            marks.to_vec(),
+        ) {
+            Ok(node) => out.push(node),
+            Err(_) => out.extend(self.text(alt, marks.to_vec())),
         }
     }
 }
@@ -997,14 +1083,24 @@ impl Writer<'_> {
             };
             if keep < marks.len() {
                 // Leading whitespace stays outside the delimiters, which
-                // must touch the text to open.
+                // must touch the text to open. When nothing follows the
+                // whitespace (or the node has no Markdown form), skip
+                // opening marks so they do not close empty.
                 let trimmed = content.trim_start_matches([' ', '\t']);
                 out.push_str(&content[..content.len() - trimmed.len()]);
-                for mark in &marks[keep..] {
-                    out.push_str(&self.open(mark));
+                if !trimmed.is_empty() {
+                    for mark in &marks[keep..] {
+                        // A `!` before a link's `[` would make it an image.
+                        // `escape` sees one text node at a time, so such a
+                        // `!` is still bare here.
+                        if mark.ty.name() == n.link && out.ends_with('!') {
+                            out.insert(out.len() - 1, '\\');
+                        }
+                        out.push_str(&self.open(mark));
+                    }
+                    open.extend_from_slice(&marks[keep..]);
+                    out.push_str(trimmed);
                 }
-                open.extend_from_slice(&marks[keep..]);
-                out.push_str(trimmed);
             } else {
                 out.push_str(&content);
             }
@@ -1255,12 +1351,302 @@ mod tests {
     }
 
     #[test]
+    fn parses_non_paragraph_first_list_and_task_items() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+
+        // Bullet item starting with a fenced code block.
+        let doc = f.parse(&schema, "- ```rs\n  let x = 1;\n  ```\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(item.ty().name(), "listItem");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(0).text_content(), "");
+        assert_eq!(item.child(1).ty().name(), "codeBlock");
+        assert_eq!(
+            item.child(1).attrs().get("language"),
+            Some(&Value::from("rs"))
+        );
+        assert_eq!(item.child(1).text_content(), "let x = 1;");
+
+        // Unindented fenced code directly after a bullet marker also parses.
+        let unindented = f.parse(&schema, "- ```rs\nlet x = 1;\n```\n").unwrap();
+        let unindented_item = unindented.child(0).child(0);
+        assert_eq!(unindented.child(0).ty().name(), "bulletList");
+        assert_eq!(unindented_item.child(0).ty().name(), "paragraph");
+        assert_eq!(unindented_item.child(1).ty().name(), "codeBlock");
+
+        // Bullet item starting with a blockquote.
+        let doc = f.parse(&schema, "- > quoted\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(0).text_content(), "");
+        assert_eq!(item.child(1).ty().name(), "blockquote");
+        assert_eq!(item.child(1).text_content(), "quoted");
+
+        // Bullet item starting with a nested list: inner paragraph-first item keeps 1 child.
+        let doc = f.parse(&schema, "- - nested\n").unwrap();
+        let outer_item = doc.child(0).child(0);
+        assert_eq!(outer_item.child_count(), 2);
+        assert_eq!(outer_item.child(0).ty().name(), "paragraph");
+        assert_eq!(outer_item.child(0).text_content(), "");
+        let nested_list = outer_item.child(1);
+        assert_eq!(nested_list.ty().name(), "bulletList");
+        let inner_item = nested_list.child(0);
+        assert_eq!(inner_item.child_count(), 1);
+        assert_eq!(inner_item.child(0).ty().name(), "paragraph");
+        assert_eq!(inner_item.child(0).text_content(), "nested");
+
+        // Bullet item starting with a heading.
+        let doc = f.parse(&schema, "- # heading\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "heading");
+        assert_eq!(item.child(1).attrs().get("level"), Some(&Value::from(1)));
+        assert_eq!(item.child(1).text_content(), "heading");
+
+        // Bullet and ordered items starting with a thematic break.
+        let doc = f.parse(&schema, "- ***\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "horizontalRule");
+
+        let doc = f.parse(&schema, "1. ---\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "orderedList");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "horizontalRule");
+
+        // Ordered items starting with a blockquote and heading.
+        let doc = f.parse(&schema, "3. > quoted\n4. # heading\n").unwrap();
+        let ordered = doc.child(0);
+        assert_eq!(ordered.ty().name(), "orderedList");
+        assert_eq!(ordered.attrs().get("start"), Some(&Value::from(3)));
+        assert_eq!(ordered.child_count(), 2);
+        assert_eq!(ordered.child(0).child(0).ty().name(), "paragraph");
+        assert_eq!(ordered.child(0).child(1).ty().name(), "blockquote");
+        assert_eq!(ordered.child(1).child(0).ty().name(), "paragraph");
+        assert_eq!(ordered.child(1).child(1).ty().name(), "heading");
+
+        // Empty list items (bare marker, ordered marker, definition-only item).
+        for md in ["-\n", "1.\n", "- [def]: /url\n"] {
+            let doc = f.parse(&schema, md).unwrap();
+            let item = doc.child(0).child(0);
+            assert_eq!(item.ty().name(), "listItem", "{md:?}");
+            assert_eq!(item.child_count(), 1, "{md:?}");
+            assert_eq!(item.child(0).ty().name(), "paragraph", "{md:?}");
+            assert_eq!(item.child(0).text_content(), "", "{md:?}");
+        }
+
+        // Normal paragraph-first lists and GFM task items do not gain extra paragraphs.
+        let doc = f.parse(&schema, "- first\n- second\n").unwrap();
+        assert_eq!(doc.child(0).child(0).child_count(), 1);
+        assert_eq!(doc.child(0).child(1).child_count(), 1);
+
+        let doc = f.parse(&schema, "- [x] > quoted\n").unwrap();
+        let task = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(task.ty().name(), "taskItem");
+        assert_eq!(task.attrs().get("checked"), Some(&Value::Bool(true)));
+        assert_eq!(task.child_count(), 1);
+        assert_eq!(task.child(0).ty().name(), "paragraph");
+        assert_eq!(task.child(0).text_content(), "> quoted");
+
+        let doc = f.parse(&schema, "- [ ] ```\ncode\n```\n").unwrap();
+        let task = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(task.attrs().get("checked"), Some(&Value::Bool(false)));
+        assert_eq!(task.child(0).ty().name(), "paragraph");
+
+        // Non-paragraph-first and empty mdast task items preserve `checked` and fill a paragraph.
+        let task_mdast = mdast::Node::List(mdast::List {
+            ordered: false,
+            start: None,
+            spread: false,
+            position: None,
+            children: vec![
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(true),
+                    position: None,
+                    children: vec![mdast::Node::Blockquote(mdast::Blockquote {
+                        position: None,
+                        children: vec![mdast::Node::Paragraph(mdast::Paragraph {
+                            position: None,
+                            children: vec![mdast::Node::Text(mdast::Text {
+                                value: "quoted".into(),
+                                position: None,
+                            })],
+                        })],
+                    })],
+                }),
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(false),
+                    position: None,
+                    children: vec![mdast::Node::Code(mdast::Code {
+                        value: "let x = 1;".into(),
+                        lang: Some("rs".into()),
+                        meta: None,
+                        position: None,
+                    })],
+                }),
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(true),
+                    position: None,
+                    children: Vec::new(),
+                }),
+            ],
+        });
+        let reader = Reader {
+            schema: &schema,
+            names: &f.names,
+            definitions: HashMap::new(),
+            depth: Cell::new(0),
+        };
+        let blocks = reader.blocks(&[task_mdast]).unwrap();
+        let doc = schema
+            .node("doc", None, Fragment::from(blocks), Vec::new())
+            .unwrap();
+        doc.check().unwrap();
+        let tasks = doc.child(0);
+        assert_eq!(tasks.ty().name(), "taskList");
+        assert_eq!(tasks.child_count(), 3);
+
+        let checked_quote = tasks.child(0);
+        assert_eq!(checked_quote.ty().name(), "taskItem");
+        assert_eq!(
+            checked_quote.attrs().get("checked"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(checked_quote.child_count(), 2);
+        assert_eq!(checked_quote.child(0).ty().name(), "paragraph");
+        assert_eq!(checked_quote.child(0).text_content(), "");
+        assert_eq!(checked_quote.child(1).ty().name(), "blockquote");
+        assert_eq!(checked_quote.child(1).text_content(), "quoted");
+
+        let unchecked_code = tasks.child(1);
+        assert_eq!(
+            unchecked_code.attrs().get("checked"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(unchecked_code.child_count(), 2);
+        assert_eq!(unchecked_code.child(0).ty().name(), "paragraph");
+        assert_eq!(unchecked_code.child(1).ty().name(), "codeBlock");
+        assert_eq!(unchecked_code.child(1).text_content(), "let x = 1;");
+
+        let empty_task = tasks.child(2);
+        assert_eq!(empty_task.attrs().get("checked"), Some(&Value::Bool(true)));
+        assert_eq!(empty_task.child_count(), 1);
+        assert_eq!(empty_task.child(0).ty().name(), "paragraph");
+        assert_eq!(empty_task.child(0).text_content(), "");
+    }
+
+    #[test]
+    fn list_items_respect_custom_schema_content_expressions() {
+        let f = MarkdownFormat::default();
+
+        // A schema allowing `block+` directly in `listItem` does not prepend an empty paragraph.
+        let mut spec = starter::schema_spec();
+        spec.nodes
+            .iter_mut()
+            .find(|(name, _)| name == "listItem")
+            .unwrap()
+            .1
+            .content = Some("block+".into());
+        let block_list_schema = Schema::new(spec).unwrap();
+
+        let doc = f.parse(&block_list_schema, "- > quoted\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "blockquote");
+        assert_eq!(item.child(0).text_content(), "quoted");
+
+        let doc = f
+            .parse(&block_list_schema, "- ```rs\n  let x = 1;\n  ```\n")
+            .unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "codeBlock");
+        assert_eq!(item.child(0).text_content(), "let x = 1;");
+
+        let doc = f.parse(&block_list_schema, "-\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+
+        // A schema restricting `listItem` to `paragraph+` still rejects unfillable non-paragraphs.
+        let mut strict_spec = starter::schema_spec();
+        strict_spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "listItem")
+            .unwrap()
+            .1
+            .content = Some("paragraph+".into());
+        let strict_schema = Schema::new(strict_spec).unwrap();
+
+        assert!(matches!(
+            f.parse(&strict_schema, "- > quoted\n"),
+            Err(FormatError::Schema(_))
+        ));
+        assert!(f.parse(&strict_schema, "- plain\n").is_ok());
+    }
+
+    #[test]
     fn marks_round_trip() {
         let md = "**bold** and *it **both*** ``co`de`` ~~gone~~ [link](https://x.y \"T\")\n";
         let (doc, out) = round_trip(md);
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn reference_links_and_images_match_their_inline_forms() {
+        let references = r#"See [**guide**][Doc], [doc][], [DOC], and ![preview][img].
+
+> Quoted text.
+>
+> [doc]: /guide "Manual"
+
+[doc]: /ignored
+[IMG]: /preview.png "Preview"
+"#;
+        let inline = r#"See [**guide**](/guide "Manual"), [doc](/guide "Manual"), [DOC](/guide "Manual"), and ![preview](/preview.png "Preview").
+
+> Quoted text."#;
+        let (actual, _) = round_trip(references);
+        let (expected, _) = round_trip(inline);
+        assert!(actual.eq(&expected));
+    }
+
+    #[test]
+    fn a_definition_alone_in_a_quote_still_resolves() {
+        let (doc, _) = round_trip("[guide]\n\n> [guide]: /guide\n");
+        let (expected, _) = round_trip("[guide](/guide)\n\n>\n");
+        assert!(doc.eq(&expected));
+    }
+
+    #[test]
+    fn references_keep_their_text_when_the_schema_has_no_link_or_image() {
+        let format = MarkdownFormat::new(MarkdownNames {
+            link: "missingLink".into(),
+            image: "missingImage".into(),
+            ..Default::default()
+        });
+        let schema = starter::schema();
+        let doc = format
+            .parse(&schema, "[label][id] ![alt][id] [unknown]\n\n[id]: /target")
+            .unwrap();
+        assert_eq!(doc.text_content(), "label alt [unknown]");
     }
 
     #[test]
@@ -1292,6 +1678,227 @@ mod tests {
         assert_eq!(
             MarkdownFormat::default().serialize(&doc).unwrap(),
             "a **b** c\n"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_and_empty_nodes_do_not_open_empty_marks() {
+        let schema = starter::schema();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        let strike = schema.mark("strike", None).unwrap();
+        let code = schema.mark("code", None).unwrap();
+        let underline = schema.mark("underline", None).unwrap();
+        let mut link_attrs = Attrs::new();
+        link_attrs.insert("href".into(), Value::from("https://example.com"));
+        let link = schema.mark("link", Some(link_attrs)).unwrap();
+
+        let serialize_para = |schema: &Schema, children: Vec<Node>| {
+            let para = schema
+                .node("paragraph", None, Fragment::from(children), Vec::new())
+                .unwrap();
+            let doc = schema
+                .node("doc", None, Fragment::from(vec![para]), Vec::new())
+                .unwrap();
+            MarkdownFormat::default().serialize(&doc).unwrap()
+        };
+
+        // 1. Standalone whitespace-only marked text nodes emit only whitespace.
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("   ", vec![bold.clone()])]),
+            "   \n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("\t", vec![italic.clone()])]),
+            "\t\n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("  ", vec![strike])]),
+            "  \n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("   ", vec![link.clone()])]),
+            "   \n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![schema.text("  ", vec![bold.clone(), italic.clone()])]
+            ),
+            "  \n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![italic.clone()]),
+                    schema.text(" ", vec![bold.clone()]),
+                ]
+            ),
+            "*foo* \n"
+        );
+
+        // 2. Whitespace-only marked text before another marked node opens cleanly on text.
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone()]),
+                    schema.text("hi", vec![bold.clone()]),
+                ]
+            ),
+            "   **hi**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("  ", vec![bold.clone()]),
+                    schema.text(" hi", vec![bold.clone(), italic.clone()]),
+                ]
+            ),
+            "   ***hi***\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone(), underline.clone()]),
+                    schema.text(" hi", vec![bold.clone()]),
+                ]
+            ),
+            "    **hi**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone()]),
+                    schema.text("hi", vec![italic.clone()]),
+                ]
+            ),
+            "   *hi*\n"
+        );
+
+        // 3. An already-open mark keeps spanning a whitespace-only node (and moves
+        // trailing whitespace outside when it closes).
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), underline.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), underline.clone()]),
+                    schema.text("bar", Vec::new()),
+                ]
+            ),
+            "**foo** bar\n"
+        );
+
+        // 4. Nested marks opening on a whitespace-only node inside an already-open mark
+        // are skipped while keeping the outer mark intact.
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone(), underline]),
+                    schema.text(" bar", vec![bold.clone(), italic.clone()]),
+                ]
+            ),
+            "**foo  *bar***\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone()]),
+                    schema.text("bar", vec![italic]),
+                ]
+            ),
+            "**foo** *bar*\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), link.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+
+        // 5. Non-empty Markdown forms (whitespace code spans, images, hard breaks) still
+        // open their enclosing marks.
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text(" ", vec![bold.clone(), code])]),
+            "**` `**\n"
+        );
+        let mut img_attrs = Attrs::new();
+        img_attrs.insert("src".into(), Value::from("https://example.com/a.png"));
+        img_attrs.insert("alt".into(), Value::from("alt"));
+        let img = schema
+            .node("image", Some(img_attrs), Fragment::empty(), vec![link])
+            .unwrap();
+        assert_eq!(
+            serialize_para(&schema, vec![img]),
+            "[![alt](https://example.com/a.png)](https://example.com)\n"
+        );
+        let br = schema
+            .node("hardBreak", None, Fragment::empty(), vec![bold])
+            .unwrap();
+        assert_eq!(serialize_para(&schema, vec![br]), "**\\\n**\n");
+
+        // 6. Unrendered custom inline nodes do not emit empty mark delimiters.
+        let mut spec = starter::schema_spec();
+        spec.nodes.push((
+            "mention".into(),
+            crate::rich_editor::model::NodeSpec {
+                inline: true,
+                group: Some("inline".into()),
+                ..Default::default()
+            },
+        ));
+        let custom = Schema::new(spec).unwrap();
+        let custom_bold = custom.mark("bold", None).unwrap();
+        let mention = custom
+            .node("mention", None, Fragment::empty(), vec![custom_bold])
+            .unwrap();
+        assert_eq!(serialize_para(&custom, vec![mention.clone()]), "");
+        assert_eq!(
+            serialize_para(
+                &custom,
+                vec![
+                    custom.text("a", Vec::new()),
+                    mention,
+                    custom.text("b", Vec::new()),
+                ]
+            ),
+            "ab\n"
         );
     }
 
@@ -1328,6 +1935,20 @@ mod tests {
                 .unwrap();
             let back = f.parse(&schema, &f.serialize(&doc).unwrap()).unwrap();
             assert!(doc.eq(&back), "{start:?}");
+        }
+    }
+
+    /// A `!` ending the text before a link would make it an image.
+    #[test]
+    fn an_exclamation_mark_before_a_link_stays_text() {
+        // Plain, inside a mark the link shares, and after a backslash.
+        for md in [
+            "Wow\\![docs](/d)\n",
+            "**Wow\\![docs](/d)**\n",
+            "a\\\\\\![docs](/d)\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
         }
     }
 
@@ -1436,6 +2057,7 @@ mod part_tests {
         let reader = Reader {
             schema: &schema,
             names: &MarkdownNames::default(),
+            definitions: link_definitions(std::slice::from_ref(&root)),
             depth: Cell::new(0),
         };
         let blocks = reader.blocks(root.children().unwrap()).unwrap();
@@ -1493,6 +2115,8 @@ mod part_tests {
         let schema = starter::schema();
         let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
         assert!(doc.eq(&whole(&md)));
+        let markdown = MarkdownFormat::default().serialize(&doc).unwrap();
+        assert!(markdown.starts_with("See [docs](https://nsh.dev)"));
     }
 
     /// Reading grows about linearly with the text (#3949).

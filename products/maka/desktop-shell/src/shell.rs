@@ -113,10 +113,8 @@ impl Shell {
         config.context = config
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));
-        // The workbench's exit gesture (Ctrl+C twice) closes the window, as
-        // it ends the terminal.
         let exit = self.exit.clone();
-        config.host.handle("terminal.exit", move |_| {
+        config.host.handle("desktop.quit", move |_| {
             let _ = exit.send(());
         });
         let folder = self.folder.clone();
@@ -258,6 +256,30 @@ impl Shell {
                         }
                     });
                 });
+            let dismiss_controller = Arc::clone(&updater);
+            config.host.handle("updater.dismissWhatsNew", move |call| {
+                let controller = Arc::clone(&dismiss_controller);
+                dismiss_controller.runtime().spawn(async move {
+                    match controller.dismiss_whats_new().await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
+                    }
+                });
+            });
+            let notes_controller = Arc::clone(&updater);
+            config.host.handle("updater.loadReleaseNotes", move |call| {
+                let controller = Arc::clone(&notes_controller);
+                notes_controller.runtime().spawn(async move {
+                    match controller.load_release_notes().await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
+                    }
+                });
+            });
         }
         let host_runtime = config.runtime.clone().or_else(|| {
             self.updater

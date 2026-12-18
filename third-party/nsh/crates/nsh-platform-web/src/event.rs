@@ -163,6 +163,9 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         // `{ id, event, ... }`: what a sound or a player reported
         // (`nsh.js`'s `audioEvent`; durations and positions in seconds).
+        #[cfg(all(target_arch = "wasm32", feature = "browser-core"))]
+        EventKind::Audio => crate::decode_audio_payload(&value),
+        #[cfg(not(all(target_arch = "wasm32", feature = "browser-core")))]
         EventKind::Audio => audio_payload(&value),
         EventKind::Host => EventPayload::Json(value),
         // `{ name, data }`: what a registered component's `emit` sent.
@@ -261,6 +264,42 @@ fn pointer_at(
     (at("position"), at("pagePosition"), modifiers)
 }
 
+/// The keymap's modifiers of a key's bits: 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16
+/// AltGraph (`getModifierState`), as `nsh_key`, `nsh_key_typed` and
+/// `nsh_key_event` take them.
+pub(crate) fn key_modifiers(bits: u32) -> nsh_core::keymap::Modifiers {
+    nsh_core::keymap::Modifiers {
+        ctrl: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        shift: bits & 4 != 0,
+        cmd: bits & 8 != 0,
+        alt_graph: bits & 16 != 0,
+    }
+}
+
+/// The core's event of a key transition the page reported: its `key` and
+/// `code` as given, with `modifiers` (AltGraph among them, as the native
+/// backends report it), `repeat` and `time`.
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "nsh_core::keyboard::KeyEvent is #[non_exhaustive]: its default, then its fields"
+)]
+pub(crate) fn key_event(
+    key: String,
+    code: String,
+    modifiers: nsh_core::keymap::Modifiers,
+    repeat: bool,
+    time: f64,
+) -> nsh_core::keyboard::KeyEvent {
+    let mut event = nsh_core::keyboard::KeyEvent::default();
+    event.key = nsh_core::element::SharedString::from(key);
+    event.code = nsh_core::element::SharedString::from(code);
+    event.modifiers = modifiers;
+    event.repeat = repeat;
+    event.timestamp = time;
+    event
+}
+
 /// The button a mouse payload's `pressedButton` names (`nsh.js` names the
 /// first of the DOM's `buttons` bits held).
 fn mouse_button(name: &str) -> Option<nsh_core::MouseButton> {
@@ -276,7 +315,7 @@ fn mouse_button(name: &str) -> Option<nsh_core::MouseButton> {
 
 /// The payload of an `onAudio` event: `{ id, event, duration?, position?,
 /// bytes?, truncated?, buffering?, error?, message? }`.
-fn audio_payload(value: &serde_json::Value) -> EventPayload {
+pub(crate) fn audio_payload(value: &serde_json::Value) -> EventPayload {
     use std::time::Duration;
 
     use nsh_core::audio::{AudioError, AudioEvent as E};
@@ -350,4 +389,96 @@ fn with_pointer(event: nsh_core::MouseEvent, value: &serde_json::Value) -> nsh_c
         num("tiltX").unwrap_or(0.0),
         num("tiltY").unwrap_or(0.0),
     )
+}
+
+/// The event of a file or web-link drag (`enter`: `onFileDragEnter`) or drop
+/// (`onFileDrop`) from `nsh_file_drop`'s JSON `{ mimeTypes, x, y, files,
+/// links?, entered? }` and the read files' bytes in order.
+///
+/// Candidate `links` are classified only with [`nsh_core::platform::web_link`].
+/// Browsers hide dragged data until the drop, so drag entry carries no links.
+/// On a drop, any `File` takes precedence over `links` (a dragged web image
+/// can offer both without tying them together); a drop with neither files nor
+/// acceptable links emits no `onFileDrop`, and ends a provisionally entered
+/// drag with `onFileDragLeave` when `entered` is true.
+pub(crate) fn file_drop(
+    enter: bool,
+    value: &serde_json::Value,
+    read: Vec<Vec<u8>>,
+) -> Option<(EventKind, EventPayload)> {
+    let text = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let mut files = Vec::new();
+    let mut read = read.into_iter();
+    for file in value
+        .get("files")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let size = num(file, "size").max(0.0) as u64;
+        let is_read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
+        let mut picked = if is_read {
+            let Some(data) = read.next() else {
+                break;
+            };
+            nsh_core::picker::PickedFile::new(
+                text(file, "name"),
+                text(file, "type"),
+                nsh_core::ImageData::new(data),
+            )
+        } else {
+            nsh_core::picker::PickedFile::too_large(text(file, "name"), text(file, "type"), size)
+        };
+        let modified = num(file, "lastModified");
+        if modified.is_finite() && modified > 0.0 {
+            picked.last_modified =
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified as u64));
+        }
+        files.push(picked);
+    }
+    let mime_types: Vec<String> = value
+        .get("mimeTypes")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(str::to_owned))
+        .collect();
+    if enter {
+        let contents = nsh_core::FileContents::new(files, mime_types, None);
+        return Some((
+            EventKind::FileDragEnter,
+            EventPayload::FileContents(Box::new(contents)),
+        ));
+    }
+    let links: Vec<String> = if files.is_empty() {
+        value
+            .get("links")
+            .and_then(|l| l.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .filter_map(nsh_core::platform::web_link)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if files.is_empty() && mime_types.is_empty() && links.is_empty() {
+        return (value.get("entered").and_then(|v| v.as_bool()) == Some(true))
+            .then_some((EventKind::FileDragLeave, EventPayload::None));
+    }
+    let at = point(
+        Points(num(value, "x") as f32),
+        Points(num(value, "y") as f32),
+    );
+    let contents = nsh_core::FileContents::new(files, mime_types, Some(at)).with_links(links);
+    Some((
+        EventKind::FileDrop,
+        EventPayload::FileContents(Box::new(contents)),
+    ))
 }

@@ -190,6 +190,7 @@ input()
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `setSelection(start, end?)` | `set_selection(start, end)` | 选中 `start..end`（UTF-16 单位）；两者相等时为光标。 |
 | `insertText(text)` | `insert_text(text)` | 以用户编辑的方式用 `text` 替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，并且是输入框撤销历史中的一步。目前只在 iOS、macOS、Linux、Web 和无头测试中生效，其它平台不做任何事并打印警告。 |
+| `commitComposition()` | `commit_composition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的 `value` 立即生效，而不是等到组字结束（[表单与键盘](../docs/forms-and-keyboard.md#输入法)）。没有组字时什么也不做。 |
 
 按回车把焦点移到下一个输入框：
 

@@ -24,6 +24,7 @@ import {
   createAnimatedValue,
   Easing,
   effect,
+  lifecycle,
   reduceMotion,
   Scroll,
   signal,
@@ -34,7 +35,8 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { ContextMenu, Input, MenuItem } from 'nsh/base';
+import { MenuItem } from 'nsh/base';
+import { appUpdater } from './appUpdater';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -65,7 +67,8 @@ import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
-import { tr, currentLocale } from './locale';
+import { WhatsNewSidebarCard } from './WhatsNew';
+import { tr } from './locale';
 import { isObservationCancelled } from './text';
 import {
   Button,
@@ -82,6 +85,7 @@ import {
   inputTextStyle,
   isTouchIdiom,
   layered,
+  raisedControlStyle,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -97,10 +101,13 @@ import {
 } from './ui';
 import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
-import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
-import { LoadingIndicator } from './Loading';
+import { ContextMenu, Input } from './Workbench';
+import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
+import type { AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import {
   RoomComposer,
@@ -108,6 +115,14 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { exportMessageFromRoomMessage } from './messageExport';
+import {
+  countSelectedExportables,
+  isRoomMessageExportable,
+  selectOrderedExportables,
+} from './messageExportSelectionCore';
+import { createMessageBatchExportController, MessageSelectionBar } from './MessageSelectionBar';
+import { currentTimeZone, useLocalDayClock } from './localDayClock';
 import { dayLabel } from './TimelineDividers';
 import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
 import {
@@ -120,7 +135,7 @@ import {
   roomDayKey,
   applyRoomWatchUpdate,
   createSerialQueue,
-  isGroupContinuation,
+  isSameDayGroupContinuation,
   roomAuthorSession,
   roomMemberId,
   qualifiedRoomSession,
@@ -294,6 +309,7 @@ export function createRoomWorkspace(options: {
   host: Host;
   selected(): string | null;
   selectRoom(id: string | null): boolean;
+  confirmLeaveSession?(id: string, current?: () => boolean): Promise<boolean>;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
@@ -306,9 +322,11 @@ export function createRoomWorkspace(options: {
   openAgent(id: string): void;
   openSettings(): void;
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
+  openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
+  const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
     createRoomPeople(host, options.directory);
@@ -356,12 +374,22 @@ export function createRoomWorkspace(options: {
 
   const title = () => (selected() ? known().get(selected()!)?.title : undefined) ?? tr('Rooms');
 
+  const canLeave = async (id: string) => {
+    const generation = navigation;
+    const current = () => alive && generation === navigation && selected() === id;
+    if (options.confirmLeaveSession && !(await options.confirmLeaveSession(id, current)))
+      return false;
+    return current();
+  };
   const open = async (id: string | null) => {
     const generation = ++navigation;
     try {
       await composer?.flush();
       if (id !== null && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
+      const origin = selected();
+      if (origin && origin !== id && (!(await canLeave(origin)) || generation !== navigation))
+        return false;
       if (!options.selectRoom(id)) return false;
       error.set('');
       options.closeNavigation();
@@ -434,11 +462,11 @@ export function createRoomWorkspace(options: {
         }
       }
       remember([result.session]);
-      if (await open(result.session.id))
-        batch(() => {
-          creating.set(false);
-          choosingWorkspace.set(false);
-        });
+      batch(() => {
+        creating.set(false);
+        choosingWorkspace.set(false);
+      });
+      await open(result.session.id);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -510,6 +538,8 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
+      if (action === 'archive' && selected() === session.id && !(await canLeave(session.id)))
+        return;
       const result = roomResult<AgentSessionChanged>(
         (
           await host.control('changeSession', {
@@ -521,7 +551,13 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'changed') throw new Error(result.kind);
       remember([result.session]);
-      if (alive && action === 'archive' && selected() === session.id) options.selectRoom(null);
+      if (
+        alive &&
+        action === 'archive' &&
+        selected() === session.id &&
+        (await canLeave(session.id))
+      )
+        options.selectRoom(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -535,6 +571,7 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
+      if (selected() === session.id && !(await canLeave(session.id))) return;
       const result = roomResult<AgentSessionChanged>(
         (
           await host.control('changeSession', {
@@ -606,231 +643,303 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (modeSwitch: JSX.Element) => (
-    <HostProvider value={host}>
-      <View
-        style={{
-          flex: 1,
-          minHeight: 0,
-          backgroundColor: C.chrome,
-          padding: 12,
-          paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
-          gap: 8,
-        }}
-      >
-        <If when={inlineTitleBar && options.browser().navigationDocked}>
-          <SidebarTitleRow toggle={options.browser().toggle} />
-        </If>
-        <Button
-          accessibilityLabel={tr('New room')}
-          onPress={newRoom}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 10,
-            padding: 10,
-            borderRadius: radius(10),
-          }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
-        >
-          <Icon name="plus" color={C.secondary} />
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
-        </Button>
-        {modeSwitch}
+  let navigationScrollY = 0;
+  const navigationView = (
+    modeSwitch: JSX.Element,
+    pin?: () => void,
+    hover?: (entered: boolean, unmounted?: boolean) => void,
+  ) => {
+    const searchHovered = signal(false);
+    const searchFocused = signal(false);
+    const listDockHeight = signal<number | null>(null);
+    const listDockWidth = signal<number | null>(null);
+    let searchInput: InputRef | undefined;
+    return (
+      <HostProvider value={host}>
         <View
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: radius(8),
-            backgroundColor: C.background,
+            flex: 1,
+            minHeight: 0,
+            backgroundColor: C.chrome,
+            padding: 12,
+            paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            gap: 8,
           }}
         >
-          <Icon name="search" size={13} color={C.muted} />
-          <Input
-            accessibilityLabel={tr('Search rooms…')}
-            placeholder={tr('Search rooms…')}
-            value={searchQuery()}
-            onChange={({ value }) => searchQuery.set(value)}
-            style={{
-              ...(isTouchIdiom() ? inputTextStyle : captionTextStyle),
-              color: C.text,
-              flex: 1,
-            }}
-          />
-          <If when={Boolean(searchQuery())}>
+          <If when={inlineTitleBar && (options.browser().navigationDocked || Boolean(pin))}>
+            <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
+          </If>
+          {modeSwitch}
+          <View style={{ gap: 2 }}>
             <Button
-              accessibilityLabel={tr('Cancel')}
-              onPress={() => searchQuery.set('')}
-              style={{ padding: 2 }}
+              accessibilityLabel={tr('New room')}
+              onPress={newRoom}
+              style={{
+                ...raisedControlStyle(),
+                borderRadius: radius(8),
+                paddingHorizontal: 8,
+                height: 32,
+                flexDirection: 'row',
+                gap: 8,
+                alignItems: 'center',
+              }}
+              hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
+              activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
+              focusStyle={quietFocusStyle()}
             >
-              <Icon name="close" size={12} color={C.muted} />
+              <Icon name="plus" color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
             </Button>
-          </If>
-        </View>
-        <If when={roomFilter() === 'archived'}>
-          <Button
-            accessibilityLabel={tr('Back to active rooms')}
-            onPress={() => roomFilter.set('all')}
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              paddingHorizontal: 8,
-              paddingVertical: 5,
-              borderRadius: radius(PILL),
-              backgroundColor: C.surface,
-            }}
-            surface="filled"
-            fill={C.surface}
-          >
-            <Icon name="back" size={12} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {tr('Back to active rooms')}
-            </Text>
-          </Button>
-        </If>
-        <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 2, paddingTop: 2 }}>
-          <If when={Boolean(browser.error()) && filteredRooms().length > 0}>
-            <InlineCallout
-              surface="chrome"
-              tone="danger"
-              message={browser.error()!}
-              action={{ label: tr('Retry'), onPress: () => void browser.refresh() }}
-              style={{ marginBottom: 4 }}
-            />
-          </If>
-          <Each of={filteredRooms()} key={(session) => session.id}>
-            {(session) => (
-              <ContextMenu
-                offset={4}
-                margin={8}
-                popupStyle={floatingStyle()}
-                trigger={
-                  <Button
-                    accessibilityLabel={session().title}
-                    selected={selected() === session().id}
-                    onPress={() => void open(session().id)}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 10,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      borderRadius: radius(10),
-                      backgroundColor: 'transparent',
-                      ...(selected() === session().id ? selectedRowStyle() : {}),
-                    }}
-                    hoverStyle={{
-                      backgroundColor: stateLayer(
-                        selected() === session().id ? 'selected' : 'quiet',
-                      ),
-                    }}
-                    activeStyle={{ backgroundColor: stateLayer('press') }}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <SidebarRoomGlyph
-                      members={roomMembersMap().get(session().id) ?? []}
-                      pinned={session().pinned}
-                    />
-                    <Text
-                      style={[
-                        {
-                          ...bodyTextStyle,
-                          color: selected() === session().id ? C.text : C.secondary,
-                          flex: 1,
-                          minWidth: 0,
-                        },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {session().title}
-                    </Text>
-                    <If when={session().hasUnread && selected() !== session().id}>
-                      <View
-                        style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }}
-                      />
-                    </If>
-                  </Button>
-                }
-              >
-                {roomActions(session())}
-              </ContextMenu>
-            )}
-          </Each>
-          <If when={browser.loading()}>
-            <View style={{ padding: 12 }}>
-              <LoadingIndicator />
-            </View>
-          </If>
-          <If when={browser.hasMore()}>
-            <Button
-              accessibilityLabel={tr('Show more')}
-              onPress={() => void browser.loadMore()}
-              style={controlStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Show more')}</Text>
-            </Button>
-          </If>
-          <If when={Boolean(browser.error()) && filteredRooms().length === 0 && !browser.loading()}>
-            <RegionEmptyError
-              compact
-              surface="chrome"
-              tone="danger"
-              title={browser.error()!}
-              retry={() => void browser.refresh()}
-            />
-          </If>
-          <If when={roomFilter() === 'all'}>
-            <Button
-              accessibilityLabel={tr('Archived rooms')}
-              onPress={() => roomFilter.set('archived')}
+            <View
+              onPress={() => searchInput?.focus()}
+              focusable={false}
+              onMouseEnter={() => searchHovered.set(true)}
+              onMouseLeave={() => searchHovered.set(false)}
+              onFocusIn={() => searchFocused.set(true)}
+              onFocusOut={() => searchFocused.set(false)}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 7,
-                marginTop: 6,
+                paddingHorizontal: 7,
+                height: 32,
+                borderRadius: radius(8),
+                borderWidth: 1,
+                ...(searchFocused() || searchQuery()
+                  ? { borderColor: C.line, backgroundColor: C.sheet }
+                  : {
+                      borderColor: 'transparent',
+                      backgroundColor: searchHovered() ? stateLayer('quiet') : 'transparent',
+                    }),
+              }}
+            >
+              <Icon name="search" color={C.secondary} />
+              <Input
+                ref={(node) => {
+                  searchInput = node;
+                }}
+                accessibilityLabel={tr('Search rooms…')}
+                placeholder={tr('Search rooms…')}
+                value={searchQuery()}
+                onChange={({ value }) => searchQuery.set(value)}
+                style={{
+                  ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.body }),
+                  color: C.text,
+                  flex: 1,
+                }}
+              />
+              <If when={Boolean(searchQuery())}>
+                <Button
+                  accessibilityLabel={tr('Cancel')}
+                  onPress={() => searchQuery.set('')}
+                  style={{ padding: 2 }}
+                >
+                  <Icon name="close" size={12} color={C.muted} />
+                </Button>
+              </If>
+            </View>
+          </View>
+          <If when={roomFilter() === 'archived'}>
+            <Button
+              accessibilityLabel={tr('Back to active rooms')}
+              onPress={() => roomFilter.set('all')}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+                height: 32,
                 borderRadius: radius(8),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="archive" size={13} color={C.muted} />
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Archived rooms')}</Text>
+              <Icon name="back" color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>
+                {tr('Back to active rooms')}
+              </Text>
             </Button>
           </If>
-        </Scroll>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Button
-            accessibilityLabel={tr('Settings')}
-            onPress={() => {
-              options.closeNavigation();
-              options.openSettings();
+          <View
+            style={{ flex: 1, minHeight: 0, gap: 8 }}
+            onLayout={({ bounds }) => {
+              listDockHeight.set(bounds.size.height);
+              listDockWidth.set(bounds.size.width);
             }}
-            style={{
-              flex: 1,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 10,
-              padding: 10,
-              borderRadius: radius(10),
-            }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
           >
-            <Icon name="settings" color={C.secondary} />
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Settings')}</Text>
-          </Button>
-          <SidebarUpdateButton />
+            <Scroll
+              contentOffset={navigationScrollY > 0 ? { y: navigationScrollY } : undefined}
+              onScroll={({ offset }) => {
+                navigationScrollY = offset.y;
+              }}
+              style={{ flex: 1, minHeight: 0 }}
+              contentStyle={{ gap: 2, paddingTop: 2 }}
+            >
+              <If
+                when={
+                  !appUpdater.isInstalling() &&
+                  Boolean(browser.error()) &&
+                  filteredRooms().length > 0
+                }
+              >
+                <InlineCallout
+                  surface="chrome"
+                  tone="danger"
+                  message={browser.error()!}
+                  action={{ label: tr('Retry'), onPress: () => void browser.refresh() }}
+                  style={{ marginBottom: 4 }}
+                />
+              </If>
+              <Each of={filteredRooms()} key={(session) => session.id}>
+                {(session) => (
+                  <ContextMenu
+                    offset={4}
+                    margin={8}
+                    popupStyle={floatingStyle()}
+                    trigger={
+                      <Button
+                        accessibilityLabel={session().title}
+                        selected={selected() === session().id}
+                        onPress={() => void open(session().id)}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          height: 36,
+                          borderRadius: radius(8),
+                          backgroundColor: 'transparent',
+                          ...(selected() === session().id ? selectedRowStyle() : {}),
+                        }}
+                        hoverStyle={{
+                          backgroundColor: stateLayer(
+                            selected() === session().id ? 'selected' : 'quiet',
+                          ),
+                        }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <SidebarRoomGlyph
+                          members={roomMembersMap().get(session().id) ?? []}
+                          pinned={session().pinned}
+                        />
+                        <Text
+                          style={[
+                            {
+                              ...bodyTextStyle,
+                              color: selected() === session().id ? C.text : C.secondary,
+                              flex: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {session().title}
+                        </Text>
+                        <If when={session().hasUnread && selected() !== session().id}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: C.accent,
+                            }}
+                          />
+                        </If>
+                      </Button>
+                    }
+                  >
+                    {roomActions(session())}
+                  </ContextMenu>
+                )}
+              </Each>
+              <If when={showRoomsLoading()}>
+                <View style={{ padding: 12 }}>
+                  <LoadingIndicator />
+                </View>
+              </If>
+              <If when={browser.hasMore()}>
+                <Button
+                  accessibilityLabel={tr('Show more')}
+                  onPress={() => void browser.loadMore()}
+                  style={controlStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Show more')}</Text>
+                </Button>
+              </If>
+              <If
+                when={
+                  !appUpdater.isInstalling() &&
+                  Boolean(browser.error()) &&
+                  filteredRooms().length === 0 &&
+                  !browser.loading()
+                }
+              >
+                <RegionEmptyError
+                  compact
+                  surface="chrome"
+                  tone="danger"
+                  title={browser.error()!}
+                  retry={() => void browser.refresh()}
+                />
+              </If>
+              <If when={roomFilter() === 'all'}>
+                <Button
+                  accessibilityLabel={tr('Archived rooms')}
+                  onPress={() => roomFilter.set('archived')}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    paddingHorizontal: 8,
+                    height: 32,
+                    marginTop: 6,
+                    borderRadius: radius(8),
+                  }}
+                  surface="subtle"
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="archive" color={C.muted} />
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    {tr('Archived rooms')}
+                  </Text>
+                </Button>
+              </If>
+            </Scroll>
+            <WhatsNewSidebarCard
+              eligible={() => options.browser().navigationDocked && !pin && options.visible()}
+              availableHeight={listDockHeight}
+              availableWidth={listDockWidth}
+            />
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Button
+              accessibilityLabel={tr('Settings')}
+              onPress={() => {
+                options.closeNavigation();
+                options.openSettings();
+              }}
+              style={{
+                ...controlStyle(),
+                flex: 1,
+                flexDirection: 'row',
+                justifyContent: 'flex-start',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="settings" color={C.secondary} />
+              <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
+            </Button>
+            <SidebarUpdateButton />
+          </View>
         </View>
-      </View>
-    </HostProvider>
-  );
+      </HostProvider>
+    );
+  };
 
   const content = () => (
     <HostProvider value={host}>
@@ -873,6 +982,7 @@ export function createRoomWorkspace(options: {
               searchSessions={searchSessions}
               openAgent={options.openAgent}
               openLink={(target, restoreFocus) => options.openLink(id(), target, restoreFocus)}
+              openAttachment={options.openAttachment}
               attach={(handle) => {
                 composer = handle;
               }}
@@ -1155,6 +1265,7 @@ export function RoomTimeline(props: {
   searchSessions(query: string): Promise<AgentSession[]>;
   openAgent(id: string): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const openAgent = (id: string) => {
@@ -1179,6 +1290,7 @@ export function RoomTimeline(props: {
   const highlightTick = signal(0);
   const reactionBursts = signal(new Map<string, number>());
   const ready = signal(false);
+  const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
   const streamBroken = signal(false);
   const loadingEarlier = signal(false);
@@ -1191,6 +1303,7 @@ export function RoomTimeline(props: {
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
   const editDraft = signal('');
+  const savingEdit = signal(false);
   // The human message the composer is sending, shown until history holds the posted one.
   // Matched by the loaded tail sequence at send time, not by clocks: a remote Host's clock
   // can differ from this machine's.
@@ -1250,7 +1363,44 @@ export function RoomTimeline(props: {
   let lastMarked: string | null = null;
   let viewportHeight = 0;
   const viewing = () => props.visible() && props.foreground();
-  const todayKey = signal(roomDayKey(Date.now()));
+  useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
+
+  const focused = signal(false);
+  const batchExport = createMessageBatchExportController({
+    focused,
+    canSelect: props.visible,
+    canHandleEscape: () =>
+      !hasOpenModalSurface() &&
+      !membersOpen() &&
+      !editingTopic() &&
+      !viewer() &&
+      editingMessageId() === null,
+    countSelected: (selectedIds) =>
+      countSelectedExportables(
+        messages(),
+        selectedIds,
+        (message) => message.id,
+        (message) => isRoomMessageExportable(message),
+      ),
+    resolveMessages: (selectedIds) => {
+      const chosen = selectOrderedExportables(
+        messages(),
+        selectedIds,
+        (message) => message.id,
+        (message) => isRoomMessageExportable(message),
+      );
+      if (chosen.length === 0) return null;
+      const roomTitle = props.title?.();
+      return chosen.map((message) =>
+        exportMessageFromRoomMessage(message, {
+          resolveSessionName: props.name,
+          humanLabel: tr('You'),
+          roomTitle,
+        }),
+      );
+    },
+    conversationTitle: props.title,
+  });
 
   // The New line marks what was unread when this visit began. It is a snapshot: markRead moves
   // the Host's read position moments later, and the line must stay put. markRead and the
@@ -1390,7 +1540,6 @@ export function RoomTimeline(props: {
         watchState.through = Math.max(watchState.through, tailSeq);
       }
       throughSignal.set(Math.max(throughSignal(), page.through));
-      todayKey.set(roomDayKey(Date.now()));
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
@@ -1519,7 +1668,6 @@ export function RoomTimeline(props: {
     const ticket = ++tickets;
     pendingBoundary = null;
     visit.set({ phase: 'capturing' });
-    todayKey.set(roomDayKey(Date.now()));
     const captured = (async () => {
       let boundary: RoomBoundary | null = null;
       try {
@@ -1956,8 +2104,9 @@ export function RoomTimeline(props: {
 
   const saveEdit = async () => {
     const id = editingMessageId();
-    const nextText = editDraft().trim();
-    if (!id || !nextText) return;
+    const nextText = editDraft();
+    if (!id || !nextText.trim() || savingEdit()) return;
+    savingEdit.set(true);
     try {
       roomResult<RoomManageOutput>(
         (
@@ -1967,6 +2116,7 @@ export function RoomTimeline(props: {
           })
         ).reply,
       );
+      if (!alive) return;
       editingMessageId.set(null);
       editDraft.set('');
       // Re-read inside the serial queue instead of patching from the RPC snapshot so a late
@@ -1974,6 +2124,8 @@ export function RoomTimeline(props: {
       void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
+    } finally {
+      if (alive) savingEdit.set(false);
     }
   };
 
@@ -2009,10 +2161,7 @@ export function RoomTimeline(props: {
     }
   };
 
-  const time = (at: number) =>
-    new Date(at).toLocaleTimeString(currentLocale(), { hour: '2-digit', minute: '2-digit' });
-
-  const dayLabelOf = (at: number) => dayLabel(at, todayKey());
+  const dayLabelOf = (at: number) => dayLabel(at);
 
   const roomMenuExtras = () => (
     <>
@@ -2029,6 +2178,8 @@ export function RoomTimeline(props: {
 
   return (
     <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         flex: 1,
         minHeight: 0,
@@ -2122,7 +2273,7 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <If when={!ready()}>
+            <If when={showTimelineLoading()}>
               <View style={{ padding: 24, alignItems: 'center' }}>
                 <LoadingIndicator />
               </View>
@@ -2139,15 +2290,25 @@ export function RoomTimeline(props: {
             <Each of={messages()} key={(message) => message.id}>
               {(message, index) => {
                 const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
-                const showDate = () => {
+                const sameDayAsPrev = computed(() => {
                   const p = prev();
-                  return !p || roomDayKey(p.at) !== roomDayKey(message().at);
-                };
+                  if (!p) return false;
+                  const tz = currentTimeZone();
+                  return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
+                });
+                const showDate = () => !sameDayAsPrev();
                 const startsNew = () => firstUnreadId() === message().id;
-                const continuation = () => !startsNew() && isGroupContinuation(prev(), message());
+                const continuation = computed(
+                  () =>
+                    !startsNew() &&
+                    sameDayAsPrev() &&
+                    isSameDayGroupContinuation(prev(), message()),
+                );
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
+                    roomTitle={props.title}
+                    multiSelect={batchExport.selection}
                     through={throughSignal}
                     message={message}
                     isFirst={() => index() === 0}
@@ -2155,11 +2316,11 @@ export function RoomTimeline(props: {
                     showDateDivider={showDate}
                     showNewDivider={startsNew}
                     dayLabel={() => dayLabelOf(message().at)}
-                    timeLabel={time(message().at)}
                     isLive={() => liveAddedIds.has(message().id)}
                     isHighlighted={() => highlightedId() === message().id}
                     highlightTick={highlightTick}
                     isEditing={() => editingMessageId() === message().id}
+                    isSavingEdit={savingEdit}
                     editDraft={editDraft}
                     setEditDraft={(v) => editDraft.set(v)}
                     inspecting={() => props.inspecting?.() ?? null}
@@ -2176,15 +2337,21 @@ export function RoomTimeline(props: {
                     onReact={toggleReaction}
                     onTogglePin={togglePin}
                     onStartEdit={(msg) => {
+                      if (savingEdit()) return;
                       editingMessageId.set(msg.id);
                       editDraft.set(msg.content.text);
                     }}
                     onSaveEdit={() => void saveEdit()}
-                    onCancelEdit={() => editingMessageId.set(null)}
+                    onCancelEdit={() => {
+                      if (savingEdit()) return;
+                      editingMessageId.set(null);
+                      editDraft.set('');
+                    }}
                     onDelete={deleteMessage}
                     onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
+                    onOpenAttachment={props.openAttachment}
                     onUserScroll={() => {}}
                   />
                 );
@@ -2196,6 +2363,15 @@ export function RoomTimeline(props: {
                 const outgoing = () =>
                   visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
                 const prev = () => messages().at(-1);
+                const sameDayAsPrev = computed(() => {
+                  const p = prev();
+                  if (!p) return false;
+                  const tz = currentTimeZone();
+                  return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
+                });
+                const continuation = computed(
+                  () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
+                );
                 return (
                   <RoomMessageRow
                     sending
@@ -2203,13 +2379,9 @@ export function RoomTimeline(props: {
                     through={throughSignal}
                     message={outgoing}
                     isFirst={() => messages().length === 0}
-                    isContinuation={() => isGroupContinuation(prev(), outgoing())}
-                    showDateDivider={() => {
-                      const p = prev();
-                      return !p || roomDayKey(p.at) !== roomDayKey(outgoing().at);
-                    }}
+                    isContinuation={continuation}
+                    showDateDivider={() => !sameDayAsPrev()}
                     dayLabel={() => dayLabelOf(outgoing().at)}
-                    timeLabel={time(outgoing().at)}
                     isLive={() => true}
                     isHighlighted={() => false}
                     highlightTick={() => 0}
@@ -2233,6 +2405,7 @@ export function RoomTimeline(props: {
                     onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
+                    onOpenAttachment={props.openAttachment}
                     onUserScroll={() => {}}
                   />
                 );
@@ -2297,6 +2470,8 @@ export function RoomTimeline(props: {
         </If>
       </View>
 
+      <MessageSelectionBar controller={batchExport} />
+
       <RoomComposer
         sessionId={props.sessionId}
         workspacePath={props.workspacePath}
@@ -2304,7 +2479,7 @@ export function RoomTimeline(props: {
         members={members}
         waitingMembers={waitingMembers}
         promptHistory={promptHistory}
-        streamError={error}
+        streamError={() => (appUpdater.isInstalling() ? '' : error())}
         retryStream={() => {
           error.set('');
           if (streamBroken()) void start(true);
@@ -2338,6 +2513,7 @@ export function RoomTimeline(props: {
           }
         }}
         preview={(image) => viewer.set(image)}
+        openAttachment={props.openAttachment}
         attach={(handle) => {
           composer = handle;
           props.attach(

@@ -8,6 +8,9 @@
 //! not a form control. System-styled form controls are not part of the
 //! runtime: an app that wants them adds them as an nshm.
 //!
+//! On iOS, [`TabView`] instead hosts navigation stacks in the system tab
+//! controller, including its bottom accessory.
+//!
 //! It also opens the app's own page in the system's settings
 //! ([`open_app_settings`], TS `AppSettings.open`), where the user turns
 //! back on a permission they denied: iOS's Settings app at the app,
@@ -21,10 +24,14 @@
 //! (the embedding app's page, for an embedded view), so an app that
 //! declares capabilities needs `application`.
 
+pub use crate::element::has_liquid_glass;
 use crate::{
     JsonValue,
-    element::{JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, TsTypes, native},
-    platform::TAB_BAR_COMPONENT,
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropEnum as _, PropError, TsTypes,
+        native,
+    },
+    platform::{TAB_BAR_COMPONENT, TAB_VIEW_COMPONENT},
     prelude::*,
 };
 
@@ -139,8 +146,19 @@ pub struct TabBarItem {
     /// document.
     #[prop(skip_none)]
     pub icon: Option<TabIcon>,
+    /// Its icon while it is the selected tab ([`TabIcon`], any kind `icon`
+    /// takes), e.g. a filled form of an outlined `icon`: iOS's
+    /// `selectedImage`, an Android drawable for the selected state. The bar
+    /// swaps the two as the selection moves, with no new `items`. `None`
+    /// (the default) keeps `icon` for both states; while its SVG is being
+    /// drawn, or if it cannot be drawn and has no named fallback, the
+    /// selected tab shows `icon`. Without an `icon` the tab shows no icon
+    /// while it is not selected.
+    #[prop(skip_none)]
+    pub selected_icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
-    /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
+    /// text, a small dot by the icon on both platforms (Material 3's small
+    /// badge on Android).
     /// `None` (the default) shows none. The badge is the system's
     /// (`badgeValue` on iOS, Material 3's on Android), and screen readers
     /// say its text with the title.
@@ -164,12 +182,185 @@ impl TabBarItem {
         self
     }
 
+    /// Its icon while selected ([`TabBarItem::selected_icon`]), taking what
+    /// [`TabBarItem::icon`] takes: `.icon("house").selected_icon("house.fill")`.
+    pub fn selected_icon(mut self, icon: impl Into<TabIcon>) -> Self {
+        self.selected_icon = Some(icon.into());
+        self
+    }
+
     /// Its badge ([`TabBarItem::badge`]): a text, or `""` for a badge with
     /// no text.
     pub fn badge(mut self, text: impl Into<SharedString>) -> Self {
         self.badge = Some(text.into());
         self
     }
+}
+
+/// Whether a [`TabBar`]'s tabs show their labels, each tab's title under its
+/// icon (`labelVisibility`, Material's label visibility mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabLabelVisibility {
+    /// Each tab's label, its title, under its icon (default), as the
+    /// systems' bars show them.
+    #[default]
+    Visible,
+    /// The icons alone, each centered in its tab, for a bar whose icons say
+    /// enough on their own. A tab's title is still what VoiceOver and
+    /// TalkBack say for it.
+    Hidden,
+}
+
+/// When UIKit minimizes the tab bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabBarMinimizeBehavior {
+    /// Use the system default.
+    #[default]
+    Automatic,
+    /// Always keep the bar expanded.
+    Never,
+    /// Minimize while scrolling down.
+    OnScrollDown,
+    /// Minimize while scrolling up.
+    OnScrollUp,
+}
+
+/// Where UIKit is displaying the tab accessory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabAccessoryPlacement {
+    /// No active accessory.
+    #[default]
+    None,
+    /// Above the full bar.
+    Regular,
+    /// Beside the minimized bar.
+    Inline,
+}
+
+/// The props of [`TabView`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct TabViewProps {
+    /// One item per navigation stack, in order.
+    #[prop(default)]
+    pub items: Prop<Vec<TabBarItem>>,
+    /// The selected stack, starting at zero.
+    #[prop(default)]
+    pub selected_index: Prop<u32>,
+    /// Hide the tab bar and its accessory together (for example while selecting rows).
+    #[prop(default)]
+    pub tab_bar_hidden: Prop<bool>,
+    /// When to minimize the bar on iOS 26 and later.
+    #[prop(default)]
+    pub minimize_behavior: Prop<TabBarMinimizeBehavior>,
+    /// Content hosted by the system above or beside the bar.
+    pub accessory: Prop<Option<Slot>>,
+    /// One NavStack per tab.
+    pub children: Prop<Children>,
+}
+
+/// The events of [`TabView`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum TabViewEvent {
+    /// The user selected another tab.
+    #[args(index)]
+    Change(u32),
+    /// The user tapped the current tab.
+    #[args(index)]
+    Reselect(u32),
+    /// UIKit changed the accessory's presentation.
+    #[args(placement)]
+    AccessoryPlacementChange(TabAccessoryPlacement),
+}
+
+/// An iOS tab controller. UIKit owns the stacks' visibility and transitions.
+#[component]
+pub fn TabView(props: TabViewProps, cx: Scope<TabViewEvent>) -> impl IntoElement {
+    let page = signal(Size::<Points>::default());
+    let accessory = signal(Size::<Points>::default());
+    // The last wrapper always reserves the accessory slot. UIKit reparents
+    // its content and each stack's controller, not these layout boxes.
+    let wrapper = |size: Signal<Size<Points>>| {
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(move || size.get().width)
+            .h(move || size.get().height)
+            .opacity(0.0)
+            .grid()
+            .grid_cols(1)
+            .grid_rows(1)
+    };
+    view()
+        .relative()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .children_each(props.children, move |child, _| wrapper(page).child(child))
+        .child(wrapper(accessory).child(props.accessory.place(|slot| slot)))
+        .child(
+            native(TAB_VIEW_COMPONENT)
+                .absolute()
+                .inset_0()
+                .prop("items", move || props.items.with(|items| tabs_json(items)))
+                .prop("selectedIndex", move || {
+                    JsonValue::from(props.selected_index.get())
+                })
+                .prop("tabBarHidden", move || {
+                    JsonValue::Bool(props.tab_bar_hidden.get())
+                })
+                .prop("minimizeBehavior", move || {
+                    JsonValue::from(props.minimize_behavior.get().js_name())
+                })
+                .prop("accessory", move || {
+                    JsonValue::Bool(props.accessory.with(Option::is_some))
+                })
+                .prop("tint", tab_tint)
+                .on_native_event(move |event: &NativeEvent| {
+                    let data = &event.data;
+                    match &*event.name {
+                        "layout" | "accessoryLayout" => {
+                            let (Some(w), Some(h)) =
+                                (data["width"].as_f64(), data["height"].as_f64())
+                            else {
+                                return;
+                            };
+                            let size = Size::new(px(w as f32), px(h as f32));
+                            if &*event.name == "layout" {
+                                page.set(size);
+                            } else {
+                                accessory.set(size);
+                            }
+                        }
+                        "change" | "reselect" => {
+                            let Some(index) = data.as_u64() else { return };
+                            cx.emit(if &*event.name == "change" {
+                                TabViewEvent::Change(index as u32)
+                            } else {
+                                TabViewEvent::Reselect(index as u32)
+                            });
+                        }
+                        "accessoryPlacement" => {
+                            let placement = match data.as_str() {
+                                Some("inline") => TabAccessoryPlacement::Inline,
+                                Some("regular") => TabAccessoryPlacement::Regular,
+                                Some("none") => TabAccessoryPlacement::None,
+                                _ => return,
+                            };
+                            cx.emit(TabViewEvent::AccessoryPlacementChange(placement));
+                        }
+                        _ => {}
+                    }
+                }),
+        )
+}
+
+fn tab_tint() -> JsonValue {
+    tokens()
+        .color("primary")
+        .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
 }
 
 /// The props of [`TabBar`].
@@ -187,6 +378,12 @@ pub struct TabBarProps {
     /// it switches tabs, whose pages are kept and shown again as they were.
     #[prop(default)]
     pub hidden: Prop<bool>,
+    /// Whether the tabs show their labels, their titles, under their icons
+    /// (default [`TabLabelVisibility::Visible`]). Hidden, iOS gives each
+    /// title to VoiceOver alone and Android to TalkBack alone, and the bar
+    /// keeps its height.
+    #[prop(default)]
+    pub label_visibility: Prop<TabLabelVisibility>,
 }
 
 /// The events of a [`TabBar`].
@@ -230,12 +427,11 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             JsonValue::from(props.selected_index.get())
         })
         .prop("hidden", move || JsonValue::Bool(props.hidden.get()))
-        // One color, for the appearance shown: sent again when either changes.
-        .prop("tint", || {
-            tokens()
-                .color("primary")
-                .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
+        .prop("labelVisibility", move || {
+            JsonValue::from(props.label_visibility.get().js_name())
         })
+        // One color, for the appearance shown: sent again when either changes.
+        .prop("tint", tab_tint)
         .on_native_event(move |event: &NativeEvent| {
             if &*event.name == "change"
                 && let Some(index) = event.data.as_u64()
@@ -261,27 +457,42 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     }
 }
 
-/// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`
-/// (`icon` a symbol's name, `svg` an SVG document with an optional named fallback).
+/// The tabs as the platforms read them:
+/// `[{ title, icon?, svg?, selectedIcon?, selectedSvg?, badge? }]` (`icon` a
+/// symbol's name, `svg` an SVG document with an optional named fallback;
+/// `selectedIcon` / `selectedSvg` the same for the selected state).
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
+    fn insert_icon(
+        tab: &mut serde_json::Map<String, JsonValue>,
+        icon: Option<&TabIcon>,
+        (symbol_key, svg_key): (&str, &str),
+    ) {
+        match icon {
+            Some(TabIcon::Symbol(name)) => {
+                tab.insert(symbol_key.into(), name.as_ref().into());
+            }
+            Some(TabIcon::Svg(markup)) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+            }
+            Some(TabIcon::SvgWithFallback { markup, symbol }) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+                tab.insert(symbol_key.into(), symbol.as_ref().into());
+            }
+            None => {}
+        }
+    }
+
     items
         .iter()
         .map(|item| {
             let mut tab = serde_json::Map::new();
             tab.insert("title".into(), item.title.as_ref().into());
-            match &item.icon {
-                Some(TabIcon::Symbol(name)) => {
-                    tab.insert("icon".into(), name.as_ref().into());
-                }
-                Some(TabIcon::Svg(markup)) => {
-                    tab.insert("svg".into(), markup.as_ref().into());
-                }
-                Some(TabIcon::SvgWithFallback { markup, symbol }) => {
-                    tab.insert("svg".into(), markup.as_ref().into());
-                    tab.insert("icon".into(), symbol.as_ref().into());
-                }
-                None => {}
-            }
+            insert_icon(&mut tab, item.icon.as_ref(), ("icon", "svg"));
+            insert_icon(
+                &mut tab,
+                item.selected_icon.as_ref(),
+                ("selectedIcon", "selectedSvg"),
+            );
             if let Some(badge) = &item.badge {
                 tab.insert("badge".into(), badge.as_ref().into());
             }
@@ -413,6 +624,30 @@ mod tests {
                 { "title": "Stats", "svg": svg },
                 { "title": "Brain", "icon": "brain" },
                 { "title": "Search", "icon": "magnifyingglass", "svg": svg },
+            ])
+        );
+    }
+
+    #[test]
+    fn selected_icons_reach_the_platform_beside_the_icons() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Home")
+                .icon("house")
+                .selected_icon("house.fill"),
+            TabBarItem::new("Stats")
+                .icon(TabIcon::svg(svg))
+                .selected_icon(TabIcon::svg_with_fallback(svg, "chart.bar.fill")),
+            TabBarItem::new("Search").selected_icon(TabIcon::svg(svg)),
+            TabBarItem::new("Brain").icon("brain"),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Home", "icon": "house", "selectedIcon": "house.fill" },
+                { "title": "Stats", "svg": svg, "selectedSvg": svg, "selectedIcon": "chart.bar.fill" },
+                { "title": "Search", "selectedSvg": svg },
+                { "title": "Brain", "icon": "brain" },
             ])
         );
     }

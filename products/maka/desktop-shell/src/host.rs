@@ -24,14 +24,19 @@ use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
 use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
-#[cfg(not(windows))]
-use std::path::Path;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::runtime::Handle;
-#[cfg(not(windows))]
 use uuid::Uuid;
 
-/// How long a check waits for the Host to answer.
+/// How long a check waits for the Host to answer. On Windows this must strictly
+/// exceed `maka_host_runtime::ipc::windows`'s 2s `PIPE_BUSY_TIMEOUT` so a
+/// retiring Host draining active pipe handles resolves to `ConnectionRefused`
+/// (`false`) instead of expiring the outer timeout (`true`).
+#[cfg(windows)]
+const STATUS_LIMIT: Duration = Duration::from_secs(3);
 #[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
@@ -42,9 +47,7 @@ pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 pub struct Connection {
     pub bindings: Bindings,
     pub config: EngineConfig,
-    #[cfg(not(windows))]
     pub endpoint: PathBuf,
-    #[cfg(not(windows))]
     pub epoch: Uuid,
 }
 
@@ -52,11 +55,10 @@ impl Connection {
     /// Admits the Host client and sets the workbench up on it.
     pub async fn admit(
         host: HostClient,
-        #[cfg(not(windows))] endpoint: PathBuf,
+        endpoint: PathBuf,
         root: &RootLocation,
         runtime: Handle,
     ) -> Result<Self, String> {
-        #[cfg(not(windows))]
         let epoch = host.epoch();
         let (client, directory) = maka_workbench::host::admit_in(
             host,
@@ -69,29 +71,11 @@ impl Connection {
         if let Some(cache) = maka_workbench::note_asset_cache_dir() {
             media_roots.push(cache);
         }
-        Ok(Self::mount(
-            client,
-            directory,
-            #[cfg(not(windows))]
-            endpoint,
-            #[cfg(not(windows))]
-            epoch,
-            runtime,
-            HostFilesystem::Native,
-            media_roots,
-        ))
-    }
-
-    fn mount(
-        client: maka_app_client::Client,
-        directory: PathBuf,
-        #[cfg(not(windows))] endpoint: PathBuf,
-        #[cfg(not(windows))] epoch: Uuid,
-        runtime: Handle,
-        filesystem: HostFilesystem,
-        media_roots: Vec<PathBuf>,
-    ) -> Self {
-        let bindings = Bindings::with_host_filesystem(client, runtime.clone(), filesystem);
+        let bindings =
+            Bindings::with_host_filesystem(client, runtime.clone(), HostFilesystem::Native);
+        bindings.attach_ssh_onboarding(std::sync::Arc::new(
+            crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
+        ));
         let mut config = maka_workbench::configuration_with_media_roots(
             bindings.registry(None),
             runtime,
@@ -101,21 +85,18 @@ impl Connection {
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
         config.chunk_loader = Some(bindings.chunk_loader());
-        Self {
+        Ok(Self {
             bindings,
             config,
-            #[cfg(not(windows))]
             endpoint,
-            #[cfg(not(windows))]
             epoch,
-        }
+        })
     }
 }
 
 /// Whether the Host at `endpoint` with `epoch` runs and is not closing. A
 /// Host that does not answer within [`STATUS_LIMIT`] counts as running: only
 /// one that is gone, replaced or closing has stopped.
-#[cfg(not(windows))]
 pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     match tokio::time::timeout(STATUS_LIMIT, HostClient::status(endpoint, Some(epoch))).await {
         Ok(status) => status.is_ok_and(|status| !status.closing && !status.closed),
@@ -184,7 +165,7 @@ pub async fn quit(bindings: Bindings) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// Closes `bindings` for good, within [`DETACH_LIMIT`]. A failure is reported
 /// only while their Host runs: one that stopped has no client left to detach.
 pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
@@ -198,7 +179,5 @@ pub async fn detach(bindings: Bindings, endpoint: &Path, epoch: Uuid) {
     }
 }
 
-#[cfg(not(windows))]
 mod reconnect;
-#[cfg(not(windows))]
 pub use reconnect::{Root, stopped};

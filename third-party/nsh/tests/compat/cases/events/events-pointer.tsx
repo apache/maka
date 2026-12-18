@@ -1,11 +1,14 @@
 // A case of the API's test suite (docs/dev/compatibility.md): what the
 // platform reports of a finger, the mouse, dragged files and assistive
 // technologies: press in and out, the mouse coming over, moving (with a
-// button down too) and leaving, file drags entering, leaving and dropping,
+// button down too) and leaving, file drags entering, leaving and dropping
+// (with the web links a browser drags),
 // accessibility actions, and the keyboard focus reaching and leaving a
 // view that takes presses. Each handler shows what it gets as text. Its
 // script checks each.
 import { Text, View, signal } from "nsh";
+
+const linked = (links: string[]) => (links.length > 0 ? ` links ${links.join(" ")}` : "");
 
 function App() {
   const press = signal("none");
@@ -42,9 +45,13 @@ function App() {
       <View
         testID="drop"
         style={{ height: 40 }}
-        onFileDragEnter={(e) => drop.set(`enter ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]`)}
+        onFileDragEnter={(e) =>
+          drop.set(`enter ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}`)
+        }
         onFileDragLeave={() => drop.set(drop() + " leave")}
-        onFileDrop={(e) => drop.set(`dropped ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]`)}
+        onFileDrop={(e) =>
+          drop.set(`dropped ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}`)
+        }
       />
       <Text>Drop: {drop()}</Text>
       <View

@@ -62,7 +62,6 @@ pub(crate) async fn evaluate(
         const stringify = JSON.stringify;
         const describe = String;
         const ErrorClass = Error;
-        class SkyComputerUseError extends ErrorClass {{}}
         const exitSignal = Object.freeze({{}});
         const check = (diagnostic) => {{
             if (!diagnostic) return;
@@ -96,7 +95,34 @@ pub(crate) async fn evaluate(
                 const {{mimeType, ref}} = value;
                 check(emit({{kind:"image",image:{{mimeType,ref,detail}}}}));
             }},
-            audio: (value) => media("audio", value?.audio_url ?? value),
+            audio: (value) => {{
+                if (value?.ref) {{
+                    const {{mimeType, ref}} = value;
+                    check(emit({{kind:"audio",audio:{{mimeType,ref}}}}));
+                    return;
+                }}
+                media("audio", value?.audio_url ?? value);
+            }},
+            video: (value) => {{
+                if (value?.ref) {{
+                    const {{mimeType, ref}} = value;
+                    check(emit({{kind:"video",video:{{mimeType,ref}}}}));
+                    return;
+                }}
+                const target = value?.video_url ?? value;
+                if (typeof target === "string") {{
+                    const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={{0,2}})$/.exec(target);
+                    if (!match || !match[1].startsWith("video/"))
+                        throw new ErrorClass("expected a base64 video data URL");
+                    check(emit({{kind:"media",content:{{type:"resource",uri:"maka://inline-video",mimeType:match[1],blob:match[2]}}}}));
+                    return;
+                }}
+                if (target?.type === "resource" && typeof target.mimeType === "string" && target.mimeType.startsWith("video/") && typeof target.blob === "string") {{
+                    check(emit({{kind:"media",content:{{type:"resource",uri:target.uri ?? "maka://inline-video",mimeType:target.mimeType,blob:target.blob}}}}));
+                    return;
+                }}
+                throw new ErrorClass("expected a Host video ref, MCP video resource block, or base64 video data URL");
+            }},
             generatedImage: (value) => {{ if (value?.ref) {{ helpers.image(value); }} else {{ media("image", value?.image_url); }} if (value?.output_hint) text(value.output_hint); }},
             notify: (value) => {{
                 const content = typeof value === "string" ? value : stringify(value);
@@ -136,9 +162,7 @@ pub(crate) async fn evaluate(
             const outcome = await call(name, json);
             if (outcome.ok) return outcome.value;
             const native = outcome.error.native;
-            const error = native?.name === "SkyComputerUseError"
-                ? new SkyComputerUseError(outcome.error.message)
-                : new ErrorClass(outcome.error.message);
+            const error = new ErrorClass(outcome.error.message);
             if (native !== undefined) {{
                 error.name = native.name;
                 error.code = native.code;

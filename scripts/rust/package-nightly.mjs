@@ -28,6 +28,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -38,8 +39,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
-import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
+import { buildCli, rustTarget, signDesktopBundle, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
+import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
 
 const run = promisify(execFile);
@@ -449,11 +451,28 @@ async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly')
   }
 }
 
-function notarizeAndStapleMac(dmgPath, appBundlePath) {
-  const key = process.env.APPLE_API_KEY;
-  const keyId = process.env.APPLE_API_KEY_ID;
-  const issuer = process.env.APPLE_API_ISSUER;
-  const identity = process.env.MAKA_CODESIGN_IDENTITY;
+function signMacDmg(dmgPath, identity) {
+  execFileSync(
+    '/usr/bin/codesign',
+    [
+      '--force',
+      '--sign',
+      identity,
+      '--timestamp',
+      '--identifier',
+      'org.apache.maka.desktop.dmg',
+      dmgPath,
+    ],
+    { stdio: 'inherit' },
+  );
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', dmgPath], { stdio: 'inherit' });
+}
+
+function notarizeAndStapleMac(dmgPath, appBundlePath, env = process.env) {
+  const key = env.APPLE_API_KEY;
+  const keyId = env.APPLE_API_KEY_ID;
+  const issuer = env.APPLE_API_ISSUER;
+  const identity = env.MAKA_CODESIGN_IDENTITY;
   if (!key || !keyId || !issuer || !identity || identity === '-') {
     return false;
   }
@@ -480,6 +499,88 @@ function notarizeAndStapleMac(dmgPath, appBundlePath) {
   // ensures the updater .tar.gz carries an offline notarization ticket too.
   execFileSync('/usr/bin/xcrun', ['stapler', 'staple', appBundlePath], { stdio: 'inherit' });
   return true;
+}
+
+export async function signMacReleaseArtifacts({
+  directory,
+  version,
+  channel = 'release',
+  target = 'darwin-arm64',
+  requireNotarization = false,
+  signBundle = signDesktopBundle,
+  createDmg = createMacDmg,
+  signDmg = signMacDmg,
+  notarize = notarizeAndStapleMac,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (platform !== 'darwin') {
+    throw new Error('macOS release signing requires macOS (darwin)');
+  }
+  assertChannel(channel, version);
+  const info = NIGHTLY_TARGETS[target];
+  if (!info || info.os !== 'darwin') {
+    throw new Error('Unsupported macOS target: ' + target);
+  }
+  const identity = env.MAKA_CODESIGN_IDENTITY?.trim();
+  if (!identity || !/Developer ID/u.test(identity)) {
+    throw new Error('MAKA_CODESIGN_IDENTITY must be a Developer ID signing identity');
+  }
+  const notaryVars = [
+    env.APPLE_API_KEY?.trim(),
+    env.APPLE_API_KEY_ID?.trim(),
+    env.APPLE_API_ISSUER?.trim(),
+  ];
+  const hasAnyNotary = notaryVars.some(Boolean);
+  const hasAllNotary = notaryVars.every(Boolean);
+  if ((requireNotarization || hasAnyNotary) && !hasAllNotary) {
+    throw new Error(
+      'Notarization requires all three of APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER',
+    );
+  }
+
+  const outDir = resolve(directory);
+  const { archiveName, installerName } = artifactNames(target, channel, version);
+  const tarPath = join(outDir, archiveName);
+  const dmgPath = join(outDir, installerName);
+  if (!existsSync(tarPath)) {
+    throw new Error('Missing macOS archive to sign: ' + tarPath);
+  }
+
+  const stage = await mkdtemp(join(outDir, '.maka-mac-sign-'));
+  try {
+    execFileSync('/usr/bin/tar', ['-xzf', tarPath, '-C', stage], { stdio: 'inherit' });
+    const appPath = join(stage, 'Maka.app');
+    if (!existsSync(appPath)) {
+      throw new Error('Expected Maka.app inside ' + tarPath);
+    }
+
+    await signBundle(appPath, {
+      identity,
+      executables: ['maka', 'maka-python-worker'],
+    });
+
+    const stagedDmg = join(stage, installerName);
+    const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
+    await createDmg(appPath, stagedDmg, volumeName);
+    await signDmg(stagedDmg, identity);
+    const notarized = hasAllNotary ? notarize(stagedDmg, appPath, env) : false;
+    if (requireNotarization && !notarized) {
+      throw new Error('macOS notarization did not complete');
+    }
+
+    const stagedTar = join(stage, archiveName);
+    execFileSync('/usr/bin/tar', ['-czf', stagedTar, '-C', stage, 'Maka.app'], {
+      env: { ...env, COPYFILE_DISABLE: '1' },
+      stdio: 'inherit',
+    });
+
+    await rename(stagedDmg, dmgPath);
+    await rename(stagedTar, tarPath);
+    return { archivePath: tarPath, installerPath: dmgPath, notarized };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 export async function packageNightly({
@@ -532,6 +633,10 @@ export async function packageNightly({
         const dmgPath = join(outDir, installerName);
         const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
         await createMacDmg(appPath, dmgPath, volumeName);
+        const dmgIdentity = process.env.MAKA_CODESIGN_IDENTITY?.trim();
+        if (dmgIdentity && /Developer ID/u.test(dmgIdentity)) {
+          signMacDmg(dmgPath, dmgIdentity);
+        }
         notarizeAndStapleMac(dmgPath, appPath);
         produced.push(dmgPath);
       }
@@ -904,7 +1009,7 @@ export async function packNightlyNpmLaunchers({
 }
 
 export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
-  for (const exe of [binary, shell, worker]) {
+  for (const exe of [binary, ...(shell ? [shell] : []), worker]) {
     await run(exe, ['--version'], { timeout: 15_000, windowsHide: true });
   }
   const stage = await mkdtemp(join(tmpdir(), 'maka-smoke-'));
@@ -937,6 +1042,49 @@ export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
+}
+
+async function stageHeadlessLinux(binary, stage) {
+  const dir = join(stage, 'maka');
+  await mkdir(dir, { recursive: true });
+  // The desktop Cargo build uses the same output names in the shared target directory.
+  for (const [src, name] of [
+    [binary, 'maka'],
+    [join(dirname(binary), 'maka-python-worker'), 'maka-python-worker'],
+  ]) {
+    const dst = join(dir, name);
+    await copyFile(src, dst, constants.COPYFILE_FICLONE);
+    await chmod(dst, 0o755);
+  }
+}
+
+async function packageHeadlessLinux({ stage, archiveName, notices, output, repositoryRoot }) {
+  const dir = join(stage, 'maka');
+  const cli = join(dir, 'maka');
+  const worker = join(dir, 'maka-python-worker');
+  for (const dst of [cli, worker]) {
+    const { stdout } = await run('readelf', ['-d', dst], {
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const needed = Array.from(stdout.matchAll(/\(NEEDED\)[^\n]*\[([^\]]+)\]/gu), ([, lib]) => lib);
+    console.log(`${dst} DT_NEEDED: ${needed.join(', ')}`);
+    const baseline =
+      /^(?:lib(?:c|m|pthread|rt|dl|util|resolv|gcc_s|stdc\+\+)|ld-linux-(?:x86-64|aarch64))\.so\.\d+$/u;
+    for (const soname of needed) {
+      if (!baseline.test(soname)) {
+        throw new Error(`Headless Linux runtime ${dst} requires ${soname}`);
+      }
+    }
+  }
+  await copyLegal(repositoryRoot, notices, dir);
+  await run(cli, ['host', 'init', '--root', join(stage, 'root')], { timeout: 30_000 });
+  await run(cli, ['terminal-shell', '--help'], { timeout: 15_000 });
+  await smokeTestBuiltBinaries({ binary: cli, worker });
+  const outDir = resolve(output);
+  await mkdir(outDir, { recursive: true });
+  const archive = join(outDir, archiveName);
+  await run('tar', ['-czf', archive, '-C', stage, 'maka']);
+  return archive;
 }
 
 async function assembleNotices(repositoryRoot, v8NoticesText, outPath) {
@@ -1015,15 +1163,45 @@ export async function buildAndPackageNightly({
       version,
     });
 
-    const { binary } = await buildCli({
+    const buildOptions = {
       profile: 'dist',
       target: triple,
       repositoryRoot,
       env: buildEnv,
-    });
+    };
 
     const noticesPath = join(stage, 'THIRD_PARTY_NOTICES.txt');
     await assembleNotices(repositoryRoot, v8.notices, noticesPath);
+    let headlessArchive;
+    let binary;
+    if (info.os === 'linux') {
+      const headless = await buildCli({ ...buildOptions, headless: true });
+      const headlessStage = join(stage, 'headless');
+      await stageHeadlessLinux(headless.binary, headlessStage);
+      const platform = `linux-${triple.split('-')[0]}-headless`;
+      const [desktop, archive] = await Promise.allSettled([
+        buildCli(buildOptions),
+        packageHeadlessLinux({
+          stage: headlessStage,
+          archiveName: updaterArchiveMap(channel, version)[platform],
+          notices: noticesPath,
+          output,
+          repositoryRoot,
+        }),
+      ]);
+      if (desktop.status === 'rejected' && archive.status === 'rejected') {
+        throw new AggregateError(
+          [desktop.reason, archive.reason],
+          'Linux distribution build failed',
+        );
+      }
+      if (desktop.status === 'rejected') throw desktop.reason;
+      if (archive.status === 'rejected') throw archive.reason;
+      binary = desktop.value.binary;
+      headlessArchive = archive.value;
+    } else {
+      ({ binary } = await buildCli(buildOptions));
+    }
 
     const produced = await packageNightly({
       target,
@@ -1035,6 +1213,7 @@ export async function buildAndPackageNightly({
       repositoryRoot,
       smoke: true,
     });
+    if (headlessArchive) produced.push(headlessArchive);
 
     let npmPackage = null;
     if (npmOutput) {
@@ -1315,9 +1494,33 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     });
     await writeFile(outPath, script, 'utf8');
     await chmod(outPath, 0o755);
+  } else if (command === 'sign-macos') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        dir: { type: 'string' },
+        version: { type: 'string' },
+        channel: { type: 'string' },
+        target: { type: 'string' },
+        'require-notarization': { type: 'boolean' },
+      },
+    });
+    if (!values.dir || !values.version) {
+      throw new Error(
+        'usage: package-nightly.mjs sign-macos --dir <dir> --version <v> [--channel <release|nightly>] [--require-notarization]',
+      );
+    }
+    const result = await signMacReleaseArtifacts({
+      directory: values.dir,
+      version: values.version,
+      channel: values.channel ?? 'release',
+      target: values.target ?? 'darwin-arm64',
+      requireNotarization: Boolean(values['require-notarization']),
+    });
+    console.log(JSON.stringify(result, null, 2));
   } else {
     throw new Error(
-      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script> ...',
+      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script|sign-macos> ...',
     );
   }
 }

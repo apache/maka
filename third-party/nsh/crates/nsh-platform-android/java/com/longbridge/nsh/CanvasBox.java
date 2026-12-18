@@ -5,7 +5,8 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.Build;
-import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * `<canvas>`: replays a drawing (`encode.rs` `canvas`) in {@link #onDraw} with its {@link CanvasPainter}.
@@ -13,31 +14,63 @@ import java.util.HashMap;
 @SuppressLint("ViewConstructor")
 final class CanvasBox extends Box {
     private final CanvasPainter painter = new CanvasPainter();
-    /** Images it draws, by URI, once loaded. */
-    final HashMap<String, Images.Image> images = painter.images;
+    private final Set<String> wanted = new LinkedHashSet<>();
+
+    boolean hasImage(String uri) {
+        return painter.images.containsKey(uri);
+    }
+
+    void imageReady(String uri, Images.Image image) {
+        if (wanted.contains(uri)) {
+            painter.putImage(uri, image);
+            invalidate();
+        }
+    }
+
+    void releaseImages() {
+        wanted.clear();
+        painter.keepImages(wanted);
+    }
 
     CanvasBox(Context context, Mounter mounter, int id) {
         super(context, mounter, id);
         setWillNotDraw(false);
+        painter.shadows = CanvasShadows.UI;
     }
 
     /**
      * Android 8 draws no shadow layers of shapes on a hardware canvas, so there a drawing that sets a shadow is
-     * replayed in software into this bitmap, then drawn as a bitmap.
+     * replayed in software into this bitmap, then drawn as a bitmap, unless all its shadows are fills' drawn from
+     * blurred masks ({@link CanvasPainter#shadowsFromMasks}), which a hardware canvas draws as bitmaps.
      */
     private Bitmap software;
 
     /** Sets the drawing; returns the URIs of the images it draws. */
-    java.util.List<String> setDrawing(int[] code, Object[] objects) {
-        java.util.List<String> uris = painter.setDrawing(code, objects);
-        images.keySet().retainAll(uris);
+    Set<String> setDrawing(int[] code, Object[] objects) {
+        wanted.clear();
+        wanted.addAll(painter.setDrawing(code, objects));
+        painter.keepImages(wanted);
         // The painter clips the drawing to the box.
         invalidateInside();
-        return uris;
+        return wanted;
     }
 
     void setSlot(int slot, float value) {
         if (painter.setSlot(slot, value)) invalidateInside();
+    }
+
+    /**
+     * Sets animated value {@code slot} without drawing again: the canvas is out of sight ({@code Mounter.held}),
+     * where HWUI would still draw a window frame for it. Returns whether the drawing changed, so it is to be
+     * drawn ({@link #showHeld}) once it comes into sight.
+     */
+    boolean holdSlot(int slot, float value) {
+        return painter.setSlot(slot, value);
+    }
+
+    /** Draws the values {@link #holdSlot} kept out of sight. */
+    void showHeld() {
+        invalidateInside();
     }
 
     @Override
@@ -46,7 +79,8 @@ final class CanvasBox extends Box {
         if (painter.isEmpty()) return;
         int w = getWidth(), h = getHeight();
         float density = mounter.density;
-        if (painter.hasShadow && Build.VERSION.SDK_INT < 28 && canvas.isHardwareAccelerated()) {
+        boolean shadowLayers = Build.VERSION.SDK_INT >= 28 || !canvas.isHardwareAccelerated();
+        if (painter.hasShadow && !shadowLayers && !painter.shadowsFromMasks) {
             if (w <= 0 || h <= 0) return;
             if (software == null || software.getWidth() != w || software.getHeight() != h) {
                 software = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
@@ -57,7 +91,8 @@ final class CanvasBox extends Box {
             canvas.drawBitmap(software, 0, 0, null);
             return;
         }
-        painter.paint(canvas, w, h, density);
+        software = null;
+        painter.paint(canvas, w, h, density, shadowLayers);
     }
 
     @Override

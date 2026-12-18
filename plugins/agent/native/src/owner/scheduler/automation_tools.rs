@@ -30,8 +30,8 @@ use maka_capabilities::call::{Identity, Scope};
 use maka_capabilities::http::Error as HttpError;
 use maka_code_runtime::ToolMetadata;
 use maka_fs_tools::{
-    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, ReadScope, WRITE_NAME,
-    WriteCoordinator, WriteScope,
+    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, ReadOutput, ReadScope,
+    WRITE_NAME, WriteCoordinator, WriteScope,
 };
 use maka_host_runtime::http::{Authority, Http, Worker};
 use maka_host_runtime::shell::request::Execute as ShellExecute;
@@ -65,7 +65,8 @@ pub(super) struct AutomationTools {
     sandbox: Sandbox,
     read: Option<ReadExecutor>,
     mutation: Option<Arc<MutationExecutor>>,
-    shell: Option<ShellExecutor>,
+    shell: Option<Result<ShellExecutor, String>>,
+    shell_titles: bool,
     allow_write: bool,
     allow_edit: bool,
     allow_apply_patch: bool,
@@ -75,7 +76,8 @@ pub(super) struct AutomationTools {
     allow_recall: bool,
     allow_recall_more: bool,
     mcp: BTreeMap<String, LiveBinding>,
-    metadata: Vec<ToolMetadata>,
+    mcp_tools: Option<crate::tools::Declarations>,
+    names: Vec<String>,
 }
 
 impl AutomationTools {
@@ -136,6 +138,7 @@ impl AutomationTools {
             }
         };
 
+        let mut names = Vec::new();
         let mut metadata = Vec::new();
 
         let read = if service_preapproved(READ_NAME, AutomationOperation::Read).is_some() {
@@ -152,11 +155,7 @@ impl AutomationTools {
                     .await
                     .map_err(failed)??
             };
-            metadata.push(ToolMetadata {
-                name: READ_NAME.into(),
-                description: "Read UTF-8 files under the conversation workspace permissions."
-                    .into(),
-            });
+            register_owner_tool(owner, READ_NAME, &mut names, &mut metadata)?;
             Some(executor)
         } else {
             None
@@ -191,34 +190,20 @@ impl AutomationTools {
                 .map_err(failed)??
             };
             if allow_write {
-                metadata.push(ToolMetadata {
-                    name: WRITE_NAME.into(),
-                    description:
-                        "Create or overwrite a UTF-8 file under the conversation workspace permissions."
-                            .into(),
-                });
+                register_owner_tool(owner, WRITE_NAME, &mut names, &mut metadata)?;
             }
             if allow_edit {
-                metadata.push(ToolMetadata {
-                    name: EDIT_NAME.into(),
-                    description:
-                        "Replace an exact, unique old_string with new_string in a UTF-8 file."
-                            .into(),
-                });
+                register_owner_tool(owner, EDIT_NAME, &mut names, &mut metadata)?;
             }
             if allow_apply_patch {
-                metadata.push(ToolMetadata {
-                    name: APPLY_PATCH_NAME.into(),
-                    description:
-                        "Apply a multi-file patch (*** Begin Patch / *** End Patch) under workspace write permissions."
-                            .into(),
-                });
+                register_owner_tool(owner, APPLY_PATCH_NAME, &mut names, &mut metadata)?;
             }
             Some(Arc::new(executor))
         } else {
             None
         };
 
+        let mut shell_titles = true;
         let shell = if service_preapproved(SHELL_NAME, AutomationOperation::Shell).is_some() {
             let shell_policy = owner
                 .configuration
@@ -227,45 +212,59 @@ impl AutomationTools {
                 .map_err(failed)?
                 .policy
                 .shell;
+            shell_titles = shell_policy.titles;
             let cwd = path.clone();
             let shell_sandbox = sandbox.clone();
-            let executor = tokio::task::spawn_blocking(move || {
+            let spawn_policy = shell_policy.clone();
+            let built = tokio::task::spawn_blocking(move || {
                 let executor =
                     ShellExecutor::from_directory(cwd, directory.into_std_file(), shell_sandbox)?;
-                select_shell(executor, &shell_policy)
+                Ok::<_, ToolError>(select_shell(executor, &spawn_policy))
             })
             .await
             .map_err(failed)??;
-            let executor = if executor.sandbox().uses_network_route() {
-                let network = owner
-                    .configuration
-                    .network_configuration()
-                    .await
-                    .map_err(failed)?;
-                let route = maka_network::Policy::from_host_settings(
-                    &network.proxy,
-                    network.password.as_deref(),
-                )
-                .await
-                .map_err(failed)?;
-                executor.with_network_route(route)
-            } else {
-                executor
+            let (executor, available) = match built {
+                Ok(executor) => {
+                    let executor = if executor.sandbox().uses_network_route() {
+                        let network = owner
+                            .configuration
+                            .network_configuration()
+                            .await
+                            .map_err(failed)?;
+                        let route = maka_network::Policy::from_host_settings(
+                            &network.proxy,
+                            network.password.as_deref(),
+                        )
+                        .await
+                        .map_err(failed)?;
+                        executor.with_network_route(route)
+                    } else {
+                        executor
+                    };
+                    #[cfg(target_os = "linux")]
+                    let executor = executor.with_network_helper(owner.helper.clone());
+                    #[cfg(windows)]
+                    let executor = executor.with_backend(Arc::new(
+                        maka_host_runtime::sandbox::windows::Backend::new(
+                            owner.store.owned_root().map_err(failed)?.canonical_path(),
+                            &owner.helper,
+                        ),
+                    ));
+                    (Ok(executor), true)
+                }
+                Err(error) => (Err(error.to_string()), false),
             };
-            #[cfg(target_os = "linux")]
-            let executor = executor.with_network_helper(owner.helper.clone());
-            #[cfg(windows)]
-            let executor =
-                executor.with_backend(Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
-                    owner.store.owned_root().map_err(failed)?.canonical_path(),
-                    &owner.helper,
-                )));
-            metadata.push(ToolMetadata {
-                name: SHELL_NAME.into(),
-                description:
-                    "Run a synchronous shell command under the conversation workspace sandbox."
-                        .into(),
-            });
+            let mut definition = owner
+                .tools
+                .definition(SHELL_NAME)
+                .ok_or_else(|| failed("Tool 'Shell' definition is unavailable"))?
+                .clone();
+            definition.input_schema = crate::tools::shell::apply_policy(
+                definition.input_schema,
+                &shell_policy,
+                available,
+            );
+            push_tool_metadata(&mut names, &mut metadata, &definition);
             Some(executor)
         } else {
             None
@@ -283,47 +282,33 @@ impl AutomationTools {
             None
         };
         if web_fetch.is_some() {
-            metadata.push(ToolMetadata {
-                name: WEB_FETCH_NAME.into(),
-                description: "Read a web page under the conversation network sandbox.".into(),
-            });
+            register_owner_tool(owner, WEB_FETCH_NAME, &mut names, &mut metadata)?;
         }
 
         let allow_session_list =
             service_preapproved(SESSION_LIST_NAME, AutomationOperation::SessionList).is_some();
         if allow_session_list {
-            metadata.push(ToolMetadata {
-                name: SESSION_LIST_NAME.into(),
-                description: "List conversations and Rooms in this workspace.".into(),
-            });
+            register_owner_tool(owner, SESSION_LIST_NAME, &mut names, &mut metadata)?;
         }
 
         let allow_session_read =
             service_preapproved(SESSION_READ_NAME, AutomationOperation::SessionRead).is_some();
         if allow_session_read {
-            metadata.push(ToolMetadata {
-                name: SESSION_READ_NAME.into(),
-                description: "Read transcript or status from a conversation or Room.".into(),
-            });
+            register_owner_tool(owner, SESSION_READ_NAME, &mut names, &mut metadata)?;
         }
 
         let allow_recall = owner.recall.enabled && builtin_allowed(RECALL_NAME);
         if allow_recall {
-            metadata.push(ToolMetadata {
-                name: RECALL_NAME.into(),
-                description: "Search conversation history and persisted memory.".into(),
-            });
+            register_owner_tool(owner, RECALL_NAME, &mut names, &mut metadata)?;
         }
 
         let allow_recall_more = owner.recall.enabled && builtin_allowed(RECALL_MORE_NAME);
         if allow_recall_more {
-            metadata.push(ToolMetadata {
-                name: RECALL_MORE_NAME.into(),
-                description: "Read additional context around a Recall passage.".into(),
-            });
+            register_owner_tool(owner, RECALL_MORE_NAME, &mut names, &mut metadata)?;
         }
 
         let mut mcp = BTreeMap::new();
+        let mut mcp_tools = None;
         let may_use_mcp = admitted
             .as_deref()
             .is_none_or(|list| list.iter().any(|name| name.starts_with("mcp__")));
@@ -347,18 +332,18 @@ impl AutomationTools {
                     if binding.available()
                         && in_admitted(name)
                         && crate::mcp::permitted(config, name)
+                        && let Some(definition) = effective.tools.definition(name)
                     {
-                        metadata.push(ToolMetadata {
-                            name: name.to_owned(),
-                            description: binding.description().to_owned(),
-                        });
+                        push_tool_metadata(&mut names, &mut metadata, definition);
                         mcp.insert(name.to_owned(), binding);
                     }
+                }
+                if !mcp.is_empty() {
+                    mcp_tools = Some(effective.tools.clone());
                 }
             }
         }
 
-        let meta_clone = metadata.clone();
         Ok((
             Arc::new(Self {
                 owner: owner.clone(),
@@ -368,6 +353,7 @@ impl AutomationTools {
                 read,
                 mutation,
                 shell,
+                shell_titles,
                 allow_write,
                 allow_edit,
                 allow_apply_patch,
@@ -377,20 +363,53 @@ impl AutomationTools {
                 allow_recall,
                 allow_recall_more,
                 mcp,
-                metadata,
+                mcp_tools,
+                names,
             }),
-            meta_clone,
+            metadata,
         ))
     }
 
-    fn invoke_shell(
-        executor: ShellExecutor,
-        cwd: PathBuf,
+    fn invoke_read(
+        executor: ReadExecutor,
         input: Value,
         cancellation: CancellationToken,
     ) -> ToolFuture {
         Box::pin(async move {
-            let input: ShellExecute = match serde_json::from_value(input) {
+            let result = async {
+                let input: maka_agent_facts::read::ReadInput =
+                    serde_json::from_value(input).map_err(failed)?;
+                let request = input.resolve().map_err(failed)?;
+                match executor
+                    .read(request, cell_read_page_budget(), cancellation)
+                    .await?
+                {
+                    ReadOutput::Text(page) => serde_json::to_value(page).map_err(failed),
+                    ReadOutput::Image { .. } => Err(failed(
+                        "Read image requires a durable journal snapshot; use the Host typed Read path",
+                    )),
+                }
+            }
+            .await;
+            encode_file_result(result)
+        })
+    }
+
+    fn invoke_shell(
+        executor: Result<ShellExecutor, String>,
+        cwd: PathBuf,
+        mut input: Value,
+        cancellation: CancellationToken,
+    ) -> ToolFuture {
+        Box::pin(async move {
+            let executor = match executor {
+                Ok(executor) => executor,
+                Err(message) => return encode_process_error(message),
+            };
+            if let Some(fields) = input.as_object_mut() {
+                fields.remove("title");
+            }
+            let input = match ShellExecute::parse(input) {
                 Ok(input) => input,
                 Err(error) => return encode_process_error(error.to_string()),
             };
@@ -404,26 +423,10 @@ impl AutomationTools {
                     "Interactive permission escalation is unavailable in automation scripts",
                 );
             }
-            if let Err(error) = maka_process::validate_command(&input.command) {
-                return encode_process_error(error.to_string());
-            }
-            let timeout_ms = match input.timeout_ms {
-                Some(ms) => {
-                    if let Err(error) = maka_process::validate_timeout(ms) {
-                        return encode_process_error(error.to_string());
-                    }
-                    ms.min(MAX_SHELL_TIMEOUT_MS)
-                }
-                None => MAX_SHELL_TIMEOUT_MS,
-            };
-            let executor = match input.shell {
-                Some(ref policy) => match select_shell(executor, policy) {
-                    Ok(executor) => executor,
-                    Err(error) => return encode_process_error(error.to_string()),
-                },
-                None => executor,
-            }
-            .with_login_shell(input.login);
+            let timeout_ms = input
+                .timeout_ms
+                .map_or(MAX_SHELL_TIMEOUT_MS, |ms| ms.min(MAX_SHELL_TIMEOUT_MS));
+            let executor = executor.with_login_shell(input.login);
             let command = input.command.clone();
             let plan =
                 match tokio::task::spawn_blocking(move || executor.command_pipes(&command)).await {
@@ -481,35 +484,60 @@ impl AutomationTools {
                 .finish()
                 .await
                 .map_err(ToolError::CleanupUnconfirmed)?;
-            let page = fetched.map_err(|error| match error {
-                maka_web::fetch::Error::Settlement(error) => error,
-                maka_web::fetch::Error::Http(HttpError::CleanupUnconfirmed) => {
-                    ToolError::CleanupUnconfirmed("WebFetch HTTP cleanup unconfirmed".into())
-                }
-                error => failed(error),
-            })?;
-            serde_json::to_value(page).map_err(failed)
+            match fetched {
+                Ok(page) => encode_web_result(Ok(serde_json::to_value(page).map_err(failed)?)),
+                Err(maka_web::fetch::Error::Settlement(error)) => encode_web_result(Err(error)),
+                Err(maka_web::fetch::Error::Http(HttpError::CleanupUnconfirmed)) => Err(
+                    ToolError::CleanupUnconfirmed("WebFetch HTTP cleanup unconfirmed".into()),
+                ),
+                Err(error) => encode_web_result(Err(failed(error))),
+            }
         })
+    }
+
+    fn validate_input(&self, name: &str, input: &Value) -> Result<(), ToolError> {
+        if name == SHELL_NAME
+            && !self.shell_titles
+            && input
+                .as_object()
+                .is_some_and(|fields| fields.contains_key("title"))
+        {
+            return Err(failed(
+                "arguments do not match the declared tool schema: unexpected property 'title'",
+            ));
+        }
+        let result = if self.mcp.contains_key(name) {
+            self.mcp_tools
+                .as_ref()
+                .ok_or_else(|| failed("MCP tool schema catalog is unavailable"))?
+                .as_catalog()
+                .validate(name, input)
+        } else {
+            self.owner.tools.as_catalog().validate(name, input)
+        };
+        result.map_err(|rejection| failed(rejection.to_string()))
     }
 }
 
 impl ToolExecutor for AutomationTools {
     fn names(&self) -> Vec<String> {
-        self.metadata.iter().map(|tool| tool.name.clone()).collect()
+        self.names.clone()
     }
 
     fn invoke(&self, name: String, input: Value, cancellation: CancellationToken) -> ToolFuture {
         if cancellation.is_cancelled() {
             return Box::pin(async { Err(failed("Tool call cancelled")) });
         }
+        let validate = || self.validate_input(&name, &input);
         match name.as_str() {
             READ_NAME => {
                 let Some(executor) = self.read.clone() else {
                     return Box::pin(async { Err(failed("Read is not allowed in this session")) });
                 };
-                Box::pin(async move {
-                    encode_file_result(executor.invoke(name, input, cancellation).await)
-                })
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
+                Self::invoke_read(executor, input, cancellation)
             }
             WRITE_NAME => {
                 if !self.allow_write {
@@ -518,6 +546,9 @@ impl ToolExecutor for AutomationTools {
                 let Some(executor) = self.mutation.clone() else {
                     return Box::pin(async { Err(failed("Write is not allowed in this session")) });
                 };
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 Box::pin(async move {
                     encode_file_result(executor.invoke(name, input, cancellation).await)
                 })
@@ -529,6 +560,9 @@ impl ToolExecutor for AutomationTools {
                 let Some(executor) = self.mutation.clone() else {
                     return Box::pin(async { Err(failed("Edit is not allowed in this session")) });
                 };
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 Box::pin(async move {
                     encode_file_result(executor.invoke(name, input, cancellation).await)
                 })
@@ -544,6 +578,9 @@ impl ToolExecutor for AutomationTools {
                         Err(failed("ApplyPatch is not allowed in this session"))
                     });
                 };
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 Box::pin(async move {
                     encode_file_result(
                         executor
@@ -556,6 +593,9 @@ impl ToolExecutor for AutomationTools {
                 let Some(executor) = self.shell.clone() else {
                     return Box::pin(async { Err(failed("Shell is not allowed in this session")) });
                 };
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 Self::invoke_shell(executor, self.cwd.clone(), input, cancellation)
             }
             WEB_FETCH_NAME => {
@@ -564,6 +604,9 @@ impl ToolExecutor for AutomationTools {
                         Err(failed("WebFetch is not allowed in this session"))
                     });
                 };
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 Self::invoke_web_fetch(
                     self.owner.clone(),
                     self.sandbox.clone(),
@@ -577,6 +620,9 @@ impl ToolExecutor for AutomationTools {
                     return Box::pin(async {
                         Err(failed("SessionList is not allowed in this session"))
                     });
+                }
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
                 }
                 let owner = self.owner.clone();
                 let session_id = self.session_id.clone();
@@ -606,6 +652,9 @@ impl ToolExecutor for AutomationTools {
                         Err(failed("SessionRead is not allowed in this session"))
                     });
                 }
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 let owner = self.owner.clone();
                 let session_id = self.session_id.clone();
                 Box::pin(async move {
@@ -632,6 +681,9 @@ impl ToolExecutor for AutomationTools {
                         Err(failed("Recall is not allowed in this session"))
                     });
                 }
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 let recall = self.owner.recall.clone();
                 let session_id = self.session_id.clone();
                 Box::pin(async move {
@@ -646,6 +698,9 @@ impl ToolExecutor for AutomationTools {
                         Err(failed("RecallMore is not allowed in this session"))
                     });
                 }
+                if let Err(error) = validate() {
+                    return Box::pin(async move { Err(error) });
+                }
                 let recall = self.owner.recall.clone();
                 let session_id = self.session_id.clone();
                 Box::pin(async move {
@@ -656,6 +711,9 @@ impl ToolExecutor for AutomationTools {
             }
             _ => {
                 if let Some(binding) = self.mcp.get(&name).cloned() {
+                    if let Err(error) = validate() {
+                        return Box::pin(async move { Err(error) });
+                    }
                     return binding.invoke_background(input, cancellation);
                 }
                 Box::pin(async move {
@@ -665,6 +723,60 @@ impl ToolExecutor for AutomationTools {
                 })
             }
         }
+    }
+}
+
+fn register_owner_tool(
+    owner: &Owner,
+    name: &str,
+    names: &mut Vec<String>,
+    metadata: &mut Vec<ToolMetadata>,
+) -> Result<(), ToolError> {
+    let definition = owner
+        .tools
+        .definition(name)
+        .ok_or_else(|| failed(format!("Tool '{name}' definition is unavailable")))?;
+    push_tool_metadata(names, metadata, definition);
+    Ok(())
+}
+
+fn push_tool_metadata(
+    names: &mut Vec<String>,
+    metadata: &mut Vec<ToolMetadata>,
+    definition: &maka_agent_facts::tools::ToolDefinition,
+) {
+    names.push(definition.name.clone());
+    metadata.push(ToolMetadata {
+        name: maka_js_runtime::tool_identifier(&definition.name),
+        description: maka_tools::CodeCells::render_tool_declaration(
+            definition,
+            maka_agent_facts::execution::CodeLanguage::JavaScript,
+        ),
+    });
+}
+
+fn cell_read_page_budget() -> usize {
+    let envelope = serde_json::to_string(&FileResult::Completed { value: Value::Null })
+        .expect("file result envelope")
+        .len()
+        - "null".len();
+    maka_agent_facts::read::CELL_READ_PAGE_CHARS - envelope
+}
+
+fn encode_web_result(result: Result<Value, ToolError>) -> Result<Value, ToolError> {
+    match result {
+        Ok(value) => serde_json::to_value(maka_web_api::contract::ResultValue::Completed { value })
+            .map_err(failed),
+        Err(
+            error @ (ToolError::OutcomeUnknown(_)
+            | ToolError::CleanupUnconfirmed(_)
+            | ToolError::Persistence(_)),
+        ) => Err(error),
+        Err(ToolError::Failed(message) | ToolError::Io { message, .. }) => {
+            serde_json::to_value(maka_web_api::contract::ResultValue::Failed { message })
+                .map_err(failed)
+        }
+        Err(error) => Err(error),
     }
 }
 

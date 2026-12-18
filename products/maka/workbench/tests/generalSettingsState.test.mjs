@@ -18,95 +18,21 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const cleanupHandlers = [];
-globalThis.__makaTestNsh = {
-  signal(initial) {
-    let value = initial;
-    const read = () => value;
-    read.set = (next) => {
-      value = next;
-    };
-    read.update = (fn) => {
-      value = fn(value);
-    };
-    return read;
-  },
-  batch(fn) {
-    return fn();
-  },
-  cleanup(fn) {
-    cleanupHandlers.push(fn);
-  },
-  effect(fn) {
-    fn();
-  },
-  untracked(fn) {
-    return fn();
-  },
-  openUrl() {
-    return Promise.resolve();
-  },
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
-    if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
-      try {
-        return nextResolve(specifier, context);
-      } catch {
-        const base = new URL(specifier, context.parentURL);
-        const tsPath = specifier.endsWith('.js')
-          ? fileURLToPath(base).replace(/\.js$/, '.ts')
-          : `${fileURLToPath(base)}.ts`;
-        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === 'maka-test:///nsh') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl } = api;',
-      };
-    }
-    if (url === 'maka-test:///maka-host') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export const host = { systemLocale: "en" };',
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
+import { drainCleanups } from './settingsTestHost.mjs';
 
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
 
-function drainCleanups() {
-  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
-}
-
 function resetGlobals() {
   const localeState = globalThis[Symbol.for('maka.workbench.i18n')];
   if (localeState) {
-    localeState.observedRevision = -1;
+    localeState.observedRevisions.clear();
     localeState.currentLocale.set('en');
   }
   const templatesState = globalThis[Symbol.for('maka.prompt-templates')];
   if (templatesState) {
-    templatesState.revision = null;
-    templatesState.templates.set([]);
+    templatesState.clear();
   }
 }
 
@@ -131,7 +57,7 @@ function makePreferences(overrides = {}) {
     defaultCompactionPrompt: 'Default compaction',
     defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
-    decisions: { recommendTools: true, recommendSkills: true },
+    decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
     promptTemplates: [],
     imageGeneration: { mode: 'auto' },
     imageGenerationChoices: [],
@@ -240,7 +166,7 @@ test('watch hot-syncs preferences, ignores stale revisions, and preserves open e
         revision: 3,
         language: 'ja',
         resolvedLanguage: 'ja',
-        decisions: { recommendTools: false, recommendSkills: true },
+        decisions: { recommendTools: false, recommendSkills: true, computerRisk: false },
       }),
     );
     await flush();
@@ -357,6 +283,168 @@ test('transient watch disconnects back off and stop after consecutive retry cap'
     assert.equal(scheduled.length, 0);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
+    drainCleanups();
+  }
+});
+
+test('restorePredictions clears fallbackModel, marks dirty, and persists null', async () => {
+  resetGlobals();
+  try {
+    const savedFallback = {
+      connectionId: '11111111-1111-4111-8111-111111111111',
+      modelId: 'gpt-4o-mini',
+    };
+    const prefs = makePreferences({
+      revision: 2,
+      predictions: {
+        enabled: true,
+        ordinarySessionsOnly: false,
+        liveSamplePercent: 100,
+        catchUpSamplePercent: 50,
+        prompt: null,
+        fallbackModel: savedFallback,
+      },
+    });
+    const mutations = [];
+    const operations = makeOperations();
+    operations.mutate = async (plugin, method, params) => {
+      mutations.push({ plugin, method, params });
+      return { kind: 'committed', revision: 3 };
+    };
+    const host = {
+      async query(plugin, method) {
+        if (plugin === 'settings' && method === 'models') {
+          return { kind: 'page', revision: 1, choices: [], defaultModel: null, next: null };
+        }
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, operations, () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'predictions' });
+    await flush();
+    assert.deepEqual(general.predictionEditor()?.fallbackModel, savedFallback);
+    assert.equal(general.dirty(), false);
+
+    general.restorePredictions(general.action());
+    assert.equal(general.predictionEditor()?.fallbackModel, null);
+    assert.equal(general.dirty(), true);
+
+    await general.save(general.action());
+    assert.equal(mutations.length, 1);
+    assert.equal(mutations[0].params.mutation.kind, 'message_predictions');
+    assert.equal(mutations[0].params.mutation.settings.fallbackModel, null);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('predictions editor reloads models after deactivate and on snapshot restore', async () => {
+  resetGlobals();
+  try {
+    const savedFallback = {
+      connectionId: '11111111-1111-4111-8111-111111111111',
+      modelId: 'gpt-4o-mini',
+    };
+    const modelChoice = {
+      selection: savedFallback,
+      label: 'GPT-4o Mini',
+      connectionName: 'OpenAI',
+    };
+    const prefs = makePreferences({
+      revision: 3,
+      predictions: {
+        enabled: true,
+        ordinarySessionsOnly: false,
+        liveSamplePercent: 100,
+        catchUpSamplePercent: 50,
+        prompt: null,
+        fallbackModel: savedFallback,
+      },
+    });
+    let modelQueries = 0;
+    const deferredModels = [];
+    const host = {
+      async query(plugin, method) {
+        if (plugin === 'settings' && method === 'models') {
+          modelQueries += 1;
+          return new Promise((resolve) => {
+            deferredModels.push(resolve);
+          });
+        }
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'predictions' });
+    assert.equal(modelQueries, 1);
+    assert.equal(general.predictionModelsLoading(), true);
+
+    // Dirty draft stays open across deactivate(), while the in-flight model fetch is cancelled.
+    general.editPrediction(general.action(), { field: 'ordinarySessionsOnly', value: true });
+    general.deactivate();
+    assert.equal(general.predictionEditor()?.kind, 'predictions');
+    assert.equal(general.predictionModelsLoading(), false);
+
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(general.predictionModels().length, 0);
+
+    // Re-activating must reload the model catalog instead of leaving choices empty.
+    general.activate();
+    assert.equal(modelQueries, 2);
+    assert.equal(general.predictionModelsLoading(), true);
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(general.predictionModelsLoading(), false);
+    assert.deepEqual(general.predictionModels(), [modelChoice]);
+
+    // Snapshot restore starts in loading state until activate() populates the catalog.
+    const snapshot = general.snapshot();
+    const restored = createGeneralSettings(host, makeOperations(), () => true, snapshot);
+    assert.equal(restored.predictionEditor()?.kind, 'predictions');
+    assert.equal(restored.predictionModelsLoading(), true);
+    restored.activate();
+    assert.equal(modelQueries, 3);
+    deferredModels.shift()({
+      kind: 'page',
+      revision: 1,
+      choices: [modelChoice],
+      defaultModel: null,
+      next: null,
+    });
+    await flush();
+    assert.equal(restored.predictionModelsLoading(), false);
+    assert.deepEqual(restored.predictionModels(), [modelChoice]);
+  } finally {
     drainCleanups();
   }
 });

@@ -20,7 +20,6 @@ use super::{
 use crate::{
     Command, ROOT_ID,
     platform::{HttpHead, HttpRequest},
-    time::Instant,
 };
 
 /// Whether an image loaded ahead ([`super::prefetch_image`]): `Ok`
@@ -300,10 +299,4 @@ pub(crate) fn image_size(uri: String) -> (Answer<Result<ImageSize, String>>, Act
 pub(crate) fn prefetch(uri: String) -> (Prefetch, Action) {
     let (answer, action) = image_size(uri);
     (Prefetch(answer), action)
-}
-
-/// The start of the next display frame.
-pub(crate) fn frame() -> (Answer<Instant>, Action) {
-    let (answer, slot): (_, AnswerSlot<Instant>) = Answer::new();
-    (answer, Action::Frame(slot))
 }

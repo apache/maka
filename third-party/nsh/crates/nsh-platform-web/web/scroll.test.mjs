@@ -70,6 +70,38 @@ test('scrollbar={false} hides the bar on either axis', () => {
   }
 });
 
+test('a scroll reports its current offset without reading layout after painting the thumb', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  const actions = [];
+  p.showBar = () => actions.push('thumb');
+  p.schedule = () => {};
+  p.wasm = { nsh_scroll: (...args) => actions.push(args) };
+  let top = 80;
+  const el = {
+    _id: 3, _applied: 1, _pull: 2,
+    get scrollLeft() { actions.push('left'); return 5; },
+    get scrollTop() { actions.push('top'); return top; },
+  };
+  p.scrolled(el);
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 78, 1]]);
+
+  // A notification raised inside an engine call observes the offset and
+  // the applied command together when it can enter the engine again.
+  actions.length = 0;
+  p.call(() => {
+    p.scrolled(el);
+    top = 100;
+    el._applied = 2;
+  });
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 98, 2]]);
+
+  actions.length = 0;
+  p.trapped = true;
+  p.scrolled(el);
+  assert.deepEqual(actions, ['thumb']);
+});
+
 test('scrollbarInset keeps the bar clear of bars floating over the view', () => {
   shown.length = 0;
   const el = scroll();
@@ -114,6 +146,34 @@ class Node {
     const siblings = this.parentNode?.children ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
   }
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+  contains(node) {
+    for (let n = node; n; n = n.parentNode) if (n === this) return true;
+    return false;
+  }
+  matches(selectors) {
+    const names = this.className.split(/\s+/);
+    return selectors.split(',').some((s) => {
+      const name = s.trim().replace(/^\./, '');
+      return this.classList.contains(name) || names.includes(name);
+    });
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
   insertBefore(child, before) {
     child.remove();
     const at = before ? this.children.indexOf(before) : -1;
@@ -134,12 +194,13 @@ class Node {
   }
 }
 globalThis.document = { createElement: () => new Node() };
+globalThis.getSelection = () => ({ rangeCount: 0 });
 
 /** A list 300 wide with cells 1, 3 and 5 at 0, 40 and 500, 40 tall. */
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node() });
+  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -208,6 +269,89 @@ test('sticky cells of horizontal lists travel along x', () => {
   assert.deepEqual(cell(1).style, { left: '0px', top: 'auto', width: '40px', height: '300px' });
 });
 
+test('a pinned bar anchors outside the scrolling layer in both axes', () => {
+  const { p, el, cell } = list();
+  const bar = cell(1);
+  bar.classList.add('nsh-box-none');
+  bar.style.pointerEvents = '';
+  el._pull = 24;
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const track = bar.parentNode.parentNode;
+  const anchor = bar.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._pinned, true);
+  assert.equal(anchor.style.position, 'sticky');
+  assert.equal(anchor.style.width, '0px');
+  assert.equal(anchor.style.height, '0px');
+  assert.equal(anchor.style.marginRight, 'auto');
+  // The bar keeps its `pointer-events: box-none` semantics: its width and
+  // height are zero across the scroll axis and do not cover the content.
+  assert.equal(track.style.pointerEvents, undefined);
+  assert.equal(bar.style.pointerEvents, '');
+  assert.ok(bar.classList.contains('nsh-box-none'));
+  assert.deepEqual(track.style, {
+    zIndex: '6', left: '0px', top: '-4096px', width: '0px', height: '5096px',
+  });
+  assert.deepEqual(bar.style, {
+    pointerEvents: '', left: '0px', top: '0px', right: 'auto', bottom: 'auto', width: '300px', height: '40px',
+  });
+  // Pulling the content into a layer leaves the bar under the scroll view.
+  const layer = p.ensureLayer(el);
+  assert.equal(track.parentNode, el);
+  assert.equal(anchor.parentNode, track);
+  assert.equal(bar.parentNode, anchor);
+  assert.equal(cell(3).parentNode, layer);
+  // Unpinning restores the cell inside the layer, with its own events.
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, layer);
+  assert.equal(bar.style.pointerEvents, '');
+});
+
+test('a removed pinned bar does not come back from its track', () => {
+  const { p, el, cell } = list();
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const bar = cell(1);
+  const track = bar.parentNode.parentNode;
+  // `MountItem::Remove` may already have taken the view out of the DOM.
+  bar.remove();
+  p.views.delete(1);
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, null);
+  assert.equal(el.children.includes(track), false);
+});
+
+test('a pinned horizontal bar stays inside the viewport right to left', () => {
+  const { p, el, cell } = list(true);
+  p.root = { dir: 'ltr' };
+  el._frame = [0, 0, 300, 200];
+  el.clientWidth = 300;
+  p.op_scs(['scs', 0, 1000, 200]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  let track = cell(1).parentNode.parentNode;
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  p.op_dir(['dir', true]);
+  track = cell(1).parentNode.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._anchor.style.marginRight, 'auto');
+  assert.deepEqual([track.style.left, track.style.width], ['-700px', '5096px']);
+  p.op_dir(['dir', false]);
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+});
+
+test('ordering a selectable scroll view skips its pinned bar', () => {
+  const { p, el, cell } = list();
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[5, 500, 1e9], [1, 0, 460], [3, 0, 0, 1]]]);
+  const normal = [cell(1).parentNode, cell(5).parentNode];
+  const pinned = cell(3).parentNode.parentNode;
+  el.insertBefore(normal[0], null);
+  assert.deepEqual(el.children.filter((n) => n._list), [normal[1], pinned, normal[0]]);
+  p.orderSelecting(el, true);
+  const order = el.children.filter((n) => n._list).map((n) => (n._pinned ? n._anchor.firstElementChild : n.firstElementChild)._id);
+  assert.deepEqual(order, [1, 5, 3]);
+});
+
 test('tracks stay with the cells in a content layer', () => {
   // A layer made after the tracks takes them along.
   const before = list();
@@ -255,14 +399,14 @@ function scroller() {
     nsh_scroll: () => -1,
     nsh_key_scroll: (id, kind, amount) => (p.keyScrolls.push([id, kind, amount]), -1),
   };
-  const el = {
+  const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);
     },
-  };
+  });
   const full = {
     _id: 3, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: el, isConnected: true,
     clientWidth: 300, clientHeight: 100, scrollWidth: 300, scrollHeight: 100, scrollLeft: 0, scrollTop: 0,
@@ -890,4 +1034,150 @@ test('refresh spinner keeps turning while fading out on dismiss and clears on ne
   assert.equal(el._refreshDismissing, false);
   assert.ok(spinner.classList.has('nsh-gone') && !spinner.classList.has('spin'));
   assert.equal(spinner.style.opacity, '');
+});
+
+// The test agent's `animating` answer: a dev build's engine whose graph runs no native animation, and the motion
+// nsh.js drives itself.
+function moving(t) {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el, full } = scroller();
+  // A test step calls into the engine as any call does (`call`).
+  Object.assign(p, { shaderViews: new Set(), call(f) { f(this.wasm); }, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+  Object.assign(p.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
+  p.root.getAnimations = () => [];
+  const animating = () => p.testStep({ query: { query: 'animating' } }).value;
+  return { p, el, full, animating };
+}
+
+test('an animated scrollTo moves until it ends, a retargeted one until its last target', (t) => {
+  const { p, el, animating } = moving(t);
+  assert.equal(animating(), false);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 400, true]);
+  assert.equal(animating(), true, 'started');
+  runFrames(8);
+  assert.equal(animating(), true, 'moving');
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 1200, true]);
+  runFrames(12);
+  assert.equal(animating(), true, 'retargeted, not there yet');
+  runFrames();
+  assert.equal(el.scrollTop, 1200);
+  assert.equal(animating(), false, 'there');
+});
+
+test('a scroll animation taken over or stopped no longer moves', (t) => {
+  const { p, el, animating } = moving(t);
+  // A command that doesn't animate takes it over.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 400, true]);
+  runFrames(4);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 0, false]);
+  assert.equal(animating(), false, 'taken over');
+  // Its frames stopped (a hidden tab): it ends where it was going.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, true]);
+  frames.clear();
+  t.mock.timers.tick(1000);
+  assert.equal(el.scrollTop, 300);
+  assert.equal(animating(), false, 'its watchdog');
+});
+
+test('an endless CSS animation and the app\'s own frame loop never count as motion', (t) => {
+  const { p, animating } = moving(t);
+  const loop = { playState: 'running', effect: { getComputedTiming: () => ({ endTime: Infinity }) } };
+  p.root.getAnimations = () => [loop];
+  let ticks = 0;
+  const appLoop = () => { ticks++; requestAnimationFrame(appLoop); };
+  requestAnimationFrame(appLoop);
+  runFrames(5);
+  assert.ok(ticks >= 5);
+  assert.equal(animating(), false);
+  frames.clear();
+});
+
+test('a glide moves while its frames run, not while it waits for more of the person\'s input', (t) => {
+  const { p, el, animating } = moving(t);
+  p.scrollSmoothly(el, 0, 300, true);
+  assert.equal(animating(), true, 'gliding');
+  runFrames();
+  assert.ok(el._glide, 'waiting for more input');
+  assert.equal(animating(), false, 'at its target');
+  t.mock.timers.tick(200);
+  assert.equal(el._glide, null);
+  // A browser wheel takes a glide over.
+  p.scrollSmoothly(el, 0, 600, true);
+  p.wheelNatively(el);
+  assert.equal(animating(), false, 'taken by the wheel');
+});
+
+test('the browser\'s momentum and a snap move while their scroll events come', (t) => {
+  const { p, el, animating } = moving(t);
+  clock += 1000;
+  el._released = clock;
+  p.scrolled(el);
+  assert.equal(animating(), true, 'momentum');
+  clock += 200;
+  p.scrolled(el);
+  clock += 200;
+  assert.equal(animating(), true, 'its events still come');
+  clock += 100;
+  assert.equal(animating(), false, 'no event for 300 ms: still, though no scrollend came');
+  for (let i = 0; i < 30; i++) { clock += 200; p.scrolled(el); }
+  assert.equal(animating(), false, 'past 5 s');
+  p.scrollEnded(el);
+  el._snapPoints = [0, 300];
+  el.scrollTo = () => {};
+  assert.equal(p.snapTo(el, 300), true);
+  assert.equal(animating(), true, 'snapping');
+  p.scrollEnded(el);
+  assert.equal(animating(), false, 'snapped');
+});
+
+test('a zoom, a pull and a pan\'s momentum move until they end, are stopped or throw', (t) => {
+  const { p, el, animating } = moving(t);
+  el._zoom = 1;
+  p.contentPoint = () => [0, 0];
+  p.zoomContent = (target, scale) => { target._zoom = scale; };
+  p.animateZoom(el, 2, 0, 0, 0, 0);
+  assert.equal(animating(), true, 'zooming');
+  runFrames();
+  assert.equal(animating(), false, 'zoomed');
+  p.animateZoom(el, 3, 0, 0, 0, 0);
+  p.stopZoom(el);
+  assert.equal(animating(), false, 'stopped');
+  p.zoomContent = () => { throw new Error('drawn wrong'); };
+  p.animateZoom(el, 1, 0, 0, 0, 0);
+  assert.throws(() => runFrames(1), /drawn wrong/);
+  assert.equal(animating(), false, 'a frame that throws ends it');
+  frames.clear();
+  el._pull = 0;
+  p.setPull = (target, pull) => { target._pull = pull; };
+  p.animatePull(el, 60);
+  assert.equal(animating(), true, 'pulling');
+  runFrames();
+  assert.equal(animating(), false, 'pulled');
+  p.snapMarkers = () => {};
+  p.drive(el, 1);
+  p.glide(el, 0, 2000);
+  assert.equal(animating(), true, 'a pan\'s momentum');
+  runFrames(1000);
+  assert.equal(animating(), false, 'slowed to a stop');
+});
+
+test('a field\'s smooth scroll moves until its scrollend, a second one taking the time on', (t) => {
+  const { p, animating } = moving(t);
+  let ended;
+  let listeners = 0;
+  const field = { scrollTo() {}, addEventListener: (name, f) => { if (name === 'scrollend') { ended = f; listeners++; } } };
+  p.views.set(5, { _id: 5, _field: field });
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 40, true]);
+  assert.equal(animating(), true, 'scrolling');
+  clock += 400;
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 80, true]);
+  clock += 200;
+  assert.equal(animating(), true, 'the second one still runs past the first one\'s time');
+  ended();
+  assert.equal(animating(), false, 'its scrollend');
+  assert.equal(listeners, 1, 'one listener a field');
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 120, true]);
+  clock += 600;
+  assert.equal(animating(), false, 'no scrollend: its time');
 });

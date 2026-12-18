@@ -283,7 +283,7 @@ final class SelectableView implements SelectionHandle.Owner {
             mounter.selectedArea = null;
             mounter.updateBack();
         }
-        Native.keepRendered(mounter.handle(), new int[0]);
+        if (mounter.handle() != 0) Native.keepRendered(mounter.handle(), new int[0]);
         android.view.ActionMode m = mode;
         mode = null;
         if (m != null) m.finish();
@@ -538,7 +538,7 @@ final class SelectableView implements SelectionHandle.Owner {
         if (handle == 0) return;
         // Scrolled away, the ends' rows must not be recycled.
         int[] kept = nativeKept(handle);
-        if (kept != null) Native.keepRendered(mounter.handle(), kept);
+        if (kept != null && mounter.handle() != 0) Native.keepRendered(mounter.handle(), kept);
         reportCurrent();
         int[] ranges = nativeRanges(handle, this);
         java.util.ArrayList<TextBox> now = new java.util.ArrayList<>();

@@ -27,7 +27,7 @@ public final class MovieDrawableSharing {
         byte[] gif = read(args[0]);
         Looper.prepareMainLooper();
         Images images = new Images(uri -> null);
-        images.inline = uri -> gif;
+        images.inline = (handle, uri) -> gif;
         Images.Image[] got = new Images.Image[2];
         String[] errors = new String[2];
         int[] pending = {2};

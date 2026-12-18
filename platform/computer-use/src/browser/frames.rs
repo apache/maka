@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 #[serde(rename_all = "camelCase")]
 pub(super) struct NodeIdentity {
     pub backend_node_id: Option<u64>,
-    pub node_name: Option<String>,
+
     pub frame_id: Option<String>,
 }
 
@@ -38,19 +38,6 @@ struct NodeDescription {
 #[serde(rename_all = "camelCase")]
 pub(super) struct PropertyValue {
     pub object_id: Option<String>,
-    pub value: Option<Box<serde_json::value::RawValue>>,
-}
-
-impl PropertyValue {
-    pub(super) fn text(&self) -> Result<Option<String>, serde_json::Error> {
-        let Some(raw) = self.value.as_deref() else {
-            return Ok(None);
-        };
-        if raw.get().as_bytes().first() != Some(&b'"') {
-            return Ok(None);
-        }
-        serde_json::from_str(raw.get()).map(Some)
-    }
 }
 
 #[derive(Deserialize)]
@@ -355,40 +342,6 @@ impl Tab {
         Ok(())
     }
 
-    pub(super) async fn frames(&mut self) -> Result<Vec<Frame>, ToolError> {
-        self.attach_frames().await?;
-        let main = self
-            .frame_request(None, "Page.getFrameTree", json!({}))
-            .await?;
-        let mut frames = Vec::new();
-        collect_frames(&main["frameTree"], None, &mut frames)?;
-        let mut children: Vec<_> = self.frames.children.values().cloned().collect();
-        children.sort_by(|a, b| a.session.cmp(&b.session));
-        for child in children {
-            let tree = self
-                .frame_request(Some(&child.session), "Page.getFrameTree", json!({}))
-                .await?;
-            let id = tree["frameTree"]["frame"]["id"]
-                .as_str()
-                .ok_or_else(|| failed("iframe identity unavailable"))?;
-            // Prove an owner in the exact parent renderer, rather than trusting
-            // a claimed target id or a renderer-controlled URL.
-            self.frame_request(
-                child.parent.as_deref(),
-                "DOM.getFrameOwner",
-                json!({"frameId":id}),
-            )
-            .await?;
-            let mut local = Vec::new();
-            collect_frames(&tree["frameTree"], Some(&child.session), &mut local)?;
-            for frame in local {
-                frames.retain(|old| old.id != frame.id);
-                frames.push(frame);
-            }
-        }
-        Ok(frames)
-    }
-
     pub(super) async fn frame_catalog(&mut self) -> Result<Catalog, ToolError> {
         self.attach_frames().await?;
         let tree = self
@@ -517,152 +470,7 @@ impl Tab {
         }
         Ok(scopes_match(used, &current))
     }
-
-    pub(super) async fn verify_element(
-        &mut self,
-        index: u64,
-        language: Language,
-    ) -> Result<DomElement, ToolError> {
-        let element = self.refs.get(&index).cloned().ok_or_else(|| {
-            failed(crate::language::i18n_catalog::browser::stale_element_read_ax(language))
-        })?;
-        let element = match element {
-            ElementRef::Dom(element) => element,
-            ElementRef::DomCua(element) => element.element,
-            ElementRef::Dialog(_) => {
-                return Err(failed(
-                    "JavaScript dialog is no longer active; observe again",
-                ));
-            }
-        };
-        let frame = element
-            .frame
-            .as_ref()
-            .ok_or_else(|| failed("element frame was not proven"))?;
-        if !self.frames().await?.contains(frame) {
-            self.refs.clear();
-            return Err(failed(
-                crate::language::i18n_catalog::browser::stale_element_frame_detached(language),
-            ));
-        }
-        Ok(element)
-    }
-
-    pub(super) async fn element_extent(
-        &mut self,
-        index: u64,
-        horizontal: bool,
-        language: Language,
-    ) -> Result<f64, ToolError> {
-        let element = self.verify_element(index, language).await?;
-        let frame = element
-            .frame
-            .as_ref()
-            .ok_or_else(|| failed("element frame was not proven"))?;
-        let quads = self
-            .frame_request(
-                frame.session.as_deref(),
-                "DOM.getContentQuads",
-                json!({"backendNodeId":element.backend}),
-            )
-            .await?;
-        let quad = quads["quads"]
-            .get(0)
-            .and_then(Value::as_array)
-            .filter(|quad| quad.len() >= 8)
-            .ok_or_else(|| failed("element has no content bounds"))?;
-        let values = [0, 2, 4, 6].map(|offset| {
-            quad[offset + usize::from(!horizontal)]
-                .as_f64()
-                .filter(|value| value.is_finite())
-                .ok_or_else(|| failed("element has invalid content bounds"))
-        });
-        let [a, b, c, d] = values;
-        let points = [a?, b?, c?, d?];
-        let minimum = points.iter().copied().fold(f64::INFINITY, f64::min);
-        let maximum = points.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        Ok(maximum - minimum)
-    }
-
-    pub(super) async fn element_point(
-        &mut self,
-        index: u64,
-        scroll: bool,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<[f64; 2], ToolError> {
-        let element = self.verify_element(index, language).await?;
-        let value=self.call_element(index,"function(scroll){if(!this.isConnected||this.disabled)throw Error('element unavailable');if(scroll)this.scrollIntoView({block:'center',inline:'center'});const r=this.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;const hit=this.getRootNode().elementFromPoint(x,y);if(r.width<=0||r.height<=0||!(hit===this||this.contains(hit)))throw Error('element occluded');return {point:[x,y],width:this.ownerDocument.defaultView.innerWidth,height:this.ownerDocument.defaultView.innerHeight};}",vec![json!(scroll)],cancellation, language).await?;
-        let mut point: [f64; 2] = serde_json::from_value(value["point"].clone()).map_err(failed)?;
-        let mut width = value["width"]
-            .as_f64()
-            .ok_or_else(|| failed("frame width unavailable"))?;
-        let mut height = value["height"]
-            .as_f64()
-            .ok_or_else(|| failed("frame height unavailable"))?;
-        let frames = self.frames().await?;
-        let mut frame = element
-            .frame
-            .clone()
-            .ok_or_else(|| failed("element frame was not proven"))?;
-        let mut ancestors = std::collections::HashSet::new();
-        loop {
-            if !ancestors.insert(frame.id.clone()) {
-                return Err(failed("cyclic iframe ancestry"));
-            }
-            let Some(parent) = frame.parent.as_ref() else {
-                return Ok(point);
-            };
-            let parent = frames
-                .iter()
-                .find(|f| &f.id == parent)
-                .ok_or_else(|| failed("frame parent unavailable"))?
-                .clone();
-            let owner = self
-                .frame_request(
-                    parent.session.as_deref(),
-                    "DOM.getFrameOwner",
-                    json!({"frameId":frame.id}),
-                )
-                .await?;
-            let backend = owner["backendNodeId"]
-                .as_u64()
-                .ok_or_else(|| failed("frame owner unavailable"))?;
-            let resolved = self
-                .frame_request(
-                    parent.session.as_deref(),
-                    "DOM.resolveNode",
-                    json!({"backendNodeId":backend,"objectGroup":"maka-cua"}),
-                )
-                .await?;
-            let object = resolved["object"]["objectId"]
-                .as_str()
-                .ok_or_else(|| failed("iframe owner detached"))?;
-            let checked=self.frame_request(parent.session.as_deref(),"Runtime.callFunctionOn",json!({
-                "objectId":object,"functionDeclaration":"function(x,y,width,height){if(!this.isConnected)throw Error('iframe owner detached');for(let node=this;node;node=node.assignedSlot??node.parentElement??node.getRootNode().host){const style=getComputedStyle(node);if(style.transform!=='none'||style.rotate!=='none'||style.scale!=='none'||style.translate!=='none')throw Error('transformed iframe input unavailable; use a tab screenshot');}const r=this.getBoundingClientRect(),sx=r.width/this.offsetWidth,sy=r.height/this.offsetHeight;const px=r.x+this.clientLeft*sx+x/width*this.clientWidth*sx,py=r.y+this.clientTop*sy+y/height*this.clientHeight*sy;const hit=this.getRootNode().elementFromPoint(px,py);if(hit!==this)throw Error('iframe owner occluded');return {point:[px,py],width:this.ownerDocument.defaultView.innerWidth,height:this.ownerDocument.defaultView.innerHeight};}",
-                "arguments":[{"value":point[0]},{"value":point[1]},{"value":width},{"value":height}],"returnByValue":true
-            })).await?;
-            if let Some(details) = checked.get("exceptionDetails") {
-                let guidance =
-                    crate::language::i18n_catalog::browser::iframe_owner_unavailable(language);
-                return Err(failed(format!("{details}\n{guidance}")));
-            }
-            let checked = &checked["result"]["value"];
-            point = serde_json::from_value(checked["point"].clone()).map_err(failed)?;
-            width = checked["width"]
-                .as_f64()
-                .ok_or_else(|| failed("parent viewport unavailable"))?;
-            height = checked["height"]
-                .as_f64()
-                .ok_or_else(|| failed("parent viewport unavailable"))?;
-            if !point.iter().all(|v| v.is_finite()) || width <= 0.0 || height <= 0.0 {
-                return Err(failed("iframe geometry unavailable"));
-            }
-            frame = parent;
-        }
-    }
 }
-
 fn collect_frames(
     tree: &Value,
     session: Option<&str>,

@@ -19,7 +19,7 @@
 
 import { ErrorBoundary, View, type JSX } from 'nsh';
 import { RegionEmptyError } from '../Feedback';
-import { LoadingState } from '../Loading';
+import { PaneSkeleton } from '../Loading';
 import { errorText, renderText, UiError } from '../text';
 import type { Contribution, Plugins } from './registry';
 import type {
@@ -118,7 +118,7 @@ function RuntimeView(props: ViewProps) {
             entry.state().kind === 'loaded')
         }
       >
-        {typeof props.options?.loading === 'function' ? props.options.loading() : <LoadingState />}
+        {typeof props.options?.loading === 'function' ? props.options.loading() : <PaneSkeleton />}
       </If>
       <Each
         of={(() => {

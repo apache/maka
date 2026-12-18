@@ -91,6 +91,7 @@ pub fn command_for(
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
         .env("ZDOTDIR", home)
         .env("LC_ALL", "en_US.UTF-8")
+        .env("MAKA_LOCALE", "en")
         // Keep public model metadata out of the loopback fixture catalog.
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("NO_PROXY", "127.0.0.1,localhost")
@@ -295,6 +296,11 @@ impl Host {
             return Err(format!("Host was not killed by SIGKILL: {status}"));
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_exit(&mut self) -> Result<ExitStatus> {
+        self.wait_and_eof().await
     }
 
     pub async fn quit(&mut self, client: &mut Client) -> Result<()> {

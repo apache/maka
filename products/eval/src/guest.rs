@@ -637,6 +637,7 @@ fn delivery_fact_step_id(fact: &DeliveryFact) -> Option<StepId> {
     match fact {
         DeliveryFact::ExecutorMessageStarted { step_id, .. }
         | DeliveryFact::StepEnded { step_id, .. }
+        | DeliveryFact::TransportFallback { step_id, .. }
         | DeliveryFact::PartCommitted { step_id, .. }
         | DeliveryFact::Delta { step_id, .. }
         | DeliveryFact::ToolInputReady { step_id, .. } => Some(*step_id),

@@ -382,7 +382,11 @@ export function executor(
     if (id === 'ios') {
       const packages = iosValidation.packages.flatMap((name) => ['-p', name]);
       await check('i18n');
-      await node(['--test', iosValidation.scriptTest]);
+      await node([
+        '--test',
+        iosValidation.scriptTest,
+        ...globSync(iosValidation.appTests, { cwd: root }).sort(),
+      ]);
       await cargo(['test', '--locked', ...packages]);
       await cargo(['check', '--locked', ...packages, '--target', iosValidation.simulator]);
     } else if (id === 'contracts') {
@@ -405,9 +409,12 @@ export function executor(
     } else if (id === 'tooling-tests') {
       await node([
         '--test',
-        ...globSync(['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs'], {
-          cwd: root,
-        }).sort(),
+        ...globSync(
+          ['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs', iosValidation.appTests],
+          {
+            cwd: root,
+          },
+        ).sort(),
       ]);
     } else if (id === 'licenses') {
       for (const script of ['scripts/asf-license-headers.mjs', 'scripts/rust/dependencies.mjs'])
@@ -635,6 +642,7 @@ export function executor(
       );
       // The headless Host uses the signed updater and CUA's scripting runtime.
       const runtimeParents = new Map([
+        ['nsh-package', 'nsh-updater'],
         ['quickjs-jit', 'cua-driver-core'],
         ['quickjs-jit-core', 'quickjs-jit'],
         ['quickjs-jit-sys', 'quickjs-jit-core'],

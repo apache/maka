@@ -63,7 +63,7 @@ pub(crate) trait Inputs: Send + Sync {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HistoryDelivery {
+pub(crate) enum HistoryDelivery {
     File,
     Inline,
 }

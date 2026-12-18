@@ -332,19 +332,26 @@ impl Dv {
             .is_some_and(|l| selection.start as usize <= l && l <= selection.end as usize)
     }
 
-    fn line_number_press(&self, side: DiffSide, line: usize) {
-        let number = {
-            let st = self.st.borrow();
-            match side {
-                DiffSide::Old => st.old.number(line),
-                DiffSide::New => st.new.number(line),
-            }
+    /// Line `line` of `side` with its number and file, `None` past the
+    /// side's last line.
+    pub(crate) fn line_info(&self, side: DiffSide, line: usize) -> Option<DiffLine> {
+        let st = self.st.borrow();
+        let text = match side {
+            DiffSide::Old => &st.old,
+            DiffSide::New => &st.new,
         };
-        self.emit(DiffViewEvent::LineNumberPress(DiffLine {
+        (line < text.lines()).then(|| DiffLine {
             side,
             line: line as u32,
-            number: number as u64,
-        }));
+            number: text.number(line) as u64,
+            file: st.files.file_of(side, line).map(|file| file as u32),
+        })
+    }
+
+    fn line_number_press(&self, side: DiffSide, line: usize) {
+        if let Some(info) = self.line_info(side, line) {
+            self.emit(DiffViewEvent::LineNumberPress(info));
+        }
     }
 
     // Hover and the add control.
@@ -472,25 +479,27 @@ impl Dv {
 
     /// Annotation `id` laid out `height` tall: the rows below it move.
     pub(crate) fn annotation_laid_out(&self, id: &SharedString, height: Points) {
-        {
-            let mut st = self.st.borrow_mut();
-            let known = st.annotation_heights.get(id).copied();
-            if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
-                return;
-            }
-            st.annotation_heights.insert(id.clone(), height);
-            st.place();
+        if !self.st.borrow_mut().update_annotation_height(id, height) {
+            return;
         }
-        self.geo.update(|g| *g += 1);
+        // Coalesce bursts of `on_layout` callbacks from one layout pass into
+        // one reactive geometry bump instead of cascading across every
+        // annotation on each callback.
+        if !self.geo_pending.replace(true) {
+            let dv = self.clone();
+            self.spawn(async move {
+                if dv.geo_pending.replace(false) {
+                    dv.geo.update(|g| *g += 1);
+                }
+            });
+        }
     }
 
     /// The top of annotation `id`, `None` while it does not show.
     pub(crate) fn annotation_top(&self, id: &SharedString) -> Option<Points> {
         self.rev.get();
         self.geo.get();
-        let st = self.st.borrow();
-        let index = st.annotations.iter().position(|a| a.id == *id)?;
-        st.placed.get(index).copied().flatten().map(|(_, top)| top)
+        self.st.borrow().annotation_top(id)
     }
 
     // Scrolling.
@@ -509,7 +518,7 @@ impl Dv {
     /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
     /// content goes), with an animation: to change `hunk`, which navigation
     /// goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>) {
+    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
         let top = self.content_inset_untracked().top;
         let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
         self.nav.set(hunk.map(|hunk| Nav {
@@ -518,7 +527,7 @@ impl Dv {
             inset_top: top,
             reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
         }));
-        self.vscroll.scroll_to(point(px(0.0), offset), true);
+        self.vscroll.scroll_to(point(px(0.0), offset), animated);
     }
 
     /// The view scrolled to `y`: a navigation got there, or the user
@@ -592,6 +601,8 @@ impl Dv {
 
     /// Scrolls `y` to the top of the view (as far as the content goes) at once.
     pub(crate) fn set_scroll_offset(&self, y: Points) {
+        // The last scroll asked for wins over a jump still waiting.
+        self.drop_pending_jump();
         let y = y.clamp(Points::ZERO, self.scroll_range_end());
         // The rows in view follow now; the scroll view reports `y` back.
         self.content_scroll_y.set(y);

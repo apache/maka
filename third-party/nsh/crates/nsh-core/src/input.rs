@@ -1347,6 +1347,19 @@ pub fn context_menu_target(hops: &[ContextMenuHop]) -> Option<ContextMenuTarget>
     })
 }
 
+/// The innermost inline text span hearing a context menu at UTF-16 offset
+/// `at`. Hover-only or press-only inner spans (such as formatting inside a
+/// link) leave the enclosing span's context menu reachable.
+pub fn context_menu_link(links: &[crate::TextLink], at: u32) -> Option<crate::TextLink> {
+    links
+        .iter()
+        .filter(|link| {
+            link.start <= at && at < link.end && link.events.contains(crate::EventKind::ContextMenu)
+        })
+        .min_by_key(|link| link.end - link.start)
+        .copied()
+}
+
 /// Where a context menu asked for without a pointer (the keyboard, an
 /// assistive technology) opens in a view of `size`: its bottom-start
 /// corner, the bottom right one right to left (`rtl`: the surface's
@@ -1426,6 +1439,38 @@ mod tests {
         assert_eq!(menu(&["T", "P", "P"]), Some(EditMenu(0)));
         assert_eq!(menu(&["F", "P", "", "P"]), Some(Field(0)));
         assert_eq!(menu(&["", "P", "P"]), None);
+    }
+
+    #[test]
+    fn context_menu_link_picks_innermost_listening_span() {
+        let span = |start, end, node, kind| {
+            let mut events = crate::EventMask::default();
+            events.set(kind, true);
+            crate::TextLink {
+                start,
+                end,
+                node,
+                events,
+                focus_stop: false,
+            }
+        };
+        let outer = span(0, 12, 10, crate::EventKind::ContextMenu);
+        let hover_inner = span(2, 8, 11, crate::EventKind::MouseEnter);
+        let press_inner = span(3, 7, 12, crate::EventKind::Press);
+        let menu_inner = span(4, 6, 13, crate::EventKind::ContextMenu);
+
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, press_inner], 5).map(|l| l.node),
+            Some(10)
+        );
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, menu_inner], 5).map(|l| l.node),
+            Some(13)
+        );
+        assert_eq!(context_menu_link(&[outer], 0).map(|l| l.node), Some(10));
+        assert_eq!(context_menu_link(&[outer], 11).map(|l| l.node), Some(10));
+        assert!(context_menu_link(&[outer], 12).is_none());
+        assert!(context_menu_link(&[hover_inner, press_inner], 4).is_none());
     }
 
     #[test]

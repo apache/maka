@@ -26,8 +26,10 @@ use maka_remote_pairing::{DeviceIdentity, directory::RevokedHost};
 use maka_remote_transport::{
     TlsTrust,
     maka_server::{
-        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
-        MirrorSessionFilter, PublishConfig, RegisteredRootId, SharedConfig, SharedSettings,
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig, MirrorActivity,
+        MirrorDelta, MirrorHistory, MirrorMessage, MirrorMessagePart, MirrorPush, MirrorPushed,
+        MirrorSession, MirrorSessionFilter, MirrorSessionKind, PublishConfig, RegisteredRootId,
+        SharedConfig, SharedSettings,
     },
     server::RelayTls,
 };
@@ -65,9 +67,18 @@ pub(super) struct BuiltinFixture {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct OfflineMirrorFixture {
+    session_id: String,
+    needle: String,
+    source_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Fixture {
     root_id: String,
     peer_id: String,
+    #[serde(default)]
+    alternate_url: Option<String>,
     pin: String,
     revision: u64,
     revoked: RevokedHost,
@@ -75,6 +86,8 @@ pub(super) struct Fixture {
     shared_config_revision: Option<u64>,
     #[serde(default)]
     builtin_server: Option<BuiltinFixture>,
+    #[serde(default)]
+    offline_mirror: Option<OfflineMirrorFixture>,
 }
 
 async fn start(
@@ -95,6 +108,7 @@ async fn start(
         api_http: None,
         api_https: Some(api),
         advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
         credentials: Some(credentials),
         publish_pin: true,
         relay_auth_token: None,
@@ -103,6 +117,8 @@ async fn start(
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
@@ -136,11 +152,14 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         )
         .await
         .unwrap();
+    let alternate_url = "https://127.0.0.1:1/";
     let joined = build_command(bin, dirs)
         .args([
             "host",
             "join",
-            client.server_url(),
+            &client.server_url(),
+            "--alt-url",
+            alternate_url,
             "--token",
             &invite.token,
             "--cert-sha256",
@@ -197,16 +216,70 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         .try_into()
         .expect("one revoked Host");
     let shared_config_revision = publish(&client, 0, SNAPSHOT_NAME).await;
+    let membership_bytes = tokio::fs::read(dirs.root.join("maka-server.json"))
+        .await
+        .unwrap();
+    let membership: Value = serde_json::from_slice(&membership_bytes).unwrap();
+    let host_token = membership["hostToken"].as_str().unwrap();
+    let offline_session_id = "compat-offline-mirror".to_owned();
+    let offline_needle = "compatmirrornoveltoken".to_owned();
+    let offline_digest = "compat-digest-v3".to_owned();
+    let push_cursor = uuid::Uuid::new_v4();
+    let pushed = client
+        .mirror_push(
+            host_token,
+            &MirrorPush::Update {
+                previous_cursor: None,
+                cursor: push_cursor,
+                delta: Box::new(MirrorDelta {
+                    sessions: vec![MirrorSession {
+                        session_id: offline_session_id.clone(),
+                        project_id: None,
+                        title: "Compat Offline Session".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_700_000_000_000,
+                    }],
+                    history: Some(MirrorHistory {
+                        session_id: offline_session_id.clone(),
+                        messages: vec![MirrorMessagePart {
+                            message: MirrorMessage {
+                                message_id: "compat-msg-1".into(),
+                                sequence: 1,
+                                role: "assistant".into(),
+                                body_text: offline_needle.clone(),
+                                created_at_ms: Some(1_700_000_000_000),
+                            },
+                            offset: 0,
+                        }],
+                        truncate_after: Some(1),
+                        source_digest: Some(offline_digest.clone()),
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(pushed, MirrorPushed::Applied { cursor } if cursor == push_cursor));
     server.shutdown().await.unwrap();
     let builtin_server = Some(produce_builtin(bin, capsule_dir, dirs).await);
     Fixture {
         root_id: joined["rootId"].as_str().unwrap().into(),
         peer_id: joined["peerId"].as_str().unwrap().into(),
+        alternate_url: Some(alternate_url.into()),
         pin,
         revision,
         revoked,
         shared_config_revision: Some(shared_config_revision),
         builtin_server,
+        offline_mirror: Some(OfflineMirrorFixture {
+            session_id: offline_session_id,
+            needle: offline_needle,
+            source_digest: offline_digest,
+        }),
     }
 }
 
@@ -452,6 +525,134 @@ async fn verify_builtin_reopen(
         .expect("reopened builtin-server Host cleanup");
 }
 
+async fn verify_v5_default_host_name_repair() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("maka-server-v5");
+    let (server, client, _pin) =
+        start(&state_dir, Some(ADMIN.into()), ([127, 0, 0, 1], 0).into()).await;
+
+    let legacy_invite = client
+        .invite(
+            ADMIN,
+            &InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Compat Legacy Host".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+    let legacy_host_id = DeviceIdentity::generate().unwrap();
+    let legacy_dev_id = DeviceIdentity::generate().unwrap();
+    let legacy_root_id: RegisteredRootId = "b".repeat(64).parse().unwrap();
+    let legacy_dev_req = maka_remote_transport::maka_server::device_join_request(
+        &legacy_invite.token,
+        &legacy_dev_id,
+        "Compat Legacy Mac".into(),
+    )
+    .unwrap();
+    client
+        .join_host_with_device(
+            &legacy_invite.token,
+            &legacy_host_id,
+            legacy_root_id.clone(),
+            "host".into(),
+            Some(legacy_dev_req),
+        )
+        .await
+        .unwrap();
+
+    let custom_invite = client
+        .invite(
+            ADMIN,
+            &InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Compat Custom Host".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+    let custom_host_id = DeviceIdentity::generate().unwrap();
+    let custom_dev_id = DeviceIdentity::generate().unwrap();
+    let custom_root_id: RegisteredRootId = "c".repeat(64).parse().unwrap();
+    let custom_dev_req = maka_remote_transport::maka_server::device_join_request(
+        &custom_invite.token,
+        &custom_dev_id,
+        "Compat Custom Mac".into(),
+    )
+    .unwrap();
+    client
+        .join_host_with_device(
+            &custom_invite.token,
+            &custom_host_id,
+            custom_root_id.clone(),
+            "Compat Custom Host".into(),
+            Some(custom_dev_req),
+        )
+        .await
+        .unwrap();
+
+    let before = client.directory(ADMIN).await.unwrap();
+    let rev_before = before.directory_revision;
+    let custom_rev_before = before
+        .hosts
+        .iter()
+        .find(|h| h.root_id == custom_root_id)
+        .expect("custom host before reopen")
+        .revision;
+    server.shutdown().await.unwrap();
+
+    let db_path = state_dir.join("server.sqlite");
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute("ALTER TABLE hosts DROP COLUMN authorization_id", [])
+            .unwrap();
+        let deleted = conn
+            .execute("DELETE FROM _sqlx_migrations WHERE version IN (6, 7)", [])
+            .unwrap();
+        assert_eq!(
+            deleted, 2,
+            "expected migrations 0006 and 0007 in ledger before rollback"
+        );
+    })
+    .await
+    .unwrap();
+
+    let (reopened, reopened_client, _pin) =
+        start(&state_dir, None, ([127, 0, 0, 1], 0).into()).await;
+    let after = reopened_client.directory(ADMIN).await.unwrap();
+    assert_eq!(
+        after.directory_revision,
+        rev_before + 1,
+        "cold reopen must advance directory_revision when migration 0006 repairs legacy host names"
+    );
+    let legacy_after = after
+        .hosts
+        .iter()
+        .find(|h| h.root_id == legacy_root_id)
+        .expect("legacy host after migration 0006");
+    assert_eq!(legacy_after.display_name, "Compat Legacy Mac");
+    assert_eq!(legacy_after.revision, rev_before + 1);
+    let custom_after = after
+        .hosts
+        .iter()
+        .find(|h| h.root_id == custom_root_id)
+        .expect("custom host after migration 0006");
+    assert_eq!(custom_after.display_name, "Compat Custom Host");
+    assert_eq!(custom_after.revision, custom_rev_before);
+    let legacy_id = legacy_after.authorization_id.as_deref().unwrap();
+    let custom_id = custom_after.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(legacy_id).unwrap().is_nil());
+    assert!(!uuid::Uuid::parse_str(custom_id).unwrap().is_nil());
+    assert_ne!(legacy_id, custom_id);
+    reopened.shutdown().await.unwrap();
+}
+
 pub(super) async fn reopen(
     bin: &Path,
     capsule_dir: &Path,
@@ -461,6 +662,7 @@ pub(super) async fn reopen(
     if let Some(builtin) = &fixture.builtin_server {
         verify_builtin_reopen(bin, capsule_dir, dirs, builtin).await;
     }
+    verify_v5_default_host_name_repair().await;
     let membership = tokio::fs::read(dirs.root.join("maka-server.json"))
         .await
         .unwrap();
@@ -488,6 +690,8 @@ pub(super) async fn reopen(
     assert_eq!(host.root_id.as_str(), fixture.root_id);
     assert_eq!(host.peer_id.as_str(), fixture.peer_id);
     assert_eq!(host.display_name, "Compat Host");
+    let authorization = host.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(authorization).unwrap().is_nil());
     assert_eq!(
         membership["relayUrls"],
         serde_json::to_value(&host.relay_urls).unwrap()
@@ -501,6 +705,46 @@ pub(super) async fn reopen(
         assert_eq!(
             snapshot.config.settings.display_name.as_deref(),
             Some(SNAPSHOT_NAME)
+        );
+    }
+    if let Some(offline) = &fixture.offline_mirror {
+        let root: RegisteredRootId = fixture.root_id.parse().unwrap();
+        let transcript = client
+            .mirror_transcript(ADMIN, &root, &offline.session_id, None, None)
+            .await
+            .expect("offline mirrored transcript must survive cold reopen before Host starts");
+        assert!(!transcript.source_online);
+        assert!(
+            transcript
+                .messages
+                .iter()
+                .any(|m| m.body_text == offline.needle),
+            "offline mirrored message missing after cold reopen"
+        );
+        let search = client
+            .mirror_search(ADMIN, &offline.needle, None)
+            .await
+            .unwrap();
+        assert!(
+            search
+                .hits
+                .iter()
+                .any(|h| h.session_id == offline.session_id),
+            "offline mirrored FTS entry missing after cold reopen"
+        );
+        let synced = client
+            .mirror_sync(membership["hostToken"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(synced.supports_history_digests);
+        assert_eq!(
+            synced
+                .inventory
+                .expect("expected inventory on None cursor")
+                .history_digests
+                .get(&offline.session_id)
+                .map(String::as_str),
+            Some(offline.source_digest.as_str())
         );
     }
     let next = publish(
@@ -537,6 +781,7 @@ pub(super) async fn verify_live(
     client: &MakaServerClient,
     fixture: &Fixture,
     manifest: &super::CapsuleManifest,
+    dirs: &EnvDirs,
 ) {
     let health = client.health().await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -544,8 +789,31 @@ pub(super) async fn verify_live(
             let directory = client.directory(ADMIN).await.unwrap();
             let host = &directory.hosts[0];
             if host.online && host.relay_urls == health.relay_urls {
-                assert_eq!(host.capabilities, ["native-peer"]);
+                assert_eq!(
+                    host.capabilities,
+                    [
+                        "native-peer".to_owned(),
+                        format!(
+                            "maka-version:{}",
+                            maka_updater::BuildInfo::current().version
+                        ),
+                        format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+                    ]
+                );
                 assert!(directory.directory_revision > fixture.revision);
+                if let Some(url) = &fixture.alternate_url {
+                    let data = tokio::fs::read(dirs.root.join("maka-server.json"))
+                        .await
+                        .unwrap();
+                    let membership: Value = serde_json::from_slice(&data).unwrap();
+                    assert!(
+                        membership["serverUrls"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|u| u == url)
+                    );
+                }
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

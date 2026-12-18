@@ -73,7 +73,7 @@ function FixedAnchor(props: { icon: 'plus' | 'send'; color: string }) {
       style={{
         width: 28,
         height: 28,
-        borderRadius: 14,
+        borderRadius: radius(PILL),
         backgroundColor: C.cardRaised,
         alignItems: 'center',
         justifyContent: 'center',
@@ -241,12 +241,12 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                           style={[
                             {
                               fontSize: fontSizes.caption,
-                              lineHeight: 14,
+                              lineHeight: 16,
                               color: overSpacer() ? C.accentText : C.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },
-                            { numberOfLines: 1 },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
                           {tr('Spacer')}
@@ -337,7 +337,10 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
             }}
           >
             <Text
-              style={[{ ...menuDetailTextStyle, color: C.muted, flex: 1 }, { numberOfLines: 1 }]}
+              style={[
+                { ...menuDetailTextStyle, color: C.muted, flex: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
               {selectionNote()}
             </Text>

@@ -187,7 +187,7 @@ fn records(
             let mut statement = c.prepare_cached(
                 "SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run
                  WHERE namespace_id=? AND run=? AND step IS ? AND attempt IS ?
-                   AND kind IN (?,?,?) AND sequence<=? ORDER BY sequence",
+                   AND kind IN (?,?,?) AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence",
             )?;
             let mut rows = statement.query(params![
                 namespace_id,
@@ -250,7 +250,7 @@ fn successor_started(
             Some(namespace_id) => c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
                  WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_admitted'
-                   AND sequence>? AND sequence<=?)",
+                   AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>? AND sequence<=?)",
                 params![namespace_id, run, step, after, sql::bind_u64(through)?],
                 |row| row.get(0),
             )?,

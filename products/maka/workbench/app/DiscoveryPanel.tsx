@@ -37,6 +37,7 @@ import type {
   ThinkingLevel,
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { appUpdater } from './appUpdater';
 import type { Host } from './host';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { createText, errorText, UiError, renderText, message } from './text';
@@ -69,7 +70,8 @@ import {
 import { formatScheduleCaption } from './Automations';
 import { localTimeZone } from './automationsCore';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
@@ -84,7 +86,7 @@ import {
   selectedRowStyle,
   stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  headerControlStyle,
   fontWeights,
   fontSizes,
 } from './ui';
@@ -207,7 +209,7 @@ export function DiscoveryPanel(props: Props) {
       <Button
         accessibilityLabel={tr('Proactive discovery')}
         tooltip={textTooltip(() => tr('Proactive discovery'))}
-        style={{ ...toolbarControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
+        style={{ ...headerControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
         onPress={inputAction(() => open.set(true), null)}
         focusStyle={quietFocusStyle()}
       >
@@ -242,6 +244,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     busy = signal(false),
     editing = signal(false),
     watching = signal(false);
+  const showLoading = delayed(loading, LOADING_DELAY_MS);
   // Editing is based on the revision the user opened, not a later watch update.
   const editingPlan = signal<AgentScheduledDetail | null>(null);
   const minutes = signal('30'),
@@ -261,6 +264,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const draftGroups = new Map<DiscoveryToolGroup, ReadonlySet<string>>();
   const reapproving = signal(false);
   const deleting = signal(false);
+  // Running a plan now locks only that plan's controls, so the rest of the dialog stays still.
+  const triggering = signal<string | null>(null);
+  const firing = () => !!detail()?.pendingFire || triggering() === detail()?.task.id;
   const needsRenewedApproval = (plan = detail()) =>
     !!plan && !plan.approved && plan.task.lastError === 'scheduler_authorization_changed';
   const wasApproved = (plan: AgentScheduledDetail | null) =>
@@ -457,7 +463,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   };
   const edit = async (fresh: boolean, approve = false) => {
     const plan = fresh ? null : detail();
-    if (busy() || (!fresh && (!plan || stale()))) return;
+    if (busy() || (!fresh && (!plan || stale() || triggering() === plan.task.id))) return;
     const row = plan && tasks().find((task) => task.id === plan.task.id);
     if (row && pressedSwitch(row)) return;
     const ticket = ++formGeneration;
@@ -569,10 +575,12 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   void watch();
   const change = async (action: 'trigger_now' | 'delete') => {
     const current = detail();
-    if (!current || busy() || stale()) return;
+    const trigger = action === 'trigger_now';
+    if (!current || busy() || (trigger && triggering() !== null) || stale()) return;
     const row = tasks().find((task) => task.id === current.task.id);
     if (row && pressedSwitch(row)) return;
-    busy.set(true);
+    if (trigger) triggering.set(current.task.id);
+    else busy.set(true);
     error.set('');
     let deleted = false;
     try {
@@ -589,13 +597,17 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         detail.set(null);
         deleting.set(false);
         deleted = true;
-      } else if (alive) {
+      } else if (alive && selected() === current.task.id) {
+        // Another plan may have been selected while this one was starting.
         await readDetail(current.task.id);
       }
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not update the discovery plan.'));
     } finally {
-      if (alive) busy.set(false);
+      if (alive) {
+        if (trigger) triggering.set(null);
+        else busy.set(false);
+      }
     }
     if (deleted && alive) await selectDefault();
   };
@@ -615,7 +627,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return true;
   };
   const toggle = async (plan: AgentScheduledSummary) => {
-    if (busy() || pressedSwitch(plan)) return;
+    if (busy() || pressedSwitch(plan) || triggering() === plan.id) return;
     const active = plan.status !== 'active';
     switching.set(new Map(switching()).set(plan.id, { revision: plan.revision, active }));
     error.set('');
@@ -845,7 +857,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </If>
       </View>
       <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 12, paddingRight: 4 }}>
-        <If when={loading()}>
+        <If when={showLoading()}>
           <LoadingIndicator label={tr('Loading…')} color={C.muted} />
         </If>
         <If when={!editing() && visibleTasks().length > 0}>
@@ -927,7 +939,11 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                           plan().status === 'active' ? 'Pause discovery' : 'Resume discovery',
                         )}
                         checked={pressedSwitch(plan())?.active ?? plan().status === 'active'}
-                        disabled={busy() || (plan().status === 'paused' && !!plan().pendingFire)}
+                        disabled={
+                          busy() ||
+                          triggering() === plan().id ||
+                          (plan().status === 'paused' && !!plan().pendingFire)
+                        }
                         onChange={() => void toggle(plan())}
                       />
                     </If>
@@ -980,18 +996,15 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 {action(
                   'Edit discovery plan',
                   () => void edit(false, !detail()!.approved),
-                  !!detail()!.pendingFire,
+                  firing(),
                 )}
               </If>
-              {action('Delete', () => deleting.set(true), !!detail()!.pendingFire)}
+              {action('Delete', () => deleting.set(true), firing())}
             </View>
           </View>
         </If>
         <If when={!editing() && snapshot() !== null}>
           <View style={{ gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary, userSelect: 'text' }}>
-              {tr('Discovery workspace')}: {snapshot()!.target.workspace.path}
-            </Text>
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
               {tr('Discovery permissions')}:{' '}
               {resolvedWorkerTools() === 'session'
@@ -1077,20 +1090,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             </If>
           </View>
           <View style={formDivider()}>
-            <View style={formRow}>
-              <Text style={formLabel()}>{tr('Workspace')}</Text>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  flexShrink: 1,
-                  textAlign: 'right',
-                  color: C.secondary,
-                  userSelect: 'text',
-                }}
-              >
-                {formTarget()?.workspace.path ?? '—'}
-              </Text>
-            </View>
             <DiscoveryModelField
               host={props.host}
               model={formModel()?.model ?? basis()?.model ?? null}
@@ -1171,9 +1170,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           </Text>
         </If>
       </Scroll>
-      <If when={Boolean(error() || watchError())}>
+      <If when={Boolean(error() || (!appUpdater.isInstalling() && watchError()))}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>
-          {renderText(error() || watchError())}
+          {renderText(error() || (appUpdater.isInstalling() ? '' : watchError()))}
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>
@@ -1202,7 +1201,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <SettingsButton
             label={tr('Delete')}
             tone="danger"
-            disabled={busy() || !!detail()?.pendingFire}
+            disabled={busy() || stale() || firing()}
             onPress={() => void change('delete')}
           />
         </If>
@@ -1240,7 +1239,13 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
               label={tr('Run discovery now')}
               tone="primary"
               onPress={() => void change('trigger_now')}
-              disabled={busy() || stale() || !!detail()!.pendingFire || !detail()!.approved}
+              disabled={
+                busy() ||
+                triggering() !== null ||
+                stale() ||
+                !!detail()!.pendingFire ||
+                !detail()!.approved
+              }
             />
           </If>
         </If>

@@ -641,13 +641,7 @@ impl Owner {
                 ..
             }
         );
-        let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
-        let session_id = if new_session {
-            format!("{}{}", self.prefix, &identity[..32])
-        } else {
-            source_session.clone()
-        };
-        let message_id = format!("m_{identity}");
+        let (session_id, identity, message_id) = fire_delivery_target(&self.prefix, fire);
         let queue = self.durable.queue();
         let blocked = |reason| {
             settlement(
@@ -786,6 +780,8 @@ impl Owner {
                         labels: vec![],
                         workspace,
                         permissions: approval.target().permissions.clone(),
+                        host_capabilities: Default::default(),
+                        host_capability_ceiling: Some(Default::default()),
                         native_access_before_external: None,
                         boundary_revision: 0,
                     },
@@ -861,6 +857,7 @@ impl Owner {
                 MessageDisposition::Followup
             },
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &session_id,
@@ -875,6 +872,20 @@ impl Owner {
         Ok(None)
     }
 }
+pub(super) fn fire_delivery_target(
+    prefix: &str,
+    fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+) -> (String, String, String) {
+    let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
+    let session_id = if matches!(fire.effect, ScheduledEffect::AgentRun { .. }) {
+        format!("{prefix}{}", &identity[..32])
+    } else {
+        fire.effect.target().session_id.clone()
+    };
+    let message_id = format!("m_{identity}");
+    (session_id, identity, message_id)
+}
+
 fn settlement(
     fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
     outcome: Outcome,
@@ -914,6 +925,17 @@ impl Retry {
 
     pub(in crate::owner) fn at(self) -> Instant {
         self.at
+    }
+
+    pub(in crate::owner) fn delay(self) -> Duration {
+        self.delay
+    }
+
+    pub(in crate::owner) fn wake_now(self, now: Instant) -> Self {
+        Self {
+            at: self.at.min(now),
+            delay: self.delay,
+        }
     }
 
     fn ready(self, now: Instant) -> bool {

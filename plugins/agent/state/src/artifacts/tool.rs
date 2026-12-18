@@ -24,7 +24,6 @@ use maka_agent_facts::{
 };
 use maka_event_log::content;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum ArtifactBatch {
@@ -140,30 +139,16 @@ fn declarations(
             }
         }
         let (origin, result, artifacts, images) = match &recorded.fact {
-            Fact::LocalToolReturned { tool, result, .. } => {
+            Fact::LocalToolReturned { tool, result, .. }
+            | Fact::HostToolResultRecorded { tool, result, .. } => {
                 let returned: ToolReturn<super::cell::ToolReturnBody> =
                     owned_decode(c, run, result)?;
                 returned.validate().map_err(invalid)?;
-                let images = returned
-                    .body
-                    .projection
-                    .map(super::cell::ProjectionView::into_images)
-                    .unwrap_or_default();
                 (
                     BindingOrigin::Tool { tool: tool.clone() },
                     result,
                     returned.artifacts,
-                    images,
-                )
-            }
-            Fact::HostToolResultRecorded { tool, result, .. } => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
-                returned.validate().map_err(invalid)?;
-                (
-                    BindingOrigin::Tool { tool: tool.clone() },
-                    result,
-                    returned.artifacts,
-                    Vec::new(),
+                    returned.body.into_images(),
                 )
             }
             Fact::Cell {
@@ -181,7 +166,8 @@ fn declarations(
                         ..
                     },
             } => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
+                let returned: ToolReturn<super::cell::ToolReturnBody> =
+                    owned_decode(c, run, result)?;
                 returned.validate().map_err(invalid)?;
                 (
                     BindingOrigin::CellChild {
@@ -190,7 +176,7 @@ fn declarations(
                     },
                     result,
                     returned.artifacts,
-                    Vec::new(),
+                    returned.body.into_images(),
                 )
             }
             Fact::ExternalEffect {
@@ -286,22 +272,24 @@ pub(super) fn project_record(
     owner: &RunOwner,
     record: &PublishedArtifact,
 ) -> Result<i64, StoreError> {
-    let content_id = content_id(c, &record.payload)?;
+    let mut normalized = record.clone();
+    crate::migrate_v96::normalize_media_kind(&mut normalized);
+    let content_id = content_id(c, &normalized.payload)?;
     let existing: Option<(String, String)> = c
         .query_row(
             "SELECT owner,record_json FROM agent_artifacts WHERE session=? AND artifact=?",
-            params![record.artifact.session_id, record.artifact.id],
+            params![normalized.artifact.session_id, normalized.artifact.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     if let Some((original_owner, body)) = existing {
         if serde_json::from_str::<RunOwner>(&original_owner)? != *owner
-            || serde_json::from_str::<PublishedArtifact>(&body)? != *record
+            || serde_json::from_str::<PublishedArtifact>(&body)? != normalized
         {
             return Err(StoreError::EventConflict);
         }
     } else {
-        c.execute("INSERT INTO agent_artifacts(session,artifact,owner,record_json,content_id) VALUES(?,?,?,?,?)",params![record.artifact.session_id,record.artifact.id,serde_json::to_string(owner)?,serde_json::to_string(record)?,content_id])?;
+        c.execute("INSERT INTO agent_artifacts(session,artifact,owner,record_json,content_id) VALUES(?,?,?,?,?)",params![normalized.artifact.session_id,normalized.artifact.id,serde_json::to_string(owner)?,serde_json::to_string(&normalized)?,content_id])?;
     }
     Ok(content_id)
 }
@@ -440,6 +428,18 @@ pub(crate) fn append(
     }
     super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
     project_inputs(c, run, facts)
+}
+pub(crate) fn bind_projected_facts(
+    c: &Connection,
+    run: RunId,
+    facts: &[RecordedFact],
+) -> Result<(), StoreError> {
+    let scan = declarations(c, run, facts)?;
+    if scan.projected_images.is_empty() {
+        return Ok(());
+    }
+    let spec = run_spec(c, run)?;
+    super::cell::bind_projected(c, run, &spec, &scan.projected_images)
 }
 fn project_inputs(c: &Connection, run: RunId, facts: &[RecordedFact]) -> Result<(), StoreError> {
     for recorded in facts {

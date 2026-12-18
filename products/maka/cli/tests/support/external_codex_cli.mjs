@@ -96,6 +96,7 @@ await new Promise((resolve, reject) => {
   socket.once('error', reject);
 });
 let resumeRequest;
+let closeRequest;
 let job = null,
   thread = null,
   turn = null,
@@ -270,7 +271,11 @@ async function readArchivedResult() {
   `);
   if (suffix.suffix !== tail) throw Error('Archive continuation did not reach the original output');
 }
-async function hostEffect() {
+function bridgeClosed(error) {
+  if (!['terminated', 'fetch failed'].includes(error.message)) throw error;
+  return record('bridge_closed');
+}
+async function initializeTools() {
   await rpc(
     'initialize',
     {
@@ -286,13 +291,17 @@ async function hostEffect() {
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
-    !names.includes('cua_repl') ||
+    names.includes('Desktop') ||
+    names.includes('Browser') ||
     names.includes('ReadImage') ||
     names.includes('Shell') ||
     names.includes('SendUser') ||
     names.includes('sleep')
   )
     throw Error('Authorized Maka tools unavailable');
+}
+async function hostEffect() {
+  await initializeTools();
   if (antigravity) return;
   const path = 'host-patch-' + job.label;
   await codeResult(
@@ -395,6 +404,12 @@ async function acp(id, method, params) {
   }
   if (method === 'session/prompt' && params.sessionId === thread) {
     const text = params.prompt.findLast((block) => block.type === 'text').text;
+    if (existsSync('hold-acp-prompt')) {
+      if (job) throw Error('Duplicate ACP task prompt');
+      job = { label: 'ACP-peer' };
+      turn = id;
+      return record('ready', { thread, promptId: id, text, held: true });
+    }
     const start = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
     if (start === -1) throw Error('Missing task in ACP prompt');
     const submitted = JSON.parse(text.slice(start + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
@@ -422,7 +437,19 @@ async function acp(id, method, params) {
         },
       });
     }
-    await record('ready', { thread, checkpoint, promptId: id, front: process.ppid });
+    await record('ready', { thread, checkpoint, promptId: id, front: process.ppid, text });
+    const hold = 'await new Promise(resolve => setTimeout(resolve, 60000));';
+    const exec = (code) => callTool('exec', { code, yield_time_ms: 60000 }).catch(bridgeClosed);
+    if (job.label === 'ACP-bound') return exec(hold);
+    if (job.label === 'ACP-pair') return Promise.all([exec(hold), exec(hold)]);
+    if (job.label === 'ACP-local')
+      return exec(`await tools.todo_read({}); ${hold} await tools.todo_read({});`);
+    if (job.label === 'ACP-nested' || job.label === 'ACP-nested-pair') {
+      const nested = exec(
+        "await tools.Shell({command:'sleep 30',title:'Hold child',login:false});",
+      );
+      return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
+    }
     if (job.label === 'ACP-parent') {
       const child = await codeResult(
         'text(await tools.SessionCreate(' +
@@ -573,6 +600,10 @@ async function acp(id, method, params) {
   }
   if (method === 'session/close' && params.sessionId === thread) {
     if (job?.label === 'ACP-stuck-close') return record('close_pending');
+    if (job?.label?.startsWith('ACP-delayed-close')) {
+      closeRequest = id;
+      return record('close_pending');
+    }
     await reply(id, {});
     finished = true;
     socket.end(() => process.exit(0));
@@ -613,10 +644,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           marker = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
         if (marker < 0) throw Error('Missing closed test input');
         job = JSON.parse(text.slice(marker + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
-        if (!['A', 'B', 'C', 'D'].includes(job.label)) throw Error('Unknown test scenario');
+        if (!['A', 'B', 'C', 'D', 'lost-wait'].includes(job.label))
+          throw Error('Unknown test scenario');
         turn = randomUUID();
         await reply(id, { turn: { id: turn } });
         await record('started', { thread, turn });
+        if (job.label === 'lost-wait') {
+          await initializeTools();
+          const result = await callTool('exec', {
+            code: 'await new Promise(resolve => setTimeout(resolve, 60000));',
+            yield_time_ms: 50,
+          });
+          const { cell_id } = JSON.parse(result.content[0].text.split('\n')[0]);
+          await record('ready', { thread, turn, cell_id });
+          return callTool('wait', { cell_id, yield_time_ms: 60000 }).catch(bridgeClosed);
+        }
         if (job.effect) await hostEffect();
         await writeFile('direct-write-' + job.label, job.label);
         const checkpoint = 'bound:' + thread + ':' + turn;
@@ -625,7 +667,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           turnId: turn,
           item: { type: 'agentMessage', id: 'answer-' + turn, text: checkpoint },
         });
-        await record('ready', { thread, turn, checkpoint });
+        await record('ready', { thread, turn, checkpoint, text });
         return;
       }
       if (method === 'turn/interrupt') {
@@ -651,7 +693,7 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (
         command.action === 'root_reaped' &&
-        (job?.label === 'C' || job?.label === 'ACP-original') &&
+        ['C', 'ACP-original', 'lost-wait'].includes(job?.label) &&
         command.pid === rootPid &&
         !finished
       ) {
@@ -663,13 +705,23 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_resume' && resumeRequest !== undefined)
         return reply(resumeRequest, {});
+      if (command.action === 'release_close' && closeRequest !== undefined) {
+        const id = closeRequest;
+        closeRequest = undefined;
+        await record('close_released');
+        await reply(id, {});
+        finished = true;
+        socket.end(() => process.exit(0));
+        return;
+      }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (
         command.action === 'complete' &&
-        ['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label)
+        (['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label) ||
+          job?.label?.startsWith('ACP-delayed-close'))
       )
         return reply(command.promptId, { stopReason: 'end_turn' });
       if (command.action === 'complete' && ['B', 'D'].includes(job?.label))

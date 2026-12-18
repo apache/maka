@@ -164,6 +164,10 @@ impl DataWriter {
     }
     /// A coalescible committed-write hint. Subscribe before reading a level;
     /// the receiver owns no SQL lease or execution authority.
+    /// Process-unique monotonic identifier for the live RootOwner instance backing this writer.
+    pub fn store_instance_id(&self) -> Option<u64> {
+        self.owner.upgrade().map(|owner| owner.instance_id())
+    }
     pub fn subscribe_changes(&self) -> Result<tokio::sync::watch::Receiver<()>, StoreError> {
         Ok(self.scoped()?.connection.subscribe_changes())
     }

@@ -37,8 +37,10 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
-    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
+    DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream, RootStreamHandler,
+    RootStreamIo, RootStreamPeer, RootStreamRegistration, RootStreamRegistry, SelectedNativeMethod,
+    SettlingTarget,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
@@ -72,7 +74,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -226,6 +228,7 @@ type Factory =
 pub struct NativeRegistry {
     factories: BTreeMap<String, Factory>,
     root_router: Option<Arc<dyn RootRouter>>,
+    root_streams: Option<Arc<RootStreamRegistry>>,
 }
 impl NativeRegistry {
     /// Installs an embedding-owned route to already authenticated Host peers.
@@ -249,12 +252,18 @@ pub(super) struct Method {
     progress: Option<Arc<jsonschema::Validator>>,
 }
 pub(super) struct Service {
+    registration_basis: OnceLock<Arc<str>>,
     contract: Arc<Contract>,
     methods: BTreeMap<String, Method>,
     implementation: Arc<dyn Handler>,
 }
 impl Service {
     fn new(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
+        // Operation templates check the same schemas that the live methods retain.
+        maka_plugin_core::with_validation_cache(|| Self::compile(contract, implementation))
+    }
+
+    fn compile(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
         let Interface::Service { methods } = &contract.interface else {
             return Err("Host export must declare a service".into());
         };
@@ -284,6 +293,7 @@ impl Service {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            registration_basis: OnceLock::new(),
             contract: Arc::new(contract),
             methods: compiled,
             implementation,
@@ -531,6 +541,7 @@ pub struct Snapshot {
     pub shutdown_complete: bool,
     pub cleanup_error: Option<String>,
     pub instances: Vec<Status>,
+    pub slowest_init: Option<(String, std::time::Duration)>,
 }
 
 /// The deployment root owns its stop signal. Ordinary clients cannot keep that
@@ -539,10 +550,12 @@ pub struct Application {
     client: Client,
     adoptions: mpsc::Sender<Adoption>,
     stop: CancellationToken,
+    retiring: CancellationToken,
     source: Option<DeploymentRef>,
 }
 impl Drop for Application {
     fn drop(&mut self) {
+        self.retiring.cancel();
         self.stop.cancel();
     }
 }
@@ -875,7 +888,18 @@ impl Application {
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
     ) -> Result<Self> {
-        Self::start_owned(input, packages, native, issuer, policy, scripts, None, None)
+        Self::start_owned(
+            input,
+            packages,
+            native,
+            issuer,
+            policy,
+            scripts,
+            None,
+            None,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+            BTreeSet::new(),
+        )
     }
 
     /// Loads the original source and exact bytes in one storage snapshot.
@@ -900,10 +924,53 @@ impl Application {
     pub fn start_loaded(
         store: Arc<maka_event_log::root_store::RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+    ) -> Result<Self> {
+        Self::start_loaded_with_grace(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+        )
+    }
+
+    pub(crate) fn start_loaded_with_grace(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
+    ) -> Result<Self> {
+        Self::start_loaded_with_options(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            shutdown_recovery_grace,
+            BTreeSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_loaded_with_options(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
         mut native: NativeRegistry,
         issuer: Issuer,
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         store
             .check_application(&loaded)
@@ -926,6 +993,8 @@ impl Application {
             scripts,
             Some((snapshot, store)),
             Some(plan),
+            shutdown_recovery_grace,
+            priority_consumers,
         )
     }
 
@@ -959,6 +1028,8 @@ impl Application {
             Arc<maka_event_log::root_store::RootStore>,
         )>,
         plan: Option<Plan>,
+        shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         let (plan, sources) = match plan {
             Some(plan) => prepare_plan(packages, &native, persisted.is_some(), plan)?,
@@ -973,6 +1044,7 @@ impl Application {
             ..Default::default()
         });
         let stop = CancellationToken::new();
+        let retiring = CancellationToken::new();
         let preparation_resources =
             maka_capabilities::model_preparation::ModelPreparationResources::new(
                 maka_capabilities::model_preparation::PreparationPolicy::default(),
@@ -1004,13 +1076,22 @@ impl Application {
                 updates,
                 Arc::downgrade(&dispatch),
                 persisted,
+                shutdown_recovery_grace,
+                priority_consumers,
             )
-            .run(receiver, controls, adoption_requests, stop.clone()),
+            .run(
+                receiver,
+                controls,
+                adoption_requests,
+                stop.clone(),
+                retiring.clone(),
+            ),
         );
         Ok(Self {
             client,
             adoptions,
             stop,
+            retiring,
             source,
         })
     }
@@ -1020,7 +1101,13 @@ impl Application {
     pub async fn ready(&self) -> Result<()> {
         self.client.ready().await
     }
+    /// Signal native owners that Host retirement has begun before transport drain
+    /// completes, without advancing plugin close ahead of physical transport cleanup.
+    pub fn notify_retiring(&self) {
+        self.retiring.cancel();
+    }
     pub async fn shutdown(&self) -> Result<()> {
+        self.retiring.cancel();
         self.stop.cancel();
         self.wait_closed().await
     }

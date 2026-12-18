@@ -65,6 +65,7 @@ async fn open_store(base: &std::path::Path) -> (Arc<RootStore>, Store) {
 
 fn binding() -> ModelBinding {
     ModelBinding {
+        host_root_id: None,
         connection_id: "conn-1".into(),
         connection_slug: "fixture".into(),
         model: "fixture".into(),
@@ -101,6 +102,7 @@ fn run_spec(
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend,

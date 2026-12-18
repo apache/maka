@@ -18,8 +18,8 @@
  */
 
 import {
+  Canvas,
   cleanup,
-  computed,
   createAnimatedValue,
   effect,
   platform,
@@ -36,16 +36,14 @@ import { appearance } from './appearance';
 import { delayed } from './delayed';
 import { tr } from './locale';
 import {
-  MARK_CYCLE,
-  MARK_SAMPLES,
-  MARK_STROKE,
-  MARK_STROKES,
-  freshWords,
-  markPhase,
-  strokeAt,
-  thoughtTail,
-} from './thinkingMark';
-import { durations, easeOut, C, captionTextStyle } from './ui';
+  createAgentLoaderDriver,
+  drawAgentLoader,
+  LOADER_TOKENS,
+  type AgentLoaderState,
+} from './agentLoader';
+import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
+import { StreamText } from './StreamText';
+import { durations, easeOut, C, captionTextStyle, radius } from './ui';
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -240,6 +238,30 @@ export function SidebarListSkeleton(props?: { rows?: number; delay?: number; lab
   );
 }
 
+/** Lightweight non-spinner placeholder for lazy plugin panes and stage views. */
+export function PaneSkeleton(props?: { delay?: number; label?: string }) {
+  return (
+    <SkeletonGroup
+      delay={props?.delay}
+      label={props?.label ?? tr('Loading…')}
+      style={{
+        flex: 1,
+        width: '100%',
+        paddingHorizontal: 20,
+        paddingVertical: 18,
+        gap: 14,
+      }}
+    >
+      <SkeletonBlock width="42%" height={14} radius={4} />
+      <View style={{ gap: 10 }}>
+        <SkeletonBlock width="88%" height={12} radius={4} />
+        <SkeletonBlock width="76%" height={12} radius={4} />
+        <SkeletonBlock width="58%" height={12} radius={4} />
+      </View>
+    </SkeletonGroup>
+  );
+}
+
 export function ConversationSkeleton(props?: { delay?: number; label?: string }) {
   return (
     <SkeletonGroup
@@ -306,7 +328,7 @@ export function SettingsSkeleton(props?: {
           <View
             style={{
               backgroundColor: C.surface,
-              borderRadius: 12,
+              borderRadius: radius(12),
               overflow: 'hidden',
             }}
           >
@@ -368,10 +390,10 @@ export function ShimmerText(props: { text: string; style: object }) {
     if (still() || span === 0) return;
     sweep.set(-2 * span);
     void sweep.keyframes([-2 * span, 0], {
-      duration: 1400 + span * 2,
+      duration: STREAM_TOKENS.wait.shimmerCycleMs,
       easing: 'linear',
       iterations: 'infinite',
-      frameRate: 30,
+      frameRate: 60,
     });
     cleanup(() => sweep.stop());
   });
@@ -508,80 +530,295 @@ export function FadingText(props: {
   );
 }
 
-export function ThinkingMark(props: { size?: number }) {
-  const size = () => props.size ?? 16;
-  const cycle = createAnimatedValue(0);
+export type { AgentLoaderState };
+
+export function createRiseMotion(options: {
+  distance: number;
+  durationMs?: number;
+  initialVisible?: boolean;
+}) {
   const still = () => platform.idiom === 'terminal' || reduceMotion();
-  effect(() => {
-    if (still()) return;
-    void cycle.keyframes([0, 1], {
-      duration: MARK_CYCLE,
-      easing: 'linear',
-      iterations: 'infinite',
-      frameRate: 60,
-    });
-    cleanup(() => cycle.stop());
+  const showNow = options.initialVisible || still();
+  const opacity = createAnimatedValue(showNow ? 1 : 0);
+  const translateY = createAnimatedValue(showNow ? 0 : options.distance);
+  const duration = options.durationMs ?? STREAM_TOKENS.rise.durationMs;
+
+  const play = () => {
+    opacity.stop();
+    translateY.stop();
+    if (still()) {
+      opacity.set(1);
+      translateY.set(0);
+      return;
+    }
+    opacity.set(0);
+    translateY.set(options.distance);
+    const timing = { duration, easing: Easing.bezier(...easeOut) };
+    void opacity.timing(1, timing);
+    void translateY.timing(0, timing);
+  };
+
+  cleanup(() => {
+    opacity.stop();
+    translateY.stop();
   });
-  if (platform.idiom === 'terminal') return <Icon name="thinking" color={C.text} />;
-  const unit = () => size() / 16;
-  const inputRange = Array.from({ length: MARK_SAMPLES + 1 }, (_, at) => at / MARK_SAMPLES);
-  const { phase, gone } = markPhase(Date.now());
-  cleanup(() => gone(Date.now()));
+
+  return { opacity, translateY, play };
+}
+
+export function AgentLoader(props: {
+  state?: () => AgentLoaderState;
+  size?: number;
+  labelSize?: number;
+  surface?: () => string;
+  color?: () => string;
+  nudgeY?: number;
+  onSettled?: (state: 'done' | 'error') => void;
+}) {
+  const state = () => props.state?.() ?? 'thinking';
+  const size = () => props.size ?? Math.round((props.labelSize ?? 13) * LOADER_TOKENS.sizeRatio);
+  const still = () => platform.idiom === 'terminal' || reduceMotion();
+  const tick = signal(0);
+  const driver = createAgentLoaderDriver({
+    initialState: untracked(state),
+    isStill: still,
+    subscribeFrame: subscribeStreamFrame,
+    onFrame: (nowMs) => tick.set(nowMs),
+    onSettled: props.onSettled,
+  });
+
+  effect(() => {
+    driver.sync(state(), still());
+    tick.set(untracked(tick) + 1);
+  });
+
+  cleanup(driver.stop);
+
+  if (platform.idiom === 'terminal') {
+    const icon = () => (state() === 'error' ? 'statusError' : 'thinking');
+    const tone = () => (state() === 'error' ? C.danger : (props.color?.() ?? C.text));
+    return <Icon name={icon()} color={tone()} />;
+  }
+
+  const nudge = props.nudgeY ?? 1;
+  return (
+    <Canvas
+      accessibilityElementsHidden
+      style={[
+        {
+          width: size(),
+          height: size(),
+          flexShrink: 0,
+          marginTop: nudge,
+        },
+        { pointerEvents: 'none' },
+      ]}
+      draw={(cx) => {
+        tick();
+        drawAgentLoader(
+          cx,
+          size(),
+          driver.engine,
+          props.color?.() ?? C.text,
+          props.surface?.() ?? C.panel,
+          still(),
+        );
+      }}
+    />
+  );
+}
+
+function WaitIndicatorBody(props: {
+  exiting: () => boolean;
+  state: () => AgentLoaderState;
+  label: () => string;
+  labelSize: number;
+  surface?: () => string;
+  style?: object;
+  onExited: () => void;
+}) {
+  const still = reduceMotion();
+  const opacity = createAnimatedValue(still ? 1 : 0);
+  const scale = createAnimatedValue(still ? 1 : STREAM_TOKENS.wait.enterScale);
+  if (!still) {
+    const timing = {
+      duration: STREAM_TOKENS.wait.enterMs,
+      easing: Easing.bezier(...easeOut),
+    };
+    void opacity.timing(1, timing);
+    void scale.timing(1, timing);
+  }
+  effect(() => {
+    if (!props.exiting()) {
+      opacity.stop();
+      scale.stop();
+      if (reduceMotion()) {
+        opacity.set(1);
+        scale.set(1);
+      } else {
+        const timing = {
+          duration: STREAM_TOKENS.wait.enterMs,
+          easing: Easing.bezier(...easeOut),
+        };
+        void opacity.timing(1, timing);
+        void scale.timing(1, timing);
+      }
+      return;
+    }
+    if (reduceMotion()) {
+      props.onExited();
+      return;
+    }
+    void opacity
+      .timing(0, {
+        duration: STREAM_TOKENS.wait.exitMs,
+        easing: Easing.bezier(...easeOut),
+      })
+      .then(() => {
+        if (untracked(props.exiting)) props.onExited();
+      });
+  });
+  cleanup(() => {
+    opacity.stop();
+    scale.stop();
+  });
   return (
     <View
-      accessibilityElementsHidden
-      style={[{ width: size(), height: size(), flexShrink: 0 }, { pointerEvents: 'none' }]}
+      role="status"
+      accessibilityLabel={props.label()}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        ...(props.style ?? {}),
+        opacity,
+        transform: [{ scale }],
+      }}
     >
-      <Each
-        of={MARK_STROKES.map((stroke, index) => ({ stroke, index }))}
-        key={(item) => item.index}
+      <If
+        when={platform.idiom === 'terminal'}
+        else={
+          <>
+            <AgentLoader state={props.state} labelSize={props.labelSize} surface={props.surface} />
+            <If
+              when={props.state() === 'thinking' || props.state() === 'working'}
+              else={
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: props.state() === 'error' ? C.danger : C.muted,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {props.label()}
+                </Text>
+              }
+            >
+              <ShimmerText text={props.label()} style={captionTextStyle} />
+            </If>
+          </>
+        }
       >
-        {(item) => {
-          const [x1, y1, x2, y2] = item().stroke;
-          const length = Math.hypot(x2 - x1, y2 - y1) + MARK_STROKE;
-          const angle = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
-          const cx = (x1 + x2) / 2;
-          const cy = (y1 + y2) / 2;
-          const samples = inputRange.map((t) => strokeAt(item().index, t, phase));
-          const along = (output: (at: (typeof samples)[number]) => number | string) =>
-            cycle.interpolate({ inputRange, outputRange: samples.map(output) as number[] });
-          return (
-            <View
-              style={{
-                position: 'absolute',
-                left: (cx - length / 2) * unit(),
-                top: (cy - MARK_STROKE / 2) * unit(),
-                width: length * unit(),
-                height: MARK_STROKE * unit(),
-                borderRadius: (MARK_STROKE / 2) * unit(),
-                backgroundColor: C.text,
-                opacity: still() ? 1 : along((at) => at.opacity),
-                transform: still()
-                  ? [{ rotate: `${angle}deg` }]
-                  : [
-                      { translateX: along((at) => at.x * unit()) },
-                      { translateY: along((at) => at.y * unit()) },
-                      { rotate: along((at) => `${angle + at.turn}deg`) },
-                      { scale: along((at) => at.scale) },
-                    ],
-              }}
-            />
-          );
-        }}
-      </Each>
+        <Icon name="activity" color={C.accentText} />
+        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+          {props.label()}
+        </Text>
+      </If>
     </View>
+  );
+}
+
+export function WaitIndicator(props: {
+  active?: () => boolean;
+  state?: () => AgentLoaderState;
+  label?: () => string;
+  labelSize?: number;
+  surface?: () => string;
+  skipDelayMs?: number;
+  style?: object;
+}) {
+  const active = () => props.active?.() ?? true;
+  const state = () => props.state?.() ?? 'thinking';
+  const label = () => props.label?.() ?? tr('Thinking');
+  const labelSize = props.labelSize ?? 13;
+  const skipMs = props.skipDelayMs ?? STREAM_TOKENS.wait.skipThresholdMs;
+  const visible = signal(skipMs <= 0 && active());
+  const exiting = signal(false);
+  let delayTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearDelay = () => {
+    if (delayTimer !== null) {
+      clearTimeout(delayTimer);
+      delayTimer = null;
+    }
+  };
+
+  effect(() => {
+    const isActive = active();
+    clearDelay();
+    if (isActive) {
+      exiting.set(false);
+      if (!untracked(visible)) {
+        if (skipMs > 0) {
+          delayTimer = setTimeout(() => {
+            delayTimer = null;
+            if (untracked(active)) visible.set(true);
+          }, skipMs);
+        } else {
+          visible.set(true);
+        }
+      }
+    } else if (untracked(visible)) {
+      exiting.set(true);
+    }
+  });
+
+  cleanup(clearDelay);
+
+  return (
+    <If when={visible()}>
+      <WaitIndicatorBody
+        exiting={exiting}
+        state={state}
+        label={label}
+        labelSize={labelSize}
+        surface={props.surface}
+        style={props.style}
+        onExited={() => {
+          if (!untracked(active)) visible.set(false);
+        }}
+      />
+    </If>
   );
 }
 
 const PEEK_LINE = 20;
 const PEEK_LINES = 3;
+const PEEK_TAIL = 480;
+
+function thoughtTail(thought: string) {
+  const text = thought
+    .trimEnd()
+    .replace(/`([^`\n]*)`?|\*\*|^#{1,6} +|\*(?![\s\S])/gm, (_, code) => code ?? '')
+    .replace(/\n\s*\n/g, '\n');
+  if (text.length <= PEEK_TAIL) return text;
+  const paragraph = text.lastIndexOf('\n', text.length - PEEK_TAIL);
+  if (paragraph >= 0 && text.length - paragraph <= PEEK_TAIL * 1.5)
+    return text.slice(paragraph + 1);
+  const step = PEEK_TAIL / 2;
+  const cut = text.slice(Math.floor((text.length - PEEK_TAIL) / step) * step);
+  const space = cut.search(/\s/);
+  return space >= 0 && space < 80 ? cut.slice(space + 1) : cut;
+}
 
 /**
  * The last lines of what a model is thinking, while it thinks: a window of
  * three lines that the text passes through, fading out at its top and bottom.
  * Only the content's background may sit behind it.
  */
-export function ThinkingPeek(props: { text(): string; inset?: number }) {
+export function ThinkingPeek(props: { text(): string; inset?: number; active?: () => boolean }) {
   const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
   if (!reduceMotion())
     void shown.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) });
@@ -598,9 +835,7 @@ export function ThinkingPeek(props: { text(): string; inset?: number }) {
     shown.stop();
     pushed.stop();
   });
-  const words = computed(() => freshWords(thoughtTail(props.text())));
-  // The newest words, counted back from the last, each fainter than the one before it.
-  const fresh = (back: number) => words().fresh.at(-1 - back) ?? '';
+  const tailText = () => thoughtTail(props.text());
   // Text grows with the window's text size, and the window with it.
   const line = () => PEEK_LINE * appearance.textSize();
   const fade = (from: string, to: string) => `linear-gradient(180deg, ${from} 0%, ${to} 100%)`;
@@ -656,18 +891,12 @@ export function ThinkingPeek(props: { text(): string; inset?: number }) {
           void pushed.timing(0, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
         }}
       >
-        <Text
-          style={[
-            { ...captionTextStyle, lineHeight: PEEK_LINE, color: C.muted },
-            { userSelect: 'none' },
-          ]}
-        >
-          {words().settled}
-          <Text style={{ color: `${C.muted}e0` }}>{fresh(3)}</Text>
-          <Text style={{ color: `${C.muted}c0` }}>{fresh(2)}</Text>
-          <Text style={{ color: `${C.muted}9c` }}>{fresh(1)}</Text>
-          <Text style={{ color: `${C.muted}78` }}>{fresh(0)}</Text>
-        </Text>
+        <StreamText
+          text={tailText}
+          active={() => props.active?.() ?? true}
+          color={() => C.muted}
+          style={{ ...captionTextStyle, lineHeight: PEEK_LINE, userSelect: 'none' }}
+        />
       </View>
       <View
         accessibilityElementsHidden

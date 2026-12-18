@@ -395,6 +395,24 @@ fn require_consumed(consumed: usize, expected: usize) -> io::Result<()> {
     }
 }
 
+pub(in crate::adapters) async fn is_empty_text(
+    text: &TextSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<bool> {
+    if let Some(measure) = text.measure() {
+        return Ok(measure.bytes == 0);
+    }
+    match (text.encoding(), text.bytes().len()) {
+        (TextEncoding::Utf8, Some(len)) => Ok(len == 0),
+        (TextEncoding::JsonString, Some(len)) if len > 2 => Ok(false),
+        (TextEncoding::JsonString, Some(2)) => match text.bytes() {
+            SourceBytes::Inline(bytes) if bytes.as_ref() == b"\"\"" => Ok(true),
+            _ => escaped_equals(text, b"", budget).await,
+        },
+        _ => escaped_equals(text, b"", budget).await,
+    }
+}
+
 pub(in crate::adapters) async fn escaped_equals(
     text: &TextSource,
     expected: &[u8],
@@ -424,7 +442,7 @@ pub(in crate::adapters) enum MediaKind {
     Text,
     Other,
 }
-async fn starts_with(
+pub(in crate::adapters) async fn starts_with(
     text: &TextSource,
     expected: &[u8],
     budget: Arc<dyn SourceBudget>,
@@ -509,10 +527,15 @@ pub(in crate::adapters) fn responses_content_array(
                 maka_agent_facts::model::prompt_source::source::ContentRecipe,
             >,
     >,
+    media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
+    staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
 ) -> io::Result<Vec<SourceFragment>> {
     content_array::plan(
         parts,
-        content_array::Codec::Responses,
+        content_array::Codec::Responses {
+            media_transport,
+            staged,
+        },
         maka_agent_facts::language::Language::EN,
     )
 }

@@ -5,16 +5,21 @@
 //! motions are composites whose trees the core makes from their configs
 //! (`nsh_core::animation::motion`).
 //!
-//! Operations are encoded as a few values (`ANIMATION_*`) and decoded into
-//! `AnimationOp`s (`protocol::decode_animation_op`). Nodes and composites are
-//! released when JS lets go of them (their finalizers queue the release); a
-//! promise of a started animation settles when the core reports its end
-//! (`Host::animations_finished`).
+//! A value's own operations (`set`, `stop`, reads, offsets, a driver's start)
+//! and a composite's or motion's stop and reset are made as `AnimationOp`s
+//! directly; those carrying the app's ranges and trees (derived nodes, a
+//! composite's start) are encoded as a few values (`ANIMATION_*`) and decoded
+//! into `AnimationOp`s (`protocol::decode_animation_op`). Nodes and composites
+//! are released when JS lets go of them (their finalizers queue the
+//! release); a promise of a started animation settles when the core
+//! reports its end (`Host::animations_finished`).
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     ffi::{CStr, CString, c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 use nsh_core::{
@@ -137,6 +142,13 @@ struct NodeData {
     inputs: Vec<JsValue>,
     /// The hash it is remembered by in `Animations::derived`.
     derived: Option<u64>,
+    /// Whether this object is a settable `AnimatedValue` (as opposed to a
+    /// derived `AnimatedNode`).
+    settable: bool,
+    /// Rust-owned animation node kept alive while JS holds this wrapper. When
+    /// `Some`, dropping this frees the Rust handle rather than queuing a
+    /// duplicate `AnimationOp::Release`.
+    rust_node: Option<Rc<dyn Any>>,
 }
 
 /// A composite's data: its key, the running animation's id (0: none),
@@ -156,8 +168,11 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     }
     let data = unsafe { Box::from_raw(p) };
     if let Some(state) = crate::state::of_runtime(rt) {
-        // Not the op queue: a finalizer may run while it is borrowed.
-        unsafe { &(*state).dom }.queue_animation_release(AnimationOp::Release { node: data.id });
+        if data.rust_node.is_none() {
+            // Not the op queue: a finalizer may run while it is borrowed.
+            unsafe { &(*state).dom }
+                .queue_animation_release(AnimationOp::Release { node: data.id });
+        }
         if let Some(hash) = data.derived {
             // SAFETY: the state's animations, borrowed briefly (no JS runs
             // while the map is borrowed).
@@ -303,14 +318,13 @@ fn classes(cx: *mut JsContext) -> Classes {
     }
 }
 
-/// Decodes an encoded animation operation (`ANIMATION_*`, the node, its
-/// values) and queues it. Takes `values`.
-fn send(cx: *mut JsContext, values: Vec<JsValue>) -> Result<(), JsValue> {
-    let op = decode(cx, values)?;
+/// Queues animation operation `op`.
+fn send(cx: *mut JsContext, op: AnimationOp) -> Result<(), JsValue> {
     dom::push_op(cx, nsh_core::Op::Animation(op))
 }
 
-/// Decodes an encoded animation operation. Takes `values`.
+/// Decodes an encoded animation operation (`ANIMATION_*`, the node, its
+/// values): one carrying the app's ranges or trees. Takes `values`.
 fn decode(cx: *mut JsContext, values: Vec<JsValue>) -> Result<AnimationOp, JsValue> {
     let mut values = values;
     // SAFETY: an array taking the values, read by the decoder through a
@@ -321,15 +335,34 @@ fn decode(cx: *mut JsContext, values: Vec<JsValue>) -> Result<AnimationOp, JsVal
     let Some(array) = value.as_array() else {
         return Err(qjs::JS_EXCEPTION);
     };
-    match crate::protocol::decode_animation_op(&js_cx, array) {
-        Ok(op) => Ok(op),
-        Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
-        Err(e) => {
+    crate::protocol::decode_animation_op(&js_cx, array).map_err(|e| thrown(cx, e))
+}
+
+/// What a decoder's error `e` throws: the exception it threw, or a
+/// `TypeError` saying what it could not read.
+fn thrown(cx: *mut JsContext, e: rquickjs::Error) -> JsValue {
+    match e {
+        rquickjs::Error::Exception => qjs::JS_EXCEPTION,
+        e => {
             let message = CString::new(format!("nsh/animated: {e}")).unwrap_or_default();
             // SAFETY: throws on a live context.
-            Err(unsafe { qjs::JS_ThrowTypeError(cx, c"%s".as_ptr(), message.as_ptr()) })
+            unsafe { qjs::JS_ThrowTypeError(cx, c"%s".as_ptr(), message.as_ptr()) }
         }
     }
+}
+
+/// Number `v` of a value's operation: a JS number as it is (nothing
+/// converts it, so no `valueOf` of the app's runs, as the decoder reads
+/// numbers), or a `TypeError`.
+fn number(cx: *mut JsContext, v: JsValue) -> Result<f32, JsValue> {
+    let mut n = 0f64;
+    // SAFETY: a check and a conversion of a live value; a number converts
+    // without running JS.
+    if unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 } {
+        return Ok(n as f32);
+    }
+    // SAFETY: throws on a live context.
+    Err(unsafe { qjs::JS_ThrowTypeError(cx, c"nsh/animated: expected a number".as_ptr()) })
 }
 
 fn int(v: impl Into<f64>) -> JsValue {
@@ -372,6 +405,8 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
         id,
         inputs,
         derived: None,
+        settable: value,
+        rust_node: None,
     }));
     // SAFETY: an object of the node class owning its data; `__av` is what
     // the prop decoder reads.
@@ -380,6 +415,38 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
         (obj, id)
+    }
+}
+
+/// The id of settable `AnimatedValue` object `v`, if it is one (derived
+/// `AnimatedNode`s return `None`).
+pub(crate) fn value_id(cx: *mut JsContext, v: JsValue) -> Option<u32> {
+    let c = classes(cx);
+    // SAFETY: the opaque of a node object.
+    let p = unsafe { qjs::JS_GetOpaque(v, c.node) } as *const NodeData;
+    (!p.is_null() && unsafe { (*p).settable }).then(|| unsafe { (*p).id })
+}
+
+/// Wraps a Rust-owned animation node `id` as a JS `AnimatedValue` keeping
+/// `rust_node` alive until JS collects the wrapper.
+pub(crate) fn wrap_value(cx: *mut JsContext, id: u32, rust_node: Rc<dyn Any>) -> JsValue {
+    let c = classes(cx);
+    let a = animations(cx);
+    let proto = a.protos.get()[1];
+    let data = Box::into_raw(Box::new(NodeData {
+        id,
+        inputs: Vec::new(),
+        derived: None,
+        settable: true,
+        rust_node: Some(rust_node),
+    }));
+    // SAFETY: an object of the node class owning its data; `__av` is what
+    // the prop decoder reads.
+    unsafe {
+        let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
+        qjs::JS_SetOpaque(obj, data as *mut c_void);
+        qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
+        obj
     }
 }
 
@@ -637,7 +704,10 @@ unsafe extern "C" fn animated_value(
     let (node, id) = new_node(cx, true, Vec::new());
     match send(
         cx,
-        vec![int(ANIMATION_VALUE), int(id), qjs::JS_NewFloat64(v)],
+        AnimationOp::CreateValue {
+            node: id,
+            value: v as f32,
+        },
     ) {
         Ok(()) => node,
         Err(e) => {
@@ -653,7 +723,10 @@ pub(crate) fn new_value(cx: *mut JsContext, value: f64) -> Result<JsValue, JsVal
     let (node, id) = new_node(cx, true, Vec::new());
     match send(
         cx,
-        vec![int(ANIMATION_VALUE), int(id), qjs::JS_NewFloat64(value)],
+        AnimationOp::CreateValue {
+            node: id,
+            value: value as f32,
+        },
     ) {
         Ok(()) => Ok(node),
         Err(e) => {
@@ -698,14 +771,10 @@ unsafe extern "C" fn value_set(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = match this_node(cx, this) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    let v = dup(cx, arg(argc, argv, 0));
-    send(cx, vec![int(ANIMATION_SET), int(id), v])
-        .err()
-        .unwrap_or(UNDEFINED)
+    value_op(cx, this, |node| {
+        let value = number(cx, arg(argc, argv, 0))?;
+        Ok(AnimationOp::Set { node, value })
+    })
 }
 
 unsafe extern "C" fn value_adjust(
@@ -714,15 +783,15 @@ unsafe extern "C" fn value_adjust(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = match this_node(cx, this) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    let factor = dup(cx, arg(argc, argv, 0));
-    let offset = dup(cx, arg(argc, argv, 1));
-    send(cx, vec![int(ANIMATION_ADJUST), int(id), factor, offset])
-        .err()
-        .unwrap_or(UNDEFINED)
+    value_op(cx, this, |node| {
+        let factor = number(cx, arg(argc, argv, 0))?;
+        let offset = number(cx, arg(argc, argv, 1))?;
+        Ok(AnimationOp::Adjust {
+            node,
+            factor,
+            offset,
+        })
+    })
 }
 
 /// `stop()`: stops the animation; a promise of where the value stopped.
@@ -736,7 +805,7 @@ unsafe extern "C" fn value_stop(
         Ok(id) => id,
         Err(e) => return crate::web::js::rejecting(cx, e),
     };
-    if let Err(e) = send(cx, vec![int(ANIMATION_STOP), int(id)]) {
+    if let Err(e) = send(cx, AnimationOp::Stop { node: id }) {
         return crate::web::js::rejecting(cx, e);
     }
     crate::web::js::rejecting(cx, read(cx, id, Settles::Stopped))
@@ -763,7 +832,7 @@ unsafe extern "C" fn value_get(
 /// (`AnimationOp::Read`, reported as a `Finished` with the value).
 fn read(cx: *mut JsContext, node: u32, settles: Settles) -> JsValue {
     let request = next_animation(cx);
-    if let Err(e) = send(cx, vec![int(ANIMATION_READ), int(node), int(request)]) {
+    if let Err(e) = send(cx, AnimationOp::Read { node, request }) {
         return e;
     }
     let (p, resolve) = promise(cx);
@@ -779,15 +848,20 @@ fn read(cx: *mut JsContext, node: u32, settles: Settles) -> JsValue {
     p
 }
 
-/// A value method sending `code` (and its first argument, with `arg`).
-fn value_op(cx: *mut JsContext, this: JsValue, code: i32, arg: Option<JsValue>) -> JsValue {
-    let id = match this_node(cx, this) {
+/// A value method queueing the operation `op` makes for the value's node.
+fn value_op(
+    cx: *mut JsContext,
+    this: JsValue,
+    op: impl FnOnce(u32) -> Result<AnimationOp, JsValue>,
+) -> JsValue {
+    let node = match this_node(cx, this) {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut values = vec![int(code), int(id)];
-    values.extend(arg.map(|v| dup(cx, v)));
-    send(cx, values).err().unwrap_or(UNDEFINED)
+    match op(node).and_then(|op| send(cx, op)) {
+        Ok(()) => UNDEFINED,
+        Err(e) => e,
+    }
 }
 
 unsafe extern "C" fn value_set_offset(
@@ -796,7 +870,10 @@ unsafe extern "C" fn value_set_offset(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    value_op(cx, this, ANIMATION_SET_OFFSET, Some(arg(argc, argv, 0)))
+    value_op(cx, this, |node| {
+        let offset = number(cx, arg(argc, argv, 0))?;
+        Ok(AnimationOp::SetOffset { node, offset })
+    })
 }
 
 unsafe extern "C" fn value_flatten_offset(
@@ -805,7 +882,7 @@ unsafe extern "C" fn value_flatten_offset(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    value_op(cx, this, ANIMATION_FLATTEN_OFFSET, None)
+    value_op(cx, this, |node| Ok(AnimationOp::FlattenOffset { node }))
 }
 
 unsafe extern "C" fn value_extract_offset(
@@ -814,7 +891,7 @@ unsafe extern "C" fn value_extract_offset(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    value_op(cx, this, ANIMATION_EXTRACT_OFFSET, None)
+    value_op(cx, this, |node| Ok(AnimationOp::ExtractOffset { node }))
 }
 
 /// A new promise and its resolve function (owned).
@@ -845,7 +922,21 @@ fn start(cx: *mut JsContext, this: JsValue, config: JsValue) -> JsValue {
         }
     };
     let id = next_animation(cx);
-    if let Err(e) = send(cx, vec![int(ANIMATION_START), int(node), int(id), config]) {
+    // SAFETY: a context reference for the decoder; the value takes `config`.
+    let driver = unsafe {
+        let js_cx = Ctx::from_raw(ptr::NonNull::new_unchecked(cx));
+        let config = Value::from_raw(js_cx.clone(), config);
+        crate::protocol::driver(&js_cx, &config)
+    };
+    let op = match driver {
+        Ok(driver) => AnimationOp::Start {
+            node,
+            animation: id,
+            driver,
+        },
+        Err(e) => return thrown(cx, e),
+    };
+    if let Err(e) = send(cx, op) {
         return e;
     }
     let (p, resolve) = promise(cx);
@@ -1021,7 +1112,7 @@ unsafe extern "C" fn composite_stop(
         return UNDEFINED;
     }
     let id = unsafe { (*p).running };
-    send(cx, vec![int(ANIMATION_STOP_ANIMATION), int(id)])
+    send(cx, AnimationOp::StopAnimation { animation: id })
         .err()
         .unwrap_or(UNDEFINED)
 }
@@ -1038,7 +1129,7 @@ unsafe extern "C" fn composite_reset(
     }
     // SAFETY: live composite data.
     let key = unsafe { (*p).key };
-    send(cx, vec![int(ANIMATION_RESET_COMPOSITE), int(key)])
+    send(cx, AnimationOp::ResetComposite { key })
         .err()
         .unwrap_or(UNDEFINED)
 }
@@ -1079,10 +1170,12 @@ unsafe extern "C" fn composite_start(
         (*p).running = id;
         ((*p).key, qjs::JS_DupValue(cx, (*p).spec))
     };
-    if let Err(e) = send(
+    if let Err(e) = decode(
         cx,
         vec![int(ANIMATION_START_COMPOSITE), int(id), int(key), spec],
-    ) {
+    )
+    .and_then(|op| send(cx, op))
+    {
         return e;
     }
     let (promise, resolve) = promise(cx);
@@ -1582,10 +1675,14 @@ unsafe extern "C" fn motion_method(
         let id = node_id(cx, v);
         free(cx, v);
         let Some(id) = id else { continue };
-        let mut op = vec![int(ANIMATION_STOP), int(id)];
-        if magic == 2 {
-            op = vec![int(ANIMATION_SET), int(id), int(channel.identity())];
-        }
+        let op = if magic == 2 {
+            AnimationOp::Set {
+                node: id,
+                value: channel.identity(),
+            }
+        } else {
+            AnimationOp::Stop { node: id }
+        };
         if let Err(e) = send(cx, op) {
             return e;
         }
@@ -3014,5 +3111,259 @@ mod tests {
             report(&host).as_deref(),
             Some("0 0.5 1,attention,24,7,true,function")
         );
+    }
+
+    #[test]
+    fn values_take_numbers_as_they_are() {
+        use nsh_core::animation::AnimationOp as A;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { AnimatedValue } from "nsh";
+            import { text } from "nsh:rt";
+            const v = new AnimatedValue(0);
+            globalThis.log = [];
+            const attempt = (f) => {
+                try {
+                    f();
+                    log.push("sent");
+                } catch (e) {
+                    log.push(`${e.name}: ${e.message}`);
+                }
+            };
+            v.set(2.5);
+            v.set(-0);
+            v.set(NaN);
+            v.setOffset(3);
+            attempt(() => v.set("5"));
+            attempt(() => v.set());
+            attempt(() => v.set(5n));
+            attempt(() => v.set({ valueOf: () => (log.push("converted"), 5) }));
+            attempt(() => v.setOffset(null));
+            attempt(() => v.set.call({}, 1));
+            globalThis.report = () => text(log.join("|"));
+            globalThis.keep = v;
+            "#,
+        )
+        .unwrap();
+        let ops = animation_ops(&host);
+        // Numbers go as they are, -0 and NaN too; nothing else is sent, and
+        // nothing is converted.
+        assert!(
+            matches!(
+                ops[..],
+                [
+                    A::CreateValue { node: 2, value: 0.0 },
+                    A::Set { node: 2, value: a },
+                    A::Set { node: 2, value: b },
+                    A::Set { node: 2, value: c },
+                    A::SetOffset { node: 2, offset: 3.0 },
+                ] if a == 2.5 && b == 0.0 && b.is_sign_negative() && c.is_nan()
+            ),
+            "{ops:?}"
+        );
+        let mut expected = vec!["TypeError: nsh/animated: expected a number"; 5];
+        expected.push("TypeError: not an animated node");
+        assert_eq!(report(&host), Some(expected.join("|")));
+    }
+
+    #[test]
+    fn drivers_that_do_not_decode_reject() {
+        use nsh_core::animation::{AnimationOp as A, Driver};
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { AnimatedValue } from "nsh";
+            import { text } from "nsh:rt";
+            const v = new AnimatedValue(0);
+            globalThis.log = [];
+            const caught = (e) => log.push(`${e.name}: ${e.message}`);
+            v.decay({ velocity: 1, clamp: [0] }).catch(caught);
+            v.timing(1, { duration: "1s" }).catch(caught);
+            v.spring(1, { damping: 10 });
+            globalThis.report = () => text(log.join("|"));
+            globalThis.keep = v;
+            "#,
+        )
+        .unwrap();
+        let ops = animation_ops(&host);
+        // The failed starts took their ids; only the spring is sent.
+        assert!(
+            matches!(
+                ops[..],
+                [
+                    A::CreateValue { node: 2, .. },
+                    A::Start {
+                        node: 2,
+                        animation: 6,
+                        driver: Driver::Spring {
+                            to: 1.0,
+                            damping: 10.0,
+                            ..
+                        },
+                    },
+                ]
+            ),
+            "{ops:?}"
+        );
+        let log = report(&host).unwrap();
+        let (decay, timing) = log.split_once('|').unwrap();
+        // What the decoder threw, and a `TypeError` for what it could not read.
+        assert_eq!(decay, "TypeError: decay: `clamp` must be [min, max]");
+        assert!(
+            timing.starts_with("TypeError: nsh/animated: Error converting from js"),
+            "{timing}"
+        );
+    }
+
+    #[test]
+    fn composites_and_motions_stop_and_reset() {
+        use nsh_core::animation::{AnimationOp as A, MotionChannel};
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Animated, AnimatedValue, createMotion } from "nsh";
+            const v = new AnimatedValue(0);
+            const run = Animated.timing(v, { toValue: 1 });
+            run.start();
+            run.stop();
+            run.reset();
+            globalThis.m = createMotion();
+            globalThis.keep = [v, run];
+            "#,
+        )
+        .unwrap();
+        let ops = animation_ops(&host);
+        assert!(
+            matches!(
+                ops[..4],
+                [
+                    A::CreateValue { node: 2, .. },
+                    A::StartComposite {
+                        animation: 2,
+                        key: 2,
+                        ..
+                    },
+                    A::StopAnimation { animation: 2 },
+                    A::ResetComposite { key: 2 },
+                ]
+            ),
+            "{ops:?}"
+        );
+        // The motion's channels, at rest.
+        let channels: Vec<(u32, f32)> = ops[4..]
+            .iter()
+            .filter_map(|o| match *o {
+                A::CreateValue { node, value } => Some((node, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            channels.iter().map(|&(_, v)| v).collect::<Vec<_>>(),
+            MotionChannel::ALL.map(MotionChannel::identity)
+        );
+        host.eval_script("stop.js", "m.stop()").unwrap();
+        assert_eq!(
+            animation_ops(&host),
+            channels
+                .iter()
+                .map(|&(node, _)| A::Stop { node })
+                .collect::<Vec<_>>()
+        );
+        host.eval_script("reset.js", "m.reset()").unwrap();
+        assert_eq!(
+            animation_ops(&host),
+            channels
+                .iter()
+                .map(|&(node, value)| A::Set { node, value })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Release microbenchmark of a value's own operations from JS (`set`,
+    /// `setOffset`, `flattenOffset`), and of the JS array round trip `set`'s
+    /// op took before it was made directly (`cargo test --release -p nsh-js --lib
+    /// bench_value_ops -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_value_ops() {
+        use std::time::{Duration, Instant};
+
+        use nsh_core::{animation::AnimationOp, js::protocol::ANIMATION_SET};
+        use rquickjs::{Context, Ctx, Runtime, Value, qjs};
+
+        const N: usize = 10_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { AnimatedValue } from "nsh";
+            const v = new AnimatedValue(0);
+            globalThis.keep = v;
+            globalThis.sets = (n) => { for (let i = 0; i < n; i++) v.set(i); };
+            globalThis.offsets = (n) => { for (let i = 0; i < n; i++) v.setOffset(i); };
+            globalThis.flattens = (n) => { for (let i = 0; i < n; i++) v.flattenOffset(); };
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        for name in ["sets", "offsets", "flattens"] {
+            let script = format!("{name}({N})");
+            let mut best = Duration::MAX;
+            for _ in 0..20 {
+                ops.clear();
+                let t = Instant::now();
+                host.eval_script("bench.js", &script).unwrap();
+                best = best.min(t.elapsed());
+                host.take_ops(&mut ops);
+                assert!(ops.len() >= N, "{}", ops.len());
+            }
+            eprintln!(
+                "{name}({N}) from JS: best {best:?}, {:.1} ns each",
+                best.as_nanos() as f64 / N as f64
+            );
+        }
+
+        // The round trip alone: `set`'s values in a JS array, read back as
+        // the decoder read them, against the direct read.
+        let rt = Runtime::new().unwrap();
+        let context = Context::full(&rt).unwrap();
+        context.with(|js| {
+            let cx = js.as_raw().as_ptr();
+            let (mut encoded, mut direct) = (Duration::MAX, Duration::MAX);
+            for _ in 0..20 {
+                let t = Instant::now();
+                for i in 0..N {
+                    let mut values = vec![
+                        super::int(ANIMATION_SET),
+                        super::int(2),
+                        qjs::JS_NewFloat64(i as f64),
+                    ];
+                    // SAFETY: the array takes the values; a context
+                    // reference for the reads, as the decoder had.
+                    let (js_cx, array) = unsafe {
+                        let array =
+                            qjs::JS_NewArrayFrom(cx, values.len() as _, values.as_mut_ptr());
+                        let js_cx = Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx));
+                        (js_cx.clone(), Value::from_raw(js_cx, array))
+                    };
+                    let array = array.as_array().unwrap();
+                    let read = |at: usize| array.get::<Value>(at).unwrap();
+                    std::hint::black_box(read(0).as_int());
+                    let node = read(1).as_int().unwrap() as u32;
+                    let value = read(2).as_number().unwrap() as f32;
+                    std::hint::black_box(AnimationOp::Set { node, value });
+                    drop(js_cx);
+                }
+                encoded = encoded.min(t.elapsed());
+                let t = Instant::now();
+                for i in 0..N {
+                    let value = super::number(cx, qjs::JS_NewFloat64(i as f64)).unwrap_or(0.0);
+                    std::hint::black_box(AnimationOp::Set { node: 2, value });
+                }
+                direct = direct.min(t.elapsed());
+            }
+            eprintln!("set's op x{N}: encoded and decoded {encoded:?}, made directly {direct:?}");
+        });
     }
 }

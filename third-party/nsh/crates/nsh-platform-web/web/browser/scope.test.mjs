@@ -39,3 +39,18 @@ test("the window API: there are no windows, and <Window> renders its content", (
   assert.equal(desktop.Window({ id: "main", defaultOpen: false, children: "inside" })(), null);
   assert.throws(() => desktop.Window.open(() => null, { id: "inspector" }), { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" });
 });
+
+test("a GPU view shows its style and children as a View, without its renderer's props and events", () => {
+  const nsh = {};
+  const calls = [];
+  const rt = {
+    element: tag => ({ tag }),
+    spread: (node, props) => calls.push(["spread", node.tag, Object.keys(props)]),
+    insert: (node, children) => calls.push(["insert", node.tag, children()]),
+  };
+  configureAPIs(nsh, { exports: new Map() }, { rt }, () => true, { titleBar: () => ({ height: 0 }) });
+  const Pulse = nsh.gpuView("app.pulse", { props: ["period"], events: ["cycle"] });
+  const node = Pulse({ period: 2, onCycle() {}, style: { height: 64 }, children: "Pulses: 0" });
+  assert.equal(node.tag, "view");
+  assert.deepEqual(calls, [["spread", "view", ["style"]], ["insert", "view", "Pulses: 0"]]);
+});

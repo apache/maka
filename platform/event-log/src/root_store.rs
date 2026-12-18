@@ -70,12 +70,13 @@ mod session_store;
 pub use creation::{CreationRejection, SessionCreationRequest};
 
 mod routes;
-mod storage;
+pub(crate) mod storage;
 pub use crate::connection::{StorageChangesSince, StorageRefTable};
 pub use storage::{
     CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
     InstalledPackageStorage, PluginDataStorage, QuickDatabaseStorageStats,
-    SessionCheckpointStorage, StorageCompactionReport,
+    SessionCheckpointStorage, StorageCompactionReport, available_disk_bytes,
+    full_vacuum_reclaimable_bytes, has_enough_vacuum_disk_space,
 };
 
 /// Session and operation handles never extend the lifetime of an idle SQL owner.
@@ -92,6 +93,7 @@ pub struct RootStore {
     gates: Arc<gates::Gates>,
     lifecycle: Option<lifecycle::Lifecycle>,
     project_mutations: Arc<tokio::sync::Mutex<()>>,
+    compact_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,7 @@ impl RootStore {
             gates: gates::Gates::new(&owner),
             lifecycle: None,
             project_mutations: Arc::new(tokio::sync::Mutex::new(())),
+            compact_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let opened = async {
             store.lifecycle =

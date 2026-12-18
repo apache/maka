@@ -245,6 +245,7 @@ function Stay() {
 | `timePrecision` | `.time_precision(..)` | `"minute" \| "second"` | 无 | 同时编辑一天中的时间，精确到此单位；在触屏设备上点一下某天会关闭底部面板。 |
 | `hourCycle` | `.hour_cycle(..)` | `"h23" \| "h12"` | `"h23"` | 时间输入框的小时计法。 |
 | `defaultTime` | `.default_time(..)` | `string` | `"00:00"` | 用户设置时间之前日期使用的时间。 |
+| `defaultMonth` | `.default_month(..)` | `string` | 今天所在的月 | 没有值时日历打开所显示的月份，用该月内的一个 ISO 日期表示（`"2026-12-01"`）。 |
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有值时显示清除按钮。 |
 | `presets` | `.presets(..)` | `DateRangePreset[]` | `[]` | 弹出层中设置值的按钮。 |
 | `numberOfMonths`、`firstDayOfWeek`、`disabledMatcher`、`yearRange` | 同 `Calendar` | 同 `Calendar` | 同 `Calendar` | 日历的月数、每周起始日、禁用的日期和年份。 |

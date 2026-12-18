@@ -51,7 +51,7 @@ logo; // { url: "asset:/assets/logo@2x.png", size: { width: 64, height: 64 } }
 
 Supported files: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.heic`, and `.svg` ([SVG images](#svg-images)).
 
-**Sizes are in points.** An `@2x` or `@3x` suffix in the file name says the file has 2 or 3 pixels per point, so `logo@2x.png` at 128×128 pixels is a 64×64 point asset. Without a suffix, one pixel is one point. A file named with a suffix is the one that shows; a file named without one shows its [pixel-density variants](#pixel-densities) when it has them.
+**Sizes are in points.** An `@2x` or `@3x` suffix in the file name says the file has 2 or 3 pixels per point, so `logo@2x.png` at 128×128 pixels is a 64×64 point asset. The number is written as a plain positive decimal (`@1.5x`, `@2.5x`); any other form is treated as no density suffix. Without a valid suffix, one pixel is one point. A file named with a suffix is the one that shows; a file named without one shows its [pixel-density variants](#pixel-densities) when it has them.
 
 **Natural size.** An image from an asset lays out at its natural size when its style leaves the width or height open, so `image(LOGO)` and `<Image src={logo} />` need no style. Set one dimension and the aspect ratio, or both, to size it differently.
 
@@ -153,7 +153,7 @@ image(move || user.with(|u| u.avatar_url.clone()))
 - **Give remote images a size.** Their size is unknown until they load, so without a width and height (or one of them and an aspect ratio) they collapse to no height.
 - **A background color** shows while the image loads, or use a placeholder (below).
 - Downloads are shared: several views showing the same URL download it once, also when they decode it at different sizes. A download nobody waits for any more is cancelled.
-- Decoded images are cached in memory (the cache is purged under memory pressure), keyed by URL, decode size and blur radius.
+- Decoded images are cached in memory (the cache is purged under memory pressure), keyed by URL, decode size and blur radius. On Android, reusable bitmaps share the Rust image budget. Lowering the limit evicts idle entries in order of last use. Images being displayed stay available.
 - When the app declares [capabilities](./sandbox-and-capabilities.md), the image's host must be allowed under `network`; a refused image fails with its error event. A local file (an absolute path or a `file:` URL, as `onFileDrop`, the clipboard and `import.meta.url` give on the desktops) needs an `fs.read` root that holds it, and loads on every native platform.
 
 ### Kept on disk
@@ -243,6 +243,10 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 ```
 
 The Tailwind classes are Tailwind's: `object-top`, `object-bottom`, `object-left`, `object-right`, `object-center`, `object-top-left`, `object-top-right`, `object-bottom-left`, `object-bottom-right` and arbitrary values (`object-[25%_75%]`).
+
+### Pixel art
+
+The `imageRendering` style is CSS's `image-rendering`: `"pixelated"` scales an enlarged image's pixels as sharp squares instead of smoothing them, so a 16-pixel sprite drawn at 64 points stays crisp. `"auto"` (the default) smooths. Other CSS values are rejected.
 
 ## Styling images
 

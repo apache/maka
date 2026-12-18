@@ -103,15 +103,20 @@ export function SignInView(props: {
       let inviteToken = raw;
       if (raw.startsWith('maka://')) {
         const parsed = parseServerInviteLink(raw);
-        const targetOrigin = normalizeOrigin(parsed.serverUrl);
+        const candidateOrigins = (
+          parsed.serverUrls?.length ? parsed.serverUrls : [parsed.serverUrl]
+        )
+          .map(normalizeOrigin)
+          .filter((origin): origin is string => Boolean(origin));
+        const primaryOrigin = candidateOrigins[0];
         const localOrigin = normalizeOrigin(webHostRuntime.currentOrigin());
-        if (!targetOrigin) {
+        if (!primaryOrigin) {
           throw new Error(tr('Invalid Maka Server invitation link.'));
         }
-        if (localOrigin && targetOrigin !== localOrigin) {
+        if (localOrigin && !candidateOrigins.includes(localOrigin)) {
           throw new Error(
             tr('This invite belongs to {origin}. Open that server to join.', {
-              origin: targetOrigin,
+              origin: primaryOrigin,
             }),
           );
         }

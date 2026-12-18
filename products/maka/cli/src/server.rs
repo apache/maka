@@ -18,6 +18,7 @@
  */
 
 mod membership;
+mod update;
 
 pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
 
@@ -316,7 +317,7 @@ pub(super) struct CreateInvite {
     max_uses: u32,
     #[arg(long)]
     label: Option<String>,
-    /// Let a device enrolled with this invite revoke devices.
+    /// Let this device revoke devices and update and restart the standalone Server.
     #[arg(long)]
     control: bool,
     #[command(flatten)]
@@ -358,8 +359,19 @@ pub(super) struct MirrorSessionsArgs {
 #[derive(Args)]
 pub(super) struct HostJoin {
     server_url: String,
+    /// Additional Maka Server addresses (repeatable).
+    #[arg(long = "alt-url")]
+    server_urls: Vec<String>,
+    /// Invitation token.
+    #[arg(
+        long,
+        required_unless_present = "token_stdin",
+        conflicts_with = "token_stdin"
+    )]
+    token: Option<String>,
+    /// Read the invitation token from stdin until EOF.
     #[arg(long)]
-    token: String,
+    pub(super) token_stdin: bool,
     #[command(flatten)]
     root: crate::args::Root,
     #[arg(long)]
@@ -494,9 +506,13 @@ impl ServerCommand {
                 let mut link = reqwest::Url::parse("maka://server/v1")?;
                 {
                     let mut query = link.query_pairs_mut();
-                    query
-                        .append_pair("url", &invite.server_url)
-                        .append_pair("invite", &invite.token);
+                    query.append_pair("url", &invite.server_url);
+                    for alt in &invite.server_urls {
+                        if alt != &invite.server_url {
+                            query.append_pair("alt", alt);
+                        }
+                    }
+                    query.append_pair("invite", &invite.token);
                     if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
                         query.append_pair("pin", pin);
                     }
@@ -849,6 +865,7 @@ impl ServerUp {
 
         let cancel = CancellationToken::new();
         let _signals = crate::signals::watch(cancel.clone())?;
+        let (updates, handoff) = update::configure(&self).await?;
         let host = match self.root {
             Some(path) => Some(crate::serve::open_owner(&path, None).await?),
             None => None,
@@ -885,6 +902,7 @@ impl ServerUp {
             api_http: self.api_http,
             api_https: self.api_https,
             advertise_host: self.advertise_host,
+            extra_advertise_hosts: Vec::new(),
             credentials,
             publish_pin: self.self_signed,
             relay_auth_token: self.relay_auth_token,
@@ -893,6 +911,8 @@ impl ServerUp {
             limits: Default::default(),
             web_origins: self.web_origin,
             web_limits,
+            version: maka_updater::BuildInfo::current().version,
+            updates,
             web_ui: self.web.then(embedded_web_assets),
             allow_insecure_http: self.allow_insecure_http,
         })
@@ -934,7 +954,7 @@ impl ServerUp {
             Ok(host) => host,
             Err(error) => return Err::<(), HostError>(error).and(server.shutdown().await),
         };
-        let control = run_server(server, &cancel);
+        let control = run_server(server, &cancel, handoff);
         let Some(owner) = host else {
             return control.await;
         };
@@ -974,12 +994,32 @@ pub(crate) fn embedded_web_assets() -> &'static [WebAsset] {
     ASSETS.as_slice()
 }
 
-async fn run_server(mut server: MakaServer, cancel: &CancellationToken) -> Result<(), HostError> {
-    let result = tokio::select! {
-        () = cancel.cancelled() => Ok(()),
-        result = server.join() => result,
+async fn run_server(
+    mut server: MakaServer,
+    cancel: &CancellationToken,
+    mut handoff: tokio::sync::mpsc::Receiver<update::Handoff>,
+) -> Result<(), HostError> {
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Ok(None),
+            result = server.join() => break result.map(|()| None),
+            Some(request) = handoff.recv() => {
+                if let Some(command) = request.install().await {
+                    break Ok(Some(command));
+                }
+            }
+        }
     };
-    result.and(server.shutdown().await)
+    let shutdown = server.shutdown().await;
+    let command = result?;
+    shutdown?;
+    if let Some(command) = command
+        && !cancel.is_cancelled()
+    {
+        update::restart(command).await?;
+    }
+    Ok(())
 }
 
 fn adjacent(mut address: SocketAddr) -> Result<SocketAddr, HostError> {
@@ -1002,7 +1042,11 @@ impl HostJoin {
         let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
         let request = JoinServer {
             server_url: self.server_url,
-            invite: self.token,
+            server_urls: self.server_urls,
+            invite: match self.token {
+                Some(token) => token,
+                None => read_join_token().await?,
+            },
             name: self.name,
             trust,
             no_mirror: self.no_mirror,
@@ -1037,5 +1081,57 @@ impl HostJoin {
         };
         println!("{}", serde_json::to_string(&result)?);
         Ok(())
+    }
+}
+
+pub(super) async fn read_join_token() -> Result<String, HostError> {
+    use std::io::Read;
+
+    const MAX_BYTES: u64 = 4096;
+    tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin()
+            .lock()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut input)?;
+        if input.len() as u64 > MAX_BYTES {
+            return Err("stdin invitation token exceeds 4096 bytes".into());
+        }
+        let token = input.trim();
+        if !maka_remote_pairing::valid_relay_bearer(token) {
+            return Err("stdin must contain one valid invitation token".into());
+        }
+        Ok(token.to_owned())
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn host_join_requires_exactly_one_token_source() {
+        let args = [
+            "maka",
+            "host",
+            "join",
+            "https://example.com",
+            "--root",
+            "root",
+        ];
+        for (flags, error) in [
+            (&[][..], Some(ErrorKind::MissingRequiredArgument)),
+            (&["--token", "invite"], None),
+            (&["--token-stdin"], None),
+            (
+                &["--token", "invite", "--token-stdin"],
+                Some(ErrorKind::ArgumentConflict),
+            ),
+        ] {
+            let result =
+                crate::args::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()));
+            assert_eq!(result.err().map(|error| error.kind()), error);
+        }
     }
 }

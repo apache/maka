@@ -29,9 +29,14 @@ export function createWebPage(reactive, player) {
     for (const entry of heads) {
       const props = entry.props;
       for (const key of ["title", "description", "canonical", "lang", "jsonLd"]) if (props[key] != null) head[key] = props[key];
+      const byKey = new Map();
       for (const m of props.meta ?? []) {
-        if (m && m.content != null) meta.set(m.property ? `property:${m.property}` : `name:${m.name}`, m);
+        if (!m || m.content == null) continue;
+        const key = m.property ? `property:${m.property}` : `name:${m.name}`;
+        const list = byKey.get(key);
+        if (list) list.push(m); else byKey.set(key, [m]);
       }
+      for (const [key, list] of byKey) meta.set(key, list);
     }
     // The player writes the title: under a head's, the main window's
     // (`WindowRef.set({ title })`), after the history entries of the turn.
@@ -57,7 +62,7 @@ export function createWebPage(reactive, player) {
     // app's own meta say otherwise.
     if (head.title != null && !meta.has("property:og:title")) add("meta", { property: "og:title", content: head.title });
     if (head.description != null && !meta.has("property:og:description")) add("meta", { property: "og:description", content: head.description });
-    for (const m of meta.values()) add("meta", m.property ? { property: m.property, content: m.content } : { name: m.name, content: m.content });
+    for (const list of meta.values()) for (const m of list) add("meta", m.property ? { property: m.property, content: m.content } : { name: m.name, content: m.content });
     if (head.jsonLd != null) add("script", { type: "application/ld+json" }, JSON.stringify(head.jsonLd));
   };
   const schedule = () => {

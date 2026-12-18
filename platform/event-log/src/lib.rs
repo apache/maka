@@ -28,6 +28,7 @@ pub use commits::{CommitTopic, SessionSubscription};
 pub mod connection;
 pub mod effects;
 pub mod migration;
+pub mod migration_status;
 pub mod plugins;
 pub mod projects;
 pub mod root;
@@ -297,6 +298,7 @@ impl EventLog {
             OpenPurpose::ApplicationInspection => application_inspection::options(&path)?,
         };
         let catalog = catalog.to_vec();
+        let db_path = path.clone();
         let connection = OwnedConnection::open(
             options,
             match purpose {
@@ -310,7 +312,9 @@ impl EventLog {
                 },
             },
             move |connection| match purpose {
-                OpenPurpose::Execution => schema::initialize_connection(connection, &catalog),
+                OpenPurpose::Execution => {
+                    schema::initialize_connection(connection, &catalog, Some(&db_path))
+                }
                 OpenPurpose::ApplicationInspection => {
                     application_inspection::initialize(connection)
                 }

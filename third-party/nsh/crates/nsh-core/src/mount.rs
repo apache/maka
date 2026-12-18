@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Points, Size},
+    geometry::{Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -421,6 +421,28 @@ pub struct StickyCell {
     /// it from the animation graph whenever they pin, and pin again on the
     /// graph's frames.
     pub offset: Option<crate::animation::NodeId>,
+    /// Pinned to the scroll view's viewport on both axes rather than
+    /// sticky along its main axis: the whole content origin is cancelled,
+    /// at negative offsets and under insets too. Such a cell's `start` and
+    /// `end` are zero and it has no animated `offset`.
+    pub pinned: bool,
+}
+
+impl StickyCell {
+    /// Shift in content coordinates for a scroll container whose 2D content
+    /// origin is `origin` (`scroll - content_inset`), scrolling along `horizontal`.
+    pub fn shift(&self, origin: Point<Points>, horizontal: bool, extra: Points) -> Point<Points> {
+        if self.pinned {
+            return origin;
+        }
+        let along = if horizontal { origin.x.0 } else { origin.y.0 };
+        let t = crate::scroll::sticky_shift(Points(along + extra.0), self.start, self.end);
+        if horizontal {
+            crate::geometry::point(t, Points::ZERO)
+        } else {
+            crate::geometry::point(Points::ZERO, t)
+        }
+    }
 }
 
 /// The header heights a platform without a native header gives the core
@@ -452,12 +474,12 @@ pub struct ScreenConfig {
     /// ignores this).
     pub title_align: HeaderTitleAlign,
     /// A transparent header shows its background once the content scrolls
-    /// under it (iOS).
+    /// under it (iOS and Android).
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
-    /// (the desktops; on by default).
+    /// (the desktops and the web; on by default).
     pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
@@ -562,6 +584,10 @@ impl Default for ScreenConfig {
 /// popup and backdrop, which the runtime renders inside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalConfig {
+    /// Current shared view for an iOS dialog zoom.
+    pub zoom_source: Option<NodeId>,
+    /// Matching shared view inside the dialog, for UIKit's alignment rect.
+    pub zoom_target: Option<NodeId>,
     /// How it appears.
     pub animation: ModalAnimation,
     /// How it covers the screen (iOS).
@@ -607,6 +633,8 @@ pub struct ModalConfig {
 impl Default for ModalConfig {
     fn default() -> Self {
         Self {
+            zoom_source: None,
+            zoom_target: None,
             animation: ModalAnimation::default(),
             presentation: ModalPresentation::default(),
             status_bar_translucent: false,
@@ -784,11 +812,13 @@ pub struct ImageOptions {
     /// `fadeDuration` in milliseconds; the platform's default when `None`
     /// (React Native: 300 on Android, none on iOS).
     pub fade_ms: Option<f32>,
-    /// Desktop: retain decoded pixels while replacing a nonempty source.
-    pub retain_previous: bool,
     /// `objectPosition`: where the image sits in its box once the resize
     /// mode has sized it ([`crate::ResizeMode::fit`]).
     pub position: crate::style::ObjectPosition,
+    /// `imageRendering`: how its pixels are scaled to the size it is drawn
+    /// at (smoothly, or as sharp squares).
+    #[doc(hidden)]
+    pub rendering: crate::style::ImageRendering,
     /// The color an SVG source's `currentColor` paints with: the element's
     /// text color, for an `svg()` the platform draws as an image (the web
     /// runtime); `None` for an image, whose `currentColor` stays the SVG's.

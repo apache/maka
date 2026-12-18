@@ -34,7 +34,7 @@ import {
   SettingsSwitch,
 } from './SettingsPage';
 import { themeLabel } from './ThemeEditor';
-import { C } from './ui';
+import { C, radius } from './ui';
 
 type Preview = { id: string; preview: string };
 type GroupId = (typeof appIconGroups)[number]['id'] | 'custom';
@@ -152,7 +152,7 @@ export function AppIconSettings() {
                               height: 16,
                               alignItems: 'center',
                               justifyContent: 'center',
-                              borderRadius: 8,
+                              borderRadius: radius(8),
                               backgroundColor: C.accent,
                             }}
                           >

@@ -38,6 +38,12 @@ pub fn normalize_mutation(mut input: Value) -> Result<RuntimePolicyMutationInput
                     }
                 }
             }
+            Some("set_storage_lifecycle") => {
+                if let Some(value) = operation.get_mut("value") {
+                    integer_field(value, "coldArchiveAfterDays");
+                    integer_field(value, "pruneStaleTracesAfterDays");
+                }
+            }
             _ => {}
         }
     }
@@ -61,6 +67,10 @@ pub fn decode_canonical_snapshot(mut input: Value) -> Result<RuntimePolicySnapsh
             for item in items {
                 integer_field(item, "updatedAt");
             }
+        }
+        if let Some(value) = policy.get_mut("storageLifecycle") {
+            integer_field(value, "coldArchiveAfterDays");
+            integer_field(value, "pruneStaleTracesAfterDays");
         }
     }
     let mut snapshot: RuntimePolicySnapshot =
@@ -94,6 +104,7 @@ fn normalize_policy(policy: &mut RuntimePolicy) -> Result<(), String> {
     external_agents(&policy.external_agents)?;
     prompt_templates(&mut policy.prompt_templates)?;
     image_generation(&policy.image_generation)?;
+    policy.storage_lifecycle.validate()?;
     Ok(())
 }
 
@@ -104,7 +115,9 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetExternalAgents { value } => external_agents(value),
         RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
         RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
-        RuntimePolicyMutation::SetPersonalization { .. }
+        RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
+        RuntimePolicyMutation::SetRemoteModelSharing { .. }
+        | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
         | RuntimePolicyMutation::SetWorkspaceInstructions { .. }
@@ -114,10 +127,19 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
 }
 fn image_generation(value: &ImageGenerationPolicy) -> Result<(), String> {
     if let ImageGenerationPolicy::Target {
+        host_root_id,
         connection_id,
         model_id,
     } = value
     {
+        if let Some(root_id) = host_root_id {
+            text(root_id).map_err(|e| e.to_string())?;
+            if root_id.is_empty() || root_id.trim() != root_id {
+                return Err(
+                    "imageGeneration hostRootId requires non-empty trimmed identifier".into(),
+                );
+            }
+        }
         text(connection_id).map_err(|e| e.to_string())?;
         text(model_id).map_err(|e| e.to_string())?;
         if connection_id.is_empty()

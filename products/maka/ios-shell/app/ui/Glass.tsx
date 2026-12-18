@@ -18,16 +18,27 @@
  */
 
 import { token } from 'nsh';
+import { hasLiquidGlass } from 'nsh/mobile';
 import { spacing } from '../theme/tokens';
 
-export function glassSurfaceStyle(radius: number) {
+export function glassSurfaceStyle(radius: number, options?: { interactive?: boolean }) {
+  const shape = { borderRadius: radius, borderCurve: 'continuous' as const };
+  if (hasLiquidGlass) {
+    return {
+      ...shape,
+      glassEffect: options?.interactive ? ('regular interactive' as const) : ('regular' as const),
+    };
+  }
   return {
+    ...shape,
     backgroundColor: token('glass-bg'),
     borderColor: token('glass-border'),
-    borderRadius: radius,
-    borderCurve: 'continuous' as const,
     borderWidth: spacing.hairline,
     backdropFilter: 'blur(20px)',
-    glassEffect: 'regular' as const,
   };
+}
+
+// Buttons inside a shared, non-interactive glass surface still need feedback.
+export function glassContentPressStyle() {
+  return hasLiquidGlass ? { opacity: 0.65 } : { backgroundColor: token('glass-pressed-bg') };
 }

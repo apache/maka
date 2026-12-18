@@ -37,6 +37,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createConversationUi, type ConversationWindow } from './SessionSurface';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
+import { StageComposerOutlet } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { RoomView } from './RoomView';
@@ -78,12 +79,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ],
     sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
+    selectionAskMode: (sessionId) =>
+      owner(sessionId)?.selectionAskMode() ??
+      (rooms().some((room) => room.id === sessionId) ? 'roomDraft' : 'unavailable'),
     prompt: (sessionId, action) => {
       if (sessionId) {
-        const exactPane = [views, ...sides()].find((pane) => pane.sessionId() === sessionId);
+        const exactPane = owner(sessionId);
         if (exactPane) return exactPane.deliverPrompt(action);
         const exactRoom = rooms().find((room) => room.id === sessionId);
-        if (exactRoom) return exactRoom.deliverPrompt(action);
+        if (exactRoom) {
+          const inserted = exactRoom.deliverPrompt(action);
+          if (inserted && action.mode === 'insert') window.workspace()?.setFullscreen?.(false);
+          return inserted;
+        }
         return false;
       }
       const fallbackPane = [views, ...sides()].find((pane) => pane.sessionId() !== null);
@@ -137,9 +145,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     props.input.attach({
       ...views.sessionHandle,
       title,
-      async leave() {
+      hasUnsavedDraft: () => composer?.hasUnsavedDraft() ?? false,
+      async leave(current = () => true) {
+        if (!rooms().includes(pane)) return current();
         await pane.flush();
-        return true;
+        if (!current() || !rooms().includes(pane)) return false;
+        return window.workspace()?.confirmLeaveSession?.(id, current) ?? true;
       },
     });
     return (
@@ -161,6 +172,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             const workspace = window.workspace();
             if (!workspace) throw new Error(tr('Workspace preview is unavailable.'));
             await workspace.openLink(id, target, restoreFocus);
+          }}
+          openAttachment={(attachment) => {
+            window.workspace()?.openAttachment?.(attachment);
           }}
           attach={(handle) => {
             composer = handle;
@@ -221,7 +235,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   };
   const Session = (props: { input: ConversationSessionInput }) => {
     const { shell } = props.input;
-    if (!shell.closePane) return views.session(props.input);
+    if (!shell.closePane) {
+      return views.session({
+        ...props.input,
+        attach(handle) {
+          props.input.attach({
+            ...handle,
+            floatingComposer: () => (
+              <StageComposerOutlet
+                sessionId={() => window.workspace()?.stageSessionId?.() ?? null}
+                primary={handle}
+                resolve={(id) => owner(id)?.sessionHandle}
+              />
+            ),
+          });
+        },
+      });
+    }
     if (props.input.compact) return <AgentSide input={props.input} />;
     return <Split input={props.input} />;
   };
@@ -269,6 +299,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               host={host}
               runtime={runtime}
               input={input}
+              sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
               renderAgentSide={(side) => (
                 <AgentSide
@@ -282,7 +313,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       blocked: side.blocked,
                       connectionLost: () => false,
                       openSession: side.openSession,
-                      openSettings: () => side.openSettings(),
+                      openSettings: (model, page) => side.openSettings(model, page),
                       sidebarShown: () => true,
                       sidebarDocked: () => true,
                       previewDocked: () => false,

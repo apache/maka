@@ -84,6 +84,7 @@ fn wifi() -> impl IntoElement {
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `trackClass`、`trackStyle` | `.track_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 轨道，滑块沿着它移动。 |
 | `thumbClass`、`thumbStyle` | `.thumb_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 滑块，在轨道里面。 |
+| `thumb` | `.thumb(..)` | `JSX.Element` | 无 | 滑块里的内容：随滑块一起移动的标记（Material 3 滑块里的对勾），由应用按它持有的值显示。 |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | 无 | 按压在边界之外多远仍然算数，单位为点：一个数字表示每一边，或分别指定各边。与视图的 `hitSlop` 相同。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 轨道之后的内容：一个标签，屏幕阅读器会读出。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 开关自身：包住轨道和标签的那一行。 |
@@ -108,11 +109,24 @@ fn wifi() -> impl IntoElement {
 | 开关 | | `class`、`style` | `checked:`、`disabled:`、`active:`、`hover:`、`focus:`（或 `checkedStyle`、`disabledStyle` 等） |
 | 轨道 | 开关里的第一个 | `trackClass`、`trackStyle` | `checked:`、`disabled:`、`active:` 跟随开关 |
 | 滑块 | 轨道里 | `thumbClass`、`thumbStyle` | `checked:`、`disabled:`、`active:` 跟随开关 |
+| 标记 | 滑块里 | 它自己的元素（`thumb`） | 在 `thumbClass` 上加 `group` 后，使用 `group-checked:` 等 `group-*:` 变体 |
 | 标签 | 开关里，轨道之后 | 它自己的元素（`children`） | 在开关的 `class` 上加 `group` 后，使用 `group-checked:` 等 `group-*:` 变体 |
 
 滑块靠它自己的 `checked:` 样式移动：位移（`checked:translate-x-5`），或者外边距、轨道的对齐方式（轨道上的 `checked:justify-end`）。`transition-*` 类会在原生层为变化加上动画。要把标签放在轨道前面，反转这一行即可：`class="flex-row-reverse justify-between"`。
 
 <a id="held-down"></a>
+
+滑块里可以放一个随它一起移动的标记，比如 Material 3 滑块里的对勾。把内容交给 `thumb`，在 `thumbClass` 上加 `group`，`group-checked:` 类就能让它只在开关打开时显示：
+
+```tsx
+<Switch
+  checked={on()}
+  onChange={({ checked }) => on.set(checked)}
+  trackClass="w-13 rounded-full bg-muted p-1 checked:bg-primary"
+  thumbClass="group size-5 items-center justify-center rounded-full bg-background transition-transform checked:translate-x-5"
+  thumb={<Text class="hidden text-xs text-primary group-checked:flex">✓</Text>}
+/>
+```
 
 ## 按住
 

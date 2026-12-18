@@ -38,7 +38,10 @@ mod write_target;
 pub use mutation::{
     EDIT_DESCRIPTION, EDIT_NAME, WRITE_DESCRIPTION, WRITE_NAME, edit_schema, write_schema,
 };
-pub use patch::{PATCH_DESCRIPTION, PATCH_NAME, patch_paths, patch_schema};
+pub use patch::{PATCH_DESCRIPTION, PATCH_NAME, patch_paths, patch_result_is_error, patch_schema};
+pub use scoped::{
+    normalize_system_alias, relative_to_captured, resolve_external_write_path, same_path_spelling,
+};
 pub use write::{MutationExecutor, WriteCoordinator, WriteScope, mutation_paths};
 
 use maka_agent_facts::read::ReadInput;
@@ -55,7 +58,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub const READ_NAME: &str = "Read";
-pub const READ_DESCRIPTION: &str = "Read a bounded page of UTF-8 text or a PNG/JPEG/GIF/WebP image within the Session's allowed filesystem roots. Offset is zero-based lines; limit is a positive line count. Pass a non-null next object to Read to continue; a changed source invalidates the continuation. Images ignore offset/limit and return the original encoded bytes.";
+pub const READ_DESCRIPTION: &str = "Read a bounded page of UTF-8 text, an image (PNG/JPEG/GIF/WebP), or an audio/video file within the Session's allowed filesystem roots. Offset is zero-based lines; limit is a positive line count (not supported for audio/video). Pass a non-null next object to Read to continue; a changed source invalidates the continuation.";
 
 pub fn read_schema() -> Value {
     schemars::schema_for!(ReadInput).into()
@@ -74,6 +77,21 @@ pub enum ReadScope {
 pub enum ReadOutput {
     Text(ReadPage),
     Image { bytes: Vec<u8>, mime_type: String },
+}
+
+/// Metadata observed from an opened audio or video file before streaming it into storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaFileMetadata {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+}
+
+/// Result of a Host streaming Read that avoids materializing large audio/video payloads in memory.
+pub enum MediaReadOutput<T> {
+    Text(ReadPage),
+    Image { bytes: Vec<u8>, mime_type: String },
+    Media(T),
 }
 
 /// Metadata observed from the authorized regular file before creating a sink.
@@ -122,6 +140,30 @@ impl ReadExecutor {
         tokio::task::spawn_blocking(move || authority.read(input, page_budget, cancellation))
             .await
             .map_err(|e| failed(format!("Read worker failed: {e}")))?
+    }
+
+    pub async fn read_with_media<T, F>(
+        &self,
+        input: ReadRequest,
+        page_budget: usize,
+        on_media: F,
+        cancellation: CancellationToken,
+    ) -> Result<MediaReadOutput<T>, ToolError>
+    where
+        T: Send + 'static,
+        F: FnOnce(MediaFileMetadata, &mut dyn std::io::Read) -> Result<T, ToolError>
+            + Send
+            + 'static,
+    {
+        let authority = self.authority.clone();
+        if input.path().contains("://") {
+            return Err(failed("Filesystem Read requires a file path"));
+        }
+        tokio::task::spawn_blocking(move || {
+            authority.read_with_media(input, page_budget, on_media, cancellation)
+        })
+        .await
+        .map_err(|e| failed(format!("Read worker failed: {e}")))?
     }
 
     /// Observe an authorized regular file's name and length for budget sizing.

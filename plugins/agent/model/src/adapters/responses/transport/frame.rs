@@ -76,7 +76,11 @@ pub(super) async fn receive(
     let reusable = matches!(kind, "response.completed" | "response.done")
         || (kind == "response.incomplete"
             && event["response"]["incomplete_details"]["reason"] == "max_output_tokens");
-    let terminal = reusable || matches!(kind, "response.incomplete" | "response.failed" | "error");
+    let terminal = reusable
+        || matches!(
+            kind,
+            "response.incomplete" | "response.failed" | "response.cancelled" | "error"
+        );
     // Deliver terminal semantics to the shared decoder, including Incomplete
     // without details. A non-reusable terminal simply discards the WS cache.
     // JSON whitespace may contain newlines, which must not become SSE

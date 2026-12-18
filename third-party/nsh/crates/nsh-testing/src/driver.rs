@@ -9,9 +9,9 @@ use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
-    platform::{ColorScheme, Lifecycle},
+    platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestStep};
+use nsh_dev::protocol::{ClockChange, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -40,7 +40,8 @@ pub(crate) trait Driver: Send {
     ) -> Result<(), String>;
     /// An input method composes `text` in the input `selector` names.
     fn compose(&mut self, selector: &str, text: &str) -> Result<(), String>;
-    /// Drops local files (`file:` URLs) on what `selector` names.
+    /// Drops local files (`file:` URLs) or web links (`http:`, `https:`)
+    /// on what `selector` names.
     fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
         let _ = (selector, uris);
         Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
@@ -75,6 +76,13 @@ pub(crate) trait Driver: Send {
         }))
     }
     fn hover(&mut self, selector: &str) -> Result<(), String>;
+    /// A mouse wheel turns over the middle of `selector` by `delta` points
+    /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
+    /// carrying the modifier keys `hold_keys` holds.
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        let _ = (selector, delta);
+        Err(headless_only("wheel"))
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
@@ -111,6 +119,18 @@ pub(crate) trait Driver: Send {
     fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
         let _ = state;
         Err(headless_only("setNetworkState"))
+    }
+    /// The regions the device reserves become `regions`
+    /// (`reservedRegions()`), as when a display folds or unfolds.
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let _ = regions;
+        Err(headless_only("setReservedRegions"))
+    }
+    /// The software keyboard over the viewport becomes `height` points tall
+    /// (`keyboardFrame()`), as the platform reports it.
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let _ = height;
+        Err(headless_only("setKeyboardHeight"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -195,12 +215,38 @@ pub(crate) trait Driver: Send {
         Err(headless_only("ending a player"))
     }
     fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// Why the app's engine stopped (its thread panicked), when no step
+    /// failed with it yet: the test fails with it even when no step came
+    /// after. Given once.
+    fn unreported_stop(&mut self) -> Option<String> {
+        None
+    }
     fn count(&mut self, selector: &str) -> Result<usize, String>;
     fn enabled(&mut self, selector: &str) -> Result<bool, String>;
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String>;
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String>;
+    /// The registered native component the view `selector` names hosts
+    /// (`app.nativeProps`). A real platform runs the component itself.
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeProps()`"))
+    }
+    /// The native component `selector` names emits its event `name` with
+    /// `data` (`app.nativeEvent`), which then settles.
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        let _ = (name, data);
+        Err(headless_only(&format!("`nativeEvent({selector:?})`")))
+    }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     fn accessibility(
         &mut self,
@@ -304,6 +350,9 @@ impl Driver for Headless {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         Headless::hover(self, selector)
     }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        Headless::wheel(self, selector, delta)
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)
     }
@@ -357,6 +406,16 @@ impl Driver for Headless {
     fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
         let what = format!("setNetworkState({})", state.label());
         self.set_environment(&what, |e| state.apply(&mut e.network))
+    }
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let what = format!("setReservedRegions({} regions)", regions.len());
+        self.set_environment(&what, |e| {
+            e.reserved_regions = ReservedRegions::new(regions)
+        })
+    }
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)
@@ -428,6 +487,9 @@ impl Driver for Headless {
     fn end_audio(&mut self) -> Result<(), String> {
         Headless::end_audio(self)
     }
+    fn unreported_stop(&mut self) -> Option<String> {
+        Headless::unreported_stop(self)
+    }
     fn texts(&mut self) -> Result<Vec<String>, String> {
         self.catch_up();
         Ok(self
@@ -457,9 +519,27 @@ impl Driver for Headless {
         self.catch_up();
         self.screen().span_style(selector)
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
         self.catch_up();
-        self.screen().view_style(selector)
+        Ok(self
+            .screen()
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
+    }
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        self.catch_up();
+        self.screen().native_component(selector)
+    }
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        Headless::native_event(self, selector, name, data)
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.catch_up();
@@ -545,6 +625,9 @@ const CLOCK_STEP_TIMEOUT: Duration = Duration::from_secs(90);
 /// A display frame, which a wait moves a manual clock by between two looks
 /// (the agent's frame).
 const FRAME: Duration = Duration::from_millis(16);
+/// How long a look takes on a paused clock, which a wait polling a
+/// condition takes between two looks: real time only.
+const PAUSED_LOOK: Duration = Duration::from_millis(50);
 
 /// An app on a real platform's host.
 pub(crate) struct Remote {
@@ -553,6 +636,9 @@ pub(crate) struct Remote {
     step: std::sync::Arc<std::sync::Mutex<String>>,
     /// The app runs on a manual clock (`open`'s `clock`).
     manual_clock: bool,
+    /// The test paused the manual clock (`clock.pause()`): only its explicit
+    /// steps move it until `clock.resume()`, as headless.
+    clock_held: bool,
 }
 
 impl Remote {
@@ -565,6 +651,7 @@ impl Remote {
             host,
             step,
             manual_clock,
+            clock_held: false,
         }
     }
 
@@ -666,6 +753,12 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::Clock {
             change: ClockChange::FastForward { ms },
         } => format!("clock.fastForward({ms})"),
+        TestStep::Clock {
+            change: ClockChange::Pause,
+        } => "clock.pause()".to_owned(),
+        TestStep::Clock {
+            change: ClockChange::Resume,
+        } => "clock.resume()".to_owned(),
         TestStep::WaitFor {
             selector,
             gone: false,
@@ -824,10 +917,11 @@ impl Driver for Remote {
     fn forward(&mut self) -> Result<(), String> {
         self.action(TestStep::Forward)
     }
-    // On a manual clock the app's time passes too, as headless.
+    // On a manual clock the app's time passes too, as headless, but not on
+    // one the test paused: that wait is real time only.
     fn wait(&mut self, time: Duration) -> Result<(), String> {
         self.action(TestStep::Wait { ms: ms(time) })?;
-        if self.manual_clock {
+        if self.manual_clock && !self.clock_held {
             self.action(TestStep::Clock {
                 change: ClockChange::RunFor { ms: ms(time) },
             })?;
@@ -857,6 +951,13 @@ impl Driver for Remote {
         if !self.manual_clock {
             return self.next_change(timeout).map(|()| Duration::ZERO);
         }
+        // A paused clock does not move: a short look in real time, so a
+        // condition polled between looks is looked at often.
+        if self.clock_held {
+            return self
+                .next_change(timeout.min(PAUSED_LOOK))
+                .map(|()| Duration::ZERO);
+        }
         // A whole millisecond at least: the wait's time runs out.
         let by = ms(timeout.min(FRAME)).max(1);
         self.action(TestStep::NextFrame { ms: by })?;
@@ -885,6 +986,18 @@ impl Driver for Remote {
             Err(before) => -before.duration().as_secs_f64() * 1000.0,
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
+    }
+    // (The platform decides whether it can hold its animations to the clock:
+    // the app's side answers with an error where it cannot.)
+    fn pause_clock(&mut self) -> Result<(), String> {
+        self.clock("pause", ClockChange::Pause)?;
+        self.clock_held = true;
+        Ok(())
+    }
+    fn resume_clock(&mut self) -> Result<(), String> {
+        self.clock("resume", ClockChange::Resume)?;
+        self.clock_held = false;
+        Ok(())
     }
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
@@ -924,15 +1037,10 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
-        let style: Option<nsh_dev::protocol::ViewStyle> = self.query(TestStep::ViewStyle {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        self.query(TestStep::ViewStyle {
             selector: selector.into(),
-        })?;
-        Ok(style.map(|s| crate::screen::ViewStyle {
-            background_color: s.background_color,
-            opacity: s.opacity,
-            effective_opacity: s.effective_opacity,
-        }))
+        })
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.query(TestStep::Layout {

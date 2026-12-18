@@ -109,10 +109,6 @@ pub(super) struct DocumentOrigin {
     context: String,
 }
 impl DocumentOrigin {
-    pub(super) fn execution_context(&self) -> &str {
-        &self.context
-    }
-
     pub(super) fn document_identity(&self) -> &DocumentIdentity {
         &self.identity
     }
@@ -307,78 +303,14 @@ impl Tab {
         Ok(proof)
     }
 
-    /// Obtain transport for the fixed effective-origin observation. Adapters
-    /// whose attachment also prepares a session require that separate bounded
-    /// Host purpose before dispatch; Metadata alone never admits those effects.
     pub(super) async fn prepare_origin_transport(
         &mut self,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
-        intent: super::extension::ClaimIntent,
     ) -> Result<(), ToolError> {
-        self.prepare_origin_transport_with_budget(
-            invocation,
-            cancellation,
-            language,
-            intent,
-            &mut None,
-        )
-        .await
-    }
-
-    pub(super) async fn prepare_origin_transport_with_budget(
-        &mut self,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-        intent: super::extension::ClaimIntent,
-        budget: &mut Option<super::ReadBudget>,
-    ) -> Result<(), ToolError> {
-        match self.provider.extension() {
-            Some(extension) => {
-                let capabilities = extension
-                    .capabilities()
-                    .map_err(super::provider::extension_error)?;
-                match capabilities.attachment_preparation {
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation => {
-                        // ChatGPT numeric CDP can re-enter fixed preparation on
-                        // an existing claim too. A prior admission is not current
-                        // authority for a later turn/replacement document.
-                        super::read_step_for(
-                            budget,
-                            cancellation,
-                            super::ReadEffect::ExtensionPreparation,
-                            self.prepare_extension_session(
-                                invocation,
-                                cancellation,
-                                language,
-                                intent,
-                            ),
-                        )
-                        .await
-                    }
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::MetadataOnly => {
-                        self.prepare_metadata_with_budget(
-                            invocation,
-                            cancellation,
-                            language,
-                            budget,
-                        )
-                        .await
-                    }
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::Unknown => {
-                        Err(failed(
-                            "selected extension adapter has not classified its attachment preparation",
-                        ))
-                    }
-                }
-            }
-            None => {
-                self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
-                    .await
-            }
-        }
+        self.prepare_metadata(invocation, cancellation, language)
+            .await
     }
 
     /// Open only the existing transport and fixed metadata path. Content hooks,
@@ -393,7 +325,7 @@ impl Tab {
             .await
     }
 
-    async fn prepare_metadata_with_budget(
+    pub(super) async fn prepare_metadata_with_budget(
         &mut self,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
@@ -425,15 +357,6 @@ impl Tab {
             return Err(failed("document changed during browser metadata admission"));
         }
         check_input(cancellation)?;
-        if self.provider.extension().is_some() {
-            super::read_step_for(
-                budget,
-                cancellation,
-                super::ReadEffect::ExtensionPreparation,
-                self.attach_extension_metadata(invocation, cancellation),
-            )
-            .await?;
-        }
         super::read_step(budget, cancellation, self.connect_metadata()).await?;
         check_input(cancellation)
     }

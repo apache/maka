@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, safeAreaInsets, Scroll, signal, View, token } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
@@ -44,7 +44,6 @@ import {
   resolveDefaultModel,
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
-import { spacing } from '../../theme/tokens';
 import { SettingSwitchControl } from './SettingsForm';
 import {
   BannerNotice,
@@ -77,6 +76,7 @@ const DOMAIN_ORDER = [
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'roles', badgeToken: 'indigo' },
+  { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
   { domain: 'skills', badgeToken: 'success' },
@@ -85,14 +85,14 @@ const DOMAIN_ORDER = [
 ] as const;
 
 export function SettingsRootScreen(props: {
+  bottomPadding: number;
   modelSettingsRevision: number;
+  onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
   onOpenDevice: (rootId: string) => void;
   onOpenHostSetting: (domain: HostSettingDomain, rootId: string) => void;
 }) {
-  const insets = safeAreaInsets();
-
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
     JSON.stringify(
@@ -164,7 +164,7 @@ export function SettingsRootScreen(props: {
           style={{ flex: 1 }}
           contentStyle={{
             paddingTop: 12,
-            paddingBottom: insets().bottom + spacing.tabBarClearance,
+            paddingBottom: props.bottomPadding,
           }}
         >
           <If when={languagePreferenceError()}>
@@ -173,7 +173,7 @@ export function SettingsRootScreen(props: {
 
           {/* Section 1: Paired Computers */}
           <InsetGroup>
-            <GroupRow title={tr('Maka Server')} onPress={props.onOpenServer} />
+            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
           </InsetGroup>
           <InsetGroup header={savedHosts().length > 1 ? tr('Paired Computers') : undefined}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
@@ -262,6 +262,16 @@ export function SettingsRootScreen(props: {
                 divider
               />
             </MenuButton>
+
+            <GroupRow
+              leading={
+                <IconBadge name="inbox" background={token('primary')} size={28} iconSize={16} />
+              }
+              title={tr('Notifications')}
+              chevron
+              divider
+              onPress={props.onOpenNotifications}
+            />
 
             <GroupRow
               leading={

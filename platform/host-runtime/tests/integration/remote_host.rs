@@ -28,6 +28,7 @@ use maka_host_runtime::{
             AuthenticatedPeerStream, Channel, Client, Configuration, Host, LifecycleMode,
             LocalCall, OpenChannel, Options, PeerId, PeerPairingOptions, VERSION,
             protocol::{Opening, Request, Response, SessionControl},
+            update,
             websocket::{self, WebSocketListener},
         },
         logs,
@@ -124,6 +125,25 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
         configuration.clone(),
         Options {
             lifecycle_mode: LifecycleMode::Ephemeral,
+            update: Some(|_, _| {
+                Box::pin(async {
+                    Ok(update::Status {
+                        target: update::Target {
+                            deployment_id: Uuid::new_v4(),
+                            config_revision: 1,
+                            policy_revision: 0,
+                        },
+                        policy: update::Policy::Manual,
+                        current_version: "fixture".into(),
+                        available_version: None,
+                        phase: update::Phase::Idle,
+                        last_error: None,
+                        active_calls: 0,
+                        nightly_supported: true,
+                        can_cancel: false,
+                    })
+                })
+            }),
             ..Default::default()
         },
     )
@@ -822,10 +842,12 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
     let Response::Connected(web) = ws_anchor.read().await.unwrap() else {
         panic!("active Bearer did not establish a WebSocket session");
     };
-    let mut peer_anchor = opening(&native, Request::Connect, None).await;
+    let mut peer_anchor = opening(&native, Request::Connect, claimed.clone()).await;
     let Response::Connected(binary) = peer_anchor.read().await.unwrap() else {
         panic!("granted identity did not establish a native session");
     };
+    assert!(binary.update_supported);
+    assert!(!web.update_supported);
     assert_rejected(
         opening(
             &ws,
@@ -874,6 +896,7 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
 
 #[tokio::test]
 async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_revoked() {
+    use maka_host_runtime::application::host::PeerAccessSync;
     use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, SignedPairingTicket};
 
     let (dir, host, configuration, store) = logs_host_with_store().await;
@@ -917,6 +940,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     let (sender, ingress) = mpsc::channel(4);
     let cancel = CancellationToken::new();
     let server = tokio::spawn({
+        let host = host.clone();
         let cancel = cancel.clone();
         async move {
             host.serve_with_peers(local, Some(websocket), Some(ingress), cancel)
@@ -947,6 +971,18 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     assert_eq!(payload.host_peer_id, host_peer_id);
     assert_eq!(payload.expires_at_ms, invite.expires_at_ms);
     let invite_secret = &payload.invite_secret;
+    let mut denied = opening(
+        &ws,
+        Request::HostUpdate {
+            request: update::Request::Status,
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(
+        denied.read::<Response>().await.unwrap(),
+        Response::HostUpdate(Err(_))
+    ));
     for channel in [local_open, ws] {
         let mut result = opening(
             &channel,
@@ -1025,6 +1061,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         Request::JoinServer(
             maka_host_runtime::application::host::remote_access::JoinServer {
                 server_url: "http://127.0.0.1:3456".into(),
+                server_urls: Vec::new(),
                 invite: "fixture".into(),
                 name: None,
                 trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,
@@ -1046,20 +1083,32 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
             },
         ),
         Request::PreparePeerPairing(options(None, None)),
+        Request::ListPeerPairings,
         Request::ListPeerAccess,
         Request::RevokePeerAccess {
             peer_id: peer.as_str().into(),
+        },
+        Request::SetServerDeviceAccess {
+            roster_id: uuid::Uuid::nil(),
+            peer_id: peer.as_str().into(),
+            allowed: true,
         },
     ] {
         assert_peer_closed(opening(&open, request, None).await.inner).await;
     }
 
+    let status = async |id: &PeerId| {
+        let stream = peer_channel(&sender, id.clone()).await.unwrap();
+        Client::update_channel(stream, epoch, update::Request::Status).await
+    };
+    assert_eq!(status(&peer).await.unwrap().current_version, "fixture");
     assert!(
         Client::revoke_peer_access(&socket, epoch, &peer)
             .await
             .unwrap()
     );
     assert_eq!(revoked.try_recv().unwrap(), peer);
+    assert!(status(&peer).await.is_err());
     assert!(
         tokio::time::timeout(Duration::from_secs(5), connected.refresh())
             .await
@@ -1116,7 +1165,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     Client::redeem_peer_pairing(
         open.clone(),
         valid_ticket.payload().invite_secret.clone(),
-        None,
+        Some("iPhone".into()),
         &root_id,
     )
     .await
@@ -1170,6 +1219,90 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         )
         .await
         .is_err()
+    );
+
+    let undated = PeerId::new("undated-grant".into()).unwrap();
+    host.grant_peer_access(undated.clone()).await.unwrap();
+    let roster_id = Uuid::new_v4();
+    let web = PeerId::new("web-admin".into()).unwrap();
+    assert!(status(&web).await.is_err());
+    assert!(
+        host.apply_server_directory(
+            roster_id,
+            host.server_directory_generation(),
+            [
+                (other.clone(), "Desktop".into()),
+                (undated.clone(), "Blocked".into())
+            ]
+            .into(),
+            Some(web.clone()),
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+    );
+    let mut directory_client =
+        Client::connect_authenticated_peer(peer_opener(&sender, &other), None)
+            .await
+            .unwrap();
+    finish_log_read(read_call(&directory_client).await.unwrap()).await;
+    assert_eq!(status(&other).await.unwrap().current_version, "fixture");
+    assert_eq!(status(&web).await.unwrap().current_version, "fixture");
+    let grants = Client::list_peer_access(&socket, epoch).await.unwrap();
+    for id in [&other, &undated] {
+        let grant = grants
+            .iter()
+            .find(|grant| grant.peer_id == id.as_str())
+            .unwrap();
+        assert!(grant.created_at.is_empty());
+    }
+
+    let Response::PeerAccess(pairings) = owner
+        .local_owner_control(Request::ListPeerPairings)
+        .await
+        .unwrap()
+    else {
+        panic!("expected peer access response");
+    };
+    let pairings = pairings.unwrap();
+    let [pairing] = pairings.as_slice() else {
+        panic!("expected only the manually paired device, got {pairings:?}");
+    };
+    assert_eq!(pairing.peer_id, peer.as_str());
+    assert_eq!(pairing.label, "iPhone");
+    assert!(!pairing.created_at.is_empty());
+    assert_eq!(pairing.created_at, devices[0].created_at);
+
+    assert!(status(&peer).await.is_ok());
+    assert!(status(&undated).await.is_ok());
+    assert!(matches!(
+        owner
+            .local_owner_control(Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id: undated.as_str().into(),
+                allowed: false,
+            })
+            .await
+            .unwrap(),
+        Response::ServerDeviceAccessSet(Ok(()))
+    ));
+    assert!(status(&undated).await.is_err());
+    host.sync_peer_access(
+        PeerAccessSync::Delta,
+        Vec::new(),
+        BTreeMap::new(),
+        vec![other.clone(), web.clone()],
+    )
+    .await
+    .unwrap();
+    assert!(status(&other).await.is_err());
+    assert!(status(&web).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), directory_client.refresh())
+            .await
+            .unwrap()
+            .is_err()
     );
 
     owner.close().await.unwrap();
@@ -1602,6 +1735,103 @@ async fn stale_registration_epoch_returns_binding_retired_and_recovers_after_ref
     finish_log_read(read_call(&client).await.unwrap()).await;
 
     client.close().await.unwrap();
+    cancel.cancel();
+    wait_for_server(server).await;
+}
+
+#[tokio::test]
+async fn ephemeral_quit_stops_host_even_with_connected_remote_peer() {
+    let (dir, host, _configuration) = logs_host().await;
+    let peer = PeerId::new("remote-fleet-peer".into()).unwrap();
+    host.grant_peer_access(peer.clone()).await.unwrap();
+
+    let (socket, local) = local_listener(dir.path());
+    let (sender, ingress) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move {
+            host.serve_with_peers(local, None, Some(ingress), cancel)
+                .await
+        }
+    });
+
+    // Connect a remote authenticated peer (simulating another computer's Fleet connection)
+    // alongside two local clients.
+    let mut remote_anchor = opening(
+        &peer_opener(&sender, &peer),
+        Request::Connect,
+        Some("mac-fleet".into()),
+    )
+    .await;
+    let connected = remote_anchor.read::<Response>().await.unwrap();
+    assert!(matches!(connected, Response::Connected(_)));
+
+    // Remote peers cannot claim an internal Host session.
+    assert_rejected(opening(&peer_opener(&sender, &peer), Request::ConnectInternal, None).await)
+        .await;
+
+    let _internal_sync = Client::connect_internal(&socket, host.epoch())
+        .await
+        .unwrap();
+    let mut local_a = Client::connect(&socket, None).await.unwrap();
+    let mut local_b = Client::connect(&socket, None).await.unwrap();
+
+    // First local client quitting must keep the ephemeral Host running while another
+    // external local client remains connected.
+    local_a.quit_ephemeral().await.unwrap();
+    let status = Client::status(&socket, Some(host.epoch())).await.unwrap();
+    assert!(!status.closing && !status.closed);
+    assert_eq!(status.sessions, 3);
+
+    // Last external local client quitting must stop the ephemeral Host on a single
+    // Quit even when both a Host-internal sync session and a remote peer remain open,
+    // and close the remote peer cleanly without falsely reporting revocation.
+    local_b.quit_ephemeral().await.unwrap();
+    wait_for_server(server).await;
+    assert_peer_closed(remote_anchor.inner).await;
+}
+
+#[tokio::test]
+async fn service_host_stays_alive_on_ephemeral_quit_with_remote_peer() {
+    let (dir, ephemeral_host, configuration, store) = logs_host_with_store().await;
+    let root = store.owned_root().unwrap();
+    let deployment = ephemeral_host.source().deployment;
+    ephemeral_host.shutdown().await.unwrap();
+    drop((ephemeral_host, store));
+
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let host = Host::open(store, deployment, Default::default(), None, configuration)
+        .await
+        .unwrap();
+    let peer = PeerId::new("remote-fleet-peer".into()).unwrap();
+    host.grant_peer_access(peer.clone()).await.unwrap();
+
+    let (socket, local) = local_listener(dir.path());
+    let (sender, ingress) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move {
+            host.serve_with_peers(local, None, Some(ingress), cancel)
+                .await
+        }
+    });
+
+    let remote_peer = Client::connect_authenticated_peer(peer_opener(&sender, &peer), None)
+        .await
+        .unwrap();
+    let mut local_desktop = Client::connect(&socket, None).await.unwrap();
+
+    local_desktop.quit_ephemeral().await.unwrap();
+    let status = Client::status(&socket, Some(host.epoch())).await.unwrap();
+    assert!(!status.closing && !status.closed);
+    assert_eq!(status.sessions, 1);
+    read_logs_on_independent_channels(&remote_peer).await;
+
+    drop(remote_peer);
     cancel.cancel();
     wait_for_server(server).await;
 }

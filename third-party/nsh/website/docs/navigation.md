@@ -245,7 +245,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `headerTransparent` | `boolean` | `false` | iOS and Android: the content extends under the header. |
 | `headerShadowVisible` | `boolean` | `true` | iOS: the hairline under the header. Set it to `false` for a bar without a line, as iOS 26's own. Android's header has none. |
 | `headerTitleAlign` | `"left" \| "center"` | `"left"` | Android: where the title sits in the header, at the start or centered between the items on either side. iOS: the system bar always centers the title and ignores this value. |
-| `headerBackgroundOnScroll` | `boolean` | `false` | iOS: with `headerTransparent`, the header stays clear while the content rests at its top and shows its background once the content scrolls under it, as UIKit's own bars. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
+| `headerBackgroundOnScroll` | `boolean` | `false` | iOS and Android: with `headerTransparent`, the header stays clear while the content rests at its top and shows its background once the content scrolls under it. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
 | `headerStyle` | `{ backgroundColor?, color?, tintColor? }` | | iOS and Android: the header's background, the title's color (`color`) and the buttons' (`tintColor`). |
 | `headerClass` | `string` | | The same as classes: `bg-*`, `text-*` for the title, `tint-*` for the buttons; `headerStyle` wins over them. |
 | `headerBackVisible` | `boolean` | `true` | iOS and Android: the back button shows. |
@@ -256,12 +256,12 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `ios={{ headerRightSymbol }}` | `string` | | iOS: UIKit's own bar button showing the SF Symbol of that name (`"slider.horizontal.3"`) in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, and VoiceOver reads that view's label. `headerRightSystemItem` wins over it; a name SF Symbols does not have shows `headerRight` as it is. Android shows `headerRight` as it is. |
 | `ios={{ zoomTransition }}` | `string` | | iOS 18 and later: the page zooms in from the view carrying this `sharedElement` / `sharedBounds` key on the pages below it, and zooms back into it on the way back, as UIKit's `preferredTransition = .zoom` does; the swipe back and a pinch follow the finger. With no such view showing, on older iOS and on the other platforms, the page moves with its `animation`. |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
-| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label); a `symbol` item can add a `title`, shown after the symbol in the same button (VoiceOver reads it unless `label` is set). On iOS 26 and later, neighboring buttons share one glass capsule; `sharesBackground: false` gives a button a capsule of its own (earlier iOS versions ignore it). Items take an optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
+| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label); a `symbol` item can add a `title`, shown after the symbol in the same button (VoiceOver reads it unless `label` is set). On iOS 26 and later, neighboring buttons share one glass capsule; `sharesBackground: false` gives a button a capsule of its own (earlier iOS versions ignore it). `badge` is the button's badge, on its corner: a text such as `"3"` or `"New"`, or `""` for a badge with no text, a small dot; left out (the default), none (iOS 26 and later; earlier versions show a symbol button's badge variant, such as `bell.badge` for `bell`, with its badge in red where SF Symbols has one, and no badge on other buttons). Items take an optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
 | `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS: the same, at the start of the header (first at the leading edge, after the back button when one shows); a non-empty list wins over `headerLeftSystemItem` / `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS bar. |
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
-| `animation` | `"default" \| "slide" \| "fade" \| "none"` | `"default"` | How the page enters and leaves. |
+| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS and Android: the status bar while the page is on top ([Status bar](../modules/nsh-base.md#status-bar)). |
 | `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops. The back buttons pop either way. |
 | `popOnBack` | `boolean` | `true` | Every way back pops the page: the back buttons, Android's back, the desktops' back keys, the browser's back button and the swipe. |
@@ -342,6 +342,29 @@ nav_page()
 ```
 
 In Rust: `.header_left_items(vec![HeaderItem::symbol("line.3.horizontal").label("Menu").on_press(open_menu), HeaderItem::symbol_title("sparkle", "Upgrade").shares_background(false).on_press(upgrade)])`.
+
+A badge marks a button with something new, such as an unread dot on a bell, or shows a short text such as a count. Set it from a signal and the same button updates in place:
+
+```tsx
+const unread = signal(0);
+
+<NavPage
+  ios={{
+    headerRightItems: [
+      {
+        key: "inbox",
+        symbol: "bell",
+        label: "Inbox",
+        badge: unread() > 0 ? "" : undefined,
+        onPress: openInbox,
+      },
+      { key: "messages", symbol: "envelope", label: "Messages", badge: "12", onPress: openMessages },
+    ],
+  }}
+/>
+```
+
+In Rust: `HeaderItem::symbol("bell").label("Inbox").badge("")` for a dot, or `.badge("12")`; leave `.badge(..)` out for none. On iOS 26 and later this is the system's badge; earlier versions show a symbol button's badge variant (`bell.badge`, `bell.badge.fill` for `bell.fill`) with its badge in red, a dot for a text too, and no badge where SF Symbols has no such variant or the button shows no symbol.
 
 Header items are ordinary views, so they can be pressable and reactive:
 

@@ -48,12 +48,12 @@ loader). Where each one is implemented and declared: `js-modules.md`.
   `ErrorBoundary` (Rust's `catch_error`);
   the primitives `View`, `Text`, `Scroll`, `Input`, `Overlay`.
 - `nsh:rt` (only compiled code imports it): `element`, `text`, `append`, `insert`, `prop`, `bindProp`, `spread`,
-  `component`, `cond`, `each`, `merge`, `list`, `setup`, `font`, `metaUrl`. The bundle shares one `import.meta`, so
+  `component`, `cond`, `each`, `merge`, `list`, `setup`, `font`, `metaUrl`, `template`, `clone`. The bundle shares one `import.meta`, so
   the compiler turns each module's `import.meta.url` into `metaUrl("<its path in the app>")` (a module that mentions
   `import.meta` goes through the compiler even without JSX), which `dom.rs` resolves against the app's directory
   (`${pluginDir}` as a `file:` URL), else the page's URL (`HostOptions::base_url`), else `asset:/`. `import.meta`
   itself is left as it is.
-- `nsh`'s `windowSize`, `colorScheme`, `fontScale`, `pixelRatio`, `locale`, `platform` and
+- `nsh`'s `windowSize`, `colorScheme`, `accentColor`, `fontScale`, `pixelRatio`, `locale`, `platform` and
   `reduceMotion`, `screenReaderEnabled`, `announce`, `setAccessibilityFocus`: the environment (`env.rs`), one
   signal per part written when the platform reports a change, read through read-only accessors.
 - `nsh`'s primitives `List`, `Canvas` (with `Path2D`, `CanvasRenderingContext2D`, `CanvasGradient`), `WebView`,
@@ -100,20 +100,37 @@ module:
 - **Host elements and components**: static props and children are set once, changing ones are followed natively
   (Solid's rule: an expression changes when it calls something or reads a member outside nested functions).
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
+  A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
+  `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
+  `mergeProps` does; a name or a literal is passed as it is.
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
+- **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
+  plain objects of them, such as a `style` object) and whose children are such elements or text compiles to one
+  description, `[tag, props, ...children]`, declared at the top of the module with `template` (identical subtrees
+  share one), and each place that renders it to `clone(template)`. A bare element with no prop or child stays an
+  `element` call. The renderer decodes the description's styles and props once, on the first instance, and sends each
+  instance as one `Op::CreateTemplate` (node `i` gets id `id + 2 * i`), which `Core::apply` applies as the `Create`,
+  `CreateText`, `SetStyle`, `SetProp` and `Insert` ops it stands for: the nodes, styles, mount items and native views
+  are the ones those ops make, with no JS call, prop decoding or op per node. A description holding a prop only
+  `set_prop`'s other branches handle (a handler, a ref, platform props, part styles, animated values; `dom.rs`
+  `packs`), an element other than a view or a text, or text outside a text is made node by node as `element`,
+  `prop`, `text` and `append` make it; so is every instance in the browser runtime (`browser/dom.js`).
 - **Components** that take their props apart in their first parameter (`function Title({ text })`) get a build
   warning naming the props to read instead (`props.rs`, target `nsh::build`): each would be read once. Taking them
-  apart in the body (`const { id } = props;`) is left alone.
+  apart in the body (`const { id } = props;`) is left alone. This check and the unknown-class one (`classes.rs`) read
+  the program `compile_native` parsed, before the hot transform and the JSX compiler change it: each module is parsed
+  once.
 - **Text** follows Babel's algorithm (what React renders): lines are trimmed except at the text's ends, whitespace-only
   lines dropped, the rest joined with a space; whitespace on one line is kept (`{a} {b}` keeps its space).
 - The app's expressions keep their spans, so the source map points at the app.
-- The entry's prologue gives the renderer the app's themes (`setup`: the Tailwind theme and the components' `uiTheme`,
-  the appearance and the status bar's default, `nsh.json` `"statusBar"`, before anything renders). The fourth
-  argument to `setup` is the default as a JSON string, or `null` to leave the status bar alone. Before any other
-  import, the entry imports `virtual:nsh-app`, whose `setup(null, null, null, null, app)` hands over what `appInfo()`
-  reports (`nsh.json`'s id, name, version and build, the package's `--version` and `--build`, and whether the build is
-  a development one), so a module reads it at its top level; a runtime that predates the fifth argument ignores it. A
+- Before any other import, the entry imports `virtual:nsh-app`, whose `setup(tailwind, uiTheme, appearance,
+  statusBar, app)` gives the renderer the app's themes (the Tailwind theme and the components' `uiTheme`), the
+  appearance and the status bar's default (`nsh.json` `"statusBar"` as a JSON string, or `null` to leave the status
+  bar alone) before anything renders, and hands over what `appInfo()` reports (`nsh.json`'s id, name, version and
+  build, the package's `--version` and `--build`, and whether the build is
+  a development one), so a module reads it at its top level and a `setTheme` it calls as it loads is not undone by
+  the entry's body (#4823); a runtime that predates the fifth argument ignores it. A
   bundle run from a verified package reports its header's id, name, version and build instead: the engine hands them
   to the VM before evaluation, and the header wins over what the bundle carries. A font import
   (`import Inter from "./Inter.ttf"`) compiles to `nsh:rt`'s `font(uri, family)`: its family, registered by the host
@@ -130,8 +147,11 @@ module:
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
-  owner. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an accessor of
-  `when`'s value (Solid's `<Show>`).
+  owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo
+  under it (`own_row_output`; the browser host's `each` does the same), which the list's parent reads as it is: the
+  row keeps what that function made while other rows come and go and its siblings change, and a change of rows makes
+  no memo per row. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an
+  accessor of `when`'s value (Solid's `<Show>`).
 - Errors: a computation that throws is thrown out of the native that ended the round (the first wins), unless an
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under
@@ -158,7 +178,8 @@ module:
 `createNavStack`, `NavStack`, `NavPage` and `Dialog` are natives (`navigation.rs`), which `nsh/base` exports
 (`Registry::native_values`). A stack renders each route (each push its own entry, the same route pushed twice
 included) with the app's function into a page, the app's `<NavPage>` or one around what it rendered (also when a hot
-component returns an accessor); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
+component returns an accessor, and when a context provider or a fragment around the `<NavPage>` renders a list of
+it alone); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
 provide the insets they report to what they render (`safeAreaInsets`). The handlers of a page's and a dialog's native
 events are the runtime's: they keep the stack in step and call the app's props (`onDismiss`, `onBackPress`, `onOpen`,
 `onClose`, `onCancel`, `onOpenChange`), so the app's names are not the core's events' (`onDismiss`,
@@ -168,9 +189,11 @@ events are the runtime's: they keep the stack in step and call the app's props (
 ## Runtime modules
 
 - `PanResponder` (`nsh`): the responder system and `PanResponder` (`touch.rs`), in Rust as it runs on every touch move.
-- Animation (`nsh`, `animated.rs`): operations are encoded as a few values (`ANIMATION_*`) and decoded into `AnimationOp`s
-  (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started animation's promise
-  settles when the core reports its end (`Host::animations_finished`).
+- Animation (`nsh`, `animated.rs`): a value's own operations (`set`, `stop`, reads, offsets, a driver's start) and a
+  composite's or motion's stop and reset are made as `AnimationOp`s directly, with no JS array between; those carrying
+  the app's ranges and trees (derived nodes, a composite's start) are encoded as a few values (`ANIMATION_*`) and
+  decoded (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started
+  animation's promise settles when the core reports its end (`Host::animations_finished`).
 - `WebView`, `Video`, `nativeComponent`, `nativeModule` (`nsh`) and the hand-written part of `nsh/mobile` (`isAvailable`, `InputAccessoryView`,
   `BackHandler`'s listeners): `platform_modules.rs`.
 - `Canvas` (`nsh`, `canvas.rs`): a drawing makes thousands of calls, so the context records into a Rust list instead of a

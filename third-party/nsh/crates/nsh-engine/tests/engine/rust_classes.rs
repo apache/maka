@@ -1132,3 +1132,174 @@ fn a_prop_that_fails_later_keeps_its_value_and_holds_back_no_other_prop() {
     assert!(items.contains("zzb") && items.contains("zzc"), "{items}");
     assert!(texts.iter().any(|t| t == "level 1"), "{texts:?}");
 }
+
+/// Drives JS- or Rust-created `AnimatedValue`s directly on the core.
+#[class]
+pub(crate) struct Meter {
+    target: AnimatedRef,
+    extras: Vec<AnimatedRef>,
+}
+
+#[class]
+impl Meter {
+    pub(crate) fn new(target: AnimatedRef, extras: Option<Vec<AnimatedRef>>) -> Self {
+        Self {
+            target,
+            extras: extras.unwrap_or_default(),
+        }
+    }
+
+    #[getter]
+    pub(crate) fn target(&self) -> AnimatedRef {
+        self.target.clone()
+    }
+
+    pub(crate) fn set_sync(&self, value: f32) {
+        self.target.set(value);
+    }
+
+    pub(crate) async fn drive(this: Instance<Self>, value: f32) {
+        this.with(|m| {
+            m.target.set(value);
+            for (i, extra) in m.extras.iter().enumerate() {
+                extra.set(value + (i as f32 + 1.0));
+            }
+        });
+    }
+
+    pub(crate) async fn stop_target(this: Instance<Self>) {
+        this.with(|m| m.target.stop());
+    }
+}
+
+#[module]
+pub(crate) struct AnimatedTools;
+
+#[module]
+impl AnimatedTools {
+    pub(crate) fn set_op(target: AnimatedRef, value: f32, cx: &mut ModuleCx) {
+        let _ = cx;
+        target.set(value);
+    }
+
+    pub(crate) fn make_op(initial: f32, cx: &mut ModuleCx) -> AnimatedValue {
+        let _ = cx;
+        animated_value(initial)
+    }
+
+    pub(crate) async fn make_async(initial: f32) -> AnimatedValue {
+        timer(Duration::from_millis(1)).await;
+        animated_value(initial)
+    }
+}
+
+const ANIMATED_BRIDGE: &str = r#"import { mount, signal, Text, View, createAnimatedValue } from "nsh";
+import { Meter, AnimatedTools } from "test/animated";
+
+const shown = signal("waiting");
+const bound = signal(null);
+
+setTimeout(async () => {
+  try {
+  const lines = [];
+  const a = createAnimatedValue(0.25);
+  const b = createAnimatedValue(0.0);
+  const meter = new Meter(a, [b]);
+
+  // Same JS AnimatedValue object round-trips with Object.is identity.
+  lines.push(`same=${Object.is(meter.target, a)}`);
+
+  // Derived AnimatedNode and forged plain objects are rejected.
+  let derivedErr = "none";
+  try { new Meter(a.mul(2)); } catch (e) { derivedErr = `${e.name}:${e.message}`; }
+  lines.push(`derived=${derivedErr.includes("TypeError:") && derivedErr.includes("expected an AnimatedValue")}`);
+
+  let forgedErr = "none";
+  try { new Meter({ __av: 2, set() {} }); } catch (e) { forgedErr = `${e.name}:${e.message}`; }
+  lines.push(`forged=${forgedErr.includes("TypeError:") && forgedErr.includes("expected an AnimatedValue")}`);
+
+  // Calling set() inside a sync class method on a JS-created AnimatedRef throws.
+  let syncErr = "none";
+  try { meter.setSync(0.5); } catch (e) { syncErr = e.name; }
+  lines.push(`sync=${syncErr}`);
+
+  // Async class method updates both target and extras on the core.
+  await meter.drive(0.75);
+  lines.push(`drive=${await a.getValue()},${await b.getValue()}`);
+
+  // ModuleCx op updates an AnimatedRef in order with UI ops.
+  AnimatedTools.setOp(a, 0.5);
+  lines.push(`op=${await a.getValue()}`);
+
+  // Stopping a running animation from Rust.
+  const anim = a.timing(10.0, { duration: 2000 });
+  await meter.stopTarget();
+  const res = await anim;
+  lines.push(`stopped=${res.finished === false}`);
+
+  // Rust-created AnimatedValue returned via ModuleCx op and async fn.
+  const rvOp = await AnimatedTools.makeOp(1.5);
+  const rvAsync = await AnimatedTools.makeAsync(2.5);
+  bound.set(rvAsync);
+  const initVals = `${await rvOp.getValue()},${await rvAsync.getValue()}`;
+  rvOp.set(3.25);
+  AnimatedTools.setOp(rvAsync, 4.5);
+  const afterVals = `${await rvOp.getValue()},${await rvAsync.getValue()}`;
+  const derived = rvAsync.mul(2);
+  lines.push(`rust=${initVals}->${afterVals}:${typeof derived.interpolate}`);
+
+  shown.set(`done ${lines.join("|")}`);
+  } catch (e) {
+    shown.set(`done ERR ${e?.name}: ${e?.message}`);
+  }
+}, 0);
+
+mount(() => (
+  <View style={bound() ? { opacity: bound() } : undefined}>
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn animated_values_bridge_across_rust_classes_and_modules() {
+    let mut set = Registry::ui_set("test/animated");
+    set.class::<Meter>().module::<AnimatedTools>();
+
+    let (engine, rx) = start(ANIMATED_BRIDGE, vec![set]);
+    let mut graph = nsh_core::animation::Graph::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut result = None;
+    let mut saw_binding = false;
+    while let Ok(batch) = rx.recv_deadline(deadline) {
+        let mut finished = Vec::new();
+        for item in &batch.items {
+            match item {
+                MountItem::Animation(op) => graph.apply(op.clone(), &mut finished),
+                MountItem::AnimationBindings { bindings, .. } if !bindings.is_empty() => {
+                    saw_binding = true;
+                }
+                MountItem::Text { text, .. } if text.text.starts_with("done ") => {
+                    result = Some(text.text.clone());
+                }
+                _ => {}
+            }
+        }
+        if !finished.is_empty() {
+            engine.control().animations_finished(finished);
+        }
+        if result.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        result.as_deref(),
+        Some(
+            "done same=true|derived=true|forged=true|sync=Error|drive=0.75,1.75|op=0.5|stopped=true|rust=1.5,2.5->3.25,4.5:function"
+        )
+    );
+    assert!(
+        saw_binding,
+        "Rust-created AnimatedValue should bind to View style"
+    );
+}

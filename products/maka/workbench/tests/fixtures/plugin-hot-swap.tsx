@@ -218,6 +218,181 @@ function Fixture() {
   };
 
   const plugins = createPlugins(mockApp as unknown as Parameters<typeof createPlugins>[0], true);
+  const scopedMounted = signal(false);
+  const bootMounted = signal(false);
+  const scopedActivations = signal<string[]>([]);
+  const bootActivations = signal<string[]>([]);
+  const scopedLoads = signal(0);
+  const bootLoads = signal(0);
+
+  const makeStartupCatalog = (): UiCatalog => ({
+    source: { deployment: 'dep-boot', revision: 1 },
+    ui: { instance: ['root-id'], id: 'main' },
+    instances: [
+      {
+        ...rootInst('sha256-boot-root'),
+        configuration: {
+          navigation: { path: ['conversations'], id: 'navigation' },
+          session: { path: ['conversations'], id: 'session' },
+        },
+      },
+      {
+        ...makeInstance({
+          id: 'conv-id',
+          path: ['conversations'],
+          packageId: 'maka.conversations',
+          packageRev: 'sha256-boot-conv',
+          defBasis: 'conv-def-1',
+          bindBasis: 'conv-bind-1',
+          contributions: {
+            navigation: { kind: 'view', contract: 'maka.conversations.navigation' },
+            session: { kind: 'view', contract: 'maka.conversations.session' },
+          },
+        }),
+        configuration: {
+          composer: { path: ['composer'], id: 'composer' },
+        },
+      },
+      makeInstance({
+        id: 'comp-id',
+        path: ['composer'],
+        packageId: 'maka.composer',
+        packageRev: 'sha256-boot-comp',
+        defBasis: 'comp-def-1',
+        bindBasis: 'comp-bind-1',
+        contributions: {
+          composer: { kind: 'view', contract: 'maka.composer' },
+        },
+      }),
+      demoInst('sha256-boot-demo', 'demo-def-1', 'demo-bind-1'),
+    ],
+  });
+
+  const makeStartupApp = (log: typeof scopedActivations, loads: typeof scopedLoads) => {
+    const catalog = makeStartupCatalog();
+    const recordActivation = (name: string) => log.set([...log(), name]);
+    const app = {
+      restored: null,
+      async refresh() {},
+      async readUi() {
+        return catalog;
+      },
+      async subscribe() {
+        return {
+          next: () => new Promise<Source | null>(() => {}),
+          async close() {},
+        };
+      },
+      async loadUiModule(moduleId: string): Promise<UiModule<import('nsh').JSX.Element>> {
+        loads.set(loads() + 1);
+        if (moduleId === 'maka-ui-boot-root.js') {
+          return {
+            activate() {
+              recordActivation('root');
+              return { exports: { main: { kind: 'root', render: () => <Text>boot-root</Text> } } };
+            },
+          };
+        }
+        if (moduleId === 'maka-ui-boot-conv.js') {
+          return {
+            activate() {
+              recordActivation('conv');
+              return {
+                exports: {
+                  navigation: {
+                    kind: 'view',
+                    contract: 'maka.conversations.navigation',
+                    render: () => <Text>nav</Text>,
+                  },
+                  session: {
+                    kind: 'view',
+                    contract: 'maka.conversations.session',
+                    render: () => <Text>sess</Text>,
+                  },
+                },
+              };
+            },
+          };
+        }
+        if (moduleId === 'maka-ui-boot-comp.js') {
+          return {
+            activate() {
+              recordActivation('comp');
+              return {
+                exports: {
+                  composer: {
+                    kind: 'view',
+                    contract: 'maka.composer',
+                    render: () => <Text>comp</Text>,
+                  },
+                },
+              };
+            },
+          };
+        }
+        return {
+          activate() {
+            recordActivation('demo');
+            return { exports: { panel: { kind: 'stage', render: () => <Text>demo</Text> } } };
+          },
+        };
+      },
+      async bindUi() {
+        return {
+          imports: {},
+          application: () => app,
+          pending: async () => [],
+          recover: async () => null,
+          abandon: async () => {},
+          query: async () => null,
+          subscribe: async () => ({ next: async () => null, close: async () => {} }),
+          mutation: async () => null,
+          beginMutation: async () => null,
+          close: async () => {},
+        };
+      },
+      async beginUiReload() {},
+      cancelUiReload() {},
+      reloadUi() {},
+    };
+    return app as unknown as Parameters<typeof createPlugins>[0];
+  };
+
+  function ScopedProbe() {
+    const scoped = createPlugins(makeStartupApp(scopedActivations, scopedLoads), false);
+    return (
+      <View>
+        <PluginInstances plugins={scoped} />
+        <Text>
+          {'scoped:ready=' +
+            (scoped.runtime.ready() ? 'yes' : 'no') +
+            ':loads=' +
+            scopedLoads() +
+            ':active=' +
+            scopedActivations().join(',')}
+        </Text>
+      </View>
+    );
+  }
+
+  function BootProbe() {
+    const boot = createPlugins(makeStartupApp(bootActivations, bootLoads), true, {
+      preloadStartup: true,
+    });
+    return (
+      <View>
+        <PluginInstances plugins={boot} />
+        <Text>
+          {'boot:ready=' +
+            (boot.runtime.ready() ? 'yes' : 'no') +
+            ':loads=' +
+            bootLoads() +
+            ':active=' +
+            [...bootActivations()].sort().join(',')}
+        </Text>
+      </View>
+    );
+  }
 
   const openStage = () => {
     const first = plugins.runtime.stages()[0];
@@ -333,6 +508,18 @@ function Fixture() {
       </Button>
       <Text>{`summary:reloads=${reloadUiCalls()}:roots=${rootActivations()}:stages=${plugins.runtime.stages().length}`}</Text>
       <Text>{`updateError:${plugins.runtime.updateError() ? 'yes' : 'no'}`}</Text>
+      <Button accessibilityLabel="Mount Scoped Remote" onPress={() => scopedMounted.set(true)}>
+        <Text>Mount Scoped Remote</Text>
+      </Button>
+      <Button accessibilityLabel="Mount Preload Boot" onPress={() => bootMounted.set(true)}>
+        <Text>Mount Preload Boot</Text>
+      </Button>
+      <If when={scopedMounted()}>
+        <ScopedProbe />
+      </If>
+      <If when={bootMounted()}>
+        <BootProbe />
+      </If>
       <Text>{`events:${events().join('|')}`}</Text>
     </View>
   );

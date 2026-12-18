@@ -31,7 +31,7 @@ import type {
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { tr, type MessageKey } from './locale';
+import { currentLocale, tr, type MessageKey } from './locale';
 import {
   assistantLanguages,
   type GeneralAction,
@@ -49,21 +49,27 @@ import {
   restartMinuteChoices,
   splitRestartTime,
 } from './appUpdater';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl, whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  exportImageThemes,
   maxFontWeight,
   maxTextSize,
   minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
+  type ExportImageTheme,
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { trayMenuPreferences } from './trayMenuPreferences';
+import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
 import { lookLabel, ThemeEditor, themeLabel } from './ThemeEditor';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
@@ -91,12 +97,16 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   floatingStyle,
+  fontWeights,
   IconButton,
   interactiveTransition,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
 } from './ui';
@@ -127,6 +137,7 @@ export function GeneralSettings(props: {
           if (request.kind === 'dictation')
             return <DictationSettings addConnection={props.addConnection} />;
           if (request.kind === 'appIcon') return <AppIconSettings />;
+          if (request.kind === 'trayMenu') return <TrayMenuSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
           if (request.kind === 'promptTemplates')
             return (
@@ -188,6 +199,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               openAppIcon={inputAction(owner.openLocalEditor, {
                 request,
                 kind: 'appIcon' as const,
+              })}
+              openTrayMenu={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'trayMenu' as const,
               })}
             />
           </If>
@@ -343,8 +358,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
             <SettingsRow
               label={tr('Prompt templates')}
               description={
-                promptTemplates.templates().length > 0
-                  ? tr('promptTemplates.count', { count: promptTemplates.templates().length })
+                promptTemplates.templates(owner.rootId).length > 0
+                  ? tr('promptTemplates.count', {
+                      count: promptTemplates.templates(owner.rootId).length,
+                    })
                   : tr('Reusable / shortcuts for the composer.')
               }
               accessibilityLabel={tr('Manage prompt templates')}
@@ -690,9 +707,7 @@ function TimePartSelect(props: {
           focusVisibleStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Text style={{ ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text }}>
-            {props.value}
-          </Text>
+          <Text style={{ ...captionTextStyle, color: C.text }}>{props.value}</Text>
           <Icon name="down" color={C.muted} size={14} />
         </View>
       }
@@ -772,6 +787,28 @@ function UpdatesSection() {
   const prefs = () => appUpdater.preferences();
   const timeParts = () => splitRestartTime(prefs().scheduledRestartTime);
   const canSchedule = () => canConfigureScheduledRestart(appUpdater.snapshot());
+  const isPreUpdateStatus = () => {
+    const state = appUpdater.snapshot();
+    if (!state || state.channel === 'dev') return false;
+    return (
+      state.status === 'available' || state.status === 'downloading' || state.status === 'ready'
+    );
+  };
+  const availableVersion = () => appUpdater.snapshot()?.available?.version ?? '';
+  const preUpdateHighlights = () =>
+    isPreUpdateStatus()
+      ? extractPreUpdateHighlights(appUpdater.snapshot()?.available, 3, currentLocale()).map(
+          (text, index) => ({
+            id: `${index}:${text}`,
+            text,
+          }),
+        )
+      : [];
+  const preUpdateReleaseUrl = () =>
+    isPreUpdateStatus() ? extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available) : null;
+  const openReleaseNotes = (url: string) => {
+    void openReleaseNotesUrl(url);
+  };
 
   return (
     <If when={appUpdater.snapshot() !== null}>
@@ -784,6 +821,122 @@ function UpdatesSection() {
               <If when={!!errorMessage()}>
                 <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
               </If>
+            }
+            below={
+              <>
+                <If when={preUpdateHighlights().length > 0}>
+                  <View
+                    style={{
+                      marginTop: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: radius(8),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {availableVersion()
+                          ? tr('Highlights in {version}', { version: availableVersion() })
+                          : tr("What's New")}
+                      </Text>
+                      <If when={preUpdateReleaseUrl() !== null}>
+                        <Button
+                          accessibilityLabel={tr('Full release notes')}
+                          onPress={() => {
+                            const url = preUpdateReleaseUrl();
+                            if (url) openReleaseNotes(url);
+                          }}
+                          style={{
+                            ...interactiveTransition(),
+                            height: 22,
+                            paddingHorizontal: 6,
+                            borderRadius: radius(PILL),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 3,
+                            flexShrink: 0,
+                          }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                            {tr('Full release notes')}
+                          </Text>
+                          <Icon name="arrow" size={11} color={C.accentText} />
+                        </Button>
+                      </If>
+                    </View>
+                    <View style={{ gap: 4 }}>
+                      <Each of={preUpdateHighlights()} key={(item) => item.id}>
+                        {(item) => (
+                          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                            <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().text}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+                <If when={preUpdateHighlights().length === 0 && preUpdateReleaseUrl() !== null}>
+                  <View style={{ marginTop: 4, flexDirection: 'row', alignItems: 'center' }}>
+                    <Button
+                      accessibilityLabel={tr('Full release notes')}
+                      onPress={() => {
+                        const url = preUpdateReleaseUrl();
+                        if (url) openReleaseNotes(url);
+                      }}
+                      style={{
+                        ...interactiveTransition(),
+                        height: 22,
+                        paddingHorizontal: 6,
+                        borderRadius: radius(PILL),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      }}
+                      hoverStyle={quietHoverStyle()}
+                      activeStyle={quietActiveStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                        {tr('Full release notes')}
+                      </Text>
+                      <Icon name="arrow" size={11} color={C.accentText} />
+                    </Button>
+                  </View>
+                </If>
+              </>
             }
             trailing={
               <If when={appUpdater.snapshot()?.channel !== 'dev'}>
@@ -890,6 +1043,18 @@ function UpdatesSection() {
                 />
               </If>
             </If>
+            <If when={appUpdater.whatsNew() !== null}>
+              <SettingsAnchor id="whats-new">
+                <SettingsRow
+                  label={tr("What's New")}
+                  description={tr('See what changed in {version}.', {
+                    version: appUpdater.snapshot()?.currentVersion ?? '',
+                  })}
+                  opens
+                  onPress={whatsNew.openManual}
+                />
+              </SettingsAnchor>
+            </If>
           </If>
         </SettingsSection>
       </SettingsAnchor>
@@ -897,7 +1062,7 @@ function UpdatesSection() {
   );
 }
 
-function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
+function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTrayMenu(): void }) {
   return (
     <>
       <SettingsAnchor id="appearance">
@@ -1008,20 +1173,52 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           change={(value) => appearance.chooseChatLineSpacing(value as ChatLineSpacing)}
         />
       </SettingsAnchor>
-      <SettingsSelect
-        label={trayIconRowLabel()}
-        value={appearance.trayIcon()}
-        preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
-        choicePreview={(value) =>
-          value === 'none' ? (
-            <View style={{ width: 18, height: 18 }} />
-          ) : (
-            <TrayArtwork icon={value as ShownTrayIcon} />
-          )
-        }
-        choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
-        change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
-      />
+      <SettingsAnchor id="export-image-theme">
+        <SettingsSelect
+          label={tr('Message image export theme')}
+          value={appearance.exportImageTheme()}
+          choices={exportImageThemes.map((theme) => ({
+            value: theme,
+            title: exportImageThemeLabel(theme),
+          }))}
+          change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="tray-icon">
+        <SettingsSelect
+          label={trayIconRowLabel()}
+          value={appearance.trayIcon()}
+          preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
+          choicePreview={(value) =>
+            value === 'none' ? (
+              <View style={{ width: 18, height: 18 }} />
+            ) : (
+              <TrayArtwork icon={value as ShownTrayIcon} />
+            )
+          }
+          choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
+          change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
+        />
+      </SettingsAnchor>
+      <If when={trayMenuPreferences.supported}>
+        <SettingsAnchor id="tray-menu">
+          <SettingsRow
+            label={platform.os === 'macos' ? tr('Menu bar menu') : tr('System tray menu')}
+            description={
+              appearance.trayIcon() === 'none'
+                ? tr('Shown when icon is visible')
+                : tr('{count} items', {
+                    count: String(
+                      trayMenuPreferences.items().filter((item) => item.kind !== 'separator')
+                        .length,
+                    ),
+                  })
+            }
+            opens
+            onPress={props.openTrayMenu}
+          />
+        </SettingsAnchor>
+      </If>
     </>
   );
 }
@@ -1042,6 +1239,12 @@ function TrayArtwork(props: { icon: ShownTrayIcon }) {
 
 function trayIconRowLabel() {
   return platform.os === 'macos' ? tr('Menu bar icon') : tr('System tray icon');
+}
+
+function exportImageThemeLabel(theme: ExportImageTheme) {
+  if (theme === 'light') return tr('Light');
+  if (theme === 'dark') return tr('Dark');
+  return tr('Follow app');
 }
 
 function trayIconLabel(icon: TrayIcon) {

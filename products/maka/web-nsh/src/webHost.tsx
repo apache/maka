@@ -19,6 +19,7 @@
 
 import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
+import type { HostUpdateRequest } from '../../workbench/app/HostUpdates';
 import {
   MakaServerApi,
   type DirectorySnapshot,
@@ -45,6 +46,8 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  directoryAfterDisconnect,
+  requireUpdateHost,
   jsonEqual,
   randomUuid,
 } from './lib/webRpc';
@@ -53,6 +56,7 @@ import {
   browserStorageRemove,
   browserStorageSet,
   getBrowserLocale,
+  getServerOrigin,
   openBrowserUrl,
   type PickedBrowserFile,
 } from './webBridge';
@@ -62,6 +66,7 @@ export {
   LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
+  TerminalView,
   type ComposerInputProps,
   type ComposerInputRef,
   type ComposerInputState,
@@ -96,6 +101,7 @@ export { parseMarkdownLink };
 
 const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
 const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
+const REMOTE_IMAGE_PREFIX = 'asset:/remote-image/';
 const IMAGE_PAGE_BYTES = 32 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/png',
@@ -117,15 +123,16 @@ export function settingsSecretAttachments(
   if (endpoint === 'web' && method === 'saveKey') {
     required = true;
     error = 'web.saveKey requires a secret';
-  } else if (endpoint === 'settings' && method === 'updateNetwork') {
+  } else if (endpoint === 'settings' && (method === 'updateNetwork' || method === 'channelSave')) {
+    const label = method === 'channelSave' ? 'channel' : 'network';
     const credential =
       input && typeof input === 'object' ? (input as { credential?: unknown }).credential : null;
     if (credential === 'replace') {
       required = true;
     } else if (credential !== 'keep' && credential !== 'delete') {
-      throw new Error('settings network credential action is invalid');
+      throw new Error(`settings ${label} credential action is invalid`);
     }
-    error = 'settings.updateNetwork accepts a required secret only when replacing its credential';
+    error = `settings.${method} accepts a required secret only when replacing its credential`;
   } else if (
     (endpoint === 'settings' &&
       (method === 'saveCredential' || method === 'saveUsageCredential')) ||
@@ -165,9 +172,26 @@ function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
 }
 
 async function resolveHostImageUri(
-  rpc: Pick<MakaWebRpcClient, 'query'>,
+  rpc: Pick<MakaWebRpcClient, 'query' | 'openSubscription'>,
   uri: string,
 ): Promise<string> {
+  if (uri.startsWith(REMOTE_IMAGE_PREFIX)) {
+    const read = decodeBase64UrlJson(uri.slice(REMOTE_IMAGE_PREFIX.length));
+    const sub = await rpc.openSubscription('agent', 'readRemoteImage', read);
+    try {
+      const captured = await collectCapturedFile(sub, {
+        createImageUri: async (mimeType, bytes) =>
+          `data:${mimeType};base64,${bytesToBase64(bytes)}`,
+      });
+      const meta = captured.metadata() as { kind?: string; uri?: string } | null;
+      if (meta?.kind !== 'image' || typeof meta.uri !== 'string') {
+        throw new Error('Remote image preview could not be loaded.');
+      }
+      return meta.uri;
+    } finally {
+      sub.close();
+    }
+  }
   let method: 'toolImage' | 'attachmentImage';
   let read: Record<string, unknown>;
   let expectedKeys: string[];
@@ -333,8 +357,62 @@ class WebHostRuntime {
   }
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
-  private recentModelCache: unknown = null;
-  private recentWorkspacesCache: unknown[] = [];
+  private readonly recentModelByRoot = new Map<string, unknown>();
+  private readonly recentWorkspacesByRoot = new Map<string, { path: string }[]>();
+
+  private async readRecentModel(rootId: string): Promise<unknown> {
+    if (this.recentModelByRoot.has(rootId)) return this.recentModelByRoot.get(rootId) ?? null;
+    try {
+      const savedModel = await browserStorageGet(`${STORAGE_RECENT_MODEL_KEY}:${rootId}`);
+      const parsed = savedModel ? JSON.parse(savedModel) : null;
+      this.recentModelByRoot.set(rootId, parsed);
+      return parsed;
+    } catch {
+      this.recentModelByRoot.set(rootId, null);
+      return null;
+    }
+  }
+
+  private async writeRecentModel(rootId: string, value: unknown): Promise<unknown> {
+    this.recentModelByRoot.set(rootId, value);
+    await browserStorageSet(`${STORAGE_RECENT_MODEL_KEY}:${rootId}`, JSON.stringify(value));
+    return value;
+  }
+
+  private async readRecentWorkspaces(rootId: string): Promise<{ path: string }[]> {
+    const cached = this.recentWorkspacesByRoot.get(rootId);
+    if (cached) return cached;
+    try {
+      const savedWs = await browserStorageGet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`);
+      const parsed = savedWs ? JSON.parse(savedWs) : [];
+      const list = Array.isArray(parsed)
+        ? parsed
+            .map((item) =>
+              typeof item === 'string'
+                ? { path: item }
+                : item &&
+                    typeof item === 'object' &&
+                    typeof (item as { path?: unknown }).path === 'string'
+                  ? { path: (item as { path: string }).path }
+                  : null,
+            )
+            .filter((item): item is { path: string } => item !== null)
+        : [];
+      this.recentWorkspacesByRoot.set(rootId, list);
+      return list;
+    } catch {
+      this.recentWorkspacesByRoot.set(rootId, []);
+      return [];
+    }
+  }
+
+  private async writeRecentWorkspace(rootId: string, path: string): Promise<{ path: string }[]> {
+    const existing = await this.readRecentWorkspaces(rootId);
+    const next = [{ path }, ...existing.filter((item) => item.path !== path)].slice(0, 12);
+    this.recentWorkspacesByRoot.set(rootId, next);
+    await browserStorageSet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`, JSON.stringify(next));
+    return next;
+  }
 
   registerUiModule(packageId: string, loader: () => Promise<unknown>) {
     this.uiModuleLoaders.set(packageId, loader);
@@ -347,21 +425,6 @@ class WebHostRuntime {
   async initialize(origin: string) {
     this.origin = origin.replace(/\/+$/, '');
     this.locale.set(await getBrowserLocale());
-    try {
-      const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
-      if (savedModel) this.recentModelCache = JSON.parse(savedModel);
-    } catch {
-      this.recentModelCache = null;
-    }
-    try {
-      const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
-      if (savedWs) {
-        const parsed = JSON.parse(savedWs);
-        if (Array.isArray(parsed)) this.recentWorkspacesCache = parsed;
-      }
-    } catch {
-      this.recentWorkspacesCache = [];
-    }
     // Restore persisted credential without rewriting or downgrading its storage location.
     let savedToken: string | null = null;
     try {
@@ -527,6 +590,18 @@ class WebHostRuntime {
     return dir;
   }
 
+  async hostUpdate(
+    target: { authRevision: number; rootId: string; peerId: string },
+    request: HostUpdateRequest,
+  ) {
+    requireUpdateHost(
+      target.authRevision === this.authRevision() ? this.directory() : null,
+      target,
+    );
+    const rpc = await this.getRpc(target.rootId);
+    return rpc.hostUpdate(request);
+  }
+
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {
     const epoch = this.authRevision();
     const live = this.liveClients.get(rootId);
@@ -535,12 +610,14 @@ class WebHostRuntime {
     if (pending) return pending;
     const api = this.api;
     if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
+    const host = this.directory()?.hosts.find((h) => h.rootId === rootId);
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
-      onDisconnect: () => {
+      onDisconnect: (error) => {
         if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
+        this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
       },
     })
       .then((client) => {
@@ -957,35 +1034,21 @@ class WebHostRuntime {
       },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
+      pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
       diagramImage: async (svg: string) => svgToDataUri(svg),
       pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
-      recentModel: async () => this.recentModelCache,
-      setRecentModel: async (value: unknown) => {
-        this.recentModelCache = value;
-        await browserStorageSet(STORAGE_RECENT_MODEL_KEY, JSON.stringify(value));
-        return value;
-      },
-      recentWorkspaces: async () => this.recentWorkspacesCache,
-      setRecentWorkspace: async (value: unknown) => {
-        this.recentWorkspacesCache = [
-          value,
-          ...this.recentWorkspacesCache.filter(
-            (item) => JSON.stringify(item) !== JSON.stringify(value),
-          ),
-        ].slice(0, 12);
-        await browserStorageSet(
-          STORAGE_RECENT_WORKSPACES_KEY,
-          JSON.stringify(this.recentWorkspacesCache),
-        );
-        return this.recentWorkspacesCache;
-      },
+      recentModel: async () => this.readRecentModel(resolveRoot()),
+      setRecentModel: async (value: unknown) => this.writeRecentModel(resolveRoot(), value),
+      recentWorkspaces: async () => this.readRecentWorkspaces(resolveRoot()),
+      setRecentWorkspace: async (path: string) => this.writeRecentWorkspace(resolveRoot(), path),
       listRoots: async () => this.listRoots(),
       preferredRootId: () => this.activeRootId(),
       onSelectRoot: (listener: (rootId: string) => void) => this.onSelectComputer(listener),
       openServerConsole: (section?: 'fleet' | 'config' | 'storage') =>
         this.openServerConsole(section),
       scopeRoot: async (rootId: string) => this.createScopedHost(rootId),
+      rootRecentModel: async (rootId: string) => this.readRecentModel(rootId),
       rootQuery: async (rootId: string, endpoint: string, method: string, input: unknown) => {
         const rpc = await this.getRpc(rootId);
         return rpc.query(endpoint, method, input);
@@ -1208,6 +1271,9 @@ class WebHostRuntime {
       listPairedDevices: async () => [],
       prepareDevicePairing: async () => null,
       revokePairedDevice: async () => {},
+      setServerDeviceAccess: async () => {
+        throw new Error('Changing device access requires the local Host.');
+      },
       builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
       fleetServerStatus: async () => null,

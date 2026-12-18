@@ -355,7 +355,14 @@ fn compress(op: u32, name: &str, args: &Value) -> Result<Value, PropError> {
             .read_to_end(&mut output)
             .map_err(io)?;
         if output.len() > limit {
-            return Err(PropError(format!("output exceeds {limit} bytes")));
+            let message = format!("output exceeds {limit} bytes");
+            // Node.js throws a RangeError here; a plain PropError would
+            // reach the app as a TypeError in the browser.
+            let class = Value::string("RangeError")?;
+            let text = Value::string(&message)?;
+            let error = Value::checked(super::values::invoke(36, class.0, text.0, 0, 0.0))?;
+            super::values::invoke(37, error.0, 0, 0, 0.0);
+            return Err(PropError(message));
         }
         Value::bytes(&output)
     }

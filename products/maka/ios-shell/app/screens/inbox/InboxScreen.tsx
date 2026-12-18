@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, platform, safeAreaInsets, Scroll, signal, View, token } from 'nsh';
+import { computed, platform, Scroll, signal, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import {
@@ -29,11 +29,12 @@ import {
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { tr } from '../../locale';
-import { hostConnectionProgress, isHostConnected, savedHosts } from '../../state/hostPool';
+import { hostListStatus, savedHosts } from '../../state/hostPool';
 import {
   allInboxItems,
   hostInboxSync,
   isInboxItemBusy,
+  refreshAllInboxes,
   refreshHostInbox,
   respondInboxItem,
   type InboxItem,
@@ -54,28 +55,46 @@ import { ListSkeleton } from '../../ui/Skeleton';
 
 type CategoryFilter = 'all' | 'approvals' | 'questions';
 
-export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
-  const insets = safeAreaInsets();
+export function InboxScreen(props: {
+  active: () => boolean;
+  bottomPadding: number;
+  onOpenItem: (item: InboxItem) => void;
+}) {
   const category = signal<CategoryFilter>('all');
-  const syncing = computed(() =>
-    savedHosts().some(
-      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
-    ),
-  );
+  const selectCategory = (id: string) => {
+    hapticSelection(category(), id);
+    category.set(id as CategoryFilter);
+  };
+  const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
-    savedHosts().every(
-      ({ rootId }) => isHostConnected(rootId) && hostInboxSync(rootId).kind === 'idle',
-    );
-  const initialLoading = () => allInboxItems().length === 0 && syncing();
+    (listStatus() === 'empty' || listStatus() === 'connected') &&
+    savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
+  const anyHostUnhealthy = () =>
+    (savedHosts().length > 0 && listStatus() !== 'connected') ||
+    savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'failed');
+  const pullRefreshing = signal(false);
+  const pullKeepCaughtUp = signal(false);
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    pullKeepCaughtUp.set(allCaughtUp());
+    pullRefreshing.set(true);
+    void refreshAllInboxes().finally(() => {
+      pullRefreshing.set(false);
+      pullKeepCaughtUp.set(false);
+    });
+  };
+  const initialLoading = () =>
+    allInboxItems().length === 0 &&
+    !pullRefreshing() &&
+    (listStatus() === 'connecting' ||
+      savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'syncing'));
+  const showCaughtUp = () =>
+    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
-  const respond = async (
-    item: InboxItem,
-    answer: Record<string, unknown>,
-    kind: 'success' | 'warning',
-  ) => {
+  const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
-    const result = await respondInboxItem(item, answer);
+    const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) feedback.show({ item, index, accepted });
   };
@@ -117,11 +136,13 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
           style={{ flex: 1 }}
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
-            paddingBottom: insets().bottom + spacing.tabBarClearance,
+            paddingBottom: props.bottomPadding,
           }}
         >
           <If
@@ -130,10 +151,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <ScopePills
                 items={categoryItems()}
                 selectedId={category()}
-                onSelect={(id) => {
-                  hapticSelection();
-                  category.set(id as CategoryFilter);
-                }}
+                onSelect={selectCategory}
               />
             }
           >
@@ -141,10 +159,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <SegmentedControl
                 items={categoryItems().map((item) => ({ title: item.label }))}
                 selectedIndex={categoryItems().findIndex((item) => item.id === category())}
-                onChange={({ index }) => {
-                  hapticSelection();
-                  category.set(categoryItems()[index].id as CategoryFilter);
-                }}
+                onChange={({ index }) => selectCategory(categoryItems()[index].id)}
               />
             </View>
           </If>
@@ -152,8 +167,10 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
             hosts={savedHosts()}
             sync={hostInboxSync}
             syncErrorTitle={tr('Could not sync Pending')}
-            onRetry={refreshHostInbox}
-            showSyncProgress={allInboxItems().length > 0 || savedHosts().length > 1}
+            onRetry={(rootId) => refreshHostInbox(rootId, true)}
+            showSyncProgress={
+              !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
+            }
           />
           <If
             when={visibleItems().length > 0}
@@ -161,20 +178,26 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <If
                 when={initialLoading()}
                 else={
-                  <If when={allCaughtUp()}>
+                  <If
+                    when={showCaughtUp()}
+                    else={
+                      <If when={listStatus() === 'offline'}>
+                        <View style={{ flex: 1, justifyContent: 'center' }}>
+                          <EmptyState
+                            icon="laptop"
+                            tint="muted"
+                            title={
+                              savedHosts().length === 1
+                                ? tr('{name} is offline', { name: savedHosts()[0].hostName })
+                                : tr('Computer is offline')
+                            }
+                          />
+                        </View>
+                      </If>
+                    }
+                  >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
-                      <EmptyState
-                        icon="checkCircle"
-                        tint="success"
-                        title={tr('All caught up')}
-                        subtitle={
-                          savedHosts().length > 1
-                            ? tr(
-                                'No approvals or questions are waiting across your connected computers.',
-                              )
-                            : tr('No approvals or questions are waiting.')
-                        }
-                      />
+                      <EmptyState icon="checkCircle" tint="success" title={tr('All caught up')} />
                     </View>
                   </If>
                 }
@@ -214,15 +237,11 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
                           : undefined
                       }
                       onAllowSession={
-                        allowSession()
-                          ? () => void respond(item(), allowSession()!, 'success')
-                          : undefined
+                        allowSession() ? () => void respond(item(), allowSession()!) : undefined
                       }
                       denyLabel={deny() ? tr('Deny') : undefined}
-                      onAllow={
-                        allow() ? () => void respond(item(), allow()!.answer, 'success') : undefined
-                      }
-                      onDeny={deny() ? () => void respond(item(), deny()!, 'warning') : undefined}
+                      onAllow={allow() ? () => void respond(item(), allow()!.answer) : undefined}
+                      onDeny={deny() ? () => void respond(item(), deny()!) : undefined}
                       onPress={
                         feedback.outcome()?.item.key === item().key
                           ? undefined

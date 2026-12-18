@@ -706,15 +706,13 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
     meta
 }
 
-/// The linker arguments the app's crates declare for an iOS build of
-/// `triple`, which the generated host or runner writes into its `build.rs`.
+/// What the app's crates declare for an iOS build of `triple` (linker
+/// arguments and iOS entitlements), read once from the workspace graph.
 ///
 /// A failure is an error: a binary that links without what a crate needs
 /// fails at launch, which is harder to trace than a failed build.
-pub(crate) fn ios_linker_args(manifest: &Path, triple: &str) -> anyhow::Result<Vec<String>> {
-    let meta =
-        ModuleMeta::cached(manifest, &[triple]).map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(meta.ios_linker_args.clone())
+pub(crate) fn for_ios_build(manifest: &Path, triple: &str) -> anyhow::Result<Arc<ModuleMeta>> {
+    ModuleMeta::cached(manifest, &[triple]).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// Forgets what the crates declare: a development session that starts again

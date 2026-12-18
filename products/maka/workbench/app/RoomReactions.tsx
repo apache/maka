@@ -64,6 +64,7 @@ import {
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   radius,
   stateLayer,
   textTooltip,
@@ -539,6 +540,8 @@ export function RoomQuickReactBar(props: {
   onReact(emoji: string): void;
   onReply(): void;
   align?: 'left' | 'right';
+  timestampLabel?: () => string | null;
+  timestampTooltip?: () => string | undefined;
 }) {
   if (platform.idiom === 'terminal' || isTouchIdiom()) return null;
   const choices = () => quickReactionChoices();
@@ -559,12 +562,26 @@ export function RoomQuickReactBar(props: {
         gap: 1,
         paddingHorizontal: 5,
         paddingVertical: 3,
-        borderRadius: 999,
+        borderRadius: radius(PILL),
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
         borderColor: C.lineSoft,
       }}
     >
+      <If when={Boolean(props.timestampLabel?.())}>
+        <Text
+          tooltip={textTooltip(() => props.timestampTooltip?.())}
+          style={{
+            fontSize: fontSizes.caption,
+            color: C.muted,
+            paddingLeft: 5,
+            paddingRight: 4,
+          }}
+        >
+          {props.timestampLabel?.()}
+        </Text>
+        <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
+      </If>
       <Each of={choices()} key={(emoji) => emoji}>
         {(emoji) => (
           <ContextMenu
@@ -586,7 +603,7 @@ export function RoomQuickReactBar(props: {
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: 12,
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
@@ -638,7 +655,7 @@ export function RoomQuickReactBar(props: {
             style={{
               width: 24,
               height: 24,
-              borderRadius: 12,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -656,7 +673,7 @@ export function RoomQuickReactBar(props: {
         style={{
           width: 24,
           height: 24,
-          borderRadius: 12,
+          borderRadius: radius(PILL),
           alignItems: 'center',
           justifyContent: 'center',
         }}
@@ -822,7 +839,7 @@ function RoomReactionPill(props: {
           gap: 5,
           paddingHorizontal: 8,
           paddingVertical: 3,
-          borderRadius: 999,
+          borderRadius: radius(PILL),
           backgroundColor: mine() ? C.accent + '22' : C.surface,
           transform: [{ scale }],
         }}
@@ -1012,7 +1029,7 @@ export function RoomReactionStrip(props: {
               style={{
                 width: 24,
                 height: 22,
-                borderRadius: 999,
+                borderRadius: radius(PILL),
                 alignItems: 'center',
                 justifyContent: 'center',
                 backgroundColor: C.surface,

@@ -159,6 +159,56 @@ pub(crate) fn relative(from: &Path, to: &Path) -> String {
     }
 }
 
+/// The manifest `text` as its entries: an entry spanning several lines (an
+/// inline table or array opened on its first line) is one item, with its
+/// trimmed lines joined by spaces and its raw lines.
+fn entries(text: &str) -> Vec<(String, Vec<&str>)> {
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut depth = 0i32;
+    for l in text.lines() {
+        if depth > 0
+            && let Some((joined, raw)) = out.last_mut()
+        {
+            joined.push(' ');
+            joined.push_str(l.trim());
+            raw.push(l);
+        } else {
+            out.push((l.trim().to_owned(), vec![l]));
+        }
+        depth = (depth + open_brackets(l)).max(0);
+    }
+    out
+}
+
+/// How many more `{`/`[` than `}`/`]` the TOML `line` has outside strings
+/// and comments; table headers (`[dependencies]`) balance themselves.
+fn open_brackets(line: &str) -> i32 {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => break,
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
 /// The manifest `text` depending on `package` as `dependency` says, or
 /// `None` when it does already; an error when it takes `package` from
 /// elsewhere.
@@ -172,8 +222,8 @@ pub(crate) fn with_dependency(
     let mut features = dependency.features.clone();
     let mut default_features = true;
     let mut table = String::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, _) in entries(text) {
+        let t = t.as_str();
         if t.starts_with('[') {
             table = t.to_owned();
         }
@@ -199,8 +249,8 @@ pub(crate) fn with_dependency(
     let mut out = Vec::new();
     let mut found = false;
     let mut table = String::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, lines) in entries(text) {
+        let t = t.as_str();
         if t.starts_with('[') {
             table = t.to_owned();
         }
@@ -211,7 +261,7 @@ pub(crate) fn with_dependency(
             }
             bail!("Cargo.toml: [dependencies] already has {package} from elsewhere: `{t}`");
         }
-        out.push(l.to_owned());
+        out.extend(lines.iter().map(|l| (*l).to_owned()));
         if t == "[dependencies]" && !found {
             out.push(line.clone());
             found = true;
@@ -232,23 +282,146 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
     let mut table = String::new();
     let mut found = false;
     let mut out = Vec::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, lines) in entries(text) {
         if t.starts_with('[') {
-            table = t.to_owned();
+            table = t.clone();
         }
         if table == "[dependencies]" && t.split(['=', ' ']).next() == Some(package) {
             found = true;
             continue;
         }
-        out.push(l);
+        out.extend(lines);
     }
     found.then(|| out.join("\n") + "\n")
+}
+
+/// The manifest `text` with its requirements on `crates` (nsh's own
+/// crates) that `version` does not meet raised to `version`'s
+/// `major.minor`, in every dependency table (`[dependencies]`,
+/// `[target.'…'.dependencies]`, `[workspace.dependencies]`, dev and build),
+/// written as a string or an inline table's `version`; with what changed as
+/// `name old -> new`. `None` when nothing needs raising. A crate taken by
+/// path or Git without a version is left as it is.
+pub(crate) fn with_nsh_raised(
+    text: &str,
+    crates: &[&str],
+    version: &semver::Version,
+) -> Option<(String, Vec<String>)> {
+    let wanted = format!("{}.{}", version.major, version.minor);
+    let mut table = String::new();
+    let mut out = Vec::new();
+    let mut raised = Vec::new();
+    for (t, lines) in entries(text) {
+        if t.starts_with('[') {
+            table = t
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['[', ']'])
+                .to_owned();
+        }
+        let in_deps = table.ends_with("dependencies");
+        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let req = if !in_deps || !crates.contains(&key) {
+            None
+        } else if let Some(v) = t.split_once('=').map(|(_, v)| v.trim()) {
+            if v.starts_with('"') {
+                v.split('"').nth(1).map(str::to_owned)
+            } else {
+                toml_value(v.trim_start_matches('{'), "version")
+                    .map(|v| v.trim_matches('"').to_owned())
+            }
+        } else {
+            None
+        };
+        let stale = req
+            .as_deref()
+            .filter(|r| semver::VersionReq::parse(r).is_ok_and(|parsed| !parsed.matches(version)));
+        match stale {
+            Some(old) => {
+                let quoted = format!("\"{old}\"");
+                let mut done = false;
+                for l in lines {
+                    if !done && l.contains(&quoted) {
+                        out.push(l.replacen(&quoted, &format!("\"{wanted}\""), 1));
+                        done = true;
+                    } else {
+                        out.push(l.to_owned());
+                    }
+                }
+                if done {
+                    raised.push(format!("{key} {old} -> {wanted}"));
+                }
+            }
+            None => out.extend(lines.iter().map(|l| (*l).to_owned())),
+        }
+    }
+    if raised.is_empty() {
+        return None;
+    }
+    let mut new = out.join("\n");
+    if text.ends_with('\n') {
+        new.push('\n');
+    }
+    Some((new, raised))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsh_crates_are_raised_to_this_nsh() {
+        let version = semver::Version::new(0, 9, 0);
+        let text = "[package]\nname = \"app\"\nversion = \"0.8.0\"\n\n[dependencies]\nnsh-core = \"0.8.0\"\nnsh-icon = \"0.2.3\"\nnsh-base = { version = \"^0.8\", features = [\"a\"] }\nnsh-js = { path = \"../js\" }\n\n[target.'cfg(unix)'.dependencies]\nnsh-macros = \"0.9\"\n\n[dev-dependencies]\nnsh-testing = \"0.7\"\n";
+        let (new, raised) = with_nsh_raised(
+            text,
+            &[
+                "nsh-core",
+                "nsh-base",
+                "nsh-js",
+                "nsh-macros",
+                "nsh-testing",
+            ],
+            &version,
+        )
+        .unwrap();
+        assert!(new.contains("nsh-core = \"0.9\"\n"), "{new}");
+        assert!(new.contains("nsh-icon = \"0.2.3\""), "{new}");
+        assert!(
+            new.contains("nsh-base = { version = \"0.9\", features = [\"a\"] }"),
+            "{new}"
+        );
+        assert!(new.contains("nsh-js = { path = \"../js\" }"), "{new}");
+        assert!(new.contains("nsh-macros = \"0.9\""), "{new}");
+        assert!(new.contains("nsh-testing = \"0.9\""), "{new}");
+        // The package's own version is not a dependency.
+        assert!(
+            new.contains("version = \"0.8.0\"\n\n[dependencies]"),
+            "{new}"
+        );
+        assert_eq!(
+            raised,
+            [
+                "nsh-core 0.8.0 -> 0.9",
+                "nsh-base ^0.8 -> 0.9",
+                "nsh-testing 0.7 -> 0.9"
+            ]
+        );
+        assert!(with_nsh_raised(&new, &["nsh-core"], &version).is_none());
+    }
+
+    #[test]
+    fn workspace_dependencies_are_raised() {
+        let version = semver::Version::new(0, 9, 1);
+        let text = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8\",\n  default-features = false }\n";
+        let (new, _) = with_nsh_raised(text, &["nsh-core"], &version).unwrap();
+        assert!(
+            new.contains("nsh-core = { version = \"0.9\",\n  default-features = false }"),
+            "{new}"
+        );
+    }
 
     #[test]
     fn the_app_crate_depends_on_the_nshm() {
@@ -410,5 +583,29 @@ mod tests {
             "[package]\nname = \"app\"\n\n[dependencies]\nnsh-core = \"0.6\"\n"
         );
         assert_eq!(without_dependency(text, "acme"), None);
+    }
+
+    /// #5149: a multi-line inline table is replaced whole, keeping its
+    /// features, and the manifest stays valid TOML.
+    #[test]
+    fn a_multi_line_dependency_is_replaced_whole() {
+        let manifest = "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-extra = { version = \"0.8.1\", features = [\n\t\"speech\",\n\t\"camera\",\n\t\"photos\",\n\t\"share\",\n] }\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n";
+        let krate = Dependency {
+            place: Place::Crate {
+                version: "0.9.0".into(),
+            },
+            features: vec![],
+        };
+        let new = with_dependency(manifest, "nsh-extra", &krate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new,
+            "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-extra = { version = \"0.9.0\", features = [\"speech\", \"camera\", \"photos\", \"share\"] }\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n"
+        );
+        assert_eq!(
+            without_dependency(manifest, "nsh-extra").unwrap(),
+            "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n"
+        );
     }
 }

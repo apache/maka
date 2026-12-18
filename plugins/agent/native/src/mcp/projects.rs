@@ -389,6 +389,7 @@ pub(crate) struct Projects {
     snapshots: RwLock<Snapshots>,
     opening: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
     cleanup_failures: std::sync::Mutex<Vec<CleanupFailure>>,
+    prune_gate: tokio::sync::RwLock<()>,
     workers: TaskTracker,
     stop: CancellationToken,
 }
@@ -416,6 +417,7 @@ impl Projects {
             snapshots: RwLock::default(),
             opening: std::sync::Mutex::default(),
             cleanup_failures: std::sync::Mutex::new(Vec::new()),
+            prune_gate: tokio::sync::RwLock::new(()),
             workers,
             stop,
         }
@@ -436,6 +438,10 @@ impl Projects {
     }
     pub fn base(&self) -> Arc<Catalog> {
         self.with_tool_providers(self.base.clone())
+    }
+    pub async fn base_ready(&self) -> Arc<Catalog> {
+        self.tool_providers.wait_initial_ready().await;
+        self.base()
     }
     pub(crate) fn for_new_session(&self, catalog: &Arc<Catalog>) -> Arc<Catalog> {
         let raw = Self::strip_plugin_overlay(catalog);
@@ -708,6 +714,7 @@ impl Projects {
     }
     /// Completion reads a captured catalog without opening transports or changing admission.
     pub async fn observed(&self, workspace: Option<&Workspace>) -> Result<Arc<Catalog>, String> {
+        self.tool_providers.wait_initial_ready().await;
         let mut proposal = self.propose(workspace.cloned()).await?;
         if !self.trusted(&proposal).await? {
             proposal = self.propose(None).await?;
@@ -977,6 +984,7 @@ impl Projects {
         workspace: &Workspace,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Prepared, String> {
+        self.tool_providers.wait_initial_ready().await;
         if !super::floor_allows_mcp(floor) {
             return Ok(Prepared::Ready(self.base()));
         }
@@ -986,6 +994,7 @@ impl Projects {
         self: &Arc<Self>,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Arc<Catalog>, String> {
+        self.tool_providers.wait_initial_ready().await;
         if !super::floor_allows_mcp(floor) {
             return Ok(self.base());
         }
@@ -1309,6 +1318,10 @@ impl Projects {
             .map_err(|_| "agent_mcp_startup_unknown".to_owned())?
     }
     pub(crate) async fn prune(&self) -> Result<(), String> {
+        let _prune_guard = self.prune_gate.read().await;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
         loop {
             let mut retired = {
                 let mut snapshots = self.snapshots.write().expect("MCP snapshots");
@@ -1592,6 +1605,8 @@ impl Projects {
         self.stop.cancel();
     }
     pub async fn close(&self) -> Result<(), String> {
+        self.stop.cancel();
+        let _drain_prunes = self.prune_gate.write().await;
         let snapshots: Vec<_> = {
             let snapshots = self.snapshots.read().expect("MCP snapshots");
             snapshots

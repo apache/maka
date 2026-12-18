@@ -21,6 +21,7 @@ import { DEFAULT_ILINK_BASE_URL } from './contract.js';
 
 export const ILINK_CHANNEL_VERSION = '0.1.0';
 export const ILINK_BOT_TYPE = '3';
+export const ILINK_CONTEXT_EXPIRED_CODE = -2;
 export const ILINK_SESSION_EXPIRED_CODE = -14;
 export const ILINK_MAX_TEXT_LENGTH = 4000;
 export const ILINK_CHUNK_TARGET_LENGTH = 3800;
@@ -33,6 +34,7 @@ export const ILINK_TRUSTED_DOMAIN_SUFFIX = 'weixin.qq.com';
 
 export type IlinkErrorKind =
   | 'session_expired'
+  | 'context_expired'
   | 'api_error'
   | 'protocol'
   | 'invalid_endpoint'
@@ -439,27 +441,56 @@ export function checkIlinkResponseCode(response: unknown): Record<string, unknow
   if (!isRecord(response)) {
     throw new IlinkProtocolError('protocol', 'iLink response must be a JSON object');
   }
+  const codes: Array<{ key: 'errcode' | 'ret'; code: number }> = [];
   for (const key of ['errcode', 'ret'] as const) {
     if (key in response && response[key] !== undefined && response[key] !== null) {
       const code = response[key];
       if (typeof code !== 'number' || !Number.isInteger(code)) {
         throw new IlinkProtocolError('protocol', `invalid iLink ${key} field`);
       }
-      if (code === ILINK_SESSION_EXPIRED_CODE) {
-        throw new IlinkProtocolError('session_expired', 'iLink session expired (-14)', {
-          code,
-          retryable: false,
-        });
-      }
-      if (code !== 0) {
-        throw new IlinkProtocolError('api_error', `iLink API error (${key}=${code})`, {
-          code,
-          retryable: code < 0,
-        });
-      }
+      codes.push({ key, code });
+    }
+  }
+  for (const entry of codes) {
+    if (entry.code === ILINK_SESSION_EXPIRED_CODE) {
+      throw new IlinkProtocolError('session_expired', 'iLink session expired (-14)', {
+        code: entry.code,
+        retryable: false,
+      });
+    }
+  }
+  for (const entry of codes) {
+    if (entry.code !== 0) {
+      throw new IlinkProtocolError('api_error', `iLink API error (${entry.key}=${entry.code})`, {
+        code: entry.code,
+        retryable: entry.code < 0,
+      });
     }
   }
   return response;
+}
+
+export function checkSendMessageResponseCode(response: unknown): Record<string, unknown> {
+  try {
+    return checkIlinkResponseCode(response);
+  } catch (error) {
+    // iLink returns -2 on sendmessage when the per-chat context_token is rejected (e.g. 24h window expired or proactive quota hit); retrying the same token cannot succeed.
+    if (
+      error instanceof IlinkProtocolError &&
+      error.kind === 'api_error' &&
+      error.code === ILINK_CONTEXT_EXPIRED_CODE
+    ) {
+      throw new IlinkProtocolError(
+        'context_expired',
+        'iLink context token expired or rejected (-2)',
+        {
+          code: ILINK_CONTEXT_EXPIRED_CODE,
+          retryable: false,
+        },
+      );
+    }
+    throw error;
+  }
 }
 
 export function decodeQrCodeResponse(raw: unknown): IlinkQrCodePayload {

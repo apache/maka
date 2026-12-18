@@ -4,7 +4,7 @@
 //!
 //! `fps 120/120 frame 1.21/1.10/2.40/3.90 gap 8.33/8.33/8.40/16.70 over 0% update 0.10/… layout
 //! 0.05/… paint 1.00/… snapshot 0.40/… canvas 0.10/… drain 0.20/0.15/0.60/0.90 commits 20
-//! js 0.30/… core 0.50/… items 42 engine 3% cpu 24% rss 92.4 MB gc 2/94.1`: frames GTK
+//! js 0.30/… core 0.50/… items 42 engine 3% cpu 24% rss 92.4 MB gc 2/94.1 auto 0/0.0`: frames GTK
 //! drew in the second over the display's rate, the main thread's time per
 //! drawn frame (GTK's frame clock from `before-paint` to `after-paint`), the
 //! gaps between drawn frames (one refresh while something moves) and
@@ -144,9 +144,17 @@ impl Fps {
         }
     }
 
-    /// The engine's batches were applied in `cost`.
+    /// The engine's batches were applied in `cost`: main-thread work of its
+    /// own, unless a frame of the window measured is painting (the answer to
+    /// input and a resize's layout are applied in it), whose time already
+    /// counts it.
     pub(crate) fn drained(&self, cost: Duration) {
-        self.monitor.record_work(cost, true);
+        let own = if self.painting.get().is_some() {
+            Duration::ZERO
+        } else {
+            cost
+        };
+        self.monitor.record_work(own, true);
         self.drains.borrow_mut().push(cost);
     }
 
@@ -703,7 +711,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drains: &Stat) -> String {
     let process = &s.process;
     format!(
         "fps {:.0}/{:.0} frame {} gap {} over {:.0}% update {} layout {} paint {} snapshot {} canvas {} drain {} \
-         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} rss {} gc {}/{:.1}",
+         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} rss {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -726,6 +734,8 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drains: &Stat) -> String {
             .map_or("-".into(), |m| format!("{:.1} MB", m as f64 / 1e6)),
         s.gc.count,
         s.gc.longest.as_secs_f64() * 1e3,
+        s.gc.auto,
+        s.gc.auto_longest.as_secs_f64() * 1e3,
     )
 }
 
@@ -849,6 +859,35 @@ mod tests {
         assert_eq!(fast(WIDTH as usize - 3, 50), empty(WIDTH as usize - 3, 50));
         // Slow newest frames rise into it at the right edge.
         assert_ne!(slow(WIDTH as usize - 2, 50), empty(WIDTH as usize - 2, 50));
+    }
+
+    #[test]
+    fn a_drain_inside_a_measured_frame_counts_once() {
+        let fps = Fps::new();
+        let ms = Duration::from_millis;
+        let mut at = Instant::now();
+        let mut refresh = |fps: &Fps| {
+            at += ms(16);
+            fps.monitor.vsync(at, ms(16));
+        };
+        // Between frames, a drain is work of its own, booked to the next
+        // frame.
+        for _ in 0..8 {
+            fps.drained(ms(2));
+            refresh(&fps);
+        }
+        assert_eq!(fps.monitor.snapshot().frame.max, ms(2));
+        // Inside one (a resize's layout, the answer to input), the frame's
+        // own time counts it already ([`after_paint`]).
+        for _ in 0..8 {
+            fps.painting.set(Some(Instant::now()));
+            fps.drained(ms(3));
+            fps.painting.set(None);
+            refresh(&fps);
+        }
+        assert_eq!(fps.monitor.snapshot().frame.max, ms(2));
+        // The log's drain figures have both.
+        assert_eq!(fps.drains.borrow().len(), 16);
     }
 
     #[test]

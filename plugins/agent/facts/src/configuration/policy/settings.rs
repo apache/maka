@@ -67,12 +67,14 @@ pub struct MemoryPolicy {
 pub struct DecisionPolicy {
     pub recommend_tools: bool,
     pub recommend_skills: bool,
+    pub computer_risk: bool,
 }
 impl Default for DecisionPolicy {
     fn default() -> Self {
         Self {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     }
 }
@@ -110,6 +112,12 @@ pub enum ImageGenerationPolicy {
     Auto,
     Disabled,
     Target {
+        #[serde(
+            default,
+            rename = "hostRootId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        host_root_id: Option<String>,
         #[serde(rename = "connectionId")]
         connection_id: String,
         #[serde(rename = "modelId")]
@@ -120,6 +128,116 @@ pub enum ImageGenerationPolicy {
 impl ImageGenerationPolicy {
     pub fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
+    }
+}
+
+pub const DEFAULT_COLD_ARCHIVE_AFTER_DAYS: u32 = 14;
+pub const DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS: u32 = 90;
+pub const MAX_STORAGE_LIFECYCLE_DAYS: u32 = 3650;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StorageLifecyclePolicy")]
+pub struct StorageLifecyclePolicy {
+    #[serde(default = "default_cold_archive_after_days")]
+    pub cold_archive_after_days: Option<u32>,
+    #[serde(default = "default_archive_explicitly_archived")]
+    pub archive_explicitly_archived: bool,
+    #[serde(default = "default_prune_stale_traces_after_days")]
+    pub prune_stale_traces_after_days: Option<u32>,
+}
+
+fn default_cold_archive_after_days() -> Option<u32> {
+    Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS)
+}
+
+fn default_archive_explicitly_archived() -> bool {
+    true
+}
+
+fn default_prune_stale_traces_after_days() -> Option<u32> {
+    Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS)
+}
+
+impl Default for StorageLifecyclePolicy {
+    fn default() -> Self {
+        Self {
+            cold_archive_after_days: Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS),
+            archive_explicitly_archived: true,
+            prune_stale_traces_after_days: Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS),
+        }
+    }
+}
+
+impl StorageLifecyclePolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(days) = self.cold_archive_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.coldArchiveAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        if let Some(days) = self.prune_stale_traces_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.pruneStaleTracesAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_remote_sharing_co_located() -> bool {
+    true
+}
+
+fn default_remote_sharing_external_agents() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "RemoteModelSharingPolicy")]
+pub struct RemoteModelSharingPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_remote_sharing_co_located")]
+    pub allow_co_located: bool,
+    #[serde(default = "default_remote_sharing_external_agents")]
+    pub share_external_agents: bool,
+}
+
+impl Default for RemoteModelSharingPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_co_located: true,
+            share_external_agents: true,
+        }
+    }
+}
+
+impl RemoteModelSharingPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn allows_models(&self, co_located: bool) -> bool {
+        if co_located {
+            self.allow_co_located
+        } else {
+            self.enabled
+        }
+    }
+
+    pub fn allows_external(&self, co_located: bool) -> bool {
+        self.allows_models(co_located) && self.share_external_agents
     }
 }
 

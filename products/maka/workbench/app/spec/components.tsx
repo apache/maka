@@ -33,6 +33,7 @@ import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
+import { LinkContextMenu, MessageTextView } from '../LinkContextMenu';
 import { tr } from '../locale';
 import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
@@ -473,10 +474,12 @@ function renderMarkdown(ctx: SpecElementRenderContext): JSX.Element {
   const runtime = useSpecRuntime();
   const content = () => String(ctx.props().content ?? '');
   return (
-    <TextView
+    <MessageTextView
       markdown={content()}
       selectable
       options={{ preserveLineBreaks: true }}
+      sessionId={runtime.sessionId}
+      canOpen={Boolean(runtime.openLink)}
       onLinkPress={(e) => {
         const target = e.target;
         if (runtime.openLink && (!target || target.isLive())) {
@@ -2857,35 +2860,48 @@ function renderLink(ctx: SpecElementRenderContext): JSX.Element {
     alive = false;
   });
 
+  const open = () => {
+    if (alive && href() && runtime.openLink) {
+      void runtime.openLink(href(), () => {
+        if (!alive || !buttonRef) return false;
+        buttonRef.focus();
+        return true;
+      });
+    }
+  };
+
   return (
-    <Button
-      ref={(node) => {
-        buttonRef = node;
-      }}
-      accessibilityLabel={label()}
-      onPress={() => {
-        ctx.emit('press');
-        if (alive && href() && runtime.openLink) {
-          void runtime.openLink(href(), () => {
-            if (!alive || !buttonRef) return false;
-            buttonRef.focus();
-            return true;
-          });
-        }
-      }}
-      style={{ alignSelf: 'flex-start', paddingVertical: 2 }}
-      focusStyle={quietFocusStyle()}
-    >
-      <Text
-        style={{
-          ...secondaryTextStyle,
-          color: C.accentText,
-          textDecorationLine: 'underline',
-        }}
-      >
-        {label()}
-      </Text>
-    </Button>
+    <LinkContextMenu
+      style={{ alignSelf: 'flex-start' }}
+      url={href}
+      sessionId={runtime.sessionId}
+      onOpen={runtime.openLink ? open : undefined}
+      trigger={
+        <Button
+          ref={(node) => {
+            buttonRef = node;
+          }}
+          role="link"
+          accessibilityLabel={label()}
+          onPress={() => {
+            ctx.emit('press');
+            open();
+          }}
+          style={{ alignSelf: 'flex-start', paddingVertical: 2 }}
+          focusStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              ...secondaryTextStyle,
+              color: C.accentText,
+              textDecorationLine: 'underline',
+            }}
+          >
+            {label()}
+          </Text>
+        </Button>
+      }
+    />
   );
 }
 

@@ -190,7 +190,7 @@ function Preview(props: { sidebar: boolean; minimap: boolean; sort: SortBy; zoom
  * one that arrange a preview, group titles, disabled and destructive items; menus on the rows of a list
  * (the secondary button or a held finger, and a ⋯ button); where a popup
  * goes; a long menu that scrolls; a menu a shortcut opens. On desktops and
- * on an iPad in a regular width they are popups with cascading submenus that
+ * on a tablet in a regular width they are popups with cascading submenus that
  * grow out of their trigger, on phones sheets that slide up, whose submenus
  * take the place of their items.
  */
@@ -523,7 +523,7 @@ export function Menus() {
             disabled={menuOff}
             items={[
               { id: "", label: "Sort by", inline: true, singleSelection: true, items: (["Name", "Date", "Size"] as const).map((by) => ({ id: `sort:${by}`, label: by, checked: sort() === by })) },
-              { id: "share", label: "Share", icon: "square.and.arrow.up" },
+              { id: "share", label: "Share", subtitle: "AirDrop, Messages, Mail", icon: "square.and.arrow.up" },
               { id: "duplicate", label: "Duplicate", icon: "plus.square.on.square" },
               { id: "", label: "", inline: true, items: [{ id: "delete", label: "Delete", icon: "trash", destructive: true }] },
             ]}

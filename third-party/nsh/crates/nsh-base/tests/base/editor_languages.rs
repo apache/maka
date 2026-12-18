@@ -10,8 +10,9 @@ use std::time::Duration;
 use nsh_base::{
     diff_view,
     editor::{
-        EditorHighlighter, EditorLanguage, EditorText, EditorTextEdit, EditorToken, EditorTokens,
-        editor, register_highlighter, register_language,
+        Editor, EditorApi, EditorCompletionItem, EditorCompletionRequest, EditorHighlighter,
+        EditorLanguage, EditorText, EditorTextEdit, EditorToken, EditorTokens, editor,
+        register_highlighter, register_language,
     },
 };
 use nsh_core::{
@@ -104,6 +105,8 @@ struct HarnessProps {
     /// A diff view of the text against an empty one in place of the
     /// editor.
     diff: bool,
+    /// The editor completes every word with `done`.
+    completion: bool,
 }
 
 fn props(language: &str, text: &str) -> HarnessProps {
@@ -113,6 +116,7 @@ fn props(language: &str, text: &str) -> HarnessProps {
         register: true,
         rust_notes: false,
         diff: false,
+        completion: false,
     }
 }
 
@@ -128,6 +132,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     let value = signal(props.text.clone());
     let language = SharedString::from(props.language.clone());
+    let ed = component_ref::<Editor>();
     let shown = match props.diff {
         true => diff_view()
             .language(language)
@@ -139,6 +144,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .language(language)
             .default_value(props.text.clone())
             .on_change(move |text: &SharedString| value.set(text.to_string()))
+            .completion(props.completion)
+            .on_completion_request(move |e: &EditorCompletionRequest| {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.present_completions(e.id, vec![EditorCompletionItem::new("done")], None);
+                }
+            })
+            .component_ref(&ed)
             .size_full()
             .into_element(),
     };
@@ -215,6 +227,40 @@ fn the_apps_highlighter_colors_a_registered_language() {
     let all = screen.span_style("id:editor >> text:all").unwrap();
     assert_ne!(done.color, all.color);
     assert!(!done.italic);
+}
+
+/// Accepting a completion (`accept`) leaves the highlighter working:
+/// what is typed after it is highlighted too (#5144).
+fn highlights_after_accepting_a_completion(accept: impl FnOnce(&mut Headless)) {
+    let mut app = start(HarnessProps {
+        completion: true,
+        ..props("notes", "x")
+    });
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("ctrl+end").unwrap();
+    app.type_text("id:editor", " d").unwrap();
+    app.wait_for("text:done").unwrap();
+    accept(&mut app);
+    app.wait_for(&format!("text:Value {:?}", "x done")).unwrap();
+    app.type_text("id:editor", " note").unwrap();
+    app.wait_for(&format!("text:Value {:?}", "x done note"))
+        .unwrap();
+    see_comment(&mut app, "note");
+}
+
+#[test]
+fn highlighting_goes_on_after_enter_accepts_a_completion() {
+    highlights_after_accepting_a_completion(|app| app.press_key("enter").unwrap());
+}
+
+#[test]
+fn highlighting_goes_on_after_tab_accepts_a_completion() {
+    highlights_after_accepting_a_completion(|app| app.press_key("tab").unwrap());
+}
+
+#[test]
+fn highlighting_goes_on_after_a_click_accepts_a_completion() {
+    highlights_after_accepting_a_completion(|app| app.press("text:done").unwrap());
 }
 
 #[test]

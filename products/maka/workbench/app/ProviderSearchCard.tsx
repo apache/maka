@@ -21,7 +21,8 @@ import { computed, Text, View } from 'nsh';
 import { AnswerSourceList } from './AnswerSources';
 import { useHost } from './host';
 import { tr } from './locale';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { providerSearch } from './providerSearch';
 import {
   createToolSource,
@@ -46,6 +47,10 @@ export function ProviderSearchCard(props: {
     props.output && createToolSource(host, props.output, props.sessionId, props.through);
   const search = computed(() => providerSearch(args.json(), output?.json()));
   const error = () => args.error() || output?.error() || search().error;
+  const showLoading = delayed(
+    () => !error() && (!args.complete() || (output !== null && !output.complete())),
+    LOADING_DELAY_MS,
+  );
   return (
     <If
       when={props.original()}
@@ -66,7 +71,7 @@ export function ProviderSearchCard(props: {
               {error() || tr('Search failed')}
             </Text>
           </If>
-          <If when={!error() && (!args.complete() || (output && !output.complete()))}>
+          <If when={showLoading()}>
             <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
           </If>
           <If

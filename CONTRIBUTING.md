@@ -27,7 +27,7 @@ Project direction, governance, and major product changes belong on [dev@maka.apa
 
 ## Local development
 
-Install Rust stable, Node.js 24+ (CI uses 26), npm, `just`, `cargo-nextest`, `cargo-deny`, and Python 3. On Windows, ensure Git for Windows' `sh` is on `PATH`.
+Install Rust stable, Node.js 24+ (CI uses 26), npm, `just`, `cargo-nextest`, `cargo-deny`, and Python 3. On Windows, ensure Git for Windows' `sh` and LLVM (`clang` with `wasm32` target support and `libclang`, required for the embedded NSH Web bundle and `bindgen`) are on `PATH`.
 
 ```sh
 just setup
@@ -59,6 +59,8 @@ Use Conventional Commit PR titles and `<type>/<description>` branch names. Becau
 
 Every contribution requires a human owner accountable for its correctness, provenance, and licensing under [Apache-2.0](LICENSE). Preserve third-party notices and review [source provenance](docs/code-origin-audit.md) and the [license header policy](.github/ASF_SOURCE_HEADERS.md) when adapting external code.
 
-Disclose substantive AI assistance in the PR description (routine autocomplete, typo fixes, and translation polish do not require disclosure). Commits with material AI-authored code or prose must carry a `Generated-by: <tool>` trailer preserved through squash merge.
+Material AI-generated contributions must follow the [ASF Generative Tooling Guidance](https://www.apache.org/legal/generative-tooling.html). Disclose substantive AI assistance in the PR description (routine autocomplete, typo fixes, and translation polish do not require disclosure). Commits with material AI-authored code or prose must carry a `Generated-by: <tool>` trailer preserved through squash merge.
+
+Pending clarification of Grok's terms of use (see SpaceXSI's [Acceptable Use Policy](https://spacexsi.com/legal/acceptable-use-policy) and [Discussion #5749](https://github.com/apache/maka/discussions/5749)), please do not use Grok to generate contributions to Maka.
 
 Agents may commit and push branches. Merging into protected branches requires passing CI checks and independent human committer approval.

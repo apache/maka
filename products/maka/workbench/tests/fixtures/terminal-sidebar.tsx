@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { keymap, mount, signal, Text, View, type JSX } from 'nsh';
+import { host as fixture, keymap, mount, signal, Text, View, type JSX } from 'nsh';
 import { createResources } from '../../app/stage/resources';
 import { ResourcePane } from '../../app/stage/ResourcePane';
 import { HostProvider, type Host } from '../../app/host';
@@ -30,12 +30,14 @@ import type {
   AgentHistorySourceRead,
   HistoryTool,
   TerminalOutputEvent,
+  TerminalSize,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 const sessionId = 'workspace-session';
 const cwd = '/work/maka';
 const size = { cols: 80, rows: 24 };
+let ptySize = size;
 const makeShell = (
   cmd: string,
   initiator: ResourceUpdate['initiator'],
@@ -61,7 +63,59 @@ const makeShell = (
 });
 const running = makeShell('cargo test', 'agent', 'running', 1);
 const finished = makeShell('cargo fmt', 'agent', 'completed', 2);
-const shells = [running, finished];
+const pipe = makeShell('print log', 'agent', 'running', 3);
+pipe.result.mode = 'pipes';
+pipe.result.output = {
+  mode: 'pipes',
+  stdout: 'pipeline output',
+  stderr: '',
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  redacted: false,
+};
+const old = makeShell('historical', 'user', 'completed', 4);
+const shells = [running, finished, pipe, old];
+let nextShell = 0;
+let nextController = 0;
+let occupied = false;
+let listOffline = false;
+const starts = signal(0);
+let failStart = false;
+const phases = ['list', 'pending', 'recovery', 'start', 'receipt', 'ready'] as const;
+let delayed: (typeof phases)[number] | null = null;
+let failStop = false;
+let cleanupFailure = false;
+let gate: Promise<void> | null = null;
+let resume: (() => void) | undefined;
+const pause = (phase: typeof delayed) => {
+  delayed = phase;
+  gate = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+};
+const stopped = signal<string[]>([]);
+const page = () => ({
+  resources: [...shells],
+  total: shells.length,
+  revision: String(shells.map((s) => s.result.revision)),
+});
+let notifyList: (() => void) | undefined;
+function exit(ref: string, code: number) {
+  const index = shells.findIndex((s) => s.result.ref === ref);
+  const shell = shells[index]!;
+  const updated: ResourceUpdate = {
+    ...shell,
+    result: {
+      ...shell.result,
+      revision: shell.result.revision + 1,
+      status: code ? 'failed' : 'cancelled',
+      exitCode: code,
+    },
+  };
+  shells[index] = updated;
+  notifyList?.();
+  return updated;
+}
 const position = {
   kind: 'live',
   sequence: 1,
@@ -100,24 +154,29 @@ const recorded = JSON.stringify(completed(finished.result));
 const ViewRuntime = viewRuntimeContext.Provider;
 const runtime = { renderer: () => null } as unknown as UiRuntime<JSX.Element>;
 
-const stream = (value: unknown) => {
-  let sent = false;
-  let end: ((value: null) => void) | undefined;
+const stream = (...values: unknown[]) => {
+  let receive: ((value: unknown) => void) | undefined;
   return {
     next() {
-      if (sent)
-        return new Promise((resolve) => {
-          end = resolve;
-        });
-      sent = true;
-      return Promise.resolve(completed(value));
+      if (values.length) return Promise.resolve(completed(values.shift()));
+      return new Promise((resolve) => {
+        receive = resolve;
+      });
+    },
+    emit(value: unknown) {
+      if (receive) {
+        receive(completed(value));
+        receive = undefined;
+      } else values.push(value);
     },
     async close() {
-      end?.(null);
+      receive?.(null);
     },
   };
 };
 const received = signal('');
+let emitOutput: (dataBase64: string) => void;
+let endOutput: () => void;
 let keyboardEvents = 0;
 const error = signal('');
 const host = {
@@ -161,64 +220,156 @@ const host = {
       input.ref === finished.result.ref
     )
       return completed(finished);
+    if (service === 'terminal' && method === 'list') return completed(page());
     throw new Error(`Unexpected query ${service}.${method}`);
   },
   async subscribe(service: string, method: string, input: any) {
+    if (service === 'agent' && method === 'watchFiles') return stream();
     if (service !== 'terminal') throw new Error(`Unexpected subscription: ${service}.${method}`);
-    if (method === 'watchList') return stream({ resources: [...shells] });
+    if (method === 'watchList') {
+      fixture.post('watchList', input);
+      if (listOffline) throw new Error('Terminal list unavailable');
+      if (delayed === 'list') await gate;
+      const list = stream(page());
+      notifyList = () => list.emit(page());
+      return {
+        ...list,
+        close() {
+          fixture.post('unwatchList', input);
+          return list.close();
+        },
+      };
+    }
+    if (method === 'watch') return stream(shells.find((s) => s.result.ref === input.ref));
     if (method === 'acquire') {
-      if (shells.some((shell) => shell.result.ref === input.ref && shell.initiator === 'agent'))
-        throw new Error('Agent terminal must remain read-only');
-      return stream({ held: true, controllerId: 'controller', nextSequence: 1 });
+      fixture.post('acquire', input);
+      const shell = shells.find((shell) => shell.result.ref === input.ref);
+      if (!shell) throw new Error('Unknown terminal');
+      if (shell.initiator === 'agent') throw new Error('Agent terminal must remain read-only');
+      if (shell.result.status === 'starting') throw new Error('Terminal is not ready');
+      if (shell.result.status !== 'running') throw new Error('Active PTY is not available');
+      if (occupied) throw new Error('Terminal already has a connected controller');
+      const output = {
+        mode: 'pty' as const,
+        ...ptySize,
+        screen: '',
+        scrollback: '',
+        cursor: { x: 0, y: 0, visible: true },
+        alternateScreen: false,
+        truncated: false,
+        redacted: false,
+      };
+      const resource: ResourceUpdate = { ...shell, result: { ...shell.result, output } };
+      const controllerId = `controller-${++nextController}`;
+      return stream({ held: true, controllerId, nextSequence: 1, resource });
     }
     if (method === 'watchOutput') {
-      const event: TerminalOutputEvent = {
-        kind: input.target.ref === finished.result.ref ? 'closed' : 'pending',
-        after: input.after,
-        size,
-        initialSize: size,
-      };
-      return stream(event);
+      const events: TerminalOutputEvent[] = [];
+      const geometry = { size: ptySize, initialSize: size };
+      if (input.after === 0) {
+        events.push({ kind: 'resize', sequence: 1, ...geometry });
+        events.push({
+          kind: 'data',
+          sequence: 2,
+          ...geometry,
+          dataBase64: 'G1syNDsxSFRlcm1pbmFsIOeVjGU=',
+        });
+        events.push({ kind: 'data', sequence: 3, ...geometry, dataBase64: 'zIFvaw==' });
+      }
+      const shell = shells.find((shell) => shell.result.ref === input.target.ref);
+      const live = shell?.result.status === 'starting' || shell?.result.status === 'running';
+      events.push({
+        kind: live ? 'pending' : 'closed',
+        after: 3,
+        ...geometry,
+      });
+      const output = stream(...events);
+      let sequence = 3;
+      endOutput = () => output.emit({ kind: 'closed', after: sequence, ...geometry });
+      emitOutput = (dataBase64) =>
+        output.emit({ kind: 'data', sequence: ++sequence, ...geometry, dataBase64 });
+      return output;
     }
     throw new Error(`Unexpected subscription: ${service}.${method}`);
   },
   session() {
     return {
       sessionId,
-      pendingTerminals: async () => [],
+      async pendingTerminals() {
+        if (delayed === 'pending') await gate;
+        return delayed === 'recovery' ? [{ id: 'recover' }] : [];
+      },
+      async recoverTerminal() {
+        await gate;
+        return {
+          receipt: {
+            kind: 'recorded',
+            outcome: { kind: 'returned', result: { value: completed({}) } },
+          },
+        };
+      },
       async terminal(method: string, input: any) {
-        let value;
+        let value: unknown;
+        let cleanupError: string | undefined;
         switch (method) {
           case 'start': {
-            const shell = makeShell(
-              `shell-${shells.length - 1}`,
-              'user',
-              'running',
-              shells.length + 1,
-            );
-            shells.push(shell);
+            fixture.post('start', input);
+            starts.set(starts() + 1);
+            if (delayed === 'start') await gate;
+            if (failStart) {
+              failStart = false;
+              throw new Error('Start failed');
+            }
+            const shell = makeShell('exec "$SHELL" -l', 'user', 'running', shells.length + 1);
+            shell.result.ref = 'shell-' + ++nextShell;
+            if (delayed === 'ready') {
+              const index = shells.length;
+              shells.push({ ...shell, result: { ...shell.result, status: 'starting' } });
+              notifyList?.();
+              await gate;
+              shell.result.revision++;
+              shells[index] = shell;
+              notifyList?.();
+            } else shells.push(shell);
+            if (delayed === 'receipt') {
+              notifyList?.();
+              await gate;
+            }
             value = shell;
             break;
           }
           case 'stop': {
-            if (input.sessionId !== sessionId || input.ref !== running.result.ref)
-              throw new Error('Unexpected stop target');
-            value = {
-              applied: true,
-              resource: { ...running, result: { ...running.result, status: 'cancelled' } },
-            };
+            if (input.sessionId !== sessionId) throw new Error('Unexpected stop target');
+            if (failStop) {
+              failStop = false;
+              throw new Error('Stop failed');
+            }
+            stopped.set([...stopped(), input.ref]);
+            if (gate && !delayed) await gate;
+            value = { applied: true, resource: exit(input.ref, 0) };
+            if (cleanupFailure) {
+              cleanupError = 'Cleanup unconfirmed';
+              cleanupFailure = false;
+            }
             break;
           }
           case 'control': {
+            if (input.size) fixture.post('resize', input.size);
+            if ('input' in input || 'actions' in input) fixture.post('control', input);
             const ref = input.controller.target.ref;
-            for (const action of input.actions) {
+            if (typeof input.input === 'string') {
+              if (input.input.includes('\r'))
+                received.set(`${++keyboardEvents}: Enter reached ${ref}`);
+              if (input.input.includes('\x03')) received.set(`Interrupt reached ${ref}`);
+            }
+            for (const action of input.actions ?? []) {
               if (action.type === 'key' && action.key === 'enter')
                 received.set(`${++keyboardEvents}: Enter reached ${ref}`);
               if (action.type === 'key' && action.key === 'c' && action.modifiers?.includes('ctrl'))
                 received.set(`Interrupt reached ${ref}`);
-              if (action.type === 'paste') received.set(`Pasted into ${ref}: ${action.text}`);
+              if (action.type === 'paste' && gate && !delayed) await gate;
             }
-            value = { sequence: input.sequence };
+            value = { sequence: input.sequence, controllerId: input.controller.controllerId };
             break;
           }
           case 'release':
@@ -228,6 +379,7 @@ const host = {
             throw new Error(`Unexpected mutation: ${method}`);
         }
         return {
+          cleanupError,
           reply: {
             receipt: {
               kind: 'recorded',
@@ -241,9 +393,21 @@ const host = {
 } as unknown as Host;
 
 function Fixture() {
+  fixture.on('output', (dataBase64: string) => emitOutput(dataBase64));
+  fixture.on('end-output', () => endOutput());
+  fixture.on('occupied', (value: boolean) => {
+    occupied = value;
+  });
+  fixture.on('list-offline', (value: boolean) => {
+    listOffline = value;
+  });
+  fixture.on('resize', (value: TerminalSize) => {
+    ptySize = value;
+  });
   keymap.bind('ctrl+c', () => received.set('Workbench interrupt'), { when: 'always' });
+  const sessions = signal([sessionId]);
   const resources = createResources(host, {
-    sessions: () => [sessionId],
+    sessions,
     blocked: () => false,
     directory: () => cwd,
     report: (reason) => error.set(String(reason)),
@@ -251,6 +415,91 @@ function Fixture() {
   return (
     <HostProvider value={host}>
       <View style={{ width: '100%', height: '100%', gap: 4 }}>
+        <View style={{ flexDirection: 'row', gap: 8, flexShrink: 0 }}>
+          <View testID="open-launchpad" onPress={() => resources.openLaunchpad({ sessionId })}>
+            <Text>Launchpad</Text>
+          </View>
+          <View
+            testID="open-shells"
+            onPress={() => resources.inventory({ sessionId, kind: 'terminals' })}
+          >
+            <Text>Shells</Text>
+          </View>
+          <View
+            testID="commands"
+            onPress={() => resources.inventory({ sessionId, kind: 'agent-terminals' })}
+          >
+            <Text>Inspect</Text>
+          </View>
+          <View testID="natural" onPress={() => exit('shell-1', 7)}>
+            <Text>Exit</Text>
+          </View>
+          <View
+            testID="fail"
+            onPress={() => {
+              failStop = true;
+            }}
+          >
+            <Text>Fail</Text>
+          </View>
+          <View
+            testID="cleanup"
+            onPress={() => {
+              cleanupFailure = true;
+            }}
+          >
+            <Text>Cleanup</Text>
+          </View>
+          <View testID="pause" onPress={() => pause(null)}>
+            <Text>Pause</Text>
+          </View>
+          <View
+            testID="resume"
+            onPress={() => {
+              delayed = null;
+              resume?.();
+              gate = null;
+            }}
+          >
+            <Text>Go</Text>
+          </View>
+          <Text>{'Stopped: ' + stopped().join(',')}</Text>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 8, flexShrink: 0 }}>
+          <Text>{'Starts: ' + starts()}</Text>
+          <View testID="files" onPress={() => resources.openFiles({ sessionId })}>
+            <Text>Files</Text>
+          </View>
+          <View
+            testID="existing"
+            onPress={() => {
+              shells.push(makeShell('existing', 'user', 'running', 5));
+            }}
+          >
+            <Text>Seed</Text>
+          </View>
+          <View
+            testID="fail-start"
+            onPress={() => {
+              failStart = true;
+            }}
+          >
+            <Text>Reject</Text>
+          </View>
+          <View
+            testID="switch-session"
+            onPress={() => sessions.set(sessions()[0] === sessionId ? ['other'] : [sessionId])}
+          >
+            <Text>Switch</Text>
+          </View>
+          <Each of={phases}>
+            {(phase) => (
+              <View testID={'hold-' + phase()} onPress={() => pause(phase())}>
+                <Text>{phase()}</Text>
+              </View>
+            )}
+          </Each>
+        </View>
         <If when={!resources.shown()}>
           <ViewRuntime value={runtime}>
             <ToolCard

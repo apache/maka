@@ -32,7 +32,7 @@ use crate::{
     oauth, policy,
 };
 use maka_agent_facts::configuration::{
-    ConnectionCredentialKind, CredentialLocator, ModelOverride,
+    ConnectionCredentialKind, CredentialLocator, ModelInfo, ModelOverride,
     policy::{ChatDefaults, NetworkProxy},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -59,6 +59,8 @@ pub struct StaticConnectionExport {
     pub request_headers: Option<BTreeMap<String, String>>,
     pub enabled: Option<bool>,
     pub enabled_model_ids: Vec<String>,
+    pub models: Vec<ModelInfo>,
+    pub models_fetched_at: Option<u64>,
     pub model_overrides: Option<BTreeMap<String, ModelOverride>>,
     pub request_body_overlay: Option<Value>,
 }
@@ -175,6 +177,14 @@ pub fn read_static_bootstrap_readonly(root_dir: &Path) -> Result<StaticBootstrap
                 entry.enabled_model_ids.clone(),
             ),
         );
+        let (models, models_fetched_at) = if !entry.models.is_empty()
+            && entry.model_source.is_some()
+            && entry.models_fetched_at.is_some()
+        {
+            (entry.models, entry.models_fetched_at)
+        } else {
+            (Vec::new(), None)
+        };
         exported.push(StaticConnectionExport {
             slug: entry.slug,
             name: Some(entry.name),
@@ -184,6 +194,8 @@ pub fn read_static_bootstrap_readonly(root_dir: &Path) -> Result<StaticBootstrap
             request_headers,
             enabled: Some(entry.enabled),
             enabled_model_ids: entry.enabled_model_ids,
+            models,
+            models_fetched_at,
             model_overrides: entry.model_overrides.filter(|m| !m.is_empty()),
             request_body_overlay: entry.request_body_overlay,
         });
@@ -490,6 +502,21 @@ mod tests {
         assert!(conns.iter().any(|c| c.slug == "anthropic-disabled"));
         assert!(snapshot.settings.default_target.is_none());
 
+        // Record discovered models on the static connection and verify they are exported.
+        let crate::model_fetch::ModelFetchPreparation::Ready(prepared_fetch) = store
+            .prepare_model_fetch(&api_basis.connection_id)
+            .await
+            .unwrap()
+        else {
+            panic!("expected ModelFetchPreparation::Ready");
+        };
+        let mut discovered = ModelInfo::new("gpt-5");
+        discovered.thinking_levels = Some(vec![maka_agent_facts::execution::ThinkingLevel::High]);
+        prepared_fetch
+            .complete(vec![discovered.clone()], 1_700_000_123)
+            .await
+            .unwrap();
+
         // Now point default target at the enabled static connection with an enabled model: exported!
         let catalog_revision = store.catalog().await.unwrap().revision;
         store
@@ -510,6 +537,16 @@ mod tests {
                 model_id: "gpt-5".into(),
             })
         );
+        let openai = snapshot
+            .settings
+            .connections
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.slug == "openai-static")
+            .unwrap();
+        assert_eq!(openai.models, vec![discovered]);
+        assert_eq!(openai.models_fetched_at, Some(1_700_000_123));
 
         store.shutdown().await.unwrap();
     }

@@ -22,10 +22,22 @@ use crate::{
     store::invalid,
 };
 use maka_agent_facts::artifact::content_digest;
+use maka_agent_facts::history_snapshot::SnapshotPosition;
 use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
+
+pub(crate) const HISTORY_HEAD_SQL: &str = "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const HISTORY_ITEMS_SQL: &str = "
+        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding)
+        FROM json_each(?1) ids
+        CROSS JOIN agent_session_history h ON h.sequence=ids.value
+        JOIN agent_facts f ON f.sequence=h.sequence
+        JOIN contents b ON b.id=f.body_content_id
+        WHERE h.namespace_id=?2 AND h.sequence<=?3";
+pub(crate) const HISTORY_LATEST_RUN_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1";
+pub(crate) const RUNS_REPLAY_COVERED_REV_SQL: &str = "SELECT MAX(f.revision) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?";
 
 pub(super) fn bind_u64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("SQLite integer exceeds signed 64-bit range"))
@@ -60,20 +72,82 @@ fn scope_key(history: &HistoryNamespace) -> Result<String, StoreError> {
     }
     encode(&history.owner)
 }
-pub(super) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
+pub(crate) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.v1",
         owner,
         session,
     ))?))
 }
-pub(super) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
+pub(crate) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.fact.v1",
         previous,
         sequence,
         digest,
     ))?))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_prefix_digest(digest: &str) -> Result<[u8; 32], StoreError> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| invalid("invalid session history prefix digest"))?;
+    if hex.len() != 64 {
+        return Err(invalid("invalid session history prefix digest length"));
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])
+            .ok_or_else(|| invalid("invalid session history prefix digest hex"))?;
+        let lo = hex_nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| invalid("invalid session history prefix digest hex"))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+    match value {
+        rusqlite::types::ValueRef::Blob(bytes) if bytes.len() == 32 => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(71);
+            out.push_str("sha256:");
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            Ok(out)
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "prefix_digest".into(),
+            other.data_type(),
+        )),
+    }
+}
+
+pub(crate) fn read_prefix_digest(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+    decode_prefix_digest(row.get_ref(idx)?)
+}
+
+pub(crate) fn read_optional_prefix_digest(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        other => decode_prefix_digest(other).map(Some),
+    }
 }
 
 fn spec(
@@ -127,7 +201,7 @@ pub(super) fn run_source(
     run: RunId,
 ) -> Result<RunSource, StoreError> {
     let (spec, spec_ref) = spec(c, history, run)?;
-    let (sequence,version,bytes,digest,id):(u64,u32,Vec<u8>,String,String)=c.query_row("SELECT f.sequence,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.id FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.run=? AND f.revision=1",[run.to_string()],|r|Ok((read_u64(r,0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let (sequence,version,bytes,digest,id):(u64,u32,Vec<u8>,String,String)=c.prepare_cached("SELECT f.sequence,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.id FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.run=? AND f.revision=1")?.query_row([run.to_string()],|r|Ok((read_u64(r,0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     check_bytes(&bytes, &digest)?;
     let admission = decode_record(version, &bytes)?;
     if admission.run != run
@@ -160,7 +234,7 @@ fn run_fact_through(
     bound: u64,
 ) -> Result<Option<(u64, u64)>, StoreError> {
     let mut seek = c.prepare_cached(
-        "SELECT sequence,revision FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1",
+        "SELECT sequence,revision FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1",
     )?;
     let Some((sequence, revision)) = seek
         .query_row([run], |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)))
@@ -173,9 +247,8 @@ fn run_fact_through(
     }
     // Revisions are contiguous and their canonical sequences increase.
     // Old cuts must not scan an arbitrarily long future tail of this Run.
-    let mut point = c.prepare_cached(
-        "SELECT sequence FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? AND revision=?",
-    )?;
+    let mut point =
+        c.prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=?")?;
     let (mut low, mut high, mut selected) = (1, revision, None);
     while low <= high {
         let middle = low + (high - low) / 2;
@@ -189,39 +262,6 @@ fn run_fact_through(
     }
     Ok(selected)
 }
-fn canonical_tail(
-    c: &Connection,
-    history: &HistoryNamespace,
-    bound: u64,
-) -> Result<u64, StoreError> {
-    let mut statement = c.prepare_cached("SELECT s.run FROM agent_run_specs s JOIN agent_facts admission ON admission.run=s.run AND admission.revision=1 WHERE s.owner=? AND s.session=? AND admission.sequence<=?")?;
-    let mut rows = statement.query(params![
-        scope_key(history)?,
-        history.session,
-        bind_u64(bound)?
-    ])?;
-    let mut tail = 0;
-    while let Some(row) = rows.next()? {
-        let run: String = row.get(0)?;
-        if let Some((sequence, _)) = run_fact_through(c, &run, bound)? {
-            tail = tail.max(sequence);
-        }
-    }
-    Ok(tail)
-}
-fn validate_tail(
-    c: &Connection,
-    history: &HistoryNamespace,
-    bound: u64,
-    cached: u64,
-) -> Result<(), StoreError> {
-    if canonical_tail(c, history, bound)? != cached {
-        return Err(invalid(
-            "session history index missing canonical tail; explicit rebuild required",
-        ));
-    }
-    Ok(())
-}
 pub(crate) fn check_bytes(bytes: &[u8], digest: &str) -> Result<(), StoreError> {
     if content_digest(bytes) != digest {
         return Err(invalid("canonical history bytes corrupt"));
@@ -234,6 +274,25 @@ pub(crate) fn capture(
     before: Option<RunId>,
 ) -> Result<HistoryCut, StoreError> {
     let owner = scope_key(history)?;
+    if before.is_none()
+        && let Some((through_sequence, digest)) = c
+            .prepare_cached(
+                "SELECT tail_sequence, tail_prefix_digest
+                 FROM agent_session_archives
+                 WHERE owner=?1 AND session=?2",
+            )?
+            .query_row(params![&owner, &history.session], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
+            .optional()?
+    {
+        return Ok(HistoryCut {
+            owner: history.owner.clone(),
+            session: history.session.clone(),
+            through_sequence,
+            digest,
+        });
+    }
     let bound = if let Some(run) = before {
         spec(c, history, run)?;
         admission_sequence(c, run)?
@@ -244,15 +303,13 @@ pub(crate) fn capture(
     };
     let row: Option<(u64, String)> = match crate::namespace::find_id(c, &owner, &history.session)? {
         Some(ns_id) => c
-            .query_row(
-                "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-                params![ns_id, bind_u64(bound)?],
-                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
-            )
+            .prepare_cached(HISTORY_HEAD_SQL)?
+            .query_row(params![ns_id, bind_u64(bound)?], |r| {
+                Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?))
+            })
             .optional()?,
         None => None,
     };
-    validate_tail(c, history, bound, row.as_ref().map_or(0, |row| row.0))?;
     let (through_sequence, digest) = match row {
         Some(row) => row,
         None => (0, seed(&history.owner, &history.session)?),
@@ -264,7 +321,7 @@ pub(crate) fn capture(
         digest,
     })
 }
-fn check_cut(
+fn resolve_cut(
     c: &Connection,
     history: &HistoryNamespace,
     cut: &HistoryCut,
@@ -277,22 +334,34 @@ fn check_cut(
         return Err(invalid("foreign or invalid history cut"));
     }
     let ns_id = crate::namespace::find_id(c, &owner, &history.session)?;
-    let expected =
-        if cut.through_sequence == 0 {
-            seed(&history.owner, &history.session)?
-        } else {
-            let Some(ns_id) = ns_id else {
-                return Err(invalid(
-                    "history cut is not retained; explicit rebuild required",
-                ));
-            };
-            c.prepare_cached(
-            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-        )?
-        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    Ok((owner, ns_id))
+}
+fn check_cut(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+) -> Result<(String, Option<crate::namespace::NamespaceId>), StoreError> {
+    let (owner, ns_id) = resolve_cut(c, history, cut)?;
+    let expected = if cut.through_sequence == 0 {
+        seed(&history.owner, &history.session)?
+    } else {
+        let Some(ns_id) = ns_id else {
+            return Err(invalid(
+                "history cut is not retained; explicit rebuild required",
+            ));
         };
+        c.prepare_cached(
+            "SELECT COALESCE(
+                (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+             )",
+        )?
+        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| match r.get_ref(0)? {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            _ => read_prefix_digest(r, 0).map(Some),
+        })?
+        .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
+    };
     if cut.digest != expected {
         return Err(StoreError::EventConflict);
     }
@@ -362,7 +431,7 @@ fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
         version: r.get(4)?,
         bytes: r.get(5)?,
         digest: r.get(6)?,
-        expected: r.get(7)?,
+        expected: read_prefix_digest(r, 7)?,
         run: r.get(8)?,
         fact: r.get(9)?,
         kind: r.get(10)?,
@@ -428,7 +497,9 @@ fn decode_history_item(
     if owner != actual_owner
         || session != actual_session
         || kind != recorded.fact.kind()
-        || locator != tool_locator(&recorded).map(|value| value.0)
+        || locator
+            != maka_agent_facts::tool_call::fact_tool_use_id(recorded.run, &recorded.fact)
+                .map(|value| value.0)
     {
         return Err(invalid(
             "canonical history header kind/locator/namespace differs from its original fact",
@@ -451,41 +522,32 @@ pub(super) fn window_items(
     cut: &HistoryCut,
     sequences: &[u64],
 ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(std::collections::BTreeMap::new());
     };
-    let seed = seed(&history.owner, &history.session)?;
-    let mut statement = c.prepare_cached(
-        "
-        SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
-               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
-               ns.owner,ns.session,s.owner,s.session,
-               (SELECT p.prefix_digest FROM agent_session_history p
-                WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
-                ORDER BY p.sequence DESC LIMIT 1)
-        FROM json_each(?1) ids
-        CROSS JOIN agent_session_history h ON h.sequence=ids.value
-        JOIN agent_facts f ON f.sequence=h.sequence
-        JOIN agent_namespaces ns ON ns.id=h.namespace_id
-        JOIN agent_run_specs s ON s.run=f.run
-        JOIN contents b ON b.id=f.body_content_id
-        WHERE h.namespace_id=?2 AND h.sequence<=?3",
-    )?;
+    let mut statement = c.prepare_cached(HISTORY_ITEMS_SQL)?;
     let mut rows = statement.query(params![
         serde_json::to_string(sequences)?,
         ns_id,
         bind_u64(cut.through_sequence)?
     ])?;
     let mut items = std::collections::BTreeMap::new();
-    let mut cache = PageValidationCache::default();
     while let Some(row) = rows.next()? {
-        let prior: Option<String> = row.get(16)?;
-        let (item, _) = decode_history_item(
-            c,
-            prior.as_deref().unwrap_or(&seed),
-            history_row(row)?,
-            &mut cache,
-        )?;
+        let sequence = read_u64(row, 0)?;
+        let admission_sequence = read_u64(row, 1)?;
+        let step: Option<String> = row.get(2)?;
+        let attempt: Option<String> = row.get(3)?;
+        let version: u32 = row.get(4)?;
+        let bytes: Vec<u8> = row.get(5)?;
+        let item = HistoryItem {
+            sequence,
+            admission_sequence,
+            scope: HistoryScope {
+                step: step.map(identity).transpose()?,
+                attempt: attempt.map(identity).transpose()?,
+            },
+            recorded: decode_record(version, &bytes)?,
+        };
         items.insert(item.sequence, item);
     }
     Ok(items)
@@ -497,7 +559,7 @@ pub(super) fn page(
     after: u64,
     size: u32,
 ) -> Result<HistoryPage, StoreError> {
-    let (_, ns_id) = check_cut(c, history, cut)?;
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
     let size = limit(size)?;
     if after > cut.through_sequence {
         return Err(invalid("history cursor exceeds captured cut"));
@@ -526,11 +588,12 @@ pub(super) fn page(
         .collect::<Result<_, _>>()?;
     let more = rows.len() > size as usize;
     let prior: Option<String> = c
-        .query_row(
+        .prepare_cached(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
-            params![ns_id, bind_u64(after)?],
-            |r| r.get(0),
-        )
+        )?
+        .query_row(params![ns_id, bind_u64(after)?], |r| {
+            read_prefix_digest(r, 0)
+        })
         .optional()?;
     let mut prefix = match prior {
         Some(prior) => prior,
@@ -564,7 +627,7 @@ pub(super) fn request_preparation(
     run: RunId,
     step: StepId,
 ) -> Result<(RequestSpec, UnixMillis), StoreError> {
-    let (_, ns_id) = check_cut(c, history, cut)?;
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
     spec(c, history, run)?;
     let Some(ns_id) = ns_id else {
         return Err(invalid("request Step is outside captured source cut"));
@@ -573,7 +636,7 @@ pub(super) fn request_preparation(
         .query_row(
             "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
              WHERE namespace_id=? AND run=? AND step=?
-               AND kind IN ('step_prepared','proactive_summary_prepared') AND sequence<=?
+               AND kind IN ('step_prepared','proactive_summary_prepared') AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=?
              ORDER BY sequence LIMIT 1",
             params![
                 ns_id,
@@ -623,7 +686,7 @@ pub(super) fn validate_source_record(
             "canonical history header identity differs from its original fact",
         ));
     }
-    if admission_sequence(c, run)? != admission || fact_scope(c, record)? != *scope {
+    if admission_sequence(c, run)? != admission {
         return Err(invalid(
             "canonical history header scope differs from its original fact",
         ));
@@ -657,13 +720,29 @@ pub(super) fn validate_source_record(
                 ))
             },
         )?;
-    if owner != actual_owner
-        || session != actual_session
-        || kind != record.fact.kind()
-        || locator != tool_locator(record).map(|value| value.0)
+    if owner != actual_owner || session != actual_session {
+        return Err(invalid(
+            "canonical history namespace differs from its original fact",
+        ));
+    }
+    validate_source_fields(c, record, scope, &kind, locator.as_deref())
+}
+pub(super) fn validate_source_fields(
+    c: &Connection,
+    record: &RecordedFact,
+    scope: &HistoryScope,
+    kind: &str,
+    locator: Option<&str>,
+) -> Result<(), StoreError> {
+    if kind != record.fact.kind()
+        || locator
+            != maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact)
+                .as_ref()
+                .map(|(id, _)| id.as_str())
+        || fact_scope(c, record)? != *scope
     {
         return Err(invalid(
-            "canonical history header kind/locator/namespace differs from its original fact",
+            "canonical history header fields differ from the original fact",
         ));
     }
     Ok(())
@@ -866,7 +945,7 @@ pub(crate) fn index_new_fact(
         let ns_id = crate::namespace::ensure_id(c, owner_json, &spec_value.session_id)?;
         let previous: Option<(u64, String)> = c
             .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
-            .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+            .query_row([ns_id], |r| Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?)))
             .optional()?;
         let previous = match previous {
             Some((prior, digest)) if prior < sequence => digest,
@@ -887,7 +966,7 @@ pub(crate) fn index_new_fact(
     };
     let prefix = chain(&previous, sequence, body_digest)?;
     let scope = fact_scope_with_attempts(c, record, true, attempts, cells)?;
-    let locator = tool_locator(record);
+    let locator = maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact);
     let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
         let (value, reference) = spec(
             c,
@@ -915,7 +994,7 @@ pub(crate) fn index_new_fact(
         scope.step.map(|v| v.to_string()),
         scope.attempt.map(|v| v.to_string()),
         record.fact.kind(),
-        &prefix,
+        &encode_prefix_digest(&prefix)?[..],
         locator.as_ref().map(|value| value.0.as_str()),
         locator.as_ref().is_some_and(|value| value.1),
         false,
@@ -985,7 +1064,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
     let ns_id = crate::namespace::ensure_id(c, &owner, &session)?;
     let previous: Option<(u64, String)> = c
         .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
-        .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+        .query_row([ns_id], |r| Ok((read_u64(r, 0)?, read_prefix_digest(r, 1)?)))
         .optional()?;
     let previous = match previous {
         Some((prior, digest)) if prior < sequence => digest,
@@ -1006,7 +1085,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
     // are hashed rather than today's reserialized/redacted semantic projection.
     let prefix = chain(&previous, sequence, &digest)?;
     let scope = fact_scope(c, record)?;
-    let locator = tool_locator(record);
+    let locator = maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact);
     let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
         let (value, reference) = spec(
             c,
@@ -1034,7 +1113,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         scope.step.map(|v| v.to_string()),
         scope.attempt.map(|v| v.to_string()),
         kind,
-        prefix,
+        &encode_prefix_digest(&prefix)?[..],
         locator.as_ref().map(|value| value.0.as_str()),
         locator.as_ref().is_some_and(|value| value.1),
         false,
@@ -1150,7 +1229,36 @@ fn index_refs(
             if request.schema_version != SCHEMA_VERSION || request.step != *step {
                 return Err(invalid("original Step request schema/identity differs"));
             }
-            references.extend(request.content_refs().into_iter().cloned());
+            references.extend(request.durable_content_refs().into_iter().cloned());
+            let terminated: bool = c
+                .prepare_cached("SELECT terminal IS NOT NULL FROM agent_runs WHERE run=?1")?
+                .query_row([record.run.to_string()], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            if !terminated {
+                references.extend(request.ephemeral_prompt_refs().iter().cloned());
+            } else {
+                // Rebuilding history on a terminated Run skips already-reclaimed ephemeral
+                // FrozenPrompt chunks while still retaining any still-pinned refs (e.g. an
+                // active unconsumed proactive_summary step).
+                let run_id = record.run.to_string();
+                let mut check = c.prepare_cached(
+                    "SELECT 1 FROM agent_run_content p JOIN contents b ON b.id=p.content_id
+                     WHERE p.run=?1 AND b.content_sha256=?2 AND COALESCE(b.logical_bytes,length(b.payload))=?3",
+                )?;
+                for reference in request.ephemeral_prompt_refs() {
+                    if check
+                        .query_row(
+                            params![&run_id, &reference.digest, bind_u64(reference.bytes)?],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                    {
+                        references.push(reference.clone());
+                    }
+                }
+            }
         }
         Fact::ContextCompacted { baseline } => {
             let compacted: maka_agent_facts::context::CompactedContext =
@@ -1278,7 +1386,7 @@ fn consumed(
     cut: &HistoryCut,
     sequence: u64,
 ) -> Result<Option<ConsumedEvent>, StoreError> {
-    check_cut(c, history, cut)?;
+    resolve_cut(c, history, cut)?;
     if sequence == 0 || sequence > cut.through_sequence {
         return Err(invalid("source sequence exceeds captured history"));
     }
@@ -1549,7 +1657,7 @@ impl<'a> RunContentAtCut<'a> {
         cut: &HistoryCut,
         run: RunId,
     ) -> Result<Self, StoreError> {
-        let (owner, _) = check_cut(c, history, cut)?;
+        let (owner, _) = resolve_cut(c, history, cut)?;
         Self::new_checked(c, owner, &history.session, cut.through_sequence, run)
     }
 
@@ -1750,7 +1858,7 @@ pub(super) fn previous(
     before: Option<u64>,
     size: u32,
 ) -> Result<HistoryPage, StoreError> {
-    let (_, ns_id) = check_cut(c, history, cut)?;
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
     let size = limit(size)?;
     let bound = match before {
         Some(0) => {
@@ -1764,9 +1872,6 @@ pub(super) fn previous(
         None => cut.through_sequence,
     };
     let Some(ns_id) = ns_id else {
-        if before.is_none() {
-            validate_tail(c, history, bound, 0)?;
-        }
         return Ok(HistoryPage {
             items: vec![],
             next: None,
@@ -1775,9 +1880,6 @@ pub(super) fn previous(
     let mut positions:Vec<u64>=c.prepare_cached("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT ?")?
         .query_map(params![ns_id,bind_u64(bound)?,size+1],|row|read_u64(row,0))?
         .collect::<Result<_,_>>()?;
-    if before.is_none() {
-        validate_tail(c, history, bound, positions.first().copied().unwrap_or(0))?;
-    }
     let more = positions.len() > size as usize;
     positions.truncate(size as usize);
     let Some(&last) = positions.first() else {
@@ -1787,11 +1889,13 @@ pub(super) fn previous(
         });
     };
     let first = *positions.last().unwrap();
-    let digest = c.query_row(
-        "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-        params![ns_id, bind_u64(last)?],
-        |row| row.get(0),
-    )?;
+    let digest = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+        )?
+        .query_row(params![ns_id, bind_u64(last)?], |row| {
+            read_prefix_digest(row, 0)
+        })?;
     let selected = HistoryCut {
         through_sequence: last,
         digest,
@@ -1814,7 +1918,7 @@ pub(super) fn run_revision_through(
     run: RunId,
     through: u64,
 ) -> Result<u64, StoreError> {
-    let (owner, _) = check_cut(c, history, cut)?;
+    let (owner, _) = resolve_cut(c, history, cut)?;
     if through > cut.through_sequence {
         return Err(invalid("history cursor exceeds captured cut"));
     }
@@ -1838,13 +1942,13 @@ pub(crate) fn has_risk_adjudication(
     cut: &HistoryCut,
     run: RunId,
 ) -> Result<bool, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(false);
     };
     Ok(c.prepare_cached(
         "SELECT EXISTS (
             SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
-            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated'
+            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated' AND kind NOT IN ('cell','external_task_observed','external_effect')
               AND sequence<=?2 AND namespace_id=?3
         )",
     )?
@@ -1884,7 +1988,9 @@ pub(crate) fn capture_at(
              JOIN agent_facts admission ON admission.run=f.run AND admission.revision=1
              WHERE n.id=? AND h.sequence=? AND admission.sequence=h.admission_sequence",
         )?
-        .query_row(params![ns_id, bind_u64(through)?], |r| r.get(0))
+        .query_row(params![ns_id, bind_u64(through)?], |r| {
+            read_prefix_digest(r, 0)
+        })
         .optional()?
         .ok_or_else(|| invalid("history cut is not an exact boundary in this namespace"))?
     };
@@ -1895,12 +2001,12 @@ pub(crate) fn capture_at(
         digest,
     })
 }
-pub(crate) fn validate_cut(
+pub(crate) fn validate_cut_resolved(
     c: &Connection,
     owner: &RunOwner,
     session: &str,
     cut: &HistoryCut,
-) -> Result<(), StoreError> {
+) -> Result<(String, Option<crate::namespace::NamespaceId>), StoreError> {
     check_cut(
         c,
         &HistoryNamespace {
@@ -1909,7 +2015,14 @@ pub(crate) fn validate_cut(
         },
         cut,
     )
-    .map(|_| ())
+}
+pub(crate) fn validate_cut(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    cut: &HistoryCut,
+) -> Result<(), StoreError> {
+    validate_cut_resolved(c, owner, session, cut).map(|_| ())
 }
 pub(crate) fn sources_at(
     c: &Connection,
@@ -1960,7 +2073,7 @@ pub(super) fn item(
     sequence: u64,
 ) -> Result<Option<HistoryItem>, StoreError> {
     if sequence == 0 || sequence > cut.through_sequence {
-        check_cut(c, history, cut)?;
+        resolve_cut(c, history, cut)?;
         return Ok(None);
     }
     Ok(page(c, history, cut, sequence - 1, 1)?
@@ -1973,10 +2086,15 @@ pub(super) fn latest(
     history: &HistoryNamespace,
     cut: &HistoryCut,
 ) -> Result<Option<RunSource>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
-    let run:Option<String>=c.query_row("SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
+    let run: Option<String> = c
+        .prepare_cached(HISTORY_LATEST_RUN_SQL)?
+        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| {
+            r.get(0)
+        })
+        .optional()?;
     run.map(|run| run_source(c, history, identity(run)?))
         .transpose()
 }
@@ -1987,26 +2105,160 @@ pub(super) fn view_at(
     run: RunId,
     observe: impl FnMut(u64, &RecordedFact),
 ) -> Result<crate::fold::RunView, StoreError> {
-    check_cut(c, history, cut)?;
-    view_through(c, history, run, cut.through_sequence, observe)
+    resolve_cut(c, history, cut)?;
+    view_through(c, history, run, cut.through_sequence, None, observe)
+}
+
+pub(super) fn executor_view_at(
+    c: &Connection,
+    store_id: Option<u64>,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+    stop: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<
+    (
+        std::sync::Arc<crate::fold::RunView>,
+        std::sync::Arc<ExecutorTranscript>,
+    ),
+    StoreError,
+> {
+    resolve_cut(c, history, cut)?;
+    let owner_key = scope_key(history)?;
+    let run_str = run.to_string();
+    let owned: Option<i64> = c
+        .prepare_cached("SELECT 1 FROM agent_run_specs WHERE owner=?1 AND session=?2 AND run=?3")?
+        .query_row(params![&owner_key, &history.session, &run_str], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if owned.is_none() {
+        return Err(invalid("Run is not owned by this session namespace"));
+    }
+    let cold_load = || -> Result<
+        (std::sync::Arc<crate::fold::RunView>, std::sync::Arc<ExecutorTranscript>),
+        StoreError,
+    > {
+        #[cfg(test)]
+        super::executor_cache::record_cold_load(run);
+        let mut transcript = ExecutorTranscript::default();
+        let view = view_through(c, history, run, cut.through_sequence, stop, |sequence, record| {
+            transcript.observe(sequence, record);
+        })?;
+        Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)))
+    };
+    let Some(store_id) = store_id else {
+        return cold_load();
+    };
+    let Some((_, target_revision)) = run_fact_through(c, &run_str, cut.through_sequence)? else {
+        return cold_load();
+    };
+    let key = super::executor_cache::ExecutorRunKey {
+        store_id,
+        scope: super::executor_cache::ExecutorScope::Live {
+            owner_key,
+            session: history.session.clone(),
+        },
+        run,
+    };
+    super::executor_cache::executor_view_cache().get_or_load(key, target_revision, |prefix| {
+        if let Some((prev_revision, (prev_view, prev_transcript))) = prefix
+            && prev_revision < target_revision
+            && prev_view.revision == prev_revision
+        {
+            let mut view = (*prev_view).clone();
+            let mut transcript = (*prev_transcript).clone();
+            let mut statement = c.prepare_cached(
+                "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.sequence                  FROM agent_facts f JOIN contents b ON b.id=f.body_content_id                  WHERE f.run=?1 AND f.revision>?2 AND f.revision<=?3 ORDER BY f.revision",
+            )?;
+            let mut rows = statement.query(params![
+                &run_str,
+                bind_u64(prev_revision)?,
+                bind_u64(target_revision)?,
+            ])?;
+            let mut out_of_cut = false;
+            while let Some(row) = rows.next()? {
+                if let Some(stop) = stop {
+                    tool_stages::check_cancelled(stop)?;
+                }
+                let row_sequence = read_u64(row, 3)?;
+                if row_sequence > cut.through_sequence {
+                    out_of_cut = true;
+                    break;
+                }
+                let bytes: Vec<u8> = row.get(1)?;
+                let digest: String = row.get(2)?;
+                if content_digest(&bytes) != digest {
+                    return Err(invalid("canonical history bytes corrupt"));
+                }
+                let record = decode_record(row.get(0)?, &bytes)?;
+                view.apply(&record)?;
+                transcript.observe(row_sequence, &record);
+            }
+            if !out_of_cut && view.revision == target_revision {
+                return Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)));
+            }
+        }
+        cold_load()
+    })
+}
+
+pub(crate) const RUN_STOPPED_AT_SQL: &str =
+    "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
+     WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','risk_adjudicated')
+       AND kind NOT IN ('cell','external_task_observed','external_effect')
+       AND namespace_id=?2 AND sequence<=?3";
+
+pub(super) fn run_stopped_at(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
+    let Some(ns_id) = ns_id else {
+        return Ok(false);
+    };
+    let sequences = c
+        .prepare_cached(RUN_STOPPED_AT_SQL)?
+        .query_map(
+            params![run.to_string(), ns_id, bind_u64(cut.through_sequence)?],
+            |row| read_u64(row, 0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sequences.is_empty() {
+        return Ok(false);
+    }
+    Ok(window_items(c, history, cut, &sequences)?
+        .into_values()
+        .any(|item| {
+            matches!(
+                item.recorded.fact,
+                Fact::StopRequested { .. }
+                    | Fact::RiskAdjudicated {
+                        scope: maka_agent_facts::durable::RiskActionScope::RunCancellation,
+                        ..
+                    }
+            )
+        }))
 }
 
 pub(super) fn preview_evidence(
     c: &Connection,
     preview: &PreviewEvidence,
 ) -> Result<Vec<HistoryItem>, StoreError> {
-    let (_, ns_id) = check_cut(c, &preview.namespace, &preview.cut)?;
+    let (_, ns_id) = resolve_cut(c, &preview.namespace, &preview.cut)?;
     let Some(ns_id) = ns_id else {
         return Ok(Vec::new());
     };
     let sequences = c
         .prepare_cached(
             "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE run=?1 AND step=?2 AND kind IN ('model_observed','model_closed','model_interrupted')
+             WHERE run=?1 AND step=?2 AND kind IN ('model_observed','model_closed','model_interrupted') AND kind NOT IN ('cell','external_task_observed','external_effect')
                AND namespace_id=?3 AND attempt=?4 AND sequence<=?5
              UNION ALL
              SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
-             WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','run_terminated','risk_adjudicated')
+             WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','run_terminated','risk_adjudicated') AND kind NOT IN ('cell','external_task_observed','external_effect')
                AND namespace_id=?3 AND sequence<=?5",
         )?
         .query_map(
@@ -2038,7 +2290,7 @@ pub(super) fn recovery_failure_at(
     revision: u64,
     sequence: u64,
 ) -> Result<Option<String>, StoreError> {
-    let (owner, _) = check_cut(c, history, cut)?;
+    let (owner, _) = resolve_cut(c, history, cut)?;
     let head: Option<u64> = c
         .query_row(
             "SELECT revision FROM agent_runs WHERE run=? AND owner=? AND session=?
@@ -2056,6 +2308,7 @@ pub(super) fn recovery_failure_at(
             history,
             run,
             sequence.min(cut.through_sequence),
+            None,
             |_, _| {},
         )?
     };
@@ -2067,6 +2320,7 @@ fn view_through(
     history: &HistoryNamespace,
     run: RunId,
     through_sequence: u64,
+    stop: Option<&tokio_util::sync::CancellationToken>,
     mut observe: impl FnMut(u64, &RecordedFact),
 ) -> Result<crate::fold::RunView, StoreError> {
     let source = run_source(c, history, run)?;
@@ -2077,6 +2331,9 @@ fn view_through(
     let mut statement=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.sequence FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.run=? AND f.sequence<=? ORDER BY f.revision")?;
     let mut rows = statement.query(params![run.to_string(), bind_u64(through_sequence)?])?;
     while let Some(row) = rows.next()? {
+        if let Some(stop) = stop {
+            tool_stages::check_cancelled(stop)?;
+        }
         let bytes: Vec<u8> = row.get(1)?;
         let digest: String = row.get(2)?;
         if content_digest(&bytes) != digest {
@@ -2088,93 +2345,213 @@ fn view_through(
     }
     Ok(view)
 }
-fn tool_locator(record: &RecordedFact) -> Option<(String, bool)> {
+const LIVE_TOOL_STAGES_SQL: &str =
+    "SELECT d.run,h.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal,
+            f.schema_version,f.revision,maka_content_bytes(b.payload,b.encoding),b.content_sha256,
+            h.kind,h.tool_start,m.external_settlement
+     FROM agent_session_history h INDEXED BY agent_session_history_tool
+     CROSS JOIN agent_recall_messages d
+       ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.ordinal=0
+     LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run
+     LEFT JOIN contents b ON b.id=f.body_content_id
+     LEFT JOIN agent_history_tool_metadata m ON m.sequence=h.sequence
+     WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3 AND h.admission_sequence>?4
+       AND (h.tool_start=1 OR h.result_source=1 OR h.kind IN
+            ('model_observed','operation_observed','cell','external_effect'))
+     ORDER BY h.sequence";
+
+fn live_tool_stage(
+    row: &rusqlite::Row<'_>,
+    id: &str,
+) -> Result<
+    Option<(
+        SnapshotPosition,
+        maka_agent_facts::tool_call::ToolHistoryStage,
+    )>,
+    StoreError,
+> {
     use maka_agent_facts::{
-        cells::CellEvent, external_effects::ExternalEffectEvent, model::ModelPart,
+        external_effects::ExternalEffectEvent,
+        tool_call::{fact_tool_use_id, tool_history_stage},
     };
-    let (operation, start) = match &record.fact {
-        Fact::ModelObserved {
-            attempt,
-            part: ModelPart::ToolCall { call },
-            ..
-        } => (format!("{attempt}:{}", call.id), true),
-        Fact::ModelObserved {
-            attempt,
-            part: ModelPart::ToolResult { id, .. },
-            ..
-        } => (format!("{attempt}:{id}"), false),
-        Fact::ToolsLoaded { tool, .. }
-        | Fact::HostToolResultRecorded { tool, .. }
-        | Fact::ToolDecided { tool, .. }
-        | Fact::ToolAdmitted { tool, .. }
-        | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
-        | Fact::ApprovalConsumed { tool, .. }
-        | Fact::ToolOriginalBound { tool, .. }
-        | Fact::LocalToolReturned { tool, .. }
-        | Fact::OperationObserved { tool, .. }
-        | Fact::ToolResultAccepted { tool, .. }
-        | Fact::ApprovalRecorded { tool, .. }
-        | Fact::ApprovalRefused { tool, .. } => (crate::fold::tool_key(tool), false),
-        Fact::Cell { event } => match event {
-            CellEvent::ChildPrepared {
-                cell, operation, ..
-            } => (format!("cell:{cell}:{operation}"), true),
-            CellEvent::ChildDisplayRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::ChildRejected {
-                cell, operation, ..
-            }
-            | CellEvent::ChildApprovalRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::ChildApprovalConsumed {
-                cell, operation, ..
-            }
-            | CellEvent::ChildAdmitted {
-                cell, operation, ..
-            }
-            | CellEvent::ChildBound {
-                cell, operation, ..
-            }
-            | CellEvent::ChildResultRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::LocalChildReturned {
-                cell, operation, ..
-            }
-            | CellEvent::ChildObserved {
-                cell, operation, ..
-            } => (format!("cell:{cell}:{operation}"), false),
-            _ => return None,
-        },
-        Fact::ExternalTaskObserved { task, output, .. } => {
-            use maka_agent_facts::executor::Output;
-            match output {
-                Output::ToolStart { tool_call_id, .. } => (format!("{task}:{tool_call_id}"), true),
-                Output::ToolProgress { tool_call_id, .. }
-                | Output::ToolResult { tool_call_id, .. } => {
-                    (format!("{task}:{tool_call_id}"), false)
-                }
-                _ => return None,
-            }
+    let run: RunId = identity(row.get(0)?)?;
+    let fact: FactId = identity(row.get(3)?)?;
+    let version: u32 = row.get(6)?;
+    let revision: u64 = read_u64(row, 7)?;
+    let bytes = row
+        .get_ref(8)?
+        .as_blob()
+        .map_err(|_| invalid("canonical tool stage body is missing"))?;
+    let digest: String = row.get(9)?;
+    let kind = row
+        .get_ref(10)?
+        .as_str()
+        .map_err(|_| invalid("invalid canonical history fact kind"))?;
+    let start: bool = row.get(11)?;
+    check_bytes(bytes, &digest)?;
+    let recorded = decode_record(version, bytes)?;
+    if recorded.run != run
+        || recorded.id != fact
+        || recorded.revision != revision
+        || version != SCHEMA_VERSION
+        || recorded.schema_version != version
+        || recorded.fact.kind() != kind
+        || !fact_tool_use_id(run, &recorded.fact)
+            .is_some_and(|(actual, is_start)| actual == id && is_start == start)
+    {
+        return Err(invalid(
+            "canonical tool stage differs from its original fact",
+        ));
+    }
+    let settlement = if matches!(
+        recorded.fact,
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Returned { .. }
         }
-        Fact::ExternalEffect { event } => {
-            let key = event.key();
-            // external_effects::persist enforces descriptor.operation_id == "external:{task}:{operation}"
-            // within the same transaction, so tool_locator does not need to re-decode the descriptor.
-            (
-                format!("external:{}:{}", key.task, key.operation),
-                matches!(event, ExternalEffectEvent::Prepared { .. }),
-            )
-        }
-        _ => return None,
+    ) {
+        Some(
+            decode_external_settlement(row.get(12)?)?
+                .ok_or_else(|| invalid("canonical external return settlement is missing"))?,
+        )
+    } else {
+        None
     };
-    Some((
-        maka_agent_facts::tool_call::tool_use_id(record.run, &operation),
-        start,
-    ))
+    tool_history_stage(&recorded.fact, settlement)
+        .map(|stage| Ok((tool_position_row(row)?, stage)))
+        .transpose()
 }
+
+pub(super) fn resolve_tool_stages(
+    c: &Connection,
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    request: tool_stages::Request,
+) -> Result<tool_stages::Output, StoreError> {
+    let scope = &history.namespace;
+    crate::recall::checked_source_cut(c, &scope.owner, cut)?;
+    let Some(namespace) = crate::namespace::find_owner_id(c, &scope.owner, &scope.session)? else {
+        return Ok(request.empty());
+    };
+    let store_id = history.data.store_instance_id();
+    let mut probe = c.prepare_cached(
+        "SELECT h.run,h.kind
+         FROM agent_session_history h INDEXED BY agent_session_history_tool
+         WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3
+           AND h.admission_sequence>?4 ORDER BY h.sequence LIMIT 1",
+    )?;
+    let mut position = c.prepare_cached(
+        "SELECT h.run,h.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+         FROM agent_session_history h
+         CROSS JOIN agent_recall_messages d
+           ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.ordinal=0 AND d.run=h.run
+         WHERE h.namespace_id=?1 AND h.sequence=?2 AND h.run=?3 AND h.fact_id=?4
+           AND h.sequence<=?5 AND h.admission_sequence>?6 AND h.tool_use_id=?7",
+    )?;
+    request.resolve(
+        c,
+        LIVE_TOOL_STAGES_SQL,
+        &namespace,
+        cut.through_sequence,
+        |runs, id, bounds, stop| {
+            let key: Option<(String, String)> = probe
+                .query_row(
+                    params![namespace, id, bounds.through, bounds.admission],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((run, kind)) = key else {
+                return Ok(Some(ToolStageResolution::Resolved {
+                    call: None,
+                    winner: None,
+                }));
+            };
+            if kind != "external_task_observed" {
+                return Ok(None);
+            }
+            let run_id = identity(run.clone())?;
+            let load = || executor_view_at(c, store_id, scope, cut, run_id, Some(stop));
+            let lookup =
+                |(sequence, fact): (u64, FactId)| {
+                    let mut rows = position.query(params![
+                        namespace,
+                        bind_u64(sequence)?,
+                        run,
+                        fact.to_string(),
+                        bounds.through,
+                        bounds.admission,
+                        id
+                    ])?;
+                    tool_position_row(rows.next()?.ok_or_else(|| {
+                        invalid("executor tool stage position differs from its fact")
+                    })?)
+                };
+            tool_stages::executor_positions(runs, run_id, id, load, lookup).map(Some)
+        },
+        live_tool_stage,
+    )
+}
+
+pub(super) fn tool_position_row(row: &rusqlite::Row<'_>) -> Result<SnapshotPosition, StoreError> {
+    Ok(SnapshotPosition::Canonical {
+        run: identity(row.get(0)?)?,
+        sequence: read_u64(row, 1)?,
+        admission_sequence: read_u64(row, 2)?,
+        fact: identity(row.get(3)?)?,
+        item_index: read_u64(row, 4)?,
+        internal: row.get(5)?,
+    })
+}
+
+pub(super) struct ToolPositionWindow {
+    pub id: String,
+    pub bound: Option<(u64, u64)>,
+    pub reverse: bool,
+    pub admission: u64,
+    pub limit: u32,
+}
+
+impl ToolPositionWindow {
+    pub(super) fn query(
+        self,
+        c: &Connection,
+        from: &str,
+        order: (&str, &str),
+        source: &dyn rusqlite::ToSql,
+        through: u64,
+    ) -> Result<Vec<SnapshotPosition>, StoreError> {
+        let (major, minor) = order;
+        let (cmp, direction, default_bound) = if self.reverse {
+            ("<", "DESC", (i64::MAX as u64, i64::MAX as u64))
+        } else {
+            (">", "ASC", (0, 0))
+        };
+        let bound = self.bound.unwrap_or(default_bound);
+        let through = if self.reverse {
+            through.min(bound.0)
+        } else {
+            through
+        };
+        let mut stmt = c.prepare_cached(&format!(
+            "{from} AND {major} {cmp}= ?5 AND ({major},{minor}) {cmp} (?5,?6)
+             ORDER BY {major} {direction},{minor} {direction} LIMIT ?7"
+        ))?;
+        let mut rows = stmt.query(params![
+            source,
+            self.id,
+            bind_u64(through)?,
+            bind_u64(self.admission)?,
+            bind_u64(bound.0)?,
+            bind_u64(bound.1)?,
+            self.limit,
+        ])?;
+        let mut positions = Vec::new();
+        while let Some(row) = rows.next()? {
+            positions.push(tool_position_row(row)?);
+        }
+        Ok(positions)
+    }
+}
+
 pub(crate) fn captured_tool_call(
     c: &Connection,
     cut: &HistoryCut,
@@ -2196,7 +2573,7 @@ pub(super) fn tool_call(
     key: &ToolKey,
 ) -> Result<maka_agent_facts::model::ModelToolCall, StoreError> {
     use maka_agent_facts::model::ModelPart;
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Err(invalid(
             "original model tool call missing or ambiguous in captured cut",
         ));
@@ -2229,7 +2606,7 @@ pub(super) fn tool_position(
     cut: &HistoryCut,
     id: &str,
 ) -> Result<Option<maka_agent_facts::history::RowPosition>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
     let rows:Vec<u64>=c.prepare_cached("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND tool_use_id=? AND tool_start=1 AND sequence<=? ORDER BY sequence LIMIT 2")?.query_map(params![ns_id,id,bind_u64(cut.through_sequence)?],|r|read_u64(r,0))?.collect::<Result<_,_>>()?;
@@ -2253,7 +2630,7 @@ pub(super) fn tool_page(
     after: u64,
     size: u32,
 ) -> Result<HistoryPage, StoreError> {
-    let (_, ns_id) = check_cut(c, history, cut)?;
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
     let size = limit(size)?;
     if after > cut.through_sequence {
         return Err(invalid("tool history cursor exceeds captured cut"));
@@ -2335,7 +2712,7 @@ pub(super) fn first_message(
     history: &HistoryNamespace,
     cut: &HistoryCut,
 ) -> Result<Option<RunSource>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
     let run:Option<String>=c.query_row("SELECT run FROM agent_session_history WHERE namespace_id=? AND opening_message=1 AND sequence<=? ORDER BY sequence LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
@@ -2379,7 +2756,7 @@ pub(super) fn fact_sequence(
     run: RunId,
     fact: FactId,
 ) -> Result<Option<u64>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
     let sequence:Option<u64>=c.query_row("SELECT h.sequence FROM agent_facts f JOIN agent_session_history h ON h.sequence=f.sequence WHERE f.id=? AND f.run=? AND h.namespace_id=? AND h.sequence<=?",params![fact.to_string(),run.to_string(),ns_id,bind_u64(cut.through_sequence)?],|r|read_u64(r,0)).optional()?;
@@ -2416,7 +2793,7 @@ pub(super) fn tool_result_metadata(
     cut: &HistoryCut,
     sequence: u64,
 ) -> Result<Option<ToolResultMetadata>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(None);
     };
     let row = c
@@ -2442,12 +2819,18 @@ pub(super) fn tool_result_metadata(
             is_error,
             image,
             images,
-            external_settlement: external_settlement
-                .map(|settlement| serde_json::from_value(serde_json::Value::String(settlement)))
-                .transpose()?,
+            external_settlement: decode_external_settlement(external_settlement)?,
         })
     })
     .transpose()
+}
+
+fn decode_external_settlement(
+    settlement: Option<String>,
+) -> Result<Option<maka_agent_facts::tool_call::ToolSettlement>, StoreError> {
+    Ok(settlement
+        .map(|settlement| serde_json::from_value(serde_json::Value::String(settlement)))
+        .transpose()?)
 }
 
 pub(super) fn resolve_tool_result(
@@ -2499,8 +2882,9 @@ pub(super) fn resolve_tool_result(
             "tool result index does not reference an original retained result fact",
         ));
     }
-    let (use_id, _) = tool_locator(&item.recorded)
-        .ok_or_else(|| invalid("tool result has no original tool identity"))?;
+    let (use_id, _) =
+        maka_agent_facts::tool_call::fact_tool_use_id(item.recorded.run, &item.recorded.fact)
+            .ok_or_else(|| invalid("tool result has no original tool identity"))?;
     let starts: Vec<u64> = c
         .prepare_cached(
             "SELECT sequence FROM agent_session_history
@@ -2553,7 +2937,7 @@ pub(super) fn verify_single_run_tail(
     run: RunId,
     boundary: &HistoryCut,
 ) -> Result<bool, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(false);
     };
     if boundary.owner != history.owner
@@ -2589,7 +2973,7 @@ pub(super) fn verify_single_run_tail(
              WHERE namespace_id=? AND sequence=?",
         )?
         .query_row(params![ns_id, bind_u64(boundary.through_sequence)?], |r| {
-            r.get(0)
+            read_prefix_digest(r, 0)
         })
         .optional()?;
     Ok(digest.as_deref() == Some(boundary.digest.as_str()))
@@ -2637,7 +3021,7 @@ pub(super) fn run_order_after(
     cut: &HistoryCut,
     after_sequence: u64,
 ) -> Result<std::collections::BTreeMap<u64, (RunId, u64)>, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(std::collections::BTreeMap::new());
     };
     query_run_order(c, ns_id, after_sequence, false, cut.through_sequence)
@@ -2648,7 +3032,7 @@ pub(super) fn project_base_plan(
     history: &HistoryNamespace,
     cut: &HistoryCut,
 ) -> Result<ProjectBasePlan, StoreError> {
-    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(ProjectBasePlan {
             base: ProjectBase::None,
             order: std::collections::BTreeMap::new(),
@@ -2664,7 +3048,7 @@ pub(super) fn project_base_plan(
              FROM agent_session_history h INDEXED BY agent_session_history_kind
              JOIN agent_facts f ON f.sequence=h.sequence
              JOIN contents b ON b.id=f.body_content_id
-             WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.sequence<=?
+             WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=?
              ORDER BY h.sequence DESC LIMIT 1",
         )?
         .query_row(params![ns_id, through], |r| {
@@ -2708,7 +3092,7 @@ pub(super) fn project_base_plan(
              FROM agent_session_history h INDEXED BY agent_session_history_kind
              JOIN agent_run_specs s ON s.run=h.run
              JOIN contents c ON c.id=s.spec_content_id
-             WHERE h.namespace_id=? AND h.kind='run_admitted'
+             WHERE h.namespace_id=? AND h.kind='run_admitted' AND h.kind NOT IN ('cell','external_task_observed','external_effect')
                AND h.sequence>? AND h.sequence<=?
                AND (h.historical=1 OR json_extract(maka_content_text(c.payload,c.encoding),'$.origin.kind')!='local')
              ORDER BY h.sequence DESC LIMIT 1",
@@ -2735,7 +3119,7 @@ pub(super) fn project_base_plan(
          FROM agent_session_history h INDEXED BY agent_session_history_kind
          JOIN agent_facts f ON f.sequence=h.sequence
          JOIN contents b ON b.id=f.body_content_id
-         WHERE h.namespace_id=? AND h.kind='step_prepared'
+         WHERE h.namespace_id=? AND h.kind='step_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect')
            AND h.sequence>? AND h.sequence<=?
            AND json_array_length(maka_content_text(b.payload,b.encoding),'$.fact.adjudications')>0
          ORDER BY h.sequence DESC",
@@ -2775,7 +3159,7 @@ pub(super) fn runs_replay_batch(
     runs: &[(u64, RunId, u64)],
     byte_budget: usize,
 ) -> Result<RunReplayBatch, StoreError> {
-    let (owner, Some(ns_id)) = check_cut(c, history, cut)? else {
+    let (owner, Some(ns_id)) = resolve_cut(c, history, cut)? else {
         return Ok(RunReplayBatch {
             entries: Vec::new(),
             consumed: runs.len(),
@@ -2796,11 +3180,7 @@ pub(super) fn runs_replay_batch(
             Some(cov) if admission <= cov => {
                 let bound = cov.min(cut.through_sequence);
                 let run_str = run.to_string();
-                let mut stmt = c.prepare_cached(
-                    "SELECT MAX(f.revision) FROM agent_session_history h
-                     JOIN agent_facts f ON f.sequence=h.sequence
-                     WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?",
-                )?;
+                let mut stmt = c.prepare_cached(RUNS_REPLAY_COVERED_REV_SQL)?;
                 let rev: Option<i64> =
                     stmt.query_row(params![ns_id, run_str, bind_u64(bound)?], |row| row.get(0))?;
                 match rev {
@@ -3018,4 +3398,375 @@ pub(super) fn runs_replay_batch(
         });
     }
     Ok(RunReplayBatch { entries, consumed })
+}
+
+pub(super) fn recent_runs_before(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    before_sequence: Option<u64>,
+    limit: u32,
+) -> Result<Vec<(u64, RunId, Option<maka_agent_facts::durable::Terminal>)>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    let before = before_sequence.map(bind_u64).transpose()?;
+    let mut stmt = c.prepare_cached(
+        "SELECT h.sequence, h.run, r.terminal
+         FROM agent_session_history h INDEXED BY agent_session_history_kind
+         LEFT JOIN agent_runs r ON r.run = h.run
+         WHERE h.namespace_id = ?1
+           AND h.kind = 'run_admitted'
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?2
+           AND (?3 IS NULL OR h.sequence < ?3)
+         ORDER BY h.sequence DESC
+         LIMIT ?4",
+    )?;
+    let mut rows = stmt.query(params![ns_id, through, before, i64::from(limit)])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq = read_u64(row, 0)?;
+        let run: RunId = identity(row.get::<_, String>(1)?)?;
+        let terminal: Option<maka_agent_facts::durable::Terminal> = row
+            .get::<_, Option<String>>(2)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?;
+        out.push((seq, run, terminal));
+    }
+    Ok(out)
+}
+
+fn ensure_run_in_namespace(
+    c: &Connection,
+    ns_id: crate::namespace::NamespaceId,
+    run: RunId,
+    through: i64,
+) -> Result<bool, StoreError> {
+    c.prepare_cached(
+        "SELECT 1
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind = 'run_admitted'
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         LIMIT 1",
+    )?
+    .query_row(params![run.to_string(), ns_id, through], |_| Ok(()))
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(StoreError::from)
+}
+
+pub(super) fn run_prepared_sequences(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<Vec<u64>, StoreError> {
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT h.sequence
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind IN ('step_prepared', 'external_task_prepared')
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         ORDER BY h.sequence ASC",
+    )?;
+    let mut rows = stmt.query(params![run.to_string(), ns_id, through])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(read_u64(row, 0)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn run_last_main_model_reply(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<Option<String>, StoreError> {
+    use maka_agent_facts::{
+        accounting::Outcome,
+        durable::{Fact, ModelAttemptId, StepId},
+        model::{ModelPart, TextKind},
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(None);
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    if !ensure_run_in_namespace(c, ns_id, run, through)? {
+        return Ok(None);
+    }
+    let run_str = run.to_string();
+
+    // Resolve Main-purpose step IDs in one query so multi-step runs never incur N+1 request loads.
+    let main_steps: HashSet<StepId> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT r.step
+             FROM agent_request_specs r
+             JOIN contents c ON c.id = r.content_id
+             WHERE r.run = ?1
+               AND json_extract(maka_content_text(c.payload, c.encoding), '$.accounting.purpose') = 'main'",
+        )?;
+        let mut rows = stmt.query([&run_str])?;
+        let mut steps = HashSet::new();
+        while let Some(row) = rows.next()? {
+            steps.insert(identity(row.get::<_, String>(0)?)?);
+        }
+        steps
+    };
+    if main_steps.is_empty() {
+        return Ok(None);
+    }
+
+    let mut proactive_attempts = HashSet::<ModelAttemptId>::new();
+    let mut attempt_steps = HashMap::<ModelAttemptId, StepId>::new();
+    let mut succeeded_attempts = HashSet::<ModelAttemptId>::new();
+    let mut failed_attempts = HashSet::<ModelAttemptId>::new();
+    let mut text_by_attempt: Vec<(ModelAttemptId, Vec<String>)> = Vec::new();
+    let mut index_by_attempt = HashMap::<ModelAttemptId, usize>::new();
+
+    let mut stmt = c.prepare_cached(
+        "SELECT f.schema_version, maka_content_bytes(b.payload, b.encoding), b.content_sha256
+         FROM agent_session_history h INDEXED BY agent_session_history_run
+         JOIN agent_facts f ON f.sequence = h.sequence
+         JOIN contents b ON b.id = f.body_content_id
+         WHERE h.run = ?1
+           AND h.namespace_id = ?2
+           AND h.kind IN ('model_attempt_prepared', 'proactive_summary_prepared', 'model_observed', 'model_closed', 'model_interrupted')
+           AND h.kind NOT IN ('cell', 'external_task_observed', 'external_effect')
+           AND h.sequence <= ?3
+         ORDER BY h.sequence ASC",
+    )?;
+    let mut rows = stmt.query(params![&run_str, ns_id, through])?;
+    while let Some(row) = rows.next()? {
+        let version: u32 = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
+        let digest: String = row.get(2)?;
+        check_bytes(&bytes, &digest)?;
+        let recorded = decode_record(version, &bytes)?;
+        match recorded.fact {
+            Fact::ProactiveSummaryPrepared { attempt, .. } => {
+                proactive_attempts.insert(attempt);
+            }
+            Fact::ModelAttemptPrepared { attempt, step } => {
+                attempt_steps.insert(attempt, step);
+            }
+            Fact::ModelClosed {
+                attempt, outcome, ..
+            } => {
+                if outcome == Outcome::Success {
+                    succeeded_attempts.insert(attempt);
+                } else {
+                    failed_attempts.insert(attempt);
+                }
+            }
+            Fact::ModelInterrupted { attempt, .. } => {
+                failed_attempts.insert(attempt);
+            }
+            Fact::ModelObserved {
+                attempt,
+                part:
+                    ModelPart::Text {
+                        text_kind: TextKind::Text,
+                        text,
+                        ..
+                    },
+                ..
+            } => {
+                let rendered = text.chunks().collect::<String>();
+                let rendered = rendered.trim();
+                if !rendered.is_empty() {
+                    if let Some(&idx) = index_by_attempt.get(&attempt) {
+                        text_by_attempt[idx].1.push(rendered.to_owned());
+                    } else {
+                        let idx = text_by_attempt.len();
+                        index_by_attempt.insert(attempt, idx);
+                        text_by_attempt.push((attempt, vec![rendered.to_owned()]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Keep only the final qualifying Main attempt so multi-step runs preserve their closing answer.
+    for (attempt, parts) in text_by_attempt.into_iter().rev() {
+        if proactive_attempts.contains(&attempt)
+            || (!succeeded_attempts.contains(&attempt) && failed_attempts.contains(&attempt))
+        {
+            continue;
+        }
+        if attempt_steps
+            .get(&attempt)
+            .is_some_and(|step| main_steps.contains(step))
+        {
+            return Ok(Some(parts.join("\n\n")));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn run_last_external_reply(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+    max_tail_bytes: usize,
+) -> Result<Option<String>, StoreError> {
+    use maka_agent_facts::{
+        durable::{ExternalTaskId, Fact, Terminal},
+        executor,
+    };
+    use std::collections::HashSet;
+
+    const PAGE_LIMIT: i64 = 256;
+
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(None);
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    if !ensure_run_in_namespace(c, ns_id, run, through)? {
+        return Ok(None);
+    }
+    let run_str = run.to_string();
+
+    let mut completed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut failed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut target_key: Option<(ExternalTaskId, String)> = None;
+    let mut reversed_chunks: Vec<String> = Vec::new();
+    let mut seen_non_ws = false;
+    let mut effective_bytes = 0usize;
+    let mut leading_ws_bytes = 0usize;
+    let mut before_revision: Option<i64> = None;
+
+    let mut stmt = c.prepare_cached(
+        "SELECT f.revision, f.schema_version, maka_content_bytes(b.payload, b.encoding), b.content_sha256
+         FROM agent_facts f
+         JOIN contents b ON b.id = f.body_content_id
+         WHERE f.run = ?1
+           AND f.sequence <= ?2
+           AND (?3 IS NULL OR f.revision < ?3)
+         ORDER BY f.revision DESC
+         LIMIT ?4",
+    )?;
+
+    'pages: loop {
+        let mut rows = stmt.query(params![&run_str, through, before_revision, PAGE_LIMIT])?;
+        let mut count = 0i64;
+        let mut last_rev = None;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let rev: i64 = row.get(0)?;
+            last_rev = Some(rev);
+            let version: u32 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            let digest: String = row.get(3)?;
+            check_bytes(&bytes, &digest)?;
+            let recorded = decode_record(version, &bytes)?;
+            match recorded.fact {
+                Fact::ExternalTaskClosed {
+                    task,
+                    outcome,
+                    final_message,
+                    ..
+                } => {
+                    if outcome == Terminal::Completed {
+                        completed_tasks.insert(task);
+                        if target_key.is_none()
+                            && let Some(final_msg) = final_message
+                        {
+                            target_key = Some((task, final_msg.message_id));
+                        }
+                    } else {
+                        failed_tasks.insert(task);
+                    }
+                }
+                Fact::ExternalTaskObserved {
+                    task,
+                    output: executor::Output::OutputDelta { message_id, text },
+                    ..
+                } => {
+                    if failed_tasks.contains(&task)
+                        || (!completed_tasks.is_empty() && !completed_tasks.contains(&task))
+                    {
+                        continue;
+                    }
+                    let matches_target = match &target_key {
+                        Some((target_task, target_msg)) => {
+                            *target_task == task && *target_msg == message_id
+                        }
+                        None => {
+                            if text.trim().is_empty() {
+                                false
+                            } else {
+                                target_key = Some((task, message_id));
+                                true
+                            }
+                        }
+                    };
+                    if !matches_target {
+                        continue;
+                    }
+                    if seen_non_ws {
+                        let trimmed_start = text.trim_start();
+                        if trimmed_start.is_empty() {
+                            leading_ws_bytes = leading_ws_bytes.saturating_add(text.len());
+                        } else {
+                            let lead = text.len() - trimmed_start.len();
+                            effective_bytes = effective_bytes
+                                .saturating_add(leading_ws_bytes)
+                                .saturating_add(trimmed_start.len());
+                            leading_ws_bytes = lead;
+                        }
+                    } else {
+                        let trimmed_end = text.trim_end();
+                        if !trimmed_end.is_empty() {
+                            seen_non_ws = true;
+                            let trimmed_both = trimmed_end.trim_start();
+                            effective_bytes = trimmed_both.len();
+                            leading_ws_bytes = trimmed_end.len() - trimmed_both.len();
+                        }
+                    }
+                    reversed_chunks.push(text);
+                    if max_tail_bytes > 0 && effective_bytes > max_tail_bytes {
+                        break 'pages;
+                    }
+                }
+                Fact::ExternalTaskAdmitted { task } | Fact::ExternalTaskPrepared { task, .. }
+                    if target_key.as_ref().is_some_and(|(t, _)| *t == task)
+                        && !reversed_chunks.is_empty() =>
+                {
+                    break 'pages;
+                }
+                _ => {}
+            }
+        }
+        if count < PAGE_LIMIT {
+            break;
+        }
+        before_revision = last_rev;
+    }
+
+    if reversed_chunks.is_empty() {
+        return Ok(None);
+    }
+    reversed_chunks.reverse();
+    let joined = reversed_chunks.concat();
+    let trimmed = joined.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }

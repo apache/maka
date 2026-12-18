@@ -228,17 +228,25 @@ fn notification_objects(content: &Value) -> Result<Vec<Value>> {
 }
 
 fn knowledge_objects(content: &Value) -> Result<Vec<Vec<Value>>> {
-    let parts = user_text_parts(content)?;
+    let mut parts = user_text_parts(content)?.into_iter();
     let mut messages: Vec<Vec<Value>> = Vec::new();
     let mut in_knowledge = false;
-    for TextPart::Text { text } in parts {
+    while let Some(TextPart::Text { text }) = parts.next() {
         if text.starts_with(CELL_KNOWLEDGE) {
             messages.push(text_objects(&text)?);
             in_knowledge = true;
         } else if text.starts_with(CELL_OBSERVATION) {
             in_knowledge = false;
         } else if in_knowledge {
-            messages.last_mut().unwrap().extend(text_objects(&text)?);
+            let knowledge = messages.last_mut().unwrap();
+            if text == "Child tool reported an error:" {
+                assert_eq!(knowledge.last().unwrap()["isError"], true);
+                let TextPart::Text { text } = parts.next().ok_or("missing child tool error")?;
+                assert!(text.contains("Tab is not attached"), "{text}");
+                knowledge.push(Value::String(text));
+            } else {
+                knowledge.extend(text_objects(&text)?);
+            }
         }
     }
     Ok(messages)
@@ -451,9 +459,8 @@ fn cell_wire_rejects_unknown_parts_and_does_not_search_child_input_for_markers()
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    DiscoverComputer,
-    ResetComputer,
-    DeniedComputerEvaluation,
+    ListTabs,
+    MissingTab,
     Baseline,
     Draft,
     Interrupted,
@@ -609,31 +616,20 @@ impl Model {
             return plan_text("auxiliary complete");
         }
         let tools = body["tools"].as_array().unwrap();
-        if self.step == Step::DiscoverComputer && self.pending.is_empty() {
-            let search = tools
-                .iter()
-                .find(|tool| tool["function"]["name"] == "tool_search")
-                .expect("Code Mode with tool discovery must advertise top-level tool_search");
-            let inventory = search["function"]["description"]
-                .as_str()
-                .unwrap_or_default();
-            for name in ["cua_repl", "cua_reset"] {
-                assert!(
-                    !tools.iter().any(|tool| tool["function"]["name"] == name),
-                    "Code Mode with tool discovery must defer {name} until searched"
-                );
-                assert!(
-                    inventory.contains(name),
-                    "Code Mode tool_search inventory must list {name}: {inventory}"
-                );
-            }
-        } else {
-            for name in ["cua_repl", "cua_reset"] {
-                assert!(
-                    tools.iter().any(|tool| tool["function"]["name"] == name),
-                    "Code Mode with tool discovery must advertise {name} as a direct tool after discovery"
-                );
-            }
+        let exec = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "exec")
+            .unwrap();
+        let inventory = exec["function"]["description"].as_str().unwrap();
+        for name in ["Desktop", "Browser", "Shell"] {
+            assert!(
+                !tools.iter().any(|tool| tool["function"]["name"] == name),
+                "Code Mode must keep {name} out of top-level tools"
+            );
+            assert!(
+                inventory.contains(name),
+                "exec must list {name}: {inventory}"
+            );
         }
         for (name, field) in [("exec", "code"), ("wait", "cell_id")] {
             let tool = tools
@@ -691,10 +687,9 @@ impl Model {
             self.step = Step::Report;
             return self.wait(self.draft.clone().unwrap());
         }
-        if self.step == Step::DiscoverComputer && self.pending.is_empty() {
-            return self.tool(
-                "tool_search",
-                json!({"query": "cua_repl cua_reset", "limit": 2}),
+        if self.step == Step::ListTabs && self.pending.is_empty() {
+            return self.exec(
+                r#"text(await tools.Browser({"steps":[{"op":"tabs"}],"observe":"none"}))"#.into(),
             );
         }
         assert_ne!(
@@ -706,45 +701,41 @@ impl Model {
             .iter()
             .find(|message| message["role"] == "tool" && message["tool_call_id"] == self.pending)
             .expect("actual result of the exact previous call");
-        if self.step == Step::DiscoverComputer {
-            let activated = output["content"].to_string();
-            for name in ["cua_repl", "cua_reset"] {
-                assert!(
-                    activated.contains(name),
-                    "tool_search must activate {name}: {output}"
-                );
-            }
-            self.step = Step::ResetComputer;
-            return self.tool("cua_reset", json!({}));
-        }
-        if self.step == Step::ResetComputer {
-            assert!(
-                output["content"]
-                    .to_string()
-                    .contains("Computer Use REPL reset. Bind targets again."),
-                "model must receive the saved CUA output: {output}"
-            );
-            self.step = Step::DeniedComputerEvaluation;
-            return self.tool(
-                "cua_repl",
-                json!({"code":"await cua.listWindows({emit: false})"}),
-            );
-        }
-        if self.step == Step::DeniedComputerEvaluation {
-            assert!(
-                output["content"]
-                    .to_string()
-                    .contains("desktop and browser resources cannot prove compatibility with the caller's sandbox floor"),
-                "model must receive the original CUA error: {output}"
-            );
-            self.step = Step::Baseline;
-            return self.exec(self.baseline_code.clone());
-        }
         let values = tool_objects(&output["content"])
             .unwrap_or_else(|error| panic!("{error}; actual tool result: {output}"));
         let (summary, cell) = cell_observation(&values)
             .unwrap_or_else(|error| panic!("{error}; actual tool result: {output}"));
         match self.step {
+            Step::ListTabs => {
+                assert_eq!(summary["state"], "completed", "{output}");
+                let tabs = values
+                    .iter()
+                    .find(|value| value["executed"] == 1)
+                    .unwrap_or_else(|| panic!("missing Browser result: {output}"));
+                assert!(tabs["results"][0].is_array(), "{output}");
+                assert!(tabs["frame"].is_null());
+                self.step = Step::MissingTab;
+                self.exec(
+                    r#"text(await tools.Browser({"target":"never-attached","observe":"none"}))"#
+                        .into(),
+                )
+            }
+            Step::MissingTab => {
+                assert_eq!(summary["state"], "interrupted", "{output}");
+                let failure: Value =
+                    serde_json::from_str(summary["diagnostic"].as_str().unwrap()).unwrap();
+                assert_eq!(failure["ok"], false);
+                assert_eq!(failure["toolCalls"], json!([{"index":1,"name":"Browser"}]));
+                assert!(
+                    failure["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Tab is not attached"),
+                    "{failure}"
+                );
+                self.step = Step::Baseline;
+                self.exec(self.baseline_code.clone())
+            }
             Step::Baseline => {
                 if let Some(original) = &self.baseline {
                     assert_eq!(&cell, original);
@@ -1120,12 +1111,18 @@ async fn case(
     .await?;
     assert_eq!(saved["kind"], "saved");
     let created = mutate(&clients[0], "agent", "create", json!({
-        "title":"CodeMode canonical store and cold Root","automaticTitle":false,"labels":[],"tools":["Shell","cua_repl","cua_reset"],
+        "title":"CodeMode canonical store and cold Root","automaticTitle":false,"labels":[],"tools":["Shell","Desktop","Browser"],
         "workspace":{"kind":"directory","path":sandbox.workspace},
         "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}
     }), Attachments::new()).await?;
     assert_eq!(created["kind"], "created");
     let session = created["session"]["id"].as_str().unwrap();
+    let session_info = &created["session"];
+    assert_eq!(
+        session_info["hostCapabilities"],
+        json!({"desktop":true,"browser":true}),
+        "{session_info}"
+    );
     let nonce = model.lock().unwrap().nonce.clone();
     let sent = mutate(&clients[0], "agent", "send", json!({"sessionId":session,"message":format!("Run the CodeMode durability scenario {nonce}."),"delivery":"queue"}), Attachments::new()).await?;
     assert_eq!(sent["kind"], "queued");
@@ -1320,7 +1317,7 @@ async fn case(
         "known successful original result: {child_reply:?}"
     );
     let child_result = one_event(&before, &run, &draft, "child_result_recorded");
-    one_event(&before, &run, &draft, "child_admitted");
+    let child_admission = one_event(&before, &run, &draft, "child_admitted");
     let prepared = one_event(&before, &run, &draft, "child_prepared");
     assert_eq!(
         prepared["item"]["recorded"]["fact"]["event"]["name"],
@@ -1514,7 +1511,14 @@ async fn case(
     );
     let interrupted = one_event(&after, &run, &draft, "interrupted");
     one_event(&after, &run, &draft, "started");
-    one_event(&after, &run, &draft, "child_admitted");
+    assert_eq!(
+        one_event(&after, &run, &draft, "child_admitted"),
+        child_admission
+    );
+    assert!(
+        event_rows(&after, &run, &draft, "child_rejected").is_empty(),
+        "a known admitted Shell must not be treated as a prepared child"
+    );
     assert!(event_rows(&after, &run, &draft, "completed").is_empty());
     assert!(event_rows(&after, &run, &draft, "result_accepted").is_empty());
     assert!(event_rows(&after, &run, &draft, "session_value_published").is_empty());
@@ -1652,7 +1656,7 @@ async fn cold_root(language: CodeLanguage) {
         draft_code,
         read_code,
         nonce,
-        step: Step::DiscoverComputer,
+        step: Step::ListTabs,
         serial: 0,
         pending: String::new(),
         baseline: None,
@@ -1732,4 +1736,362 @@ async fn cold_root(language: CodeLanguage) {
         Ok(Err(error)) => panic!("bounded CodeMode cold Root: {error}; cleanup={cleanup:?}"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn run_active_js_cell_host_quit_scenario(
+    sandbox: Sandbox,
+    server: maka_mock_ai::MockAiServer,
+    label: &'static str,
+    session_title: &str,
+    prompt: &str,
+    mut active_rx: mpsc::UnboundedReceiver<Value>,
+    shell_started: Option<std::path::PathBuf>,
+) {
+    let base_url = server.base_url();
+    let mut hosts = Vec::new();
+    let mut clients = Vec::new();
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+        let connection = {
+            let root = sandbox.root.clone();
+            let owner = tokio::task::spawn_blocking(move || {
+                RootOwner::create(&root, &RootNamespaces::for_current_account()?)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            let store = ConfigurationStore::for_root(Arc::new(owner))
+                .await
+                .map_err(|error| error.to_string())?;
+            let created = store
+                .create_connection(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": 0,
+                        "connection": {
+                            "slug": "codemode-quit",
+                            "name": "CodeMode Quit",
+                            "provider": {
+                                "packageId": "maka.providers",
+                                "entryId": "maka.providers",
+                                "scope": "profile",
+                                "name": "openai-compatible"
+                            },
+                            "configuration": {"baseUrl": base_url},
+                            "enabled": true,
+                            "enabledModelIds": ["gpt-4.1"],
+                            "modelOverrides": {
+                                "gpt-4.1": {
+                                    "codeMode": true,
+                                    "codeModeLanguage": CodeLanguage::JavaScript,
+                                    "apiProtocol": "openai-chat-completions"
+                                }
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await;
+            let closed = store.shutdown().await;
+            let created = created.map_err(|error| error.to_string())?;
+            closed.map_err(|error| error.to_string())?;
+            match created {
+                CatalogMutationResult::Committed {
+                    connection: Some(basis),
+                    ..
+                } => basis.connection_id,
+                other => return Err(format!("fixture connection was not committed: {other:?}")),
+            }
+        };
+
+        hosts.push(Host::spawn(&sandbox)?);
+        let (first, address) = phase_within(
+            COLD_HOST_STARTUP_TIMEOUT,
+            "first Host ready",
+            hosts[0].ready(),
+        )
+        .await?;
+        let epoch = first.epoch();
+        clients.push(Client::new(
+            first,
+            phase("client Journal", Journal::open(&sandbox.journal)).await?,
+            "receipts".into(),
+        )?);
+        let detail = phase(
+            "credential target",
+            clients[0].query(
+                "settings",
+                "connection",
+                json!({"connectionId": connection}),
+            ),
+        )
+        .await?;
+        assert_eq!(detail["kind"], "ready");
+        let secret: Arc<dyn ReadResource> = Arc::new(FixtureKey);
+        let saved = mutate(
+            &clients[0],
+            "settings",
+            "saveCredential",
+            json!({"expected": detail["target"], "expectedCredential": null}),
+            Attachments::from([("secret".into(), secret)]),
+        )
+        .await?;
+        assert_eq!(saved["kind"], "saved");
+        let created = mutate(
+            &clients[0],
+            "agent",
+            "create",
+            json!({
+                "title": session_title,
+                "automaticTitle": false,
+                "labels": [],
+                "tools": ["Shell"],
+                "workspace": {"kind": "directory", "path": sandbox.workspace},
+                "backend": {
+                    "kind": "model",
+                    "connectionId": connection,
+                    "modelId": "gpt-4.1",
+                    "thinkingLevel": null
+                }
+            }),
+            Attachments::new(),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created");
+        let session = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = mutate(
+            &clients[0],
+            "agent",
+            "send",
+            json!({"sessionId": session, "message": prompt, "delivery": "queue"}),
+            Attachments::new(),
+        )
+        .await?;
+        assert_eq!(sent["kind"], "queued");
+
+        if let Some(flag_path) = shell_started {
+            phase("wait for nested Shell subprocess to start", async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while !flag_path.exists() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(
+                            "nested Shell subprocess did not create shell_started.flag".into()
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), String>(())
+            })
+            .await?;
+        }
+        let cell_id = phase("wait for active JS cell", async {
+            active_rx
+                .recv()
+                .await
+                .ok_or_else(|| "mock AI channel closed before cell became active".to_owned())
+        })
+        .await?;
+        let waiting = phase(
+            "public Waiting Cell before graceful Host quit",
+            execution(
+                &clients[0],
+                &session,
+                &json!({"kind": "message", "messageId": sent["messageId"]}),
+                Some(&cell_id),
+                None,
+            ),
+        )
+        .await?;
+        assert_eq!(waiting["state"]["kind"], "waiting");
+
+        phase("close first client", clients[0].close()).await?;
+        let mut control = phase(
+            "connect Host control client for graceful quit",
+            HostClient::connect(&address, Some(epoch)),
+        )
+        .await?;
+        phase("graceful Host quit", hosts[0].quit(&mut control)).await?;
+
+        // A second Host must immediately open the same Root with zero residual lock.
+        hosts.push(Host::spawn(&sandbox)?);
+        let (mut second, _) = phase_within(
+            COLD_HOST_STARTUP_TIMEOUT,
+            "second Host ready on cleanly released Root",
+            hosts[1].ready(),
+        )
+        .await?;
+        phase("graceful second Host quit", hosts[1].quit(&mut second)).await?;
+        Ok::<(), String>(())
+    }))
+    .catch_unwind()
+    .await;
+
+    let mut cleanup = Vec::new();
+    for client in &clients {
+        if let Err(error) = phase("owned client cleanup", client.close()).await {
+            cleanup.push(error);
+        }
+    }
+    for process in &mut hosts {
+        if let Err(error) = phase("owned Host cleanup", process.cleanup()).await {
+            cleanup.push(error);
+        }
+    }
+    let panics = server.shutdown_taking_panics().await;
+    if !panics.is_empty() {
+        cleanup.push(format!("model handler panics: {}", panics.join("; ")));
+    }
+    match outcome {
+        Ok(Ok(Ok(()))) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+        Ok(Ok(Err(error))) => panic!("{label}: {error}; cleanup={cleanup:?}"),
+        Ok(Err(error)) => panic!("bounded {label}: {error}; cleanup={cleanup:?}"),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn javascript_cell_active_during_host_shutdown_closes_cleanly_without_root_lock() {
+    let sandbox = Sandbox::new()
+        .await
+        .expect("owned HOME, Root, workspace and external Journal");
+    let (active_tx, active_rx) = mpsc::unbounded_channel::<Value>();
+    let serial = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cell_code = "text({stage:'active'}); await yield_control(); await new Promise(resolve=>setTimeout(resolve,600000));".to_owned();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            assert_eq!(request.protocol, Protocol::OpenaiChatCompletions);
+            let Some(tool) = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == maka_mock_ai::NormalizedRole::Tool)
+            else {
+                let id = format!(
+                    "call_{}",
+                    serial.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                );
+                return TurnPlan::new()
+                    .with_response_id("active-cell-start")
+                    .push_tool_call(
+                        id,
+                        "exec",
+                        json!({"code": cell_code, "yield_time_ms": 5000}),
+                    )
+                    .with_usage(Usage::new(100, 10))
+                    .finish(FinishReason::ToolCalls);
+            };
+            let values = tool_objects(&Value::String(tool.text.clone()))
+                .unwrap_or_else(|error| panic!("{error}; tool={}", tool.text));
+            let (summary, cell) = cell_observation(&values)
+                .unwrap_or_else(|error| panic!("{error}; tool={}", tool.text));
+            assert_eq!(summary["state"], "running", "JS cell must still be running");
+            if values.iter().any(|value| value["stage"] == "active") {
+                let _ = active_tx.send(cell);
+                return plan_text("Waiting on active JS cell.");
+            }
+            let id = format!(
+                "call_{}",
+                serial.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+            );
+            TurnPlan::new()
+                .with_response_id("active-cell-wait")
+                .push_tool_call(id, "wait", json!({"cell_id": cell, "yield_time_ms": 5000}))
+                .with_usage(Usage::new(100, 10))
+                .finish(FinishReason::ToolCalls)
+        })
+        .start()
+        .await
+        .expect("start mock AI server");
+
+    run_active_js_cell_host_quit_scenario(
+        sandbox,
+        server,
+        "active JS Cell shutdown",
+        "Active JS Cell clean shutdown",
+        "Start an active JS cell.",
+        active_rx,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn javascript_cell_with_cancelling_shell_child_closes_cleanly_on_host_quit_without_root_lock()
+{
+    let sandbox = Sandbox::new()
+        .await
+        .expect("owned HOME, Root, workspace and external Journal");
+    let flag_path = sandbox.workspace.join("shell_started.flag");
+    let script_path = sandbox.workspace.join("delayed_exit.py");
+    tokio::fs::write(
+        &script_path,
+        concat!(
+            "import pathlib, signal, time\n",
+            "stopped = False\n",
+            "def stop(*_):\n",
+            "    global stopped\n",
+            "    stopped = True\n",
+            "signal.signal(signal.SIGTERM, stop)\n",
+            "pathlib.Path('shell_started.flag').write_text('started')\n",
+            "while not stopped:\n",
+            "    time.sleep(0.05)\n",
+            "time.sleep(0.7)\n",
+        ),
+    )
+    .await
+    .expect("write delayed_exit.py");
+    let cell_code = "const child = await tools.Shell({command: 'python3 delayed_exit.py', title: 'Delayed-exit Shell child', login: false, timeout_ms: 30000}); text({stage: 'done', child});".to_owned();
+    let (active_tx, active_rx) = mpsc::unbounded_channel();
+    let serial = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            assert_eq!(request.protocol, Protocol::OpenaiChatCompletions);
+            let Some(tool) = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == maka_mock_ai::NormalizedRole::Tool)
+            else {
+                let id = format!(
+                    "call_{}",
+                    serial.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                );
+                return TurnPlan::new()
+                    .with_response_id("shell-cell-start")
+                    .push_tool_call(id, "exec", json!({"code": cell_code, "yield_time_ms": 500}))
+                    .with_usage(Usage::new(100, 10))
+                    .finish(FinishReason::ToolCalls);
+            };
+            let values = tool_objects(&Value::String(tool.text.clone()))
+                .unwrap_or_else(|error| panic!("{error}; tool={}", tool.text));
+            let (summary, cell) = cell_observation(&values)
+                .unwrap_or_else(|error| panic!("{error}; tool={}", tool.text));
+            assert_eq!(
+                summary["state"], "running",
+                "JS cell with active Shell child must still be running: {}",
+                tool.text
+            );
+            active_tx.send(cell).expect("Host quit observer active");
+            plan_text("Waiting on active JS cell with nested Shell.")
+        })
+        .start()
+        .await
+        .expect("start mock AI server");
+
+    run_active_js_cell_host_quit_scenario(
+        sandbox,
+        server,
+        "active JS Cell + Shell shutdown",
+        "Active JS Cell with Shell child clean shutdown",
+        "Start an active JS cell with a Shell child.",
+        active_rx,
+        Some(flag_path),
+    )
+    .await;
 }

@@ -107,10 +107,9 @@ pub(crate) extern "C" fn nsh_browser_test_mouse_events() -> u32 {
     Value::array(events).unwrap().into_raw()
 }
 
-/// Both file-drop variants keep the same public shape as the native JS host.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_file_drop_events() -> u32 {
-    use nsh_core::EventPayload;
+    use nsh_core::{EventPayload, FileContents};
 
     use super::{bindings::Bindings, events, values::Value};
     let host = Bindings::new();
@@ -118,12 +117,25 @@ pub(crate) extern "C" fn nsh_browser_test_file_drop_events() -> u32 {
         "file:///tmp/hello.txt".to_owned(),
         "file:///tmp/world.txt".to_owned(),
     ];
+    let contents_with_links = FileContents::new(
+        Vec::new(),
+        vec!["image/png".to_owned()],
+        Some(Point::new(Points(12.0), Points(34.0))),
+    )
+    .with_uris(vec!["file:///tmp/notes.pdf".to_owned()])
+    .with_links(vec![
+        "https://example.com/a.png".to_owned(),
+        "http://example.org/page".to_owned(),
+    ]);
+    let enter_contents = FileContents::new(Vec::new(), vec!["text/plain".to_owned()], None);
     let payloads = [
         EventPayload::FileDrop(uris.clone()),
         EventPayload::FileDropAt {
             uris,
             page_position: Point::new(Points(30.0), Points(40.0)),
         },
+        EventPayload::FileContents(Box::new(contents_with_links)),
+        EventPayload::FileContents(Box::new(enter_contents)),
     ];
     Value::array(payloads.iter().map(|p| events::payload(&host, p).unwrap()))
         .unwrap()
@@ -175,6 +187,23 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
             .unwrap()
         });
     Value::array(events).unwrap().into_raw()
+}
+
+/// A key's payload carries the native JS host's fields, `timestamp`
+/// included.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_key_event() -> u32 {
+    use nsh_core::{EventPayload, KeyEvent};
+
+    use super::{bindings::Bindings, events};
+    let host = Bindings::new();
+    let mut event = KeyEvent::default();
+    event.key = "Enter".into();
+    event.code = "Enter".into();
+    event.timestamp = 1234.5;
+    events::payload(&host, &EventPayload::Key(event))
+        .unwrap()
+        .into_raw()
 }
 
 /// A video's `onLoad` keeps the `{ duration, size }` of the native JS host.

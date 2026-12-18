@@ -95,7 +95,7 @@ pub(super) fn validate_control(
                           ON h.run=a.run AND h.step=a.step AND h.attempt=a.attempt
                         JOIN agent_facts f ON f.sequence=h.sequence AND f.run=h.run
                         WHERE h.namespace_id=? AND h.run=? AND a.attempt=?
-                          AND h.kind='model_first_token_observed' AND f.revision<=?
+                          AND h.kind='model_first_token_observed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND f.revision<=?
                     )",
                 )?
                 .query_row(
@@ -173,12 +173,12 @@ pub(super) fn validate_control(
                     "transport fallback evidence differs from its original captured adapter/route or is unavailable",
                 ));
             }
-            if !matches!(&failure.failure,maka_agent_facts::model::error::ModelError::Provider(failure) if failure.retryable() && failure.replay_safe())
-            {
-                return Err(invalid(
-                    "transport fallback lacks its original replay-safe provider failure",
-                ));
-            }
+            validate_transport_fallback_failure(
+                &failure.failure,
+                original.recovery.as_ref(),
+                view.retries,
+                view.spec.budget.retries,
+            )?;
             let context: maka_agent_facts::context::RequestContextEvidence =
                 serde_json::from_value(provenance)?;
             context.breakdown.validate().map_err(invalid)?;
@@ -215,8 +215,8 @@ pub(super) fn validate_control(
             let ns_id =
                 crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)?
                     .ok_or_else(|| invalid("model output namespace missing from history"))?;
-            let selected: i64 = c.query_row("SELECT h.sequence FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.kind='model_transport_selected' AND h.run=? AND f.revision<=? ORDER BY h.sequence DESC LIMIT 1",params![ns_id,view.run.to_string(),signed(view.revision)?],|r|r.get(0))?;
-            let prepared: i64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND attempt=?",params![ns_id,view.run.to_string(),original.step.to_string(),attempt.to_string()],|r|r.get(0))?;
+            let selected: i64 = c.query_row("SELECT h.sequence FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.kind='model_transport_selected' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.run=? AND f.revision<=? ORDER BY h.sequence DESC LIMIT 1",params![ns_id,view.run.to_string(),signed(view.revision)?],|r|r.get(0))?;
+            let prepared: i64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND kind NOT IN ('cell','external_task_observed','external_effect') AND attempt=?",params![ns_id,view.run.to_string(),original.step.to_string(),attempt.to_string()],|r|r.get(0))?;
             if prepared < selected
                 && original_request(c, view, *attempt)?.accounting.purpose == ModelPurpose::Main
             {
@@ -416,4 +416,72 @@ pub(super) fn validate_source_failure(
         return Err(invalid("source failure recovery contract hash differs"));
     }
     Ok(())
+}
+
+fn validate_transport_fallback_failure(
+    failure: &maka_agent_facts::model::error::ModelError,
+    recovery: Option<&AttemptRecovery>,
+    retries: u32,
+    budget_retries: u32,
+) -> Result<(), StoreError> {
+    let maka_agent_facts::model::error::ModelError::Provider(provider) = failure else {
+        return Err(invalid(
+            "transport fallback lacks its original retryable provider failure",
+        ));
+    };
+    if !recovery.is_some_and(|rec| provider.supports_transport_fallback(rec)) {
+        return Err(invalid(
+            "transport fallback lacks its original retryable provider failure",
+        ));
+    }
+    if !provider.reason().is_immediate_transport_failure() && retries < budget_retries {
+        return Err(invalid(
+            "transport fallback requires exhausted original Primary retry budget for non-transport failures",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_transport_fallback_failure;
+    use maka_agent_facts::{
+        durable::{AttemptRecovery as Rec, ContentRef},
+        model::error::{ModelError, ProviderFailure, ProviderFailureReason as Reason},
+    };
+
+    fn err(reason: Reason, replay: bool, retained: bool) -> ModelError {
+        ModelError::Provider(
+            ProviderFailure::new(reason, "e", replay, None).with_retained_output(retained),
+        )
+    }
+
+    #[test]
+    fn transport_fallback_failure_gate_boundaries() {
+        let pfx = Rec::ProjectPrefixSafe {
+            prefix: ContentRef {
+                digest: "a".repeat(64),
+                bytes: 1,
+            },
+            not_before: None,
+        };
+        let frozen = Rec::FrozenRetrySafe { not_before: None };
+        let hist = Rec::ContinueFromHistory { not_before: None };
+        let ok = |f: &ModelError, r: Option<&Rec>, n: u32| {
+            validate_transport_fallback_failure(f, r, n, 9).is_ok()
+        };
+
+        let trunc_ret = err(Reason::StreamTruncated, false, true);
+        let trunc = err(Reason::StreamTruncated, false, false);
+        let rl = err(Reason::RateLimit, true, false);
+        assert!(ok(&trunc_ret, Some(&pfx), 0));
+        assert!(!ok(&trunc, Some(&pfx), 0));
+        assert!(ok(&trunc, Some(&hist), 0));
+        assert!(ok(&err(Reason::TimedOut, true, false), Some(&frozen), 0));
+        assert!(!ok(&err(Reason::Network, false, false), Some(&frozen), 0));
+        assert!(!ok(&rl, Some(&frozen), 0));
+        assert!(ok(&rl, Some(&frozen), 9));
+        assert!(!ok(&trunc_ret, None, 0));
+        assert!(!ok(&ModelError::TimedOut, Some(&frozen), 9));
+    }
 }

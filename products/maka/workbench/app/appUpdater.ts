@@ -26,11 +26,17 @@ export function createAppUpdater(bridge: UpdaterBridge, supported: boolean) {
   return createAppUpdaterWithSignal(bridge, supported, signal);
 }
 
-export const appUpdater = createAppUpdater(
+// Independent UI bundles share the window updater state without per-bundle init().
+const APP_UPDATER_KEY = Symbol.for('maka.appUpdater');
+const shared = globalThis as {
+  [APP_UPDATER_KEY]?: ReturnType<typeof createAppUpdater>;
+};
+
+export const appUpdater = (shared[APP_UPDATER_KEY] ??= createAppUpdater(
   {
     call: (method, payload) => shell.call(method, payload ?? {}),
     on: (event, listener) => shell.on(event, listener),
     openUrl: (url) => openUrl(url),
   },
   platform.idiom !== 'terminal' && platform.os !== 'web',
-);
+));

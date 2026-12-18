@@ -18,7 +18,10 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   canConfigureScheduledRestart,
   createAppUpdaterWithSignal,
@@ -240,4 +243,333 @@ test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelSc
   off();
   assert.ok(calls.some((c) => c.method === 'updater.setPreferences'));
   assert.ok(calls.some((c) => c.method === 'updater.cancelScheduledRestart'));
+});
+
+test('installAndRestart exits installing state on failure even if error message repeats', async () => {
+  let listener = null;
+  const serverState = makeSnapshot({ status: 'installing', error: 'swap failed' });
+
+  const updater = createAppUpdaterWithSignal(
+    {
+      call: async (method) => {
+        if (method === 'updater.state') return serverState;
+        if (method === 'updater.installAndRestart') {
+          throw new Error('swap failed');
+        }
+        return null;
+      },
+      on: (_event, cb) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      },
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+
+  const off = updater.init();
+  await Promise.resolve();
+  assert.equal(updater.isInstalling(), true);
+
+  await updater.installAndRestart();
+  assert.equal(updater.isInstalling(), false);
+  assert.equal(updater.snapshot()?.status, 'error');
+  assert.equal(updater.snapshot()?.error, 'swap failed');
+
+  listener?.(makeSnapshot({ status: 'ready', error: null }));
+  assert.equal(updater.isInstalling(), false);
+  await updater.installAndRestart();
+  assert.equal(updater.snapshot()?.status, 'ready');
+  assert.equal(updater.snapshot()?.error, 'swap failed');
+
+  off();
+});
+
+test('appUpdater shares one globalThis singleton across independent bundles', async () => {
+  const key = Symbol.for('maka.appUpdater');
+  const previousUpdater = globalThis[key];
+  const previousNsh = globalThis.__makaAppUpdaterTestNsh;
+  let listener = null;
+
+  globalThis.__makaAppUpdaterTestNsh = {
+    signal: makeSignal,
+    openUrl: async () => {},
+    platform: { idiom: 'desktop', os: 'macos' },
+    host: {
+      call: async (method) =>
+        method === 'updater.state' ? makeSnapshot({ status: 'ready' }) : null,
+      on: (_event, cb) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      },
+    },
+  };
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'nsh') return { url: 'maka-test:///nsh-updater', shortCircuit: true };
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
+        try {
+          return nextResolve(specifier, context);
+        } catch {
+          const base = new URL(specifier, context.parentURL);
+          const tsPath = fileURLToPath(base) + '.ts';
+          if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === 'maka-test:///nsh-updater') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source:
+            'const api = globalThis.__makaAppUpdaterTestNsh; export const { host, openUrl, platform, signal } = api;',
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  delete globalThis[key];
+  try {
+    const bundleA = await import('../app/appUpdater.ts?bundle=bootstrap');
+    const bundleB = await import('../app/appUpdater.ts?bundle=workspace-files');
+
+    assert.equal(bundleA.appUpdater, bundleB.appUpdater);
+    assert.equal(globalThis[key], bundleA.appUpdater);
+
+    const off = bundleA.appUpdater.init();
+    await Promise.resolve();
+    assert.equal(bundleB.appUpdater.isInstalling(), false);
+
+    listener?.(makeSnapshot({ status: 'installing' }));
+    assert.equal(bundleB.appUpdater.snapshot()?.status, 'installing');
+    assert.equal(bundleB.appUpdater.isInstalling(), true);
+
+    listener?.(makeSnapshot({ status: 'ready' }));
+    assert.equal(bundleB.appUpdater.isInstalling(), false);
+    off();
+  } finally {
+    hooks.deregister();
+    if (previousUpdater === undefined) delete globalThis[key];
+    else globalThis[key] = previousUpdater;
+    if (previousNsh === undefined) delete globalThis.__makaAppUpdaterTestNsh;
+    else globalThis.__makaAppUpdaterTestNsh = previousNsh;
+  }
+});
+
+test('whatsNew snapshot tracks dismissWhatsNew and loadReleaseNotes via updater bridge', async () => {
+  const calls = [];
+  let serverState = makeSnapshot({
+    currentVersion: '0.4.0',
+    whatsNew: {
+      currentVersion: '0.4.0',
+      previousVersion: '0.3.0',
+      shouldPresent: true,
+      notes: null,
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0',
+    },
+  });
+
+  const updater = createAppUpdaterWithSignal(
+    {
+      call: async (method) => {
+        calls.push(method);
+        if (method === 'updater.state') return serverState;
+        if (method === 'updater.loadReleaseNotes') {
+          serverState = {
+            ...serverState,
+            whatsNew: {
+              ...serverState.whatsNew,
+              notes: '## Highlights\n- Channels support',
+            },
+          };
+          return serverState;
+        }
+        if (method === 'updater.dismissWhatsNew') {
+          serverState = {
+            ...serverState,
+            whatsNew: {
+              ...serverState.whatsNew,
+              shouldPresent: false,
+            },
+          };
+          return serverState;
+        }
+        return null;
+      },
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+
+  const off = updater.init();
+  await Promise.resolve();
+  assert.equal(updater.whatsNew()?.shouldPresent, true);
+  assert.equal(updater.whatsNew()?.notes, null);
+
+  await updater.loadReleaseNotes();
+  assert.equal(updater.whatsNew()?.notes, '## Highlights\n- Channels support');
+
+  await updater.dismissWhatsNew();
+  assert.equal(updater.whatsNew()?.shouldPresent, false);
+  assert.deepEqual(calls, ['updater.state', 'updater.loadReleaseNotes', 'updater.dismissWhatsNew']);
+  off();
+
+  const devUpdater = createAppUpdaterWithSignal(
+    {
+      call: async () =>
+        makeSnapshot({
+          channel: 'dev',
+          whatsNew: {
+            currentVersion: '0.3.0',
+            shouldPresent: true,
+            notes: 'Ignored in dev',
+            releaseUrl: 'https://github.com/apache/maka/releases',
+          },
+        }),
+      on: () => () => {},
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+  const offDev = devUpdater.init();
+  await Promise.resolve();
+  assert.equal(devUpdater.whatsNew(), null);
+  offDev();
+});
+
+test('sameSnapshot tracks available highlights and releaseUrl changes without regressing legacy payloads', () => {
+  const base = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      size: 1024,
+      highlights: '- Faster startup',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+    },
+  });
+  assert.equal(sameSnapshot(base, makeSnapshot({ ...base })), true);
+
+  const changedHighlights = makeSnapshot({
+    ...base,
+    available: { ...base.available, highlights: '- Faster startup\n- PDF preview' },
+  });
+  assert.equal(sameSnapshot(base, changedHighlights), false);
+
+  const changedReleaseUrl = makeSnapshot({
+    ...base,
+    available: {
+      ...base.available,
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.1-incubating',
+    },
+  });
+  assert.equal(sameSnapshot(base, changedReleaseUrl), false);
+
+  const withLocalized = makeSnapshot({
+    ...base,
+    available: {
+      ...base.available,
+      highlightsLocalized: { 'zh-CN': '- 启动更快' },
+    },
+  });
+  assert.equal(sameSnapshot(base, withLocalized), false);
+  assert.equal(
+    sameSnapshot(
+      withLocalized,
+      makeSnapshot({
+        ...base,
+        available: {
+          ...base.available,
+          highlightsLocalized: { 'zh-CN': '- 启动更快' },
+        },
+      }),
+    ),
+    true,
+  );
+
+  // WhatsNew localized highlights are normalized and compared accurately.
+  const normalizedLocalized = normalizeSnapshot(
+    makeSnapshot({
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- Faster startup',
+        highlightsLocalized: {
+          'zh-CN': '  - 启动更快  ',
+          ja: '   ',
+        },
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.deepEqual(normalizedLocalized.whatsNew?.highlightsLocalized, { 'zh-CN': '- 启动更快' });
+
+  const changedWhatsNewLocalized = normalizeSnapshot(
+    makeSnapshot({
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- Faster startup',
+        highlightsLocalized: { 'zh-CN': '- 启动更快\n- 侧边栏更新提示' },
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.equal(sameSnapshot(normalizedLocalized, changedWhatsNewLocalized), false);
+
+  // Empty highlightsLocalized is consistently omitted on both available and whatsNew.
+  const emptyLocalized = normalizeSnapshot(
+    makeSnapshot({
+      status: 'available',
+      available: {
+        version: '0.4.0',
+        url: 'https://example.invalid/maka-0.4.0.tar.gz',
+        highlightsLocalized: { 'zh-CN': '   ' },
+      },
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- English only',
+        highlightsLocalized: {},
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.equal('highlightsLocalized' in emptyLocalized.available, false);
+  assert.equal('highlightsLocalized' in emptyLocalized.whatsNew, false);
+
+  // sameLocalizedMap uses Object.hasOwn so prototype property names cannot match falsely.
+  const protoKeySnap = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      highlightsLocalized: { toString: '- custom' },
+    },
+  });
+  const normalKeySnap = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      highlightsLocalized: { 'zh-CN': '- 中文' },
+    },
+  });
+  assert.equal(sameSnapshot(protoKeySnap, normalKeySnap), false);
+
+  // Legacy payload omitting highlights, highlightsLocalized, and releaseUrl remains equal to itself.
+  const legacy = makeSnapshot({ status: 'available' });
+  assert.equal(sameSnapshot(legacy, makeSnapshot({ status: 'available' })), true);
 });

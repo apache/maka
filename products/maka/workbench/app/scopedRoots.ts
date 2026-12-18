@@ -34,11 +34,12 @@ export type RootConnectionState =
   | 'reconnecting'
   | 'offline';
 
-export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
+export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state' | 'serverConnectFailure'> & {
   kind: 'local' | 'wsl' | 'remote';
   state?: RootConnectionState;
   rttMs?: number | null;
   lastError?: string | null;
+  serverConnectFailure?: string | null;
   wslDistro?: string | null;
 };
 
@@ -59,8 +60,13 @@ export type CatalogSession = Pick<
       | 'archived'
       | 'hasActiveChildren'
       | 'hasUnread'
+      | 'tailMessageId'
+      | 'lastReadMessageId'
+      | 'lastRunTerminal'
       | 'appliedRole'
       | 'backend'
+      | 'parentSessionId'
+      | 'ancestorIds'
     >
   >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {

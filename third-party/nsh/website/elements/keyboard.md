@@ -221,6 +221,9 @@ shortcuts use `on_key` / `on_key_with`; text editing uses `Input`, and terminal 
 | `modifiers` | The modifiers held after this transition. |
 | `repeat` | An auto-repeat of a held key. |
 | `defaultPrevented` | The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observable as the DOM's `defaultPrevented` is, not a veto a listener casts. |
+| `timestamp` | When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran. `up.timestamp - down.timestamp` is how long the key was held, however late the events reach JS. A busy device can still tell a tap from a hold, such as a remote's OK held for options. It uses the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). Terminals, GPUI and synthetic input record no time: there it is when the host received the key, so a delay before that stays in it. |
+| `cancelled` | Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` when a system gesture or long-press took over the key, or `onBackCancelled`, while the window stayed active). Always `false` on `onKeyDown` and on platforms that do not report cancelled key releases. When `cancelled` is `true`, clear held state and skip the release action (do not treat it as a completed tap or hold). |
+| `isComposing` | Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. |
 
 On Linux, common media, volume and browser keys use UI Events names such as `"MediaPlayPause"`, `"AudioVolumeUp"` and
 `"BrowserBack"`.
@@ -235,6 +238,13 @@ another app's, the system's (on Android, the notification shade or a system dial
 such as a menu a long press opened. When `lifecycle()` leaves `"active"`, the view loses the focus (`onBlur`), or the
 app opens a menu or an alert while a key is held, treat the keys held as released, and end what a held key started,
 such as a long-press timer.
+
+Mobile systems can also cancel one key that is still down. iOS calls `pressesCancelled` when the system takes a press
+it had delivered (a gesture or an alert takes over), and Android marks a key up `FLAG_CANCELED` when the system
+claims a long press, most often Back. NSH treats both like a lost focus: it clears the held state and sends no
+`onKeyUp`, on every platform. Desktop platforms and the web cancel no single key; only losing the window's focus ends
+held keys there. To follow a cancelled back gesture on Android 14 and later, listen to
+[`BackHandler`](../modules/nsh-mobile.md#backhandler)'s `"progress"` event: its `"cancel"` phase is the cancellation.
 
 The same typed props apply to host elements such as `Scroll`, `List` and `Overlay`. A listener or capture rule on
 one of these ancestors follows the focused descendant's logical ancestry, including children rendered in overlays.

@@ -16,8 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+use super::super::{
+    executor_cache::{ExecutorRunKey, ExecutorScope, ExecutorViewPair, executor_view_cache},
+    sql, tool_stages,
+};
 use super::*;
+use maka_agent_facts::history_snapshot::SnapshotPosition;
 use serde::de::DeserializeOwned;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn authorize(c: &Connection, snapshot: &Snapshot) -> Result<(), StoreError> {
     let row:Option<(String,String,i64)>=c.prepare_cached("SELECT owner,session,manifest_content_id FROM agent_history_snapshots WHERE snapshot=?")?.query_row([snapshot.authority_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -159,6 +165,49 @@ impl Query for Header {
     }
 }
 
+fn decode_item(c: &Connection, snapshot: SnapshotId, raw: &str) -> Result<HistoryItem, StoreError> {
+    let Entry::Fact {
+        run,
+        sequence,
+        admission_sequence,
+        revision,
+        step,
+        attempt,
+        id,
+        body,
+        ..
+    } = serde_json::from_str(raw)?
+    else {
+        return Err(invalid("snapshot fact index has another entry kind"));
+    };
+    let recorded: RecordedFact = decode_registered(c, snapshot, &body, Some(run))?;
+    validate_item_identity(&recorded, run, id, revision)?;
+    Ok(HistoryItem {
+        sequence,
+        admission_sequence,
+        scope: HistoryScope { step, attempt },
+        recorded,
+    })
+}
+
+fn validate_item_identity(
+    recorded: &RecordedFact,
+    run: RunId,
+    id: FactId,
+    revision: u64,
+) -> Result<(), StoreError> {
+    if recorded.run != run
+        || recorded.id != id
+        || recorded.revision != revision
+        || recorded.schema_version != SCHEMA_VERSION
+    {
+        return Err(invalid(
+            "snapshot original fact identity differs from its index",
+        ));
+    }
+    Ok(())
+}
+
 fn records(
     c: &Connection,
     snapshot: &Snapshot,
@@ -194,36 +243,7 @@ fn records(
     let more = raw.len() > size as usize;
     let mut items = Vec::with_capacity(size as usize);
     for raw in raw.into_iter().take(size as usize) {
-        let Entry::Fact {
-            run,
-            sequence,
-            admission_sequence,
-            revision,
-            step,
-            attempt,
-            id,
-            body,
-            ..
-        } = serde_json::from_str(&raw)?
-        else {
-            return Err(invalid("snapshot fact index has another entry kind"));
-        };
-        let recorded: RecordedFact = decode(c, snapshot, &body, Some(run))?;
-        if recorded.run != run
-            || recorded.id != id
-            || recorded.revision != revision
-            || recorded.schema_version != SCHEMA_VERSION
-        {
-            return Err(invalid(
-                "snapshot original fact identity differs from its index",
-            ));
-        }
-        items.push(HistoryItem {
-            sequence,
-            admission_sequence,
-            scope: HistoryScope { step, attempt },
-            recorded,
-        });
+        items.push(decode_item(c, snapshot.id, &raw)?);
     }
     let next = if more {
         items.last().map(|item| {
@@ -268,36 +288,7 @@ fn previous_records(
     let more = raw.len() > size as usize;
     let mut items = Vec::with_capacity(raw.len().min(size as usize));
     for raw in raw.into_iter().take(size as usize) {
-        let Entry::Fact {
-            run,
-            sequence,
-            admission_sequence,
-            revision,
-            step,
-            attempt,
-            id,
-            body,
-            ..
-        } = serde_json::from_str(&raw)?
-        else {
-            return Err(invalid("snapshot fact index has another entry kind"));
-        };
-        let recorded: RecordedFact = decode(c, snapshot, &body, Some(run))?;
-        if recorded.run != run
-            || recorded.id != id
-            || recorded.revision != revision
-            || recorded.schema_version != SCHEMA_VERSION
-        {
-            return Err(invalid(
-                "snapshot original fact identity differs from its index",
-            ));
-        }
-        items.push(HistoryItem {
-            sequence,
-            admission_sequence,
-            scope: HistoryScope { step, attempt },
-            recorded,
-        });
+        items.push(decode_item(c, snapshot.id, &raw)?);
     }
     items.reverse();
     let next = if more {
@@ -668,9 +659,10 @@ fn artifact(
     let raw:Vec<String>=c.prepare_cached("SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_artifact WHERE snapshot=?1 AND kind='artifact' AND json_extract(entry_json,'$.owner')=?2 AND json_extract(entry_json,'$.session')=?3 AND json_extract(entry_json,'$.record.artifact.id')=?4 AND (?5 IS NULL OR run=?5) ORDER BY sequence LIMIT 2")?.query_map(params![snapshot.id.to_string(),serde_json::to_string(owner)?,session,id,run.map(|r|r.to_string())],|r|r.get(0))?.collect::<Result<_,_>>()?;
     let mut found = None;
     for raw in raw {
-        let Entry::Artifact { record, .. } = serde_json::from_str(&raw)? else {
+        let Entry::Artifact { mut record, .. } = serde_json::from_str(&raw)? else {
             return Err(invalid("snapshot artifact index has another entry kind"));
         };
+        crate::migrate_v96::normalize_media_kind(&mut record);
         record.artifact.validate().map_err(invalid)?;
         if record.artifact.id != id
             || record.artifact.session_id != session
@@ -703,6 +695,32 @@ impl Query for ArtifactMetadata {
         artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)
     }
 }
+pub(super) struct ArtifactChunkQuery(
+    pub Snapshot,
+    pub RunOwner,
+    pub String,
+    pub Option<RunId>,
+    pub String,
+    pub u64,
+    pub u32,
+);
+impl Query for ArtifactChunkQuery {
+    type Output = Option<crate::artifacts::ArtifactChunk>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some(record) = artifact(c, &self.0, &self.1, &self.2, self.3, &self.4)? else {
+            return Ok(None);
+        };
+        let row = pinned(c, &self.0, &record.payload, None)?;
+        let bytes = maka_event_log::content::read_range_by_id(c, row, self.5, u64::from(self.6))?;
+        let total_bytes = record.payload.bytes;
+        Ok(Some(crate::artifacts::ArtifactChunk {
+            record,
+            bytes,
+            total_bytes,
+        }))
+    }
+}
+
 pub(super) struct ArtifactContent<F>(
     pub Snapshot,
     pub RunOwner,
@@ -982,17 +1000,46 @@ pub(super) struct Item(pub Snapshot, pub u64);
 impl Query for Item {
     type Output = Option<HistoryItem>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        if self.1 == 0 {
-            authorize(c, &self.0)?;
-            return Ok(None);
-        }
-        Ok(records(c, &self.0, None, self.1 - 1, 1)?
-            .items
-            .into_iter()
-            .next()
-            .filter(|item| item.sequence == self.1))
+        let sequence = self.1;
+        Ok(Items(self.0, vec![sequence]).execute(c)?.remove(&sequence))
     }
 }
+
+pub(super) struct Items(pub Snapshot, pub Vec<u64>);
+impl Query for Items {
+    type Output = std::collections::BTreeMap<u64, HistoryItem>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        authorize(c, &self.0)?;
+        batch_items(c, self.0.id, &self.1)
+    }
+}
+
+fn batch_items(
+    c: &Connection,
+    snapshot: SnapshotId,
+    sequences: &[u64],
+) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+    if sequences.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT e.entry_json FROM json_each(?2) requested
+             CROSS JOIN agent_history_snapshot_entries e
+             ON e.snapshot=?1 AND e.kind='fact' AND e.sequence=requested.value",
+    )?;
+    let mut rows = stmt.query(params![
+        snapshot.to_string(),
+        serde_json::to_string(sequences)?
+    ])?;
+    let mut out = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let item = decode_item(c, snapshot, &raw)?;
+        out.insert(item.sequence, item);
+    }
+    Ok(out)
+}
+
 pub(super) struct ImportedItem(pub Snapshot, pub u64);
 pub(super) struct ImportedReference(pub Snapshot, pub u64);
 impl Query for ImportedReference {
@@ -1063,26 +1110,62 @@ pub(super) fn view_with_late(
     snapshot: &Snapshot,
     run_id: RunId,
 ) -> Result<(crate::fold::RunView, u64), StoreError> {
-    read_view(c, snapshot, run_id, None, |_, _| {})
+    read_view(c, snapshot, run_id, None, None, |_, _| {})
 }
 
 pub(super) struct ExecutorView(pub Snapshot, pub RunId);
 impl Query for ExecutorView {
-    type Output = (crate::fold::RunView, ExecutorTranscript);
+    type Output = ExecutorViewPair;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut transcript = ExecutorTranscript::default();
-        let (view, _) = read_view(c, &self.0, self.1, None, |sequence, record| {
-            transcript.observe(sequence, record);
-        })?;
-        Ok((view, transcript))
+        let Origin::Canonical { cut } = Header(self.0.clone()).execute(c)?.origin else {
+            return Err(invalid("imported snapshot has no executor Run"));
+        };
+        executor_view_at(c, &self.0, self.1, &cut, None)
     }
+}
+
+fn executor_view_at(
+    c: &Connection,
+    snapshot: &Snapshot,
+    run: RunId,
+    cut: &HistoryCut,
+    stop: Option<&CancellationToken>,
+) -> Result<ExecutorViewPair, StoreError> {
+    authorize(c, snapshot)?;
+    let load = || {
+        #[cfg(test)]
+        super::super::executor_cache::record_cold_load(run);
+        let mut transcript = ExecutorTranscript::default();
+        let (view, _) = read_view(
+            c,
+            snapshot,
+            run,
+            Some(cut.through_sequence),
+            stop,
+            |sequence, record| {
+                transcript.observe(sequence, record);
+            },
+        )?;
+        Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)))
+    };
+    let Some(store_id) = snapshot.data.store_instance_id() else {
+        return load();
+    };
+    let key = ExecutorRunKey {
+        store_id,
+        scope: ExecutorScope::Snapshot {
+            snapshot: snapshot.id,
+        },
+        run,
+    };
+    executor_view_cache().get_or_load(key, cut.through_sequence, |_| load())
 }
 
 pub(super) struct RecoveryFailureAt(pub Snapshot, pub RunId, pub u64);
 impl Query for RecoveryFailureAt {
     type Output = Option<String>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let (view, _) = read_view(c, &self.0, self.1, Some(self.2), |_, _| {})?;
+        let (view, _) = read_view(c, &self.0, self.1, Some(self.2), None, |_, _| {})?;
         Ok(view.recovery_failure_diagnostic())
     }
 }
@@ -1092,12 +1175,13 @@ fn read_view(
     snapshot: &Snapshot,
     run_id: RunId,
     through: Option<u64>,
+    stop: Option<&CancellationToken>,
     mut observe: impl FnMut(u64, &RecordedFact),
 ) -> Result<(crate::fold::RunView, u64), StoreError> {
     authorize(c, snapshot)?;
     let source = run_registered(c, snapshot.id, run_id)?;
     let mut view = crate::fold::RunView::admitted(source.run, source.spec)?;
-    let mut statement=c.prepare_cached("SELECT entry_json FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND run=? AND sequence<=? ORDER BY json_extract(entry_json,'$.revision')")?;
+    let mut statement=c.prepare_cached("SELECT entry_json,sequence FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND run=? AND sequence<=? ORDER BY json_extract(entry_json,'$.revision')")?;
     let mut rows = statement.query(params![
         snapshot.id.to_string(),
         run_id.to_string(),
@@ -1106,6 +1190,9 @@ fn read_view(
     let mut terminal_sequence = None;
     let mut late_sequence = 0;
     while let Some(row) = rows.next()? {
+        if let Some(stop) = stop {
+            tool_stages::check_cancelled(stop)?;
+        }
         let Entry::Fact {
             run,
             revision,
@@ -1120,6 +1207,7 @@ fn read_view(
         let record: RecordedFact = decode_registered(c, snapshot.id, &body, Some(run_id))?;
         if record.run != run
             || run != run_id
+            || sequence != read_u64(row, 1)?
             || record.id != id
             || record.revision != revision
             || record.schema_version != SCHEMA_VERSION
@@ -1163,37 +1251,201 @@ impl Query for LatestSource {
     }
 }
 
-pub(super) struct ToolPositions(
-    pub Snapshot,
-    pub String,
-    pub Option<(u64, u64)>,
-    pub u64,
-    pub u32,
-);
+pub(super) struct ToolPositions(pub Snapshot, pub sql::ToolPositionWindow);
 impl Query for ToolPositions {
-    type Output = Vec<maka_agent_facts::history_snapshot::SnapshotPosition>;
+    type Output = Vec<SnapshotPosition>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        use maka_agent_facts::history_snapshot::SnapshotPosition;
-        let manifest = Header(self.0.clone()).execute(c)?;
-        let Origin::Canonical { cut } = manifest.origin else {
-            return Ok(vec![]);
+        let Origin::Canonical { cut } = Header(self.0.clone()).execute(c)?.origin else {
+            return Ok(Vec::new());
         };
-        let bound = self.2.unwrap_or((0, 0));
-        let rows:Vec<(String,u64,u64,String,u64,bool)>=c.prepare_cached("SELECT p.run,p.major,p.admission_sequence,p.fact,p.minor,p.internal FROM agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_tool_source CROSS JOIN agent_history_snapshot_positions p ON p.snapshot=e.snapshot AND p.kind='canonical' AND p.major=e.sequence WHERE e.snapshot=?1 AND e.kind='fact' AND json_extract(e.entry_json,'$.tool_use_id')=?2 AND p.admission_sequence>?3 AND p.major<=?4 AND (p.major,p.minor)>(?5,?6) ORDER BY p.major,p.minor LIMIT ?7")?.query_map(params![self.0.id.to_string(),self.1,bind_u64(self.3)?,bind_u64(cut.through_sequence)?,bind_u64(bound.0)?,bind_u64(bound.1)?,i64::from(self.4)],|r|Ok((r.get(0)?,read_u64(r,1)?,read_u64(r,2)?,r.get(3)?,read_u64(r,4)?,r.get(5)?)))?.collect::<Result<_,_>>()?;
-        rows.into_iter()
-            .map(
-                |(run, sequence, admission_sequence, fact, item_index, internal)| {
-                    Ok(SnapshotPosition::Canonical {
-                        run: super::super::sql::identity(run)?,
-                        sequence,
-                        admission_sequence,
-                        fact: super::super::sql::identity(fact)?,
-                        item_index,
-                        internal,
-                    })
-                },
-            )
-            .collect()
+        self.1.query(
+            c,
+            "SELECT p.run,e.sequence,p.admission_sequence,p.fact,p.minor,p.internal
+             FROM agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_tool_source
+             CROSS JOIN agent_history_snapshot_positions p
+               ON p.snapshot=e.snapshot AND p.kind='canonical' AND p.major=e.sequence
+             WHERE e.snapshot=?1 AND e.kind='fact' AND json_extract(e.entry_json,'$.tool_use_id')=?2
+               AND e.sequence<=?3 AND p.admission_sequence>?4",
+            ("e.sequence", "p.minor"),
+            &self.0.id.to_string(),
+            cut.through_sequence,
+        )
+    }
+}
+
+pub(super) struct ToolStages(pub Snapshot, pub tool_stages::Request);
+impl Query for ToolStages {
+    type Output = tool_stages::Output;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Origin::Canonical { cut } = Header(self.0.clone()).execute(c)?.origin else {
+            return Ok(self.1.empty());
+        };
+        let snapshot = self.0;
+        let id = snapshot.id.to_string();
+        let mut probe = c.prepare_cached(
+            "SELECT p.run,e.fact_kind,e.entry_json,p.major,p.fact
+             FROM agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_tool_source
+             CROSS JOIN agent_history_snapshot_positions p
+               ON p.snapshot=e.snapshot AND p.kind='canonical' AND p.major=e.sequence AND p.minor=0
+             WHERE e.snapshot=?1 AND e.kind='fact' AND json_extract(e.entry_json,'$.tool_use_id')=?2
+               AND e.sequence<=?3 AND p.admission_sequence>?4
+             ORDER BY e.sequence LIMIT 1",
+        )?;
+        let mut position = c.prepare_cached(
+            "SELECT p.run,p.major,p.admission_sequence,p.fact,p.minor,p.internal
+             FROM agent_history_snapshot_positions p
+             WHERE p.snapshot=?1 AND p.kind='canonical' AND p.major=?2 AND p.minor=0
+               AND p.run=?3 AND p.fact=?4 AND p.major<=?5 AND p.admission_sequence>?6",
+        )?;
+        self.1.resolve(
+            c,
+            "SELECT p.run,e.sequence,p.admission_sequence,p.fact,p.minor,p.internal,
+                    e.entry_json,e.fact_kind
+             FROM agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_tool_source
+             CROSS JOIN agent_history_snapshot_positions p
+               ON p.snapshot=e.snapshot AND p.kind='canonical' AND p.major=e.sequence AND p.minor=0
+             WHERE e.snapshot=?1 AND e.kind='fact' AND json_extract(e.entry_json,'$.tool_use_id')=?2
+               AND e.sequence<=?3 AND p.admission_sequence>?4
+               AND (e.fact_kind IS NULL OR e.fact_kind IN (
+                   'model_observed','operation_observed','cell','external_effect',
+                   'tool_result_accepted','local_tool_returned','host_tool_result_recorded'))
+             ORDER BY e.sequence",
+            &id,
+            cut.through_sequence,
+            |runs, locator, bounds, stop| {
+                let mut probe_rows =
+                    probe.query(params![id, locator, bounds.through, bounds.admission])?;
+                let Some(row) = probe_rows.next()? else {
+                    return Ok(Some(ToolStageResolution::Resolved {
+                        call: None,
+                        winner: None,
+                    }));
+                };
+                let run: String = row.get(0)?;
+                let run_id = sql::identity(run.clone())?;
+                let kind = match row.get::<_, Option<String>>(1)? {
+                    Some(kind) => kind == "external_task_observed",
+                    None => {
+                        let item = decode_item(c, snapshot.id, &row.get::<_, String>(2)?)?;
+                        if item.recorded.run != run_id
+                            || item.sequence != sql::read_u64(row, 3)?
+                            || item.recorded.id != sql::identity(row.get(4)?)?
+                        {
+                            return Err(invalid(
+                                "snapshot tool probe differs from its original fact",
+                            ));
+                        }
+                        matches!(item.recorded.fact, Fact::ExternalTaskObserved { .. })
+                    }
+                };
+                drop(probe_rows);
+                if !kind {
+                    return Ok(None);
+                }
+                let load = || executor_view_at(c, &snapshot, run_id, &cut, Some(stop));
+                let lookup = |(sequence, fact): (u64, FactId)| {
+                    let mut rows = position.query(params![
+                        id,
+                        bind_u64(sequence)?,
+                        run,
+                        fact.to_string(),
+                        bounds.through,
+                        bounds.admission
+                    ])?;
+                    sql::tool_position_row(rows.next()?.ok_or_else(|| {
+                        invalid("snapshot executor tool stage position differs from its fact")
+                    })?)
+                };
+                tool_stages::executor_positions(runs, run_id, locator, load, lookup).map(Some)
+            },
+            |row, locator| snapshot_tool_stage(c, snapshot.id, row, locator),
+        )
+    }
+}
+
+fn snapshot_tool_stage(
+    c: &Connection,
+    snapshot: SnapshotId,
+    row: &rusqlite::Row<'_>,
+    locator: &str,
+) -> Result<
+    Option<(
+        SnapshotPosition,
+        maka_agent_facts::tool_call::ToolHistoryStage,
+    )>,
+    StoreError,
+> {
+    use maka_agent_facts::{
+        external_effects::ExternalEffectEvent,
+        tool_call::{fact_tool_use_id, tool_history_stage},
+    };
+    let raw: String = row.get(6)?;
+    let Entry::Fact {
+        run,
+        id,
+        sequence,
+        revision,
+        admission_sequence,
+        body,
+        ..
+    } = serde_json::from_str(&raw)?
+    else {
+        return Err(invalid("snapshot tool stage index has another entry kind"));
+    };
+    let kind: Option<String> = row.get(7)?;
+    let recorded = decode_registered(c, snapshot, &body, Some(run))?;
+    validate_item_identity(&recorded, run, id, revision)?;
+    if run != sql::identity(row.get(0)?)?
+        || id != sql::identity(row.get(3)?)?
+        || sequence != sql::read_u64(row, 1)?
+        || admission_sequence != sql::read_u64(row, 2)?
+        || kind.is_some_and(|kind| kind != recorded.fact.kind())
+        || !fact_tool_use_id(run, &recorded.fact).is_some_and(|(id, _)| id == locator)
+    {
+        return Err(invalid(
+            "snapshot tool stage differs from its original fact",
+        ));
+    }
+    let settlement = if let Fact::ExternalEffect {
+        event: ExternalEffectEvent::Returned { output, .. },
+    } = &recorded.fact
+    {
+        Some(external_settlement(c, snapshot, run, output)?)
+    } else {
+        None
+    };
+    tool_history_stage(&recorded.fact, settlement)
+        .map(|stage| Ok((sql::tool_position_row(row)?, stage)))
+        .transpose()
+}
+
+fn external_settlement(
+    c: &Connection,
+    snapshot: SnapshotId,
+    run: RunId,
+    output: &ContentRef,
+) -> Result<maka_agent_facts::tool_call::ToolSettlement, StoreError> {
+    use maka_agent_facts::tool_call::ToolSettlement;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Kind {
+        Output,
+        Failure,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        kind: Kind,
+        is_error: Option<bool>,
+        settlement: Option<ToolSettlement>,
+    }
+
+    let metadata: Metadata = decode_registered(c, snapshot, output, Some(run))?;
+    match (metadata.kind, metadata.is_error, metadata.settlement) {
+        (Kind::Output, Some(_), _) => Ok(ToolSettlement::Returned),
+        (Kind::Failure, _, Some(settlement)) => Ok(settlement),
+        _ => Err(invalid("snapshot external return settlement is missing")),
     }
 }
 

@@ -65,6 +65,50 @@ final class SystemUi {
     }
 
     /**
+     * Hides the status and navigation bars of {@code root}'s window while a page holds the screen
+     * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a
+     * browser's full screen. Returns what {@link #restoreBars} puts back (null: nothing was changed).
+     */
+    @SuppressWarnings("deprecation")
+    static int[] hideBars(View root) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = root.getWindowInsetsController();
+            if (c == null) return null;
+            int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+            WindowInsets insets = root.getRootWindowInsets();
+            int shown = 0;
+            if (insets == null || insets.isVisible(WindowInsets.Type.statusBars())) {
+                shown |= WindowInsets.Type.statusBars();
+            }
+            if (insets == null || insets.isVisible(WindowInsets.Type.navigationBars())) {
+                shown |= WindowInsets.Type.navigationBars();
+            }
+            int[] before = {c.getSystemBarsBehavior(), shown};
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(bars);
+            return before;
+        }
+        int flags = root.getSystemUiVisibility();
+        root.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        return new int[] {flags};
+    }
+
+    /** Shows the bars {@link #hideBars} hid on {@code root}'s window again, as they were. */
+    @SuppressWarnings("deprecation")
+    static void restoreBars(View root, int[] before) {
+        if (before == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = root.getWindowInsetsController();
+            if (c == null) return;
+            c.setSystemBarsBehavior(before[0]);
+            if (before[1] != 0) c.show(before[1]);
+            return;
+        }
+        root.setSystemUiVisibility(before[0]);
+    }
+
+    /**
      * An alert, or with {@code sheet} a list of actions. Answers with
      * {@link Native#DIALOG}: the button index, or -1 when dismissed.
      * Alerts map buttons as React Native does: the last is positive, the
@@ -97,9 +141,14 @@ final class SystemUi {
                 ? null
                 : textField(b, activity, input, placeholder, selectAll, titleColor, messageColor);
         if (sheet) {
-            // The cancel option is the dismissal (a tap outside / back).
+            // The options are the list's items; the first cancel option is the negative button under them, as on iOS
+            // where it stands apart. Dismissing (a tap outside, back) is a cancel too.
+            int cancel = -1;
             int count = 0;
-            for (int s : styles) if (s != 1) count++;
+            for (int i = 0; i < styles.length; i++) {
+                if (styles[i] != 1) count++;
+                else if (cancel < 0) cancel = i;
+            }
             CharSequence[] items = new CharSequence[count];
             int[] indices = new int[count];
             for (int i = 0, j = 0; i < texts.length; i++) {
@@ -107,12 +156,26 @@ final class SystemUi {
                 items[j] = colored(texts[i], styles[i] == 2 && destructive != 0 ? destructive : titleColor);
                 indices[j++] = i;
             }
-            // A list dialog shows no message.
-            if ((title == null || title.isEmpty()) && message != null) b.setTitle(colored(message, titleColor));
+            // A list dialog has no message of its own: under a title it goes in the header with it, else it is the
+            // title.
+            if (message != null && !message.isEmpty()) {
+                if (title != null && !title.isEmpty()) {
+                    b.setCustomTitle(sheetHeader(b.getContext(), activity, title, message, titleColor, messageColor));
+                } else {
+                    b.setTitle(colored(message, titleColor));
+                }
+            }
             b.setItems(items, (d, which) -> {
                 answered[0] = true;
                 answer(mounter, dialogId, indices[which], null);
             });
+            if (cancel >= 0) {
+                final int cancelIndex = cancel;
+                b.setNegativeButton(texts[cancelIndex], (d, w) -> {
+                    answered[0] = true;
+                    answer(mounter, dialogId, cancelIndex, null);
+                });
+            }
             b.setCancelable(true);
         } else {
             if (message != null) b.setMessage(colored(message, messageColor));
@@ -185,6 +248,10 @@ final class SystemUi {
                 int color = styles[texts.length - 1 - k] == 2 && destructive != 0 ? destructive : buttonColor;
                 if (button != null && color != 0) button.setTextColor(color);
             }
+        } else {
+            // The sheet's cancel button.
+            android.widget.Button button = shown.getButton(AlertDialog.BUTTON_NEGATIVE);
+            if (button != null && buttonColor != 0) button.setTextColor(buttonColor);
         }
         if (field != null) followTextField(shown, field, styles, required);
     }
@@ -220,6 +287,42 @@ final class SystemUi {
             if (button != null && button.getVisibility() == View.VISIBLE) return button;
         }
         return null;
+    }
+
+    /**
+     * The header of an action sheet ({@link #dialog}) with a title and a message: a list dialog has no message, and its
+     * title is a single line. Laid out as an alert's title and message, with the theme's dialog padding.
+     */
+    private static View sheetHeader(Context context, Activity activity, String title, String message,
+            int titleColor, int messageColor) {
+        android.util.DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+        android.util.TypedValue value = new android.util.TypedValue();
+        int side = context.getTheme().resolveAttribute(android.R.attr.dialogPreferredPadding, value, true)
+                ? android.util.TypedValue.complexToDimensionPixelSize(value.data, metrics)
+                : 0;
+        // An alert's title stands 18dp below the top, its message 8dp below the title (Material's alert layout).
+        float dp = metrics.density;
+        android.widget.LinearLayout header = new android.widget.LinearLayout(context);
+        header.setOrientation(android.widget.LinearLayout.VERTICAL);
+        header.setPadding(side, Math.round(18 * dp), side, 0);
+        android.widget.TextView heading = new android.widget.TextView(context);
+        heading.setTextAppearance(android.R.style.TextAppearance_DeviceDefault_DialogWindowTitle);
+        heading.setText(title);
+        if (titleColor != 0) heading.setTextColor(titleColor);
+        header.addView(heading);
+        android.widget.TextView body = new android.widget.TextView(context);
+        body.setTextAppearance(android.R.style.TextAppearance_Material_Subhead);
+        if (messageColor != 0) {
+            body.setTextColor(messageColor);
+        } else if (context.getTheme().resolveAttribute(android.R.attr.textColorSecondary, value, true)) {
+            // A color state list, or a plain color written in the theme.
+            if (value.resourceId != 0) body.setTextColor(context.getColorStateList(value.resourceId));
+            else body.setTextColor(value.data);
+        }
+        body.setText(message);
+        body.setPadding(0, Math.round(8 * dp), 0, 0);
+        header.addView(body);
+        return header;
     }
 
     /**

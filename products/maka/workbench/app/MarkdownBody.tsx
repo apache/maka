@@ -19,7 +19,6 @@
 
 import type { JSX } from 'nsh';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { TextView } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -29,10 +28,12 @@ import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
+import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
+import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
 import {
   C,
@@ -172,15 +173,19 @@ export function MarkdownBody(props: {
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
 
+  const ownsSelection = props.selectable !== false;
   const body = (
     <View
-      ref={(node) => props.selection?.bindArea('markdown', node)}
-      selectable={props.selectable ?? true}
-      onSelectionChange={(event) =>
-        props.selection?.set(event.text, 'markdown', {
-          pageBounds: event.pageBounds,
-          dragging: event.dragging,
-        })
+      ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
+      selectable={ownsSelection}
+      onSelectionChange={
+        ownsSelection
+          ? (event) =>
+              props.selection?.set(event.text, 'markdown', {
+                pageBounds: event.pageBounds,
+                dragging: event.dragging,
+              })
+          : undefined
       }
     >
       <If
@@ -198,6 +203,7 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
@@ -219,7 +225,7 @@ export function MarkdownBody(props: {
                 <If
                   when={seg().kind === 'spec'}
                   else={
-                    <TextView
+                    <MessageTextView
                       ref={toc ? (node) => toc.onRef(node) : undefined}
                       onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
                       onVisibleBlocksChange={
@@ -272,13 +278,29 @@ export function MarkdownBody(props: {
                         streaming: props.interactiveBlocks !== false,
                         preserveLineBreaks: true,
                       }}
+                      streamReveal={(() => {
+                        if (props.text !== undefined || props.interactiveBlocks === false)
+                          return undefined;
+                        const active = isStreaming();
+                        if (active) sawStreaming = true;
+                        if (!sawStreaming) return undefined;
+                        const r = props.row();
+                        const thinking = r.field === 'thinking' || r.role === 'thinking';
+                        return {
+                          ...(thinking ? THINKING_STREAM_PRESET : CHAT_STREAM_PRESET),
+                          active,
+                        };
+                      })()}
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}
+                      sessionId={props.sessionId}
+                      streaming={isStreaming()}
+                      selection={props.selection}
                       onLinkPress={(event) => {
                         const owns = makeLinkGuard();
                         const target = event.target;
-                        if (owns() && target?.isLive())
+                        if (owns() && (!target || target.isLive()))
                           void props.openLink(event.url, () => {
                             if (!owns() || !target) return false;
                             return target.focus();

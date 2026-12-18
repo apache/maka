@@ -467,7 +467,7 @@ async fn send_openai_images(
             .multipart(form)
             .send()
             .await
-            .map_err(|e| ImageGenerationError::Transport(e.to_string()))?;
+            .map_err(|e| ImageGenerationError::Transport(e.without_url().to_string()))?;
         read_http_response(response, false).await?
     };
     decode_images_api_response(request, &bytes).await
@@ -607,7 +607,7 @@ async fn execute_post(
         .body(body)
         .send()
         .await
-        .map_err(|e| ImageGenerationError::Transport(e.to_string()))?;
+        .map_err(|e| ImageGenerationError::Transport(e.without_url().to_string()))?;
     read_http_response(response, codex_images).await
 }
 
@@ -620,7 +620,7 @@ async fn read_http_response(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| ImageGenerationError::Transport(e.to_string()))?
+        .map_err(|e| ImageGenerationError::Transport(e.without_url().to_string()))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES * 2 {
             return Err(ImageGenerationError::Response(
@@ -800,7 +800,7 @@ async fn download_image(
         .get(parsed)
         .send()
         .await
-        .map_err(|e| ImageGenerationError::Transport(e.to_string()))?;
+        .map_err(|e| ImageGenerationError::Transport(e.without_url().to_string()))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(ImageGenerationError::Http {
@@ -812,7 +812,7 @@ async fn download_image(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| ImageGenerationError::Transport(e.to_string()))?
+        .map_err(|e| ImageGenerationError::Transport(e.without_url().to_string()))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
             return Err(ImageGenerationError::Response(

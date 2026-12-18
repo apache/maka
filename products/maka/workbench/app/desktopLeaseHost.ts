@@ -37,19 +37,16 @@ import type {
   UiKeyMappingStatus,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
 
-export type LeasePermissionGrant = 'accessibility' | 'input_monitoring' | 'screen_recording';
+import {
+  isDesktopCapabilitySupportedOnOs,
+  MACOS_CAPABILITY_REQUIRED_GRANTS,
+  requiredGrantsForDesktopCapability,
+  type LeasePermissionGrant,
+} from './desktopLeasePolicy';
 
-export const CAPABILITY_REQUIRED_GRANTS: Record<
-  UiDesktopCapability,
-  readonly LeasePermissionGrant[]
-> = {
-  // Active CGEventTap (kCGEventTapOptionDefault) intercepts and posts global
-  // keystrokes, so macOS requires both Accessibility and Input Monitoring.
-  keyMapping: ['accessibility', 'input_monitoring'],
-  // Menu bar item control only requires Accessibility; Screen Recording is
-  // deferred to on-demand icon preview flows.
-  menuBarItems: ['accessibility'],
-};
+export type { LeasePermissionGrant };
+
+export const CAPABILITY_REQUIRED_GRANTS = MACOS_CAPABILITY_REQUIRED_GRANTS;
 
 const MAX_SUMMARY_BYTES = 256;
 const MAX_DETAILS_COUNT = 8;
@@ -160,7 +157,11 @@ function hostState(): LeaseHostState {
 
 const hasShell = () => Boolean(shell && typeof shell.available === 'function' && shell.available());
 
-export const desktopLeasesSupported = () => hasShell() && platform.os === 'macos';
+export const desktopCapabilitySupported = (capability: UiDesktopCapability) =>
+  hasShell() && isDesktopCapabilitySupportedOnOs(capability, platform.os);
+
+export const desktopLeasesSupported = () =>
+  hasShell() && (platform.os === 'macos' || platform.os === 'windows');
 
 export const leaseInstanceIdKey = (instance: InstanceId) => JSON.stringify(instance);
 
@@ -327,7 +328,7 @@ export async function approvePendingDesktopLease(): Promise<void> {
     denyPendingDesktopLease('disposed');
     return;
   }
-  if (!desktopLeasesSupported()) {
+  if (!desktopCapabilitySupported(entry.prompt.capability)) {
     state.pendingEntry = null;
     state.pendingPrompt.set(null);
     entry.resolve({ status: 'denied', reason: 'unsupported' });
@@ -416,14 +417,14 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
       if (disposed) {
         return Promise.resolve({ status: 'denied', reason: 'disposed' });
       }
-      if (!desktopLeasesSupported()) {
-        return Promise.resolve({ status: 'denied', reason: 'unsupported' });
-      }
       if (!input || typeof input !== 'object') {
         return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
       }
       if (input.capability !== 'keyMapping' && input.capability !== 'menuBarItems') {
         return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+      }
+      if (!desktopCapabilitySupported(input.capability)) {
+        return Promise.resolve({ status: 'denied', reason: 'unsupported' });
       }
       if (!isDeclared(input.capability)) {
         return Promise.resolve({ status: 'denied', reason: 'undeclared' });
@@ -488,7 +489,7 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
         summary,
         details,
         scopeDigest,
-        requiredGrants: CAPABILITY_REQUIRED_GRANTS[input.capability],
+        requiredGrants: requiredGrantsForDesktopCapability(input.capability, platform.os),
       };
 
       if (desktopAvailable && platform.idiom !== 'terminal') {
@@ -527,9 +528,10 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
 
     async status(capability: UiDesktopCapability): Promise<UiDesktopLeaseStatus> {
       const declared = isDeclared(capability);
-      if (disposed || !desktopLeasesSupported()) {
+      const supported = desktopCapabilitySupported(capability);
+      if (disposed || !supported) {
         return {
-          supported: desktopLeasesSupported(),
+          supported,
           declared,
           active: false,
           leaseId: null,
@@ -597,7 +599,7 @@ export function createDesktopKeyMappingHandle(owner: string): {
       if (disposed) {
         throw new Error('Plugin key mapping handle was disposed.');
       }
-      if (!desktopLeasesSupported()) {
+      if (!desktopCapabilitySupported('keyMapping')) {
         return UNSUPPORTED_KEY_MAPPING_STATUS;
       }
       const payload: Record<string, unknown> = {
@@ -617,8 +619,9 @@ export function createDesktopKeyMappingHandle(owner: string): {
     },
 
     async status(): Promise<UiKeyMappingStatus> {
-      if (disposed || !desktopLeasesSupported()) {
-        return desktopLeasesSupported()
+      const supported = desktopCapabilitySupported('keyMapping');
+      if (disposed || !supported) {
+        return supported
           ? { supported: true, status: 'inactive', ruleCount: 0, activeLeaseId: null }
           : UNSUPPORTED_KEY_MAPPING_STATUS;
       }
@@ -626,8 +629,9 @@ export function createDesktopKeyMappingHandle(owner: string): {
     },
 
     async deactivate(): Promise<UiKeyMappingStatus> {
-      if (disposed || !desktopLeasesSupported()) {
-        return desktopLeasesSupported()
+      const supported = desktopCapabilitySupported('keyMapping');
+      if (disposed || !supported) {
+        return supported
           ? { supported: true, status: 'inactive', ruleCount: 0, activeLeaseId: null }
           : UNSUPPORTED_KEY_MAPPING_STATUS;
       }

@@ -22,11 +22,18 @@ import type {
   AgentRoomMessage,
   AgentSession,
   OperationReply,
+  QuoteRef,
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { calendarDayKey } from './messageTimeCore.ts';
 import type { RoleSummary } from './roleSettingsState';
+import {
+  INLINE_MARKDOWN_RE,
+  LINE_START_MARKDOWN_RE,
+  MULTILINE_OR_IMAGE_MARKDOWN_RE,
+} from './skillMessageCore.ts';
 
 type RootName = { rootId: string; name: string };
 
@@ -71,10 +78,10 @@ export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolea
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
 /**
- * True when `curr` continues `prev`'s message group (same author, within 5 minutes, same day,
- * neither deleted, and `curr` is not starting a quoted reply).
+ * True when `curr` continues `prev`'s message group assuming the caller already verified they fall
+ * on the same calendar day.
  */
-export function isGroupContinuation(
+export function isSameDayGroupContinuation(
   prev: AgentRoomMessage | undefined,
   curr: AgentRoomMessage,
 ): boolean {
@@ -82,8 +89,22 @@ export function isGroupContinuation(
   if (prev.deletedAt || curr.deletedAt) return false;
   if (curr.replyTo) return false;
   if (!sameRoomAuthor(prev, curr)) return false;
-  if (roomDayKey(prev.at) !== roomDayKey(curr.at)) return false;
   return curr.at >= prev.at && curr.at - prev.at < GROUP_WINDOW_MS;
+}
+
+/**
+ * True when `curr` continues `prev`'s message group (same author, within 5 minutes, same day,
+ * neither deleted, and `curr` is not starting a quoted reply).
+ */
+export function isGroupContinuation(
+  prev: AgentRoomMessage | undefined,
+  curr: AgentRoomMessage,
+  timeZone?: string,
+): boolean {
+  return (
+    isSameDayGroupContinuation(prev, curr) &&
+    roomDayKey(prev!.at, timeZone) === roomDayKey(curr.at, timeZone)
+  );
 }
 
 /**
@@ -111,7 +132,7 @@ function escapeMentionLabel(label: string): string {
   return label.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\[\]]/g, '\\$&');
 }
 
-/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by SkillInput and the Host. */
+/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by RichInput and the Host. */
 export function formatInlineMention(
   sessionId: string,
   title: string,
@@ -330,6 +351,18 @@ function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
 }
 
+export function formatRoomQuote(quote: QuoteRef): string {
+  const header = quote.label ? `> **${quote.label}**\n` : '';
+  const body = quote.text
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n');
+  const block = header + body;
+  // The Room host scans even blockquotes for mentions and unescapes a backslash before @.
+  const quoted = block.includes('](maka://') ? block.replace(/\[(?=\\?@)/g, '\\u005b') : block;
+  return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
+}
+
 function stripBlockquoteLines(text: string): string {
   return text
     .split(/\r?\n/)
@@ -412,11 +445,8 @@ const INLINE_TOKEN_RE = new RegExp(
   'g',
 );
 
-const LINE_START_MARKDOWN_RE = /^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])/;
-const INLINE_MARKDOWN_RE = /[#*_~`\[\]<>!\\&@$]|https?:|www\./i;
-
 export function roomInlineSegments(text: string): RoomInlineSegment[] | null {
-  if (/[\r\n]/.test(text) || LINE_START_MARKDOWN_RE.test(text)) return null;
+  if (MULTILINE_OR_IMAGE_MARKDOWN_RE.test(text) || LINE_START_MARKDOWN_RE.test(text)) return null;
   const segments: RoomInlineSegment[] = [];
   const plain = (value: string) => {
     if (INLINE_MARKDOWN_RE.test(value)) return false;
@@ -467,9 +497,8 @@ export function roomAvatarInitial(title: string): string {
   return Array.from(trimmed)[0]!.toUpperCase();
 }
 
-export function roomDayKey(at: number): string {
-  const d = new Date(at);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+export function roomDayKey(at: number, timeZone?: string): string {
+  return calendarDayKey(at, timeZone);
 }
 
 export function workspaceTailName(path: string): string {

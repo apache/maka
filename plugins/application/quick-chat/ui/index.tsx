@@ -34,13 +34,15 @@ import { afterKeyword } from '../../../shared/quick-search';
 import { createBrowsing } from '../../../../products/maka/workbench/app/browsing';
 import { isReplyWithActions } from '../../../../products/maka/workbench/app/history';
 import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { localizedKeywords, messageTime, tr } from '../../../../products/maka/workbench/app/locale';
+import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
+import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import {
   rememberUsedRole,
   type RoleSummary,
 } from '../../../../products/maka/workbench/app/roleSettingsState';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
+const botKeywords = () => localizedKeywords(['baka', 'bot', 'Baka'], 'launcher.keywords.bot');
 const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
 
 function watchUnread(
@@ -289,7 +291,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
       const id = await createSession(source, role);
       if (!alive || !input.visible()) return;
       const opened = await input.openSession(id, { target: 'launcher' });
-      if (alive && opened && role) rememberUsedRole(role.slug);
+      if (alive && opened && role) rememberUsedRole(role.slug, host.rootId);
     } catch (reason) {
       report(reason);
     } finally {
@@ -306,6 +308,8 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     effect(() => unread.set(current()));
   });
 
+  const inBot = () => input.visible() && input.activeEntry() === 'bot';
+  const botQuery = () => (inBot() ? (afterKeyword(input.query(), botKeywords()) ?? '') : null);
   const inSessions = () => input.visible() && input.activeEntry() === 'sessions';
   const sessionQuery = () =>
     inSessions() ? (afterKeyword(input.query(), sessionKeywords()) ?? '') : null;
@@ -361,7 +365,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         id: 'bot',
         title: tr('Baka'),
         icon: 'baka',
-        keywords: localizedKeywords(['baka', 'bot', 'Baka'], 'launcher.keywords.bot'),
+        keywords: botKeywords(),
+        placeholder: tr('Ask Baka'),
+        scopeable: true,
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
@@ -383,6 +389,22 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
       },
     ],
     items(): readonly QuickItem[] {
+      const prompt = botQuery();
+      if (prompt !== null) {
+        const trimmed = prompt.trim();
+        return [
+          {
+            id: trimmed ? 'ask-bot' : 'open-bot',
+            title: trimmed || tr('Baka'),
+            detail: trimmed ? undefined : unread()?.preview,
+            icon: 'baka',
+            source: '',
+            action: trimmed ? tr('Ask Maka') : tr('Open'),
+            match: 0,
+            run: () => void askBot(trimmed),
+          },
+        ];
+      }
       const text = sessionQuery();
       if (text === null) return home() ? unreadItems() : [];
       const roleItems: QuickItem[] = roles().map((role) => ({

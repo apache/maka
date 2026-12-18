@@ -159,6 +159,11 @@ pub struct RunSpec {
     pub workspace: String,
     pub permission_basis: PermissionBasis,
     pub permission_ceiling: maka_sandbox::Permissions,
+    #[serde(
+        default,
+        skip_serializing_if = "maka_sandbox::workspace::HostCapabilities::is_empty"
+    )]
+    pub host_capabilities: maka_sandbox::workspace::HostCapabilities,
     /// Inherited network ceiling for separately approved Host requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_approval_ceiling: Option<maka_sandbox::Network>,
@@ -881,6 +886,9 @@ impl RunSpec {
     /// the Run can do nothing the message's own Run could not.
     pub fn accepts_steering_from(&self, request: &RunSpec) -> Result<bool, maka_sandbox::Error> {
         Ok(self.permission_basis == request.permission_basis
+            && self
+                .host_capabilities
+                .is_subset_of(request.host_capabilities)
             && self.workspace == request.workspace
             && request
                 .permission_ceiling
@@ -914,22 +922,36 @@ impl RunSpec {
     }
 }
 impl RequestSpec {
-    pub fn content_refs(&self) -> Vec<&ContentRef> {
-        {
-            let mut refs = vec![
-                &self.composition.surface,
-                &self.source_capture,
-                &self.provenance,
-                &self.request,
-                &self.recovery_contract,
-            ];
-            refs.extend(self.tool_contracts.iter());
-            refs.extend(self.projection.iter());
-            refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
-            refs.extend(self.steering.iter());
+    pub fn durable_content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = vec![
+            &self.composition.surface,
+            &self.source_capture,
+            &self.request,
+            &self.provenance,
+            &self.recovery_contract,
+        ];
+        refs.extend(self.tool_contracts.iter());
+        refs.extend(self.projection.iter());
+        refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
+        refs.extend(self.steering.iter());
+        if !self.adjudications.is_empty() {
             refs.extend(self.request_contents.iter());
-            refs
         }
+        refs
+    }
+
+    pub fn ephemeral_prompt_refs(&self) -> &[ContentRef] {
+        if self.adjudications.is_empty() {
+            &self.request_contents
+        } else {
+            &[]
+        }
+    }
+
+    pub fn content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = self.durable_content_refs();
+        refs.extend(self.ephemeral_prompt_refs().iter());
+        refs
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

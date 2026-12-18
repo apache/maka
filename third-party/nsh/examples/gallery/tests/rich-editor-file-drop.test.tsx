@@ -22,3 +22,17 @@ test("an editor without onFileDrop leaves dropped files to the view around it", 
   await app.waitFor("text:around: file:///tmp/a.txt");
   expect(app.shows("text:attached: none")).toBe(true);
 });
+
+test("web links dragged from a browser arrive in links, beside local files (#3555)", async () => {
+  const app = await openEditor();
+  await app.dropFiles("id:composer", ["https://example.com/cat.png", "file:///tmp/notes.pdf"]);
+  await app.waitFor("text:attached: file:///tmp/notes.pdf [application/pdf] links: https://example.com/cat.png");
+  await app.dropFiles("id:composer", ["http://example.org/page"]);
+  await app.waitFor("text:attached:  [] links: http://example.org/page");
+});
+
+test("a dropped URL that is neither a local file nor a web link is refused (#3555)", async () => {
+  const app = await openEditor();
+  await expect(() => app.dropFiles("id:composer", ["javascript:alert(1)"])).rejects.toThrow("neither a local file");
+  expect(app.shows("text:attached: none")).toBe(true);
+});

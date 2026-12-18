@@ -1,6 +1,5 @@
 import { Image, type JSX, signal, Text, View } from "nsh";
 import { fontScale } from "nsh";
-import pacifico from "../fonts/Pacifico-Regular.ttf";
 import logo from "../logo@2x.png";
 import { alpha, Caption, Card, colors, DemoPage, finish, isDark, mono, photoUrl, type PhotoName, Press, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../ui";
 
@@ -188,8 +187,11 @@ function ReadAloud() {
 function Fonts() {
   return (
     <Card icon="styles" title="Type" subtitle="Custom fonts, weights, styles, spacing">
-      <Specimen label="Custom font" code="Pacifico-Regular.ttf" first>
-        <Text style={{ fontFamily: pacifico, fontSize: 34, color: colors.accent, lineHeight: 52 }}>Custom fonts</Text>
+      <Specimen label="OpenType features" code="fontFeatureSettings" first>
+        <Text style={{ fontSize: 13, color: colors.muted }}>Ligatures enabled</Text>
+        <Text style={{ fontSize: 28, color: colors.text, fontFeatureSettings: '"liga" on' }}>office ffi</Text>
+        <Text style={{ fontSize: 13, color: colors.muted }}>Ligatures disabled</Text>
+        <Text class="font-features-['liga'_off]" style={{ fontSize: 28, color: colors.text }}>office ffi</Text>
       </Specimen>
       <Specimen label="Weight, style, spacing" code="fontWeight, fontStyle">
         <Text style={{ fontSize: 17, color: colors.text }}>

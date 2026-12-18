@@ -117,6 +117,20 @@ impl Client {
             .map_err(|error| error.to_string())?;
         Self::connect_stream(address, epoch, anchor).await
     }
+    /// Connect a Host-internal local session (e.g. background mirror/config sync)
+    /// that does not keep an ephemeral Host alive when external local clients quit.
+    pub async fn connect_internal(address: &Path, epoch: Uuid) -> Result<Self> {
+        let anchor = ipc::connect(address)
+            .await
+            .map_err(|error| error.to_string())?;
+        Self::open(
+            Target::Local(address.into()),
+            Some(epoch),
+            Box::new(anchor),
+            Request::ConnectInternal,
+        )
+        .await
+    }
     pub async fn connect_stream(
         address: &Path,
         epoch: Option<Uuid>,
@@ -167,6 +181,40 @@ impl Client {
         };
         let anchor = target.open().await?;
         Self::open(target, epoch, anchor, Request::Connect).await
+    }
+
+    /// Upgrade a local-owner IPC stream into a bidirectional co-located peer tunnel.
+    pub async fn attach_local_peer<S>(
+        stream: S,
+        epoch: Option<Uuid>,
+        root_id: String,
+        name: String,
+        initiator: bool,
+    ) -> Result<Channel>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        let (read, mut write) = tokio::io::split(stream);
+        wire::write(
+            &mut write,
+            &Opening {
+                version: VERSION,
+                epoch,
+                client_instance: None,
+                request: Request::AttachLocalPeer {
+                    root_id,
+                    name,
+                    initiator,
+                },
+            },
+        )
+        .await?;
+        write.flush().await.map_err(|error| error.to_string())?;
+        let mut reader = wire::Reader::new(read);
+        match reader.read::<Response>().await? {
+            Response::LocalPeerAttached => Ok(Box::new(tokio::io::join(reader.inner, write))),
+            _ => Err("Host co-located peer attachment response mismatch".into()),
+        }
     }
 
     /// Open an anchor and subsequent calls as independent native binary streams.
@@ -585,7 +633,7 @@ impl Client {
         self.request_quit(false).await
     }
 
-    /// Close a desktop session, retiring a local candidate when it is the last client.
+    /// Close a desktop session, stopping an ephemeral Host when it is the last local client.
     pub async fn quit_ephemeral(&mut self) -> Result<()> {
         self.request_quit(true).await
     }
@@ -859,6 +907,17 @@ impl Client {
     pub async fn status_stream(stream: LocalStream, epoch: Option<Uuid>) -> Result<Status> {
         Self::status_channel(Box::new(stream), epoch).await
     }
+    pub async fn update_channel(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        epoch: Uuid,
+        request: super::update::Request,
+    ) -> Result<super::update::Status> {
+        match control_stream(stream, Some(epoch), Request::HostUpdate { request }).await? {
+            Response::HostUpdate(result) => result,
+            _ => Err("Host update response mismatch".into()),
+        }
+    }
+
     /// Probe status on a native wire channel that needs no Bearer client identity.
     pub async fn status_channel(stream: Channel, epoch: Option<Uuid>) -> Result<Status> {
         match control_stream(stream, epoch, Request::Status).await? {

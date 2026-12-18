@@ -23,6 +23,12 @@ import { host as shell, platform, setColorScheme, setTheme, signal, Storage } fr
 import { ownTitleBar } from './chrome';
 import { parseHex, presetRecipes, type PaletteRecipe } from './colorPalette';
 import {
+  DEFAULT_EXPORT_IMAGE_THEME,
+  exportImageThemes,
+  parseExportImageTheme,
+  type ExportImageTheme,
+} from './exportImageTheme';
+import {
   contrast,
   lookFromRecipe,
   lookTokens,
@@ -64,9 +70,12 @@ export type TrayIcon = 'line' | 'bold' | 'tile' | 'none';
 export const trayIcons: TrayIcon[] =
   platform.os === 'macos' ? ['line', 'bold', 'tile', 'none'] : ['line', 'bold', 'tile'];
 
+export { exportImageThemes, type ExportImageTheme };
+
 const THEME = 'appearance-theme';
 export type ChatLineSpacing = 'standard' | 'compact';
 const CHAT_LINE_SPACING = 'appearance-chat-line-spacing';
+const EXPORT_IMAGE_THEME = 'appearance-export-image-theme';
 const TEXT_SIZE = 'appearance-text-size';
 const FONT_WEIGHT = 'appearance-font-weight';
 const LOOK = 'appearance-look';
@@ -79,13 +88,14 @@ type StorageKey =
   | typeof TEXT_SIZE
   | typeof FONT_WEIGHT
   | typeof CHAT_LINE_SPACING
+  | typeof EXPORT_IMAGE_THEME
   | typeof LOOK
   | typeof TRAY_ICON;
 // Steps a look's edits can be undone.
 const UNDO_LIMIT = 50;
 type Initialization =
   | { kind: 'uninitialized'; pending: Set<StorageKey> }
-  | { kind: 'loading'; pending: Set<StorageKey> }
+  | { kind: 'loading'; pending: Set<StorageKey>; promise: Promise<void> }
   | { kind: 'ready' };
 type Persistence =
   | { kind: 'idle' }
@@ -106,6 +116,7 @@ function createAppearanceOwner() {
   const textSize = signal(1);
   const fontWeight = signal(defaultFontWeight);
   const chatLineSpacing = signal<ChatLineSpacing>('standard');
+  const exportImageTheme = signal<ExportImageTheme>(DEFAULT_EXPORT_IMAGE_THEME);
   // Null: the default look unchanged, which the window's own colors draw.
   const look = signal<Look | null>(null);
   // The looks before each saved change, latest last.
@@ -115,7 +126,15 @@ function createAppearanceOwner() {
   const trayIconKnown = signal(platform.os !== 'macos' || !ownTitleBar);
   let initialization: Initialization = {
     kind: 'uninitialized',
-    pending: new Set([THEME, TEXT_SIZE, FONT_WEIGHT, CHAT_LINE_SPACING, LOOK, TRAY_ICON]),
+    pending: new Set([
+      THEME,
+      TEXT_SIZE,
+      FONT_WEIGHT,
+      CHAT_LINE_SPACING,
+      EXPORT_IMAGE_THEME,
+      LOOK,
+      TRAY_ICON,
+    ]),
   };
   let persistence: Persistence = { kind: 'idle' };
   // The look last saved, which an undo step goes back to.
@@ -162,8 +181,8 @@ function createAppearanceOwner() {
     void applyFontWeight(weight - defaultFontWeight);
     persist(FONT_WEIGHT, String(weight));
   };
-  const themeVars = (colors: LookColors) => {
-    const t = lookTokens(colors);
+  const themeVars = (colors: LookColors, look: Look) => {
+    const t = lookTokens(colors, look);
     const primary = t.accentText;
     const primaryForeground =
       contrast('#ffffff', primary) >= contrast('#111111', primary) ? '#ffffff' : '#111111';
@@ -193,8 +212,8 @@ function createAppearanceOwner() {
       return;
     }
     const colors = {
-      light: themeVars(value.cssVars.light),
-      dark: themeVars(value.cssVars.dark),
+      light: themeVars(value.cssVars.light, value),
+      dark: themeVars(value.cssVars.dark, value),
     };
     const font = value.cssVars.theme['font-sans'];
     try {
@@ -299,6 +318,12 @@ function createAppearanceOwner() {
       chatLineSpacing.set(value);
       persist(CHAT_LINE_SPACING, value);
     },
+    exportImageTheme: () => exportImageTheme(),
+    chooseExportImageTheme(value: ExportImageTheme) {
+      selected(EXPORT_IMAGE_THEME);
+      exportImageTheme.set(value);
+      persist(EXPORT_IMAGE_THEME, value);
+    },
     /** The look shown, the default's when none is set. */
     shown: (): Look => look() ?? presetLooks.default,
     /** Starts over from a preset. */
@@ -345,9 +370,16 @@ function createAppearanceOwner() {
     whenIdle: () => (persistence.kind === 'saving' ? persistence.completion : Promise.resolve()),
     /** Reads the saved choices; settles once they are applied. */
     initialize(): Promise<void> {
-      if (initialization.kind !== 'uninitialized' || !ownTitleBar) return Promise.resolve();
-      initialization = { kind: 'loading', pending: initialization.pending };
-      return Promise.all([
+      if (!ownTitleBar) return Promise.resolve();
+      if (initialization.kind === 'loading') return initialization.promise;
+      if (initialization.kind === 'ready') return Promise.resolve();
+      const pending = initialization.pending;
+      let resolvePromise!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolvePromise = resolve;
+      });
+      initialization = { kind: 'loading', pending, promise };
+      void Promise.all([
         restore(THEME, (value) => {
           if (value === 'light' || value === 'dark' || value === 'system') {
             theme.set(value);
@@ -360,6 +392,9 @@ function createAppearanceOwner() {
         }).then(() => trayIconKnown.set(true)),
         restore(CHAT_LINE_SPACING, (value) => {
           if (value === 'standard' || value === 'compact') chatLineSpacing.set(value);
+        }),
+        restore(EXPORT_IMAGE_THEME, (value) => {
+          exportImageTheme.set(parseExportImageTheme(value));
         }),
         restore(TEXT_SIZE, (value) => {
           const scale = Number(value);
@@ -379,7 +414,9 @@ function createAppearanceOwner() {
         }),
       ]).then(() => {
         initialization = { kind: 'ready' };
+        resolvePromise();
       });
+      return promise;
     },
   };
 }

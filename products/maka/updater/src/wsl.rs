@@ -18,7 +18,9 @@
  */
 
 //! Verified on-demand provisioning of the matching Linux runtime binaries
-//! (`maka` and `maka-python-worker`) inside WSL.
+//! (`maka` and `maka-python-worker`) inside WSL and SSH hosts.
+
+pub(crate) mod linux;
 
 use crate::{
     APP_ID, BuildInfo, Channel, DOWNLOAD_TIMEOUT, Error, Progress, REQUEST_TIMEOUT,
@@ -27,11 +29,7 @@ use crate::{
 use flate2::read::GzDecoder;
 use futures_util::StreamExt as _;
 #[cfg(windows)]
-use maka_wsl_bridge::bootstrap::{
-    CLEANUP_STAGE_SCRIPT, COMMIT_STAGE_SCRIPT, MAX_CACHED_VERSIONS, PROBE_SCRIPT, ROOT_MARKER_FILE,
-    RUNTIME_BINARIES, RuntimeProbe, STAGE_BINARY_SCRIPT, StaticBootstrapSettings,
-    parse_probe_output, validate_stage_segment, validate_version_segment,
-};
+use maka_wsl_bridge::bootstrap::{RuntimeProbe, StaticBootstrapSettings};
 use maka_wsl_bridge::{bootstrap::validate_sha256, distro::WslArch};
 use std::{
     fs::File,
@@ -57,12 +55,16 @@ pub enum WslRuntimeError {
     )]
     DevExecutableMissing,
     #[error(
-        "Windows Maka ({current}) is behind nightly ({available}); update Windows Maka before enabling WSL"
+        "dev build has no published SSH runtime; set MAKA_SSH_EXECUTABLE to an absolute Linux path"
+    )]
+    SshDevExecutableMissing,
+    #[error(
+        "Local Maka ({current}) is behind nightly ({available}); update Maka before provisioning a Linux runtime"
     )]
     WindowsUpdateRequired { current: String, available: String },
-    #[error("published WSL runtime version ({found}) does not match Windows Maka ({expected})")]
+    #[error("published Linux runtime version ({found}) does not match local Maka ({expected})")]
     VersionMismatch { expected: String, found: String },
-    #[error("no Linux WSL runtime asset published for {platform} ({version})")]
+    #[error("no Linux runtime asset published for {platform} ({version})")]
     PlatformUnavailable { platform: String, version: String },
     #[error("archive missing required Linux runtime binary {binary}")]
     ArchiveMissingBinary { binary: String },
@@ -212,6 +214,14 @@ pub async fn resolve_exact_asset(
     arch: WslArch,
     policy: Option<&maka_network::Policy>,
 ) -> Result<ResolvedWslAsset, WslRuntimeError> {
+    resolve_exact_platform_asset(info, arch.platform_key(), policy).await
+}
+
+async fn resolve_exact_platform_asset(
+    info: &BuildInfo,
+    platform: &str,
+    policy: Option<&maka_network::Policy>,
+) -> Result<ResolvedWslAsset, WslRuntimeError> {
     let Some((manifest_url, sig_url)) = manifest_urls_for_exact_version(info) else {
         return Err(WslRuntimeError::DevExecutableMissing);
     };
@@ -229,7 +239,7 @@ pub async fn resolve_exact_asset(
         info,
         &manifest_bytes,
         Some(&sig_bytes),
-        arch.platform_key(),
+        platform,
         &manifest_url,
     )
 }
@@ -334,8 +344,6 @@ where
     Ok(())
 }
 
-/// Runs `PROBE_SCRIPT` inside `distro` to inspect HOME, arch, cached runtime,
-/// and whether the target WSL State Root marker (`.maka-storage-root.json`) exists.
 #[cfg(windows)]
 pub async fn probe_wsl_runtime(
     distro: &str,
@@ -343,67 +351,15 @@ pub async fn probe_wsl_runtime(
     custom_root: Option<&str>,
     expected_sha: Option<&str>,
 ) -> Result<RuntimeProbe, WslRuntimeError> {
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    validate_version_segment(version).map_err(WslRuntimeError::Process)?;
-    if let Some(root) = custom_root
-        && !root.starts_with('/')
-    {
-        return Err(WslRuntimeError::Process(format!(
-            "WSL root must be an absolute Linux path: {root}"
-        )));
-    }
-    if let Some(sha) = expected_sha {
-        validate_sha256(sha).map_err(WslRuntimeError::Process)?;
-    }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let launch = maka_wsl_bridge::distro::WslLaunchEnv::resolve()
-            .await
-            .map_err(WslRuntimeError::Process)?;
-        // Windows GUI launchers often inherit C:\Windows\System32 or UNC CWDs that break
-        // Linux commands under DrvFs; always pin wsl.exe --exec to the distro's native $HOME.
-        let mut cmd = launch.tokio_command();
-        cmd.args([
-            "--distribution",
-            distro,
-            "--cd",
-            "~",
-            "--exec",
-            "sh",
-            "-c",
-            PROBE_SCRIPT,
-            "--",
-            version,
-            ROOT_MARKER_FILE,
-            custom_root.unwrap_or(""),
-        ]);
-        if let Some(sha) = expected_sha {
-            cmd.arg(sha);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .kill_on_drop(true);
-        cmd.output().await.map_err(WslRuntimeError::from)
-    })
+    linux::probe_runtime(
+        linux::Target::Wsl(distro),
+        version,
+        custom_root,
+        expected_sha,
+    )
     .await
-    .map_err(|_| WslRuntimeError::Process(format!("timed out probing WSL distro {distro}")))??;
-    if !output.status.success() {
-        let stderr = maka_wsl_bridge::distro::decode_wsl_output(&output.stderr);
-        return Err(WslRuntimeError::Process(format!(
-            "WSL probe failed in {distro} ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    let stdout = maka_wsl_bridge::distro::decode_wsl_output(&output.stdout);
-    parse_probe_output(&stdout, version).map_err(WslRuntimeError::Process)
 }
 
-/// Ensures the exact matching Linux runtime binaries (`maka` + `maka-python-worker`)
-/// are installed inside `distro`.
 #[cfg(windows)]
 pub async fn provision_wsl_runtime<F>(
     distro: &str,
@@ -412,292 +368,23 @@ pub async fn provision_wsl_runtime<F>(
     cache_dir: &Path,
     override_executable: Option<&str>,
     override_root: Option<&str>,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<ProvisionedWslRuntime, WslRuntimeError>
 where
     F: FnMut(WslProvisionEvent),
 {
-    if let Some(explicit) = override_executable {
-        if !explicit.starts_with('/') {
-            return Err(WslRuntimeError::Process(format!(
-                "WSL executable override must be an absolute Linux path: {explicit}"
-            )));
-        }
-        let probe = probe_wsl_runtime(distro, &info.version, override_root, None).await?;
-        return Ok(ProvisionedWslRuntime {
-            executable: explicit.to_owned(),
-            default_root: probe.default_root,
-            root_initialized: probe.root_initialized,
-            downloaded: false,
-        });
-    }
-
-    if info.channel == Channel::Dev {
-        let executable = std::env::var(DEV_WSL_EXECUTABLE_ENV)
-            .ok()
-            .filter(|v| v.starts_with('/'))
-            .ok_or(WslRuntimeError::DevExecutableMissing)?;
-        let probe = probe_wsl_runtime(distro, &info.version, override_root, None).await?;
-        return Ok(ProvisionedWslRuntime {
-            executable,
-            default_root: probe.default_root,
-            root_initialized: probe.root_initialized,
-            downloaded: false,
-        });
-    }
-
-    validate_version_segment(&info.version).map_err(WslRuntimeError::Process)?;
-    let probe = probe_wsl_runtime(distro, &info.version, override_root, None).await?;
-    if let Some(executable) = probe.cached_executable {
-        return Ok(ProvisionedWslRuntime {
-            executable,
-            default_root: probe.default_root,
-            root_initialized: probe.root_initialized,
-            downloaded: false,
-        });
-    }
-
-    let asset = resolve_exact_asset(info, probe.arch, policy).await?;
-    tokio::fs::create_dir_all(cache_dir).await?;
-    let archive_path = cache_dir.join(format!(
-        ".maka-wsl-{}-{}.tar.gz",
-        crate::sanitize_filename(&asset.version),
-        uuid::Uuid::new_v4()
-    ));
-
-    let download_result = download_verified_archive(&asset, &archive_path, policy, |progress| {
-        on_event(WslProvisionEvent::Downloading(progress));
-    })
-    .await;
-    if let Err(err) = download_result {
-        let _ = tokio::fs::remove_file(&archive_path).await;
-        return Err(err);
-    }
-
-    on_event(WslProvisionEvent::Installing);
-
-    let install_result =
-        install_runtime_from_archive(distro, &asset.version, &asset.sha256, &archive_path).await;
-
-    let _ = tokio::fs::remove_file(&archive_path).await;
-    let executable = install_result?;
-
-    Ok(ProvisionedWslRuntime {
-        executable,
-        default_root: probe.default_root,
-        root_initialized: probe.root_initialized,
-        downloaded: true,
-    })
-}
-
-#[cfg(windows)]
-async fn install_runtime_from_archive(
-    distro: &str,
-    version: &str,
-    sha256: &str,
-    archive_path: &Path,
-) -> Result<String, WslRuntimeError> {
-    use std::process::Stdio;
-    use std::time::Duration;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
-    const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
-    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-
-    struct ChannelWriter(tokio::sync::mpsc::Sender<Vec<u8>>);
-    impl std::io::Write for ChannelWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            self.0.blocking_send(buf.to_vec()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "WSL installer stdin closed")
-            })?;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    validate_version_segment(version).map_err(WslRuntimeError::Process)?;
-    validate_sha256(sha256).map_err(WslRuntimeError::Process)?;
-
-    let stage_id = uuid::Uuid::new_v4().simple().to_string();
-    validate_stage_segment(&stage_id).map_err(WslRuntimeError::Process)?;
-
-    let launch = tokio::time::timeout(
-        COMMIT_TIMEOUT,
-        maka_wsl_bridge::distro::WslLaunchEnv::resolve(),
+    linux::provision_runtime(
+        linux::Target::Wsl(distro),
+        info,
+        policy,
+        cache_dir,
+        override_executable,
+        override_root,
+        on_event,
     )
     .await
-    .map_err(|_| {
-        WslRuntimeError::Process(format!(
-            "timed out resolving WSL launch environment for {distro}"
-        ))
-    })?
-    .map_err(WslRuntimeError::Process)?;
-
-    let cleanup_stage = || {
-        let mut cmd = launch.tokio_command();
-        cmd.args([
-            "--distribution",
-            distro,
-            "--cd",
-            "~",
-            "--exec",
-            "sh",
-            "-c",
-            CLEANUP_STAGE_SCRIPT,
-            "--",
-            &stage_id,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .kill_on_drop(true);
-        async move {
-            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, cmd.status()).await;
-        }
-    };
-
-    for &binary_name in RUNTIME_BINARIES {
-        validate_stage_segment(binary_name).map_err(WslRuntimeError::Process)?;
-        let stage_res: Result<(), WslRuntimeError> =
-            match tokio::time::timeout(STAGE_TIMEOUT, async {
-                let mut stage_cmd = launch.tokio_command();
-                stage_cmd
-                    .args([
-                        "--distribution",
-                        distro,
-                        "--cd",
-                        "~",
-                        "--exec",
-                        "sh",
-                        "-c",
-                        STAGE_BINARY_SCRIPT,
-                        "--",
-                        &stage_id,
-                        binary_name,
-                    ])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .kill_on_drop(true);
-                let mut child = stage_cmd.spawn()?;
-                let mut stdin = child.stdin.take().ok_or_else(|| {
-                    WslRuntimeError::Process("missing piped stdin for WSL installer".into())
-                })?;
-
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-                let archive_owned = archive_path.to_path_buf();
-                let extract_task = tokio::task::spawn_blocking(move || {
-                    let mut writer = ChannelWriter(tx);
-                    extract_archive_binary_streaming(&archive_owned, binary_name, &mut writer)
-                });
-
-                let write_res: std::io::Result<()> = async {
-                    while let Some(chunk) = rx.recv().await {
-                        stdin.write_all(&chunk).await?;
-                    }
-                    stdin.shutdown().await
-                }
-                .await;
-                drop(rx);
-                drop(stdin);
-
-                let output = child.wait_with_output().await?;
-                let extract_res = extract_task.await.map_err(|e| {
-                    WslRuntimeError::Process(format!("WSL archive extraction task failed: {e}"))
-                })?;
-                if !output.status.success() {
-                    let stderr = maka_wsl_bridge::distro::decode_wsl_output(&output.stderr);
-                    return Err(WslRuntimeError::Process(format!(
-                        "staging Linux {binary_name} into WSL {distro} failed ({}): {}",
-                        output.status,
-                        stderr.trim()
-                    )));
-                }
-                extract_res?;
-                write_res?;
-                Ok(())
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(WslRuntimeError::Process(format!(
-                    "timed out staging Linux {binary_name} into WSL {distro}"
-                ))),
-            };
-
-        if let Err(err) = stage_res {
-            cleanup_stage().await;
-            return Err(err);
-        }
-    }
-
-    // Both binaries streamed and verified intact: commit atomically and publish .sha256.
-    let mut commit_cmd = launch.tokio_command();
-    commit_cmd
-        .args([
-            "--distribution",
-            distro,
-            "--cd",
-            "~",
-            "--exec",
-            "sh",
-            "-c",
-            COMMIT_STAGE_SCRIPT,
-            "--",
-            &stage_id,
-            version,
-            sha256,
-            &MAX_CACHED_VERSIONS.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(COMMIT_TIMEOUT, commit_cmd.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => {
-            cleanup_stage().await;
-            return Err(err.into());
-        }
-        Err(_) => {
-            cleanup_stage().await;
-            return Err(WslRuntimeError::Process(format!(
-                "timed out publishing Linux runtime in WSL {distro}"
-            )));
-        }
-    };
-    if !output.status.success() {
-        cleanup_stage().await;
-        let stderr = maka_wsl_bridge::distro::decode_wsl_output(&output.stderr);
-        return Err(WslRuntimeError::Process(format!(
-            "publishing Linux runtime in WSL {distro} failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    let installed = maka_wsl_bridge::distro::decode_wsl_output(&output.stdout)
-        .trim()
-        .to_owned();
-    if !installed.starts_with('/') {
-        return Err(WslRuntimeError::Process(format!(
-            "unexpected WSL installed executable path: {installed}"
-        )));
-    }
-    Ok(installed)
 }
 
-/// Initializes an uninitialized WSL State Root with static settings (proxy + API keys + defaults)
-/// piped over stdin to `maka host init --root <root> --settings-stdin`.
 #[cfg(windows)]
 pub async fn bootstrap_wsl_root(
     distro: &str,
@@ -705,83 +392,7 @@ pub async fn bootstrap_wsl_root(
     root: &str,
     settings: &StaticBootstrapSettings,
 ) -> Result<(), WslRuntimeError> {
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if !executable.starts_with('/') || !root.starts_with('/') {
-        return Err(WslRuntimeError::Process(
-            "WSL executable and root must be absolute Linux paths".into(),
-        ));
-    }
-    let payload =
-        if !settings.is_empty() {
-            Some(serde_json::to_vec(settings).map_err(|e| {
-                WslRuntimeError::Process(format!("serialize bootstrap settings: {e}"))
-            })?)
-        } else {
-            None
-        };
-
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let launch = maka_wsl_bridge::distro::WslLaunchEnv::resolve()
-            .await
-            .map_err(WslRuntimeError::Process)?;
-        let mut cmd = launch.tokio_command();
-        cmd.args([
-            "--distribution",
-            distro,
-            "--cd",
-            "~",
-            "--exec",
-            executable,
-            "host",
-            "init",
-            "--root",
-            root,
-        ]);
-        if payload.is_some() {
-            cmd.arg("--settings-stdin");
-        }
-        let mut child = cmd
-            .stdin(if payload.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .kill_on_drop(true)
-            .spawn()?;
-
-        if let Some(payload) = payload {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| WslRuntimeError::Process("missing stdin for host init".into()))?;
-            stdin.write_all(&payload).await?;
-            stdin.shutdown().await?;
-        }
-
-        child
-            .wait_with_output()
-            .await
-            .map_err(WslRuntimeError::from)
-    })
-    .await
-    .map_err(|_| {
-        WslRuntimeError::Process(format!("timed out initializing WSL root in {distro}"))
-    })??;
-
-    if !output.status.success() {
-        let stderr = maka_wsl_bridge::distro::decode_wsl_output(&output.stderr);
-        return Err(WslRuntimeError::Process(format!(
-            "WSL host init failed in {distro} ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    Ok(())
+    linux::bootstrap_root(linux::Target::Wsl(distro), executable, root, settings).await
 }
 
 #[cfg(test)]
@@ -848,6 +459,45 @@ mod tests {
             "https://github.com/apache/maka/releases/download/v0.3.0-incubating/Maka-0.3.0-linux-x64.tar.gz"
         );
         assert_eq!(asset.sha256, sha);
+    }
+
+    #[test]
+    fn ssh_requires_the_signed_headless_asset_for_the_probed_architecture() {
+        let info = BuildInfo {
+            channel: Channel::Release,
+            version: "0.3.0".into(),
+            repo: "apache/maka".into(),
+            public_key: Some(TEST_PUBLIC_KEY.into()),
+        };
+        let target = linux::Target::Ssh(&|_| unreachable!());
+        let (manifest_url, _) = manifest_urls_for_exact_version(&info).unwrap();
+        let sha = "a".repeat(64);
+        for (arch, platform, cpu) in [
+            (WslArch::X86_64, "linux-x86_64-headless", "x64"),
+            (WslArch::Aarch64, "linux-aarch64-headless", "arm64"),
+        ] {
+            let resolve = |bytes: &[u8], sig: &[u8]| {
+                resolve_exact_asset_from_manifest(
+                    &info,
+                    bytes,
+                    Some(sig),
+                    target.platform_key(arch),
+                    &manifest_url,
+                )
+            };
+            let archive = format!("Maka-0.3.0-linux-{cpu}-headless.tar.gz");
+            let (bytes, sig) = signed_manifest(&info.version, platform, &archive, &sha);
+            let resolved = resolve(&bytes, &sig).unwrap();
+            assert!(resolved.url.ends_with(&format!("/{archive}")));
+            assert_eq!(resolved.sha256, sha);
+
+            let desktop = format!("Maka-0.3.0-linux-{cpu}.tar.gz");
+            let (bytes, sig) = signed_manifest(&info.version, arch.platform_key(), &desktop, &sha);
+            assert!(matches!(
+                resolve(&bytes, &sig),
+                Err(WslRuntimeError::PlatformUnavailable { platform: missing, .. }) if missing == platform
+            ));
+        }
     }
 
     #[test]

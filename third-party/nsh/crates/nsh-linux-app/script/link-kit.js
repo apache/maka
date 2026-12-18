@@ -55,8 +55,12 @@ const take = src => {
   const out = path.join(lib, name);
   fs.copyFileSync(src, out);
   if (src.endsWith('.rlib')) {
-    const r = spawnSync('ar', ['d', out, 'lib.rmeta'], { encoding: 'utf8' });
-    if (r.status) { console.error(src, r.stderr); process.exit(1); }
+    const list = spawnSync('ar', ['t', out], { encoding: 'utf8' });
+    if (list.status) { console.error(src, list.stderr); process.exit(1); }
+    if (list.stdout.split(/\r?\n/).includes('lib.rmeta')) {
+      const r = spawnSync('ar', ['d', out, 'lib.rmeta'], { encoding: 'utf8' });
+      if (r.status) { console.error(src, r.stderr); process.exit(1); }
+    }
   }
   size += fs.statSync(out).size;
   return '${KIT}/lib/' + name;

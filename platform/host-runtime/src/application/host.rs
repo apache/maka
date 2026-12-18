@@ -23,7 +23,10 @@ mod client;
 pub mod discovery;
 mod execution;
 mod lifecycle;
+mod local_peers;
 pub mod startup;
+pub mod update;
+pub use local_peers::{call_root_client, open_root_stream};
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
@@ -35,8 +38,12 @@ pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 use super::transport::{
     Catalogue, Endpoints, HostEndpoint, Peer, PeerPolicy, Peers, Server, wire, with_gateway,
 };
-use super::{Application, NativeRegistry, Result, RootIngressGrant};
+use super::{
+    Application, NativeRegistry, Result, RootIngressGrant, RootStream, RootStreamPeer,
+    RootStreamRegistry,
+};
 use crate::ipc::{LocalListener, LocalStream};
+pub use access::DirectoryPeerAccess;
 use access::{Authority, Principal};
 use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
@@ -83,18 +90,22 @@ pub type RequestPermission = fn(
 
 #[derive(Clone)]
 pub struct Options {
+    pub update: Option<update::Handler>,
     pub request_permission: Option<RequestPermission>,
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
     pub handshake_timeout: Duration,
+    pub shutdown_recovery_grace: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
+            update: None,
             request_permission: None,
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
             handshake_timeout: Duration::from_secs(10),
+            shutdown_recovery_grace: super::owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
         }
     }
 }
@@ -107,11 +118,21 @@ pub struct AuthenticatedPeerStream {
     pub stream: Channel,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StartupTimings {
+    pub endpoints_start: Duration,
+    pub access_prepare: Duration,
+    pub release_superseded: Duration,
+    pub total: Duration,
+    pub slowest_plugin: Option<(String, Duration)>,
+}
+
 /// Opened only from a checked, persisted source and trusted endpoint grants.
 /// The caller retains this owner after any failed cleanup acknowledgement.
 pub struct Host {
     root: Arc<maka_event_log::root::RootOwner>,
     options: Options,
+    startup_timings: StartupTimings,
     application: Application,
     store: Arc<RootStore>,
     access: Arc<maka_config::ConfigurationStore>,
@@ -119,6 +140,8 @@ pub struct Host {
     access_grant: Mutex<String>,
     device_grant: String,
     root_ingress_grant: Option<RootIngressGrant>,
+    root_streams: Arc<RootStreamRegistry>,
+    local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
     native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
@@ -136,6 +159,7 @@ pub struct Host {
 struct Session {
     revoked: AtomicBool,
     principal: Principal,
+    internal: bool,
     peer: Arc<Peers>,
     transport: Arc<Server>,
     mode: SessionMode,
@@ -235,11 +259,12 @@ impl Host {
     pub async fn open_loaded_with_cleanup(
         store: Arc<RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
-        native: NativeRegistry,
+        mut native: NativeRegistry,
         scripts: Option<Arc<dyn super::backend::Factory>>,
         configuration: Configuration,
         options: Options,
     ) -> std::result::Result<Arc<Self>, StartupFailure> {
+        let startup_started = tokio::time::Instant::now();
         let mut application_owner: Option<Application> = None;
         let mut access_owner: Option<Arc<maka_config::ConfigurationStore>> = None;
         let mut access_cleanup = None;
@@ -265,57 +290,114 @@ impl Host {
             let source = loaded.source().reference.clone();
             let access_grant = publication_grant(&source, &configuration)?;
             let device_grant = device_grant(&source);
-            let identity_path = root
-                .canonical_path()
-                .join(maka_remote_pairing::HOST_IDENTITY_FILE);
-            let identity = tokio::task::spawn_blocking(move || {
-                maka_remote_pairing::DeviceIdentity::load_or_create(&identity_path)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-            access_owner = Some(Arc::new(
-                maka_config::ConfigurationStore::for_root(root.clone())
-                    .await
-                    .map_err(|error| {
-                        if matches!(
-                            &error,
-                            maka_config::ConfigError::Store(
-                                maka_event_log::StoreError::StartupCleanupFailed { .. }
-                            )
-                        ) {
-                            access_cleanup = Some(error.to_string());
-                        }
-                        error.to_string()
-                    })?,
-            ));
-            let access = access_owner.as_ref().expect("configuration opened").clone();
+            let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
+            let root_streams = Arc::new(RootStreamRegistry::default());
+            native.root_streams = Some(root_streams.clone());
+            if let Some(inner) = native.root_router.take() {
+                native.root_router = Some(local_peers::CombinedRootRouter::new(
+                    local_peers.clone(),
+                    inner,
+                ));
+            }
             let root_ingress_grant = native
                 .root_router
                 .as_ref()
                 .and_then(|router| router.ingress_grant());
             let policy = Arc::new(PeerPolicy::default());
-            application_owner = Some(Application::start_loaded(
+            let priority_consumers = endpoints
+                .values()
+                .map(|endpoint| endpoint.consumer.clone())
+                .collect();
+            application_owner = Some(Application::start_loaded_with_options(
                 store.clone(),
                 loaded,
                 with_gateway(native)?,
                 policy.issuer(),
                 policy.clone(),
                 scripts,
+                options.shutdown_recovery_grace,
+                priority_consumers,
             )?);
-            let application = application_owner.as_ref().expect("application started");
-            Endpoints::start(&application.client(), endpoints).await?;
+            let application_client = application_owner
+                .as_ref()
+                .expect("application started")
+                .client();
+            let identity_path = root
+                .canonical_path()
+                .join(maka_remote_pairing::HOST_IDENTITY_FILE);
+            let access_root = root.clone();
+            let endpoints_fut = async {
+                let started = tokio::time::Instant::now();
+                let res = Endpoints::start(&application_client, endpoints).await;
+                (res, started.elapsed())
+            };
+            let identity_fut = async {
+                tokio::task::spawn_blocking(move || {
+                    maka_remote_pairing::DeviceIdentity::load_or_create(&identity_path)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+            };
+            let access_open_fut = async {
+                let started = tokio::time::Instant::now();
+                match maka_config::ConfigurationStore::for_root(access_root).await {
+                    Ok(opened) => (Ok(Arc::new(opened)), None, started.elapsed()),
+                    Err(error) => {
+                        let cleanup = matches!(
+                            &error,
+                            maka_config::ConfigError::Store(
+                                maka_event_log::StoreError::StartupCleanupFailed { .. }
+                            )
+                        )
+                        .then(|| error.to_string());
+                        (Err(error.to_string()), cleanup, started.elapsed())
+                    }
+                }
+            };
+            let (
+                (endpoints_res, endpoints_start),
+                identity_res,
+                (access_res, cleanup_err, access_open_elapsed),
+            ) = tokio::join!(endpoints_fut, identity_fut, access_open_fut);
+            if let Some(err) = cleanup_err {
+                access_cleanup = Some(err);
+            }
+            let access = match access_res {
+                Ok(access) => {
+                    access_owner = Some(access.clone());
+                    access
+                }
+                Err(error) => return Err(error),
+            };
+            let identity = identity_res?;
+            endpoints_res?;
+            // Mutates persisted peer grants and prunes prior pairing invites, so
+            // it must only run after endpoint startup and identity load succeed.
+            let peer_access_started = tokio::time::Instant::now();
             access
                 .prepare_host_peer_access(access_grant.clone(), device_grant.clone())
                 .await
                 .map_err(|error| error.to_string())?;
+            let access_prepare = access_open_elapsed + peer_access_started.elapsed();
+            let release_started = tokio::time::Instant::now();
             // Only this running revision and newer ones can still have callers.
             if let Err(error) = store.release_superseded_application_sources(&source).await {
                 tracing::error!(%error, "Superseded application sources remain installed");
             }
+            let release_superseded = release_started.elapsed();
+            let slowest_plugin = application_client.snapshot().slowest_init;
+            let startup_timings = StartupTimings {
+                endpoints_start,
+                access_prepare,
+                release_superseded,
+                total: startup_started.elapsed(),
+                slowest_plugin,
+            };
             let host = Arc::new(Self {
                 root,
                 options,
+                startup_timings,
                 source,
                 application: application_owner.take().expect("application started"),
                 store,
@@ -324,6 +406,8 @@ impl Host {
                 access_grant: Mutex::new(access_grant),
                 device_grant,
                 root_ingress_grant,
+                root_streams,
+                local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
                 native_relays: Mutex::new(Vec::new()),
                 remote_access: remote_access::Runtime::default(),
@@ -519,7 +603,7 @@ impl Host {
             {
                 // The durable publication moved. Do not admit under the old
                 // grant; cold startup will reconcile the invitations.
-                self.stop.cancel();
+                self.cancel_stop();
                 return Err(error.to_string());
             }
         }
@@ -565,6 +649,44 @@ impl Host {
                 .map(|instance| instance.calls)
                 .sum(),
         }
+    }
+    pub fn startup_timings(&self) -> &StartupTimings {
+        &self.startup_timings
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: Duration,
+        open_store: Duration,
+        catalog: Duration,
+        prepare: Duration,
+        host_open: Duration,
+        publish_registration: Duration,
+        total: Duration,
+    ) {
+        let host = &self.startup_timings;
+        let (slowest_plugin, slowest_plugin_ms) = match &host.slowest_plugin {
+            Some((name, duration)) => (name.as_str(), duration.as_millis() as u64),
+            None => ("none", 0),
+        };
+        tracing::info!(
+            target: "maka::startup",
+            mode,
+            root_open_ms = root_open.as_millis() as u64,
+            open_store_ms = open_store.as_millis() as u64,
+            catalog_ms = catalog.as_millis() as u64,
+            prepare_ms = prepare.as_millis() as u64,
+            endpoints_start_ms = host.endpoints_start.as_millis() as u64,
+            access_prepare_ms = host.access_prepare.as_millis() as u64,
+            release_superseded_ms = host.release_superseded.as_millis() as u64,
+            host_open_ms = host_open.as_millis() as u64,
+            publish_registration_ms = publish_registration.as_millis() as u64,
+            total_ms = total.as_millis() as u64,
+            slowest_plugin,
+            slowest_plugin_ms,
+            "Host startup ready"
+        );
     }
     pub fn wait_for_drain(&self) -> impl Future<Output = ()> + Send + 'static {
         let stop = self.stop.clone();
@@ -757,7 +879,7 @@ impl Host {
         drop(peers);
         drop(rejected);
         self.accept_closed.cancel();
-        self.stop.cancel();
+        self.cancel_stop();
         tasks.wait().await;
         self.shutdown().await?;
         accepted
@@ -902,16 +1024,37 @@ impl Host {
                 let result = self.prepare_peer_pairing(options).await;
                 wire::write(&mut output, &Response::PeerPairingInvite(result)).await
             }
+            Request::ListPeerPairings => {
+                authority.local()?;
+                let result = self.list_peer_pairings().await;
+                wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
             Request::ListPeerAccess => {
                 authority.local()?;
                 let result = self.list_peer_access().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
+            Request::HostUpdate { request } => {
+                let result = self.host_update(authority, request).await;
+                wire::write(&mut output, &Response::HostUpdate(result)).await
             }
             Request::RevokePeerAccess { peer_id } => {
                 authority.local()?;
                 let peer_id = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self.revoke_peer_access(peer_id).await;
                 wire::write(&mut output, &Response::Revoked(result)).await
+            }
+            Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            } => {
+                authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self
+                    .set_server_device_access(roster_id, peer, allowed)
+                    .await;
+                wire::write(&mut output, &Response::ServerDeviceAccessSet(result)).await
             }
             Request::PeerPairingInfo => {
                 if !matches!(authority, Authority::AuthenticatedPeer { .. }) {
@@ -946,6 +1089,147 @@ impl Host {
                 )
                 .await
             }
+            Request::AttachLocalPeer {
+                root_id,
+                name,
+                initiator,
+            } => {
+                authority.local()?;
+                if self.root_ingress_grant.is_none() {
+                    return Err("Cross-Root ingress is unavailable on this Host".into());
+                }
+                if root_id.is_empty() || root_id == self.root_id() {
+                    return Err("invalid co-located peer Root ID".into());
+                }
+                let name = name.trim().to_owned();
+                if name.is_empty() {
+                    return Err("co-located peer name cannot be empty".into());
+                }
+                wire::write(&mut output, &Response::LocalPeerAttached).await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let stream = tokio::io::join(input.inner, output);
+                self.local_peers
+                    .clone()
+                    .run_link(self.clone(), root_id, name, initiator, stream)
+                    .await;
+                Ok(())
+            }
+            Request::OpenRootStream { channel } => {
+                let mut gate = Some(self.access_gate.lock().await);
+                let principal = match &authority {
+                    Authority::AuthenticatedPeer { peer_id } => {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
+                            drop(gate.take());
+                            return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
+                        }
+                    }
+                    Authority::CoLocatedRoot { .. } => {
+                        self.identify(&authority, opening.client_instance.as_deref())
+                            .await?
+                    }
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires an authenticated peer Root".into(),
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let (peer, peer_id_for_revoke) = match principal {
+                    Principal::AuthenticatedPeer {
+                        id,
+                        grant: PeerGrant::Root(root_id),
+                    } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: false,
+                        },
+                        Some(id),
+                    ),
+                    Principal::CoLocatedRoot { root_id, .. } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: true,
+                        },
+                        None,
+                    ),
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires a Root peer grant".into()
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let mut revoked_rx = peer_id_for_revoke
+                    .as_ref()
+                    .map(|_| self.revoked_peers.subscribe());
+                drop(gate.take());
+                let Some(handler) = self.root_streams.get(&channel) else {
+                    return wire::write(
+                        &mut output,
+                        &Response::RootStream(Err(format!(
+                            "Root stream channel '{channel}' is unavailable"
+                        ))),
+                    )
+                    .await;
+                };
+                wire::write(
+                    &mut output,
+                    &Response::RootStream(Ok(self.source.state_domain.clone())),
+                )
+                .await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let cancel = self.stop.child_token();
+                let revoke_task = if let (Some(peer_id), Some(mut rx)) =
+                    (peer_id_for_revoke, revoked_rx.take())
+                {
+                    let cancel = cancel.clone();
+                    Some(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                msg = rx.recv() => match msg {
+                                    Ok(revoked) if revoked == peer_id => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Ok(_) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let stream: RootStream = Box::new(tokio::io::join(input.inner, output));
+                handler(peer, stream, cancel.clone()).await;
+                cancel.cancel();
+                if let Some(task) = revoke_task {
+                    task.abort();
+                }
+                Ok(())
+            }
             Request::Retire {
                 interrupt,
                 allow_idle_connections,
@@ -974,12 +1258,17 @@ impl Host {
                     let _gate = self.access_gate.lock().await;
                     let mut sessions = self.sessions.lock().unwrap();
                     sessions.remove(&id);
-                    let stop = sessions.is_empty()
-                        && (!ephemeral_only
-                            || self.options.lifecycle_mode == LifecycleMode::Ephemeral);
+                    let has_local_owner = sessions.values().any(|session| {
+                        matches!(session.principal, Principal::Local) && !session.internal
+                    });
+                    let stop = if ephemeral_only {
+                        self.options.lifecycle_mode == LifecycleMode::Ephemeral && !has_local_owner
+                    } else {
+                        sessions.is_empty()
+                    };
                     if stop {
                         self.residency.lock().unwrap().paused = true;
-                        self.stop.cancel();
+                        self.cancel_stop();
                     }
                     stop
                 };
@@ -998,6 +1287,7 @@ impl Host {
                 wire::write(&mut output, &Response::Closed).await
             }
             request @ (Request::Connect
+            | Request::ConnectInternal
             | Request::ConnectPeer { .. }
             | Request::ConnectUi { .. }) => {
                 let mut gate = Some(self.access_gate.lock().await);
@@ -1021,11 +1311,16 @@ impl Host {
                     Principal::AuthenticatedPeer {
                         grant: PeerGrant::Root(root),
                         ..
-                    } => Some(root),
+                    }
+                    | Principal::CoLocatedRoot { root_id: root, .. } => Some(root),
                     _ => None,
                 };
+                let internal = matches!(request, Request::ConnectInternal);
                 let (mode, peer, endpoints, consumers, source, ui, parent) = match request {
-                    Request::Connect => {
+                    Request::Connect | Request::ConnectInternal => {
+                        if internal {
+                            authority.local()?;
+                        }
                         let selections = {
                             let configuration = self.configuration.lock().unwrap();
                             let Configuration::PublicHost { endpoints, .. } = &*configuration;
@@ -1185,6 +1480,7 @@ impl Host {
                 let session = Arc::new(Session {
                     revoked: AtomicBool::new(false),
                     principal,
+                    internal,
                     peer: Peers::new(peer),
                     transport: Server::new(
                         self.application.client(),
@@ -1213,6 +1509,15 @@ impl Host {
                 let result = async {
                     let connected = Connected {
                         version: VERSION,
+                        update_supported: opening.client_instance.is_some()
+                            && self.supports_host_update()
+                            && matches!(
+                                &session.principal,
+                                Principal::AuthenticatedPeer {
+                                    grant: PeerGrant::Device,
+                                    ..
+                                }
+                            ),
                         epoch: self.epoch,
                         session: id,
                         source,
@@ -1367,7 +1672,10 @@ impl Host {
                 // Give a reading peer the reason before closing the anchor,
                 // but an unreading peer must not hold up session cleanup.
                 let mut output = Some(output);
-                let is_peer = matches!(authority, Authority::AuthenticatedPeer { .. });
+                let is_peer = matches!(
+                    authority,
+                    Authority::AuthenticatedPeer { .. } | Authority::CoLocatedRoot { .. }
+                );
                 let peer_half_close = matches!(result, Ok(AnchorExit::PeerEof));
                 let drop_peer_output = is_peer
                     && (session.revoked.load(Ordering::Acquire)
@@ -1534,13 +1842,19 @@ impl Host {
 
     /// Physical transport cleanup precedes Application cleanup and SQL drain.
     /// Errors retain this Host and its original Root for the embedding to hold.
+    pub(super) fn cancel_stop(&self) {
+        self.stop.cancel();
+        self.application.notify_retiring();
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.accept_closed.cancel();
         self.shutdown.get_or_init(|| self.drain()).await.clone()
     }
 
     async fn drain(&self) -> Result<()> {
-        self.stop.cancel();
+        self.cancel_stop();
+        self.local_peers.close_all();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         let mut errors = Vec::new();
         for session in sessions {

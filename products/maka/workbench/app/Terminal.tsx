@@ -17,795 +17,177 @@
  * under the License.
  */
 
-import { FloatingNoticeCapsule, RegionEmptyError } from './Feedback';
-import { Button, radius, textTooltip, fontSizes, fontWeights } from './ui';
-import { errorText, renderText } from './text';
-import { toast } from './toastStore';
-import {
-  Canvas,
-  cleanup,
-  computed,
-  effect,
-  inputAction,
-  platform,
-  Scroll,
-  signal,
-  Text,
-  View,
-  type GestureResponderEvent,
-  type InputRef,
-  type ScrollRef,
-  type ViewRef,
-} from 'nsh';
-import { Input } from 'nsh/base';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { SettingsButton } from './SettingsPage';
-import { Clipboard } from 'nsh';
-import { keymap } from 'nsh';
-import type {
-  RawAction,
-  TerminalModifiers,
-  TerminalSize,
-} from '../../../../packages/plugin-sdk/src/index.js';
-import type { TerminalModel } from './terminalState';
-import { terminalStatus } from './terminalState';
-import { createTerminalFollow } from './terminalFollow';
+import { TerminalView, type TerminalViewRef } from 'maka/host';
+import { cleanup, computed, effect, inputAction, keymap, Scroll, signal, Text, View } from 'nsh';
+import { appUpdater } from './appUpdater';
+import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { SettingsButton } from './SettingsPage';
+import { mouseAction } from './terminalInput';
+import { terminalStatus, type TerminalModel } from './terminalState';
 import {
+  Button,
   C,
-  bodyTextStyle,
   captionTextStyle,
   codeTextStyle,
   controlStyle,
-  controlHoverStyle,
-  controlFocusStyle,
-  controlDisabledStyle,
-  defaultColors,
-  stateLayer,
+  isDark,
+  quietFocusStyle,
+  textTooltip,
 } from './ui';
 
-type Color = { named: number } | { indexed: number } | { rgb: number[] };
-type Run = {
-  text: string;
-  lengths?: number[];
-  style: { foreground: Color; background: Color; flags: number; underline?: Color | null };
-};
-type Frame = {
-  metadata: {
-    size: TerminalSize;
-    cursor: { x: number; y: number; visible: boolean };
-    cursorShape: string;
-    input: { mouseTrackingMode: string };
-    palette: [number, number[]][];
+function terminalPalette() {
+  const dark = isDark();
+  return {
+    foreground: C.text,
+    background: C.background,
+    ansi: [
+      dark ? C.pressed : C.text,
+      C.danger,
+      dark ? '#a3d7a5' : '#126333',
+      C.warning,
+      C.accentText,
+      dark ? '#cf9ee8' : '#803599',
+      dark ? '#8dd7d2' : '#076865',
+      dark ? C.secondary : C.pressed,
+      C.muted,
+      ...(dark
+        ? ['#ff9999', '#b3e5b0', '#f2cf86', '#9cbdff', '#dfb6f4', '#a6e8e3']
+        : ['#a82031', '#087342', '#885400', '#125fc0', '#9b3280', '#006e79']),
+      dark ? C.text : C.surface,
+    ],
   };
-  rows: Run[][];
-  offset: number;
-  totalRows: number;
-  scrollbackRows: number;
-  firstLine: number;
-};
-// Output keeps the dark colors in every appearance, like the ANSI palette.
-const SURFACE = defaultColors(true);
-const FONT = 'monospace';
-const textTerminal = platform.idiom === 'terminal';
-const FONT_SIZE = textTerminal ? 16 : fontSizes.secondary;
-const LINE = textTerminal ? 16 : 19;
-const TERMINAL_FONT = { fontFamily: FONT, fontSize: FONT_SIZE, lineHeight: LINE };
-// Black and white sit on the dark neutrals (black is the pressed step, white the secondary
-// text, bright white the text); every other entry reads at >= 7:1 on the surface.
-const ANSI = [
-  '#2b3037',
-  '#f48a8a',
-  '#a3d7a5',
-  '#e7b86b',
-  '#7aaaff',
-  '#cf9ee8',
-  '#8dd7d2',
-  '#c3c9d1',
-  '#8e97a2',
-  '#ff9999',
-  '#b3e5b0',
-  '#f2cf86',
-  '#9cbdff',
-  '#dfb6f4',
-  '#a6e8e3',
-  '#eef1f5',
-];
-function color(value: Color, palette: [number, number[]][], foreground: boolean): string {
-  let rgb: number[] | undefined;
-  if ('rgb' in value) rgb = value.rgb;
-  else {
-    const index = 'named' in value ? value.named : value.indexed;
-    rgb = palette.find(([slot]) => slot === index)?.[1];
-    if (!rgb) {
-      if (index < 16) return ANSI[index]!;
-      if (index < 232) {
-        const n = index - 16;
-        const levels = [0, 95, 135, 175, 215, 255];
-        rgb = [levels[Math.floor(n / 36)]!, levels[Math.floor(n / 6) % 6]!, levels[n % 6]!];
-      } else if (index < 256) rgb = Array(3).fill(8 + (index - 232) * 10);
-      else return foreground ? SURFACE.text : SURFACE.background;
-    }
-  }
-  return '#' + rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('');
-}
-// Cell spans stay aligned even for combining characters and wide spacer cells.
-function cells(run: Run): { text: string; columns: number } {
-  const columns = run.lengths?.length || [...run.text].length;
-  if (run.style.flags & 64) return { text: '', columns: 0 };
-  const width = run.style.flags & 32 ? columns * 2 : columns;
-  return { text: run.style.flags & (256 | 1024) ? ' '.repeat(width) : run.text, columns: width };
 }
 
-export function Terminal(props: { model: TerminalModel }) {
+export function Terminal(props: { model: TerminalModel; back(): void }) {
   const model = props.model;
-  const dimensions = signal({ width: 0, height: LINE * 24 });
-  const cellWidth = signal(8);
-  const inputValue = signal('');
   const confirmation = signal(false);
-  const copied = signal(false);
-  let input: InputRef | null = null;
-  let scroll: ScrollRef | null = null;
-  let body: ViewRef | null = null;
-  let fallback: ViewRef | null = null;
-  let mounted = true;
-  let reset: ReturnType<typeof setTimeout> | null = null;
-  let copyReset: ReturnType<typeof setTimeout> | null = null;
-  const inputFocused = signal(false);
-  const follow = createTerminalFollow(LINE);
-  const syncFollow = () => {
-    model.atBottom = follow.state.atBottom;
+  const focused = signal(false);
+  const palette = computed(terminalPalette);
+  const result = () => model.entry().result;
+  const ready = model.controllable;
+  const message = () =>
+    appUpdater.isInstalling()
+      ? ''
+      : model.error() ||
+        (model.state() === 'unavailable' ? tr('Waiting for retained output…') : '');
+  const output = () => {
+    const value = result().output;
+    if (!value) return '';
+    return value.mode === 'pipes' ? value.stdout + value.stderr : value.scrollback + value.screen;
   };
-  // Restore before the eager `frame` memo runs its initial capture on remount.
-  follow.restore(model.atBottom, model.position.y);
-  syncFollow();
-  const frameTick = signal(0);
-  const repaint = () => frameTick.set(frameTick() + 1);
-  let scrollHold: ReturnType<typeof setTimeout> | null = null;
-  // Last row count committed to the Scroll's content view; the live grid can
-  // run a batch ahead while output streams.
-  let renderedTotal = 0;
-  const totalRows = () => model.grid.totalRows();
-  const pin = () => {
-    model.position.y = follow.physicalY(renderedTotal, rows());
-    scroll?.scrollToEnd({ animated: false });
-  };
-  // NSH emits onScrollIntent without Scroll/ScrollEnd for a wheel at an edge,
-  // while a wheel notch glides for 150 ms; close a quiet pending window after 300 ms.
-  const holdScroll = () => {
-    if (scrollHold) clearTimeout(scrollHold);
-    scrollHold = setTimeout(() => {
-      scrollHold = null;
-      follow.abandon(model.position.y, renderedTotal, rows());
-      syncFollow();
-      if (model.atBottom) pin();
-      repaint();
-    }, 300);
-  };
-  const releaseScroll = () => {
-    if (scrollHold) clearTimeout(scrollHold);
-    scrollHold = null;
-  };
-  const rows = () => Math.max(1, Math.min(1024, Math.floor(dimensions().height / LINE)));
-  const frame = computed(() => {
-    model.version();
-    frameTick();
-    return model.grid.display(
-      follow.displayOffset(totalRows(), rows()),
-      rows(),
-    ) as unknown as Frame;
-  });
-  effect(() => {
-    renderedTotal = Math.max(rows(), frame().totalRows);
-  });
-  const pointerInput = () =>
-    model.controllable() &&
-    model.control() === 'held' &&
-    follow.state.atBottom &&
-    frame().metadata.input.mouseTrackingMode !== 'none';
-  const key = (name: string, modifiers: TerminalModifiers = []) =>
-    model.input([{ type: 'key', key: name, modifiers }]);
-  const copy = async () => {
-    try {
-      await Clipboard.writeText(
-        model.entry().result.mode === 'pipes'
-          ? pipes()
-          : frame()
-              .rows.map((row) =>
-                row
-                  .map((run) => cells(run).text)
-                  .join('')
-                  .trimEnd(),
-              )
-              .join('\n'),
-      );
-      if (mounted) {
-        copied.set(true);
-        if (copyReset) clearTimeout(copyReset);
-        copyReset = setTimeout(() => {
-          copyReset = null;
-          if (mounted) copied.set(false);
-        }, 1500);
-      }
-    } catch (reason) {
-      if (mounted) {
-        copied.set(false);
-        toast.show({
-          id: 'terminal.copy',
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-        });
-      }
-    }
-  };
-  const focusShell = () => {
-    if (!model.focusRequested() || !input) return;
+  let view: TerminalViewRef | undefined;
+  const focus = () => {
+    if (!view || !model.focusRequested() || !ready()) return;
     model.focusRequested.set(false);
-    input.focus();
+    view.focus();
   };
-  effect(focusShell);
-  const terminalBindings = () => {
-    const bindings: Record<string, () => void> = {};
-    const names: Record<string, string> = {
-      enter: 'enter',
-      escape: 'escape',
-      tab: 'tab',
-      backspace: 'backspace',
-      delete: 'delete',
-      insert: 'insert',
-      up: 'arrow_up',
-      down: 'arrow_down',
-      left: 'arrow_left',
-      right: 'arrow_right',
-      home: 'home',
-      end: 'end',
-      pageup: 'page_up',
-      pagedown: 'page_down',
-    };
-    for (let index = 1; index <= 12; index++) if (index !== 11) names[`f${index}`] = `f${index}`;
-    const variants: TerminalModifiers[] = [
-      [],
-      ['shift'],
-      ['ctrl'],
-      ['alt'],
-      ['ctrl', 'shift'],
-      ['alt', 'shift'],
-    ];
-    for (const [stroke, name] of Object.entries(names))
-      for (const modifiers of variants) {
-        if (stroke === 'f4' && modifiers.some((modifier) => modifier === 'alt')) continue;
-        if (stroke === 'tab' && modifiers.some((modifier) => modifier !== 'shift')) continue;
-        bindings[[...modifiers, stroke].join('+')] = () => {
-          if (['enter', 'escape', 'backspace'].includes(stroke)) {
-            if (modifiers.some((modifier) => modifier === 'alt'))
-              model.input([
-                { type: 'key', key: 'escape' },
-                { type: 'key', key: name },
-              ]);
-            else if (stroke === 'backspace' && modifiers.some((modifier) => modifier === 'ctrl'))
-              key('h', ['ctrl']);
-            else key(name);
-          } else key(name, modifiers);
-        };
-      }
-    for (const letter of 'abcdefghijklmnopqrstuvwxyz') {
-      if (letter !== 'q' && letter !== 'v')
-        bindings[`ctrl+${letter}`] = () => key(letter, ['ctrl']);
-      bindings[`alt+${letter}`] = () => key(letter, ['alt']);
-    }
-    const controlCharacters: Record<string, string> = {
-      '2': '@',
-      '3': '[',
-      '4': '\\',
-      '5': ']',
-      '6': '^',
-      '7': '_',
-      '8': '?',
-      minus: '_',
-      '/': '_',
-      '[': '[',
-      ']': ']',
-      '\\': '\\',
-      space: ' ',
-    };
-    for (const [stroke, character] of Object.entries(controlCharacters))
-      bindings[`ctrl+${stroke}`] = () => key(character, ['ctrl']);
-    for (const digit of '0123456789') bindings[`alt+${digit}`] = () => key(digit, ['alt']);
-    bindings['ctrl+shift+c'] = () => void copy();
-    bindings['ctrl+shift+space'] = () => {
-      model.release();
-      fallback?.focus();
-    };
-    bindings['shift+pageup'] = () => {
-      releaseScroll();
-      const extent = totalRows();
-      follow.pageUp(extent, rows());
-      syncFollow();
-      model.position.y = follow.physicalY(extent, rows());
-      scroll?.scrollTo({ y: model.position.y, animated: false });
-      repaint();
-    };
-    bindings['shift+pagedown'] = () => {
-      releaseScroll();
-      const extent = totalRows();
-      follow.pageDown(extent, rows());
-      syncFollow();
-      model.position.y = follow.physicalY(extent, rows());
-      scroll?.scrollTo({ y: model.position.y, animated: false });
-      repaint();
-    };
-    return bindings;
-  };
+  effect(focus);
   effect(() => {
-    if (inputFocused()) return keymap.bind(terminalBindings(), { when: 'always', repeat: true });
-  });
-  const attach = (node: InputRef) => {
-    input = node;
-    focusShell();
-  };
-  const text = (value: string) => {
-    const previous = inputValue();
-    let shared = 0;
-    while (shared < previous.length && shared < value.length && previous[shared] === value[shared])
-      shared++;
-    const removed = [...previous.slice(shared)].length;
-    const added = value.slice(shared);
-    const actions: RawAction[] = Array.from({ length: removed }, () => ({
-      type: 'key',
-      key: 'backspace',
-    }));
-    const inserted = added.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
-    if (inserted) actions.push({ type: 'text', text: inserted });
-    if (actions.length) model.input(actions);
-    inputValue.set(value);
-    // The editor owns IME; release its completed transport buffer
-    // on a later turn, after its latest controlled value reached the native editor.
-    if (value.length > 4096 && !reset)
-      reset = setTimeout(() => {
-        reset = null;
-        if (mounted) inputValue.set('');
-      }, 0);
-  };
-  const mouse = async (event: GestureResponderEvent, kind: 'press' | 'release' | 'move') => {
-    if (!pointerInput() || !body) return;
-    const x = event.pageX,
-      y = event.pageY;
-    const original = body;
-    const version = model.version();
-    const geometry = dimensions();
-    const current = frame();
-    const bounds = await original.measure();
-    if (
-      !mounted ||
-      body !== original ||
-      !bounds ||
-      !pointerInput() ||
-      version !== model.version() ||
-      geometry !== dimensions()
-    )
-      return;
-    const column = Math.floor((x - bounds.pagePosition.x + model.position.x) / cellWidth());
-    const row = current.firstLine + Math.floor((y - bounds.pagePosition.y) / LINE);
-    if (
-      column < 0 ||
-      row < 0 ||
-      column >= current.metadata.size.cols ||
-      row >= current.metadata.size.rows
-    )
-      return;
-    model.input([{ type: 'mouse', event: kind, x: column, y: row, button: 'left' }]);
-  };
-  effect(() => {
-    if (model.agentOwned()) return;
-    const size = dimensions();
-    model.resize({
-      cols: Math.max(2, Math.min(1024, Math.floor(size.width / cellWidth()))),
-      rows: Math.max(1, Math.min(1024, Math.floor(size.height / LINE))),
-    });
-  });
-  effect(() => {
-    model.version();
-    dimensions();
-    // A user gesture owns the viewport until it ends.
-    if (follow.active()) return;
-    if (follow.state.atBottom) {
-      scroll?.scrollToEnd({ animated: false });
-    } else {
-      // Content growing downward does not move a top-anchored viewport, and
-      // snapping a fractional offset would jump the text. Only a shrink can
-      // put the viewport past the end.
-      const y = follow.clampViewport(model.position.y, totalRows(), rows());
-      if (y !== null) {
-        model.position.y = y;
-        scroll?.scrollTo({ y, animated: false });
-      }
-    }
+    if (focused()) return keymap.bind('ctrl+shift+space', () => view?.blur(), { when: 'always' });
   });
   cleanup(() => {
-    mounted = false;
-    releaseScroll();
+    view = undefined;
+    model.present();
     model.release();
-    if (reset) clearTimeout(reset);
-    if (copyReset) clearTimeout(copyReset);
   });
-  const pipes = () => {
-    const output = model.entry().result.output;
-    return output?.mode === 'pipes' ? output.stdout + output.stderr : '';
-  };
-  const hasOutput = () =>
-    model.entry().result.mode === 'pipes' ? pipes().length > 0 : model.version() > 0;
-  const needsRetry = () => model.state() === 'failed' || model.control() === 'refused';
-  const unreadable = () =>
-    !hasOutput() &&
-    (model.state() === 'failed' || (Boolean(model.error()) && model.state() !== 'live'));
-  const overlayMessage = () =>
-    model.error() ||
-    (model.state() === 'unavailable'
-      ? tr('Waiting for retained output…')
-      : needsRetry()
-        ? tr('Terminal observation interrupted.')
-        : '');
-  const retry = () => {
-    releaseScroll();
-    follow.reset();
-    syncFollow();
-    repaint();
-    model.retry();
-  };
   return (
-    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
-        <If when={!model.agentOwned()}>
+    <View testID="terminal-body" style={{ flex: 1, minHeight: 0, gap: 4 }}>
+      <If when={model.agentOwned()}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0, gap: 6 }}>
           <Button
-            ref={(node) => {
-              fallback = node;
-            }}
-            disabled={!model.local() || !model.running() || model.state() !== 'live'}
-            onPress={() => {
-              model.takeControl();
-              input?.focus();
-            }}
-            accessibilityLabel={tr('Focus terminal input')}
-            tooltip={textTooltip(() =>
-              model.control() === 'held'
-                ? tr('Terminal input is active')
-                : tr('Focus terminal input'),
-            )}
-            selected={model.control() === 'held'}
-            style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            selectedStyle={{ backgroundColor: stateLayer('selected') }}
-            focusStyle={controlFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="terminal" color={C.secondary} />
-          </Button>
-        </If>
-        <If when={model.control() === 'held'}>
-          <Button
-            onPress={inputAction(model.release, null)}
-            tooltip={textTooltip(() => tr('Release terminal input · Ctrl+Shift+Space'))}
+            accessibilityLabel={tr('Back to Agent commands')}
+            tooltip={textTooltip(() => tr('Back to Agent commands'))}
+            onPress={props.back}
             style={controlStyle()}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Release input')}</Text>
+            <Icon name="back" size={14} color={C.muted} />
           </Button>
-        </If>
-        <If when={model.agentOwned() || !model.local() || !model.running()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
-            {terminalStatus(model.entry().result.status)}
-            {model.agentOwned()
-              ? ` · ${tr('Read only')}`
-              : !model.local()
-                ? ` · ${tr('shared · view only')}`
-                : ''}
+          <Text
+            tooltip={textTooltip(() => result().cmd)}
+            style={[
+              { ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary },
+              { numberOfLines: 1 },
+            ]}
+          >
+            {result().cmd}
           </Text>
-        </If>
-        <View style={{ flex: 1 }} />
-        <Button
-          onPress={() => void copy()}
-          accessibilityLabel={tr('Copy visible terminal')}
-          tooltip={textTooltip(() =>
-            copied() ? tr('Copied') : tr('Copy visible terminal · Ctrl+Shift+C'),
-          )}
-          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          focusStyle={controlFocusStyle()}
-        >
-          <Icon name={copied() ? 'check' : 'copy'} color={copied() ? C.accentText : C.secondary} />
-        </Button>
-        <If when={model.local() && model.running()}>
-          <Button
-            disabled={model.stopping()}
-            onPress={() => confirmation.set(true)}
-            accessibilityLabel={tr('Stop terminal process')}
-            tooltip={textTooltip(() =>
-              model.stopping() ? tr('Stopping process…') : tr('Stop terminal process'),
-            )}
-            style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-            focusStyle={controlFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="stop" color={C.warning} />
-          </Button>
-        </If>
-      </View>
-      <View
-        style={{
-          flex: 1,
-          minHeight: LINE,
-          backgroundColor: SURFACE.background,
-          padding: textTerminal ? 0 : 8,
-          borderRadius: textTerminal ? 0 : radius(8),
-          overflow: 'hidden',
-        }}
-      >
-        <View
-          ref={(node) => {
-            body = node;
-          }}
-          onLayout={({ bounds: event }) => dimensions.set(event.size)}
-          onPress={() => {
-            input?.focus();
-            model.takeControl();
-          }}
-          onStartShouldSetResponder={() => pointerInput()}
-          onResponderGrant={(event) => {
-            void mouse(event, 'press');
-            return true;
-          }}
-          onResponderMove={(event) => void mouse(event, 'move')}
-          onResponderRelease={(event) => void mouse(event, 'release')}
-          onResponderTerminate={() => model.release()}
-          accessibilityLabel={tr('Terminal output')}
-          style={{
-            flex: 1,
-            minHeight: LINE,
-            overflow: 'hidden',
-          }}
-        >
-          <If when={!textTerminal && model.entry().result.mode === 'pty'}>
-            <Canvas
-              style={{ position: 'absolute', width: 1, height: 1, pointerEvents: 'none' }}
-              draw={(context) => {
-                context.font = `${FONT_SIZE}px ${FONT}`;
-                const advance = context.measureText('0000000000').width / 10;
-                if (advance > 0) cellWidth.set(Math.ceil(advance * 100) / 100);
-              }}
-            />
-          </If>
-          <If when={model.entry().result.mode === 'pty'}>
-            <Scroll
-              horizontal
-              onScroll={(event) => {
-                model.position.x = event.offset.x;
-              }}
-              style={{ flex: 1 }}
-            >
-              <Scroll
-                ref={(node) => {
-                  scroll = node;
-                }}
-                contentOffset={model.position}
-                onScrollIntent={() => {
-                  follow.intent(renderedTotal, rows());
-                  holdScroll();
-                }}
-                onScrollDragStart={() => {
-                  releaseScroll();
-                  follow.dragStart();
-                }}
-                onScrollEnd={({ offset }) => {
-                  if (!follow.active()) return;
-                  follow.scrollEnd(offset.y, renderedTotal, rows());
-                  syncFollow();
-                  releaseScroll();
-                  if (model.atBottom) pin();
-                  repaint();
-                }}
-                onScroll={(event) => {
-                  model.position.y = event.offset.y;
-                  // NSH coalesces scroll reports per frame without snapshotting contentSize;
-                  // ignore reports outside an active user gesture.
-                  if (!follow.active()) return;
-                  follow.scrolled(event.offset.y, renderedTotal, rows());
-                  syncFollow();
-                  if (follow.pending()) holdScroll();
-                  repaint();
-                }}
-                style={{
-                  width: Math.max(dimensions().width, frame().metadata.size.cols * cellWidth()),
-                  height: dimensions().height,
-                }}
-              >
-                <View
-                  style={{
-                    height: Math.max(rows(), frame().totalRows) * LINE,
-                    width: frame().metadata.size.cols * cellWidth(),
-                  }}
-                >
-                  <View
-                    style={{
-                      position: 'absolute',
-                      top: Math.max(0, frame().scrollbackRows + frame().firstLine) * LINE,
-                      left: 0,
-                    }}
-                  >
-                    <Each of={frame().rows} key={(_, index) => index}>
-                      {(row, index) => (
-                        <View style={{ flexDirection: 'row', height: LINE }}>
-                          <Each of={row()} key={(_, index) => index}>
-                            {(run) => {
-                              const foreground = () =>
-                                color(run().style.foreground, frame().metadata.palette, true);
-                              const background = () =>
-                                color(run().style.background, frame().metadata.palette, false);
-                              return (
-                                <Text
-                                  style={[
-                                    {
-                                      ...TERMINAL_FONT,
-                                      width: cells(run()).columns * cellWidth(),
-                                      flexShrink: 0,
-                                      color: run().style.flags & 1 ? background() : foreground(),
-                                      backgroundColor:
-                                        run().style.flags & 1 ? foreground() : background(),
-                                      fontWeight:
-                                        run().style.flags & 2
-                                          ? fontWeights.bold
-                                          : fontWeights.regular,
-                                      fontStyle: run().style.flags & 4 ? 'italic' : 'normal',
-                                      textDecorationLine:
-                                        run().style.flags & 512
-                                          ? 'line-through'
-                                          : run().style.flags & (8 | 2048 | 4096 | 8192 | 16384)
-                                            ? 'underline'
-                                            : 'none',
-                                      opacity: run().style.flags & 128 ? 0.6 : 1,
-                                    },
-                                    { numberOfLines: 1, textOverflow: 'clip', userSelect: 'none' },
-                                  ]}
-                                >
-                                  {cells(run()).text}
-                                </Text>
-                              );
-                            }}
-                          </Each>
-                          <If
-                            when={
-                              model.control() === 'held' &&
-                              frame().metadata.cursor.visible &&
-                              frame().metadata.cursor.y === frame().firstLine + index()
-                            }
-                          >
-                            <View
-                              style={{
-                                position: 'absolute',
-                                left: frame().metadata.cursor.x * cellWidth(),
-                                top: 0,
-                                width: cellWidth(),
-                                height: LINE,
-                                borderBottomWidth: 2,
-                                borderBottomColor: SURFACE.text,
-                              }}
-                            />
-                          </If>
-                        </View>
-                      )}
-                    </Each>
-                  </View>
-                </View>
-              </Scroll>
-            </Scroll>
-          </If>
-          <If when={model.entry().result.mode === 'pipes'}>
-            <Scroll style={{ flex: 1 }}>
-              <Text style={[{ ...codeTextStyle, color: SURFACE.text }, { userSelect: 'text' }]}>
-                {pipes()}
-              </Text>
-            </Scroll>
-          </If>
-          <If
-            when={
-              !model.agentOwned() &&
-              model.entry().result.mode === 'pty' &&
-              model.local() &&
-              model.state() === 'live'
-            }
-          >
-            <Input
-              ref={attach}
-              value={inputValue()}
-              onChange={({ value }) => text(value)}
-              pasteBehavior="report"
-              onPaste={({ text }) => {
-                const pasted = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
-                if (pasted) model.input([{ type: 'paste', text: pasted }]);
-              }}
-              onFocus={() => {
-                inputFocused.set(true);
-                model.takeControl();
-              }}
-              onBlur={() => {
-                inputFocused.set(false);
-                model.release();
-              }}
-              autoCapitalize="none"
-              autoCorrect={false}
-              caret={false}
-              multiline
-              submitBehavior="newline"
-              accessibilityLabel={tr('Terminal keyboard input')}
-              style={{
-                position: 'absolute',
-                width: cellWidth(),
-                height: LINE,
-                left: 0,
-                bottom: 0,
-                opacity: 0.01,
-              }}
+          <If when={model.canStop()}>
+            <SettingsButton
+              label={tr('Stop command…')}
+              accessibilityLabel={tr('Stop command…')}
+              tone="quiet"
+              disabled={model.stopping()}
+              onPress={() => confirmation.set(true)}
             />
           </If>
         </View>
-        <If when={unreadable()}>
-          <View
-            style={{
-              position: 'absolute',
-              left: 0,
-              right: 0,
-              top: 0,
-              bottom: 0,
-              backgroundColor: SURFACE.background,
-            }}
-          >
-            <RegionEmptyError
-              tone="danger"
-              icon="terminal"
-              title={model.error() || tr('Could not open terminal.')}
-              retry={needsRetry() ? inputAction(retry, null) : undefined}
-              retryLabel={tr('Retry terminal observation')}
-            />
-          </View>
-        </If>
-        <If when={!unreadable() && Boolean(overlayMessage())}>
-          <View
-            style={[
-              {
-                position: 'absolute',
-                left: 12,
-                right: 12,
-                bottom: 12,
-                alignItems: 'flex-end',
-              },
-              { pointerEvents: 'box-none' },
-            ]}
-          >
-            <FloatingNoticeCapsule
-              tone={model.error() ? 'danger' : 'warning'}
-              message={overlayMessage()}
-              action={
-                needsRetry()
-                  ? {
-                      label: tr('Retry'),
-                      primary: true,
-                      onPress: inputAction(retry, null),
-                    }
-                  : undefined
-              }
-            />
-          </View>
-        </If>
-      </View>
-      <If when={confirmation()}>
+      </If>
+      <If
+        when={Boolean(model.grid)}
+        else={
+          <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <View selectable>
+              <Text style={{ ...codeTextStyle, color: C.text, userSelect: 'text' }}>
+                {output()}
+              </Text>
+            </View>
+          </Scroll>
+        }
+      >
+        <TerminalView
+          grid={model.grid!}
+          ref={(node) => {
+            view = node;
+            model.present(() => node.refresh());
+            focus();
+          }}
+          accessibilityLabel={tr('Terminal')}
+          palette={palette()}
+          readOnly={!ready()}
+          onData={({ data }) => model.data(data)}
+          onPaste={({ text }) => model.action({ type: 'paste', text })}
+          onMouse={(mouse) => model.action(mouseAction(mouse))}
+          onResize={model.resize}
+          onFocus={() => {
+            focused.set(true);
+            model.takeControl();
+          }}
+          onBlur={() => {
+            focused.set(false);
+            model.release();
+          }}
+          style={{ flex: 1, minHeight: 0 }}
+        />
+      </If>
+      <If when={!model.running()}>
+        <Text style={{ ...captionTextStyle, flexShrink: 0, color: C.muted }}>
+          {terminalStatus(result().status)}
+          {result().exitCode != null ? ' · ' + tr('Exit {code}', { code: result().exitCode! }) : ''}
+        </Text>
+      </If>
+      <If when={Boolean(message())}>
+        <InlineCallout
+          message={message()}
+          tone={model.error() ? 'danger' : 'info'}
+          action={
+            model.error()
+              ? { label: tr('Reconnect'), onPress: inputAction(model.retry, null) }
+              : undefined
+          }
+        />
+      </If>
+      <If when={confirmation() && model.canStop()}>
         <ModalDialog size="alert" onCancel={() => confirmation.set(false)}>
-          <If
-            when={model.agentOwned()}
-            else={<DialogHeader title={tr('Stop this terminal and its running process?')} />}
-          >
-            <DialogHeader
-              title={tr('Stop this agent command?')}
-              detail={`${model.entry().result.cmd}\n${tr('The agent sees it as stopped and may start it again.')}`}
-            />
-          </If>
+          <DialogHeader
+            title={tr('Stop this agent command?')}
+            detail={
+              result().cmd + '\n' + tr('The agent sees it as stopped and may start it again.')
+            }
+          />
           <DialogFooter>
             <SettingsButton
               label={tr('Cancel')}

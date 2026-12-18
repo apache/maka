@@ -1,4 +1,8 @@
-use std::{rc::Rc, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use ordered_float::OrderedFloat;
 use taffy::{
@@ -84,6 +88,14 @@ pub enum TextAlign {
 /// replaced inline box. The font it is measured against is the text's
 /// around the attachment; the line grows to hold the attachment wherever
 /// it reaches past that font (`TextAttachment::extent`).
+///
+/// On a nested `<Text>` (a span) only the values that move a baseline
+/// apply: [`Self::Sub`], [`Self::Super`], [`Self::Length`] and
+/// [`Self::Percent`] raise or
+/// lower the span's characters from its parent's baseline
+/// ([`crate::text::ResolvedTextStyle::baseline_shift`]), as CSS shifts an
+/// inline box. A span takes the others as the baseline, as CSS aligns an
+/// inline box by the line's strut it does not have here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VerticalAlign {
     /// `baseline`: its bottom on the baseline.
@@ -95,6 +107,20 @@ pub enum VerticalAlign {
     TextBottom,
     /// `middle`: its middle half the font's x height above the baseline.
     Middle,
+    /// `sub`: its baseline lowered to a subscript's, a fifth of the
+    /// parent's font size and a point below the parent's baseline (rounded
+    /// down to whole points, as browsers lower it).
+    Sub,
+    /// `super`: its baseline raised to a superscript's, a third of the
+    /// parent's font size and a point above the parent's baseline (rounded
+    /// down to whole points, as browsers raise it).
+    Super,
+    /// A length (`verticalAlign: 4`, `"0.25rem"`): its baseline that far
+    /// above the parent's (negative: below).
+    Length(Points),
+    /// A percentage (`"-20%"`): its baseline raised by that fraction of
+    /// the line height of what it is set on, as CSS's (`0.5` is 50%).
+    Percent(Percentage),
 }
 
 impl VerticalAlign {
@@ -105,7 +131,27 @@ impl VerticalAlign {
             "text-top" => Self::TextTop,
             "text-bottom" => Self::TextBottom,
             "middle" => Self::Middle,
+            "sub" => Self::Sub,
+            "super" => Self::Super,
             _ => return None,
+        })
+    }
+
+    /// How far it raises the baseline of what it is set on above its
+    /// parent's (negative: lowers it): `parent_font_size` is the font size
+    /// around it (what [`Self::Sub`] and [`Self::Super`] are measured in),
+    /// `line_height` its own line height (what a percentage is of).
+    /// `None` for the values that place by the font's edges instead
+    /// (`text-top`, `text-bottom`, `middle`); zero for `baseline`.
+    pub fn baseline_shift(self, parent_font_size: Points, line_height: Points) -> Option<Points> {
+        Some(match self {
+            Self::Baseline => Points::ZERO,
+            Self::TextTop | Self::TextBottom | Self::Middle => return None,
+            // Blink's and WebKit's offsets, in whole points.
+            Self::Super => Points((parent_font_size.0 / 3.0).floor() + 1.0),
+            Self::Sub => Points(-((parent_font_size.0 / 5.0).floor() + 1.0)),
+            Self::Length(l) => l,
+            Self::Percent(p) => p.of(line_height),
         })
     }
 }
@@ -444,6 +490,19 @@ pub enum DecorationStyle {
     Wavy,
 }
 
+/// How glyph edges are smoothed (`fontSmoothing`, CSS's
+/// `-webkit-font-smoothing`). Only macOS smooths fonts, so elsewhere both
+/// values draw alike, as in browsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum FontSmoothing {
+    /// The platform's text rendering (default), including macOS's stem darkening.
+    #[default]
+    Auto,
+    /// Grayscale antialiasing without stem darkening: lighter strokes on macOS.
+    Antialiased,
+}
+
 /// Case changes applied to text (`textTransform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextTransform {
@@ -734,6 +793,10 @@ pub struct ViewStyle {
     /// `objectPosition`: where an image sits in its box (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::position`]).
     pub object_position: ObjectPosition,
+    /// `imageRendering`: how an image is scaled (image views; the
+    /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
+    #[doc(hidden)]
+    pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
     /// Layered / inset shadows, gradients and filters.
@@ -744,8 +807,12 @@ pub struct ViewStyle {
     pub backdrop_material: BackdropMaterial,
     /// `glassEffect`.
     pub glass_effect: GlassEffect,
+    /// Positive merge distance for descendant glass on iOS 26+.
+    pub glass_container_spacing: Points,
     /// `glassTintColor`: the tint of `glassEffect`'s native material.
     pub glass_tint_color: Option<Color>,
+    /// `glassEffect`'s `interactive`: lets the native material react to presses.
+    pub glass_interactive: bool,
     /// The macOS backdrop from `macos={{ backdrop }}`, projected at mount time.
     pub macos_backdrop: Option<MacOsBackdrop>,
     /// The Windows backdrop from `windows={{ backdrop }}`, projected at
@@ -921,6 +988,27 @@ impl PositionAxis {
     }
 }
 
+/// `imageRendering`: how an image's pixels are scaled to the size it is
+/// drawn at, as CSS's `image-rendering` (`auto` and `pixelated`; other
+/// values are rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ImageRendering {
+    /// Smoothly (the platform's filtering), the default.
+    #[default]
+    Auto,
+    /// Each pixel becomes a sharp square (nearest neighbor): pixel art,
+    /// sprite sheets and dot-matrix glyphs stay crisp when enlarged.
+    Pixelated,
+}
+
+impl ImageRendering {
+    /// Whether it samples the nearest pixel.
+    pub fn is_pixelated(self) -> bool {
+        self == ImageRendering::Pixelated
+    }
+}
+
 /// `objectPosition`: where an image sits in its box once
 /// `objectFit` / `object-*` has sized it, as CSS's `object-position`
 /// places it (the center by default). The parts of a covering image
@@ -979,6 +1067,223 @@ impl std::fmt::Display for ObjectPosition {
             if self.y.from_end { "bottom" } else { "top" },
             length(self.y.offset),
         )
+    }
+}
+
+/// CSS OpenType feature settings, interned so text styles stay cheap to copy
+/// and hash. The empty list (`normal`) resets inherited settings. Tag lookup,
+/// effective features and CSS serialization are backend SPI, not app API.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontFeatureSettings(u32);
+
+type Feature = ([u8; 4], u32);
+
+struct InternedFeatures {
+    entries: &'static [Feature],
+    css: &'static str,
+}
+
+#[derive(Default)]
+struct FeatureTable {
+    ids: HashMap<&'static [Feature], FontFeatureSettings>,
+    values: Vec<InternedFeatures>,
+}
+
+static FEATURES: LazyLock<Mutex<FeatureTable>> =
+    LazyLock::new(|| Mutex::new(FeatureTable::default()));
+
+impl FontFeatureSettings {
+    const MAX_INPUT_BYTES: usize = 1024;
+    // Each canonical entry takes at least 10 bytes including the separator,
+    // except the last one, which needs no separator.
+    const MAX_DISTINCT_TAGS: usize = (Self::MAX_INPUT_BYTES + 2) / 10;
+
+    /// Interns a list of OpenType feature tags and values. Tags are four ASCII
+    /// letters, digits or underscores, and values are at most `i32::MAX`, as
+    /// required by the portable native syntax. Repeated tags use the last value;
+    /// an empty list is `normal`. The canonical CSS representation must fit in
+    /// 1024 bytes, so every constructed value can also be parsed from CSS.
+    pub fn new(features: &[([u8; 4], u32)]) -> Option<Self> {
+        let mut canonical = BTreeMap::new();
+        for &(tag, value) in features {
+            if !tag.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || value > i32::MAX as u32
+            {
+                return None;
+            }
+            if canonical.len() == Self::MAX_DISTINCT_TAGS && !canonical.contains_key(&tag) {
+                return None;
+            }
+            canonical.insert(tag, value);
+        }
+        Self::intern(canonical.into_iter().collect())
+    }
+
+    fn intern(entries: Vec<Feature>) -> Option<Self> {
+        if entries.is_empty() {
+            return Some(Self::default());
+        }
+        let mut table = FEATURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = table.ids.get(entries.as_slice()) {
+            return Some(id);
+        }
+        let id = Self(u32::try_from(table.values.len()).ok()?.checked_add(1)?);
+        use std::fmt::Write;
+        let mut css = String::new();
+        for (tag, value) in &entries {
+            if !css.is_empty() {
+                css.push_str(", ");
+            }
+            let tag = std::str::from_utf8(tag).expect("validated ASCII tag");
+            write!(css, "\"{tag}\" {value}").ok()?;
+            if css.len() > Self::MAX_INPUT_BYTES {
+                return None;
+            }
+        }
+        // Like font families, the canonical values live for the process's
+        // lifetime: an ID may still be held by a copied style in any surface.
+        // Permanent immutable entries and CSS let readers use them outside the lock.
+        let entries: &'static [Feature] = Box::leak(entries.into_boxed_slice());
+        table.values.push(InternedFeatures {
+            entries,
+            css: Box::leak(css.into_boxed_str()),
+        });
+        table.ids.insert(entries, id);
+        Some(id)
+    }
+
+    /// Parses portable CSS feature settings: quoted four-byte ASCII tags
+    /// (letters, digits and underscores), optionally followed by an integer in
+    /// `0..=i32::MAX`, `on` or `off`. Older native HarfBuzz parsers cannot encode
+    /// the other printable ASCII characters allowed in CSS tags. As with other
+    /// NSH style values, CSS comments are unsupported. Both the input and
+    /// canonical CSS representation must fit in 1024 bytes.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > Self::MAX_INPUT_BYTES {
+            return None;
+        }
+        let whitespace = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+        if input
+            .trim_matches(whitespace)
+            .eq_ignore_ascii_case("normal")
+        {
+            return Some(Self::default());
+        }
+        let mut rest = input.trim_matches(whitespace);
+        let mut features = Vec::new();
+        loop {
+            let quote = *rest.as_bytes().first()?;
+            if !matches!(quote, b'\'' | b'"') {
+                return None;
+            }
+            let mut bytes = rest.bytes().skip(1).peekable();
+            let mut tag = [0; 4];
+            let mut len = 0;
+            loop {
+                let mut b = bytes.next()?;
+                if b == quote {
+                    break;
+                }
+                if b == b'\\' {
+                    b = bytes.next()?;
+                    // Escaped CSS newlines contribute no character to the tag.
+                    if matches!(b, b'\n' | b'\r' | 12) {
+                        if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                            bytes.next();
+                        }
+                        continue;
+                    }
+                    if b.is_ascii_hexdigit() {
+                        let mut code = (b as char).to_digit(16)?;
+                        for _ in 1..6 {
+                            if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
+                                break;
+                            }
+                            code = code * 16 + (bytes.next()? as char).to_digit(16)?;
+                        }
+                        if bytes
+                            .peek()
+                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
+                            && bytes.next() == Some(b'\r')
+                            && bytes.peek() == Some(&b'\n')
+                        {
+                            bytes.next();
+                        }
+                        b = u8::try_from(code).ok()?;
+                    }
+                }
+                if !b.is_ascii_alphanumeric() && b != b'_' {
+                    return None;
+                }
+                *tag.get_mut(len)? = b;
+                len += 1;
+            }
+            if len != tag.len() {
+                return None;
+            }
+            rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
+            let end = rest.find(',').unwrap_or(rest.len());
+            let value = match rest[..end].trim_matches(whitespace) {
+                "" => 1,
+                n if n.eq_ignore_ascii_case("on") => 1,
+                n if n.eq_ignore_ascii_case("off") => 0,
+                n => u32::try_from(n.parse::<i32>().ok()?).ok()?,
+            };
+            features.push((tag, value));
+            if end == rest.len() {
+                break;
+            }
+            rest = rest[end + 1..].trim_start_matches(whitespace);
+        }
+        Self::new(&features)
+    }
+
+    fn entries(self) -> &'static [Feature] {
+        if self.0 == 0 {
+            return &[];
+        }
+        FEATURES.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].entries
+    }
+
+    /// The explicit value for a tag, if set (without applying `fontVariant`).
+    #[doc(hidden)]
+    pub fn get(self, tag: [u8; 4]) -> Option<u32> {
+        let entries = self.entries();
+        entries
+            .binary_search_by_key(&tag, |&(t, _)| t)
+            .ok()
+            .map(|i| entries[i].1)
+    }
+
+    /// Effective OpenType tags and values, with explicit settings overriding variants.
+    #[doc(hidden)]
+    pub fn effective(self, variant: FontVariant) -> impl Iterator<Item = ([u8; 4], u32)> {
+        let entries = self.entries();
+        variant
+            .tags()
+            .filter_map(move |tag| {
+                let tag = tag.as_bytes().try_into().expect("four-byte variant tag");
+                entries
+                    .binary_search_by_key(&tag, |&(t, _)| t)
+                    .is_err()
+                    .then_some((tag, 1))
+            })
+            .chain(entries.iter().copied())
+    }
+
+    /// Canonical CSS representation, including explicit zero values.
+    #[doc(hidden)]
+    pub fn css(self) -> &'static str {
+        if self.0 == 0 {
+            return "normal";
+        }
+        FEATURES.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].css
+    }
+}
+
+impl std::fmt::Debug for FontFeatureSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontFeatureSettings({:?})", self.css())
     }
 }
 
@@ -1097,12 +1402,15 @@ impl ViewStyle {
         elevation: Points::ZERO,
         transform_origin: TransformOrigin::CENTER,
         object_position: ObjectPosition::CENTER,
+        image_rendering: ImageRendering::Auto,
         backface_hidden: false,
         effects: None,
         blend_mode: BlendMode::Normal,
         backdrop_material: BackdropMaterial::UltraThin,
         glass_effect: GlassEffect::None,
+        glass_container_spacing: Points(0.0),
         glass_tint_color: None,
+        glass_interactive: false,
         macos_backdrop: None,
         windows_backdrop: None,
         outline: Outline::NONE,
@@ -1192,6 +1500,10 @@ pub struct TextStyle {
     pub shadow_radius: Option<Points>,
     /// `fontVariant`.
     pub font_variant: Option<FontVariant>,
+    /// Explicit OpenType feature settings; None inherits.
+    pub font_feature_settings: Option<FontFeatureSettings>,
+    /// `fontSmoothing`.
+    pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
     /// from the content (`None`, `auto`).
     pub writing_direction: Option<bool>,
@@ -1235,6 +1547,8 @@ impl TextStyle {
         shadow_offset: None,
         shadow_radius: None,
         font_variant: None,
+        font_feature_settings: None,
+        font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
         placeholder_color: None,
@@ -1792,12 +2106,16 @@ pub(crate) const OBJECT_STYLE_TYPES: &[StyleType] = &[];
 macro_rules! style_keys {
     ($($key:ident = $name:literal: $group:ident $ts:literal $($doc:literal)?),* $(,)?) => {
         /// The style properties' TypeScript declarations, in order.
-        pub(crate) const STYLE_TYPES: &[StyleType] = &[$(StyleType {
-            name: $name,
-            group: StyleGroup::$group,
-            ts: $ts,
-            doc: style_keys!(@doc $($doc)?),
-        }),*];
+        pub(crate) const STYLE_TYPES: &[StyleType] = if crate::element::DECLARATIONS {
+            &[$(StyleType {
+                name: $name,
+                group: StyleGroup::$group,
+                ts: $ts,
+                doc: style_keys!(@doc $($doc)?),
+            }),*]
+        } else {
+            &[]
+        };
 
         /// A style property, by its React Native name.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1881,9 +2199,10 @@ style_keys! {
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
-    MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on Windows and GPUI.",
+    MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
+    GlassContainerSpacing = "glassContainerSpacing": View "number" "Positive distance in points at which descendant glass merges on iOS 26+. Zero disables grouping. Takes precedence over glassEffect.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
@@ -1905,6 +2224,7 @@ style_keys! {
     TextDecorationStyle = "textDecorationStyle": Text "\"solid\" | \"double\" | \"dotted\" | \"dashed\" | \"wavy\"",
     TextDecorationThickness = "textDecorationThickness": Text "number | \"auto\" | \"from-font\"",
     TextUnderlineOffset = "textUnderlineOffset": Text "number | \"auto\"",
+    FontSmoothing = "fontSmoothing": Text "\"auto\" | \"antialiased\"" "How glyph edges are smoothed (CSS's `-webkit-font-smoothing`, classes `antialiased` / `subpixel-antialiased`). The default is `\"auto\"`, which uses the platform's own text rendering. `\"antialiased\"` uses grayscale antialiasing with lighter strokes on macOS.",
     GridTemplateColumns = "gridTemplateColumns": Layout "string" "CSS grid tracks: `\"repeat(3, 1fr)\"`, `\"200px 1fr\"`, `minmax()`, `auto-fill` / `auto-fit`, line names (`\"[full-start] 1fr [content-start] 2fr [content-end full-end]\"`).",
     GridTemplateRows = "gridTemplateRows": Layout "string",
     GridAutoColumns = "gridAutoColumns": Layout "string" "Tracks of implicitly created columns.",
@@ -1950,6 +2270,7 @@ style_keys! {
     AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
     ObjectFit = "objectFit": View "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"" "CSS's `object-fit`: how an image or a video fits its box. Images cover it by default, videos are contained in it.",
     ObjectPosition = "objectPosition": Image "string" "Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`\"top\"`, `\"left bottom\"`, `\"25% 75%\"`, `\"right 10px bottom 20%\"`). A covering image is cropped around it. Default the center.",
+    ImageRendering = "imageRendering": Image "\"auto\" | \"pixelated\"" "CSS's `image-rendering`: `\"pixelated\"` scales an image's pixels as sharp squares (nearest neighbor), for pixel art and sprite sheets; `\"auto\"` (the default) smooths them.",
     BackfaceVisibility = "backfaceVisibility": View "\"visible\" | \"hidden\"" "`\"hidden\"`: invisible while turned away (3D rotations).",
     Translate = "translate": View "string | number | AnimatedNode | [x: number | string | AnimatedNode, y?: number | string | AnimatedNode]" "CSS's `translate`: x, then y (`\"10px 20px\"`; percentages of the view's size, `\"-50% 0\"`); a number is points. An animated value moves it natively, along x (along both, each its own, in the `[x, y]` form).",
     Rotate = "rotate": View "string | number | AnimatedNode" "CSS's `rotate`: `\"45deg\"`, or about an axis, `\"x 90deg\"`; a number, and an animated value, is degrees about z.",
@@ -1969,6 +2290,7 @@ style_keys! {
     TextDecorationColor = "textDecorationColor": Text "ColorValue",
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
+    FontFeatureSettings = "fontFeatureSettings": Text "string" "CSS OpenType feature settings, or normal to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -1985,7 +2307,7 @@ style_keys! {
     TextOverflow = "textOverflow": Text "\"ellipsis\" | \"clip\" | \"ellipsis-start\" | \"ellipsis-middle\"" "CSS's `text-overflow`: how a clamped `<Text>` is cut, with an ellipsis at its end (the default), clipped, or with the ellipsis at its start or in its middle.",
     UserSelect = "userSelect": View "\"auto\" | \"none\" | \"text\"" "CSS's `user-select`: whether a `<Text>` can be selected (`\"text\"`) or not (`\"none\"`); a view's reaches the texts in it; `\"auto\"` leaves it to the view around it, else to the platform.",
     PointerEvents = "pointerEvents": View "\"auto\" | \"none\" | \"box-none\" | \"box-only\"" "CSS's `pointer-events`: `\"none\"` takes no touches, for the view and the views in it unless one says `\"auto\"`; `\"box-none\"` takes none on the view itself, only on the views in it; `\"box-only\"` takes them on the view itself, never on the views in it.",
-    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\"" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. The line grows to hold it.",
+    VerticalAlign = "verticalAlign": View "\"baseline\" | \"text-top\" | \"text-bottom\" | \"middle\" | \"sub\" | \"super\" | number | `${number}px` | `${number}rem` | `${number}%`" "Where a view or image inside a `<Text>` sits in its line (CSS `vertical-align`, `align-*`): on the baseline (the default; a view with text in it by the baseline of its first line of text, as an `inline-flex` box, else by its bottom edge, as an image), its top or bottom at the top or bottom of the text's font, or its middle half the font's x height above the baseline. `\"sub\"`, `\"super\"` and a length (points; a percentage is of the line height) move the baseline it stands on down or up from the text's: on a nested `<Text>` they shift its characters (`<sup>`, `<sub>`), which take no other value. The line grows to hold it.",
 }
 
 /// A style property value as read from JS.
@@ -2120,6 +2442,8 @@ pub enum PropertyValue {
     TextDecoration(Option<TextDecoration>),
     /// `fontVariant`.
     FontVariant(Option<FontVariant>),
+    /// Explicit OpenType feature settings.
+    FontFeatureSettings(Option<FontFeatureSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
     /// `textTransform`.
@@ -2136,7 +2460,7 @@ pub enum PropertyValue {
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
     /// `glassEffect`.
-    GlassEffect(GlassEffect),
+    GlassEffect(crate::Glass),
     /// `mixBlendMode`.
     BlendMode(BlendMode),
     /// `cursor`.
@@ -2170,6 +2494,8 @@ pub enum PropertyValue {
     PointerEvents(Option<crate::props::PointerEvents>),
     /// `textDecorationStyle`.
     DecorationStyle(Option<DecorationStyle>),
+    /// `fontSmoothing`.
+    FontSmoothing(Option<FontSmoothing>),
     /// `gridTemplateColumns`, `gridTemplateRows`.
     GridTemplate(GridTemplateValue),
     /// `gridAutoColumns`, `gridAutoRows`.
@@ -2255,6 +2581,7 @@ impl std::hash::Hash for PropertyValue {
             V::LetterSpacing(p, n) | V::FontSize(p, n) | V::TextIndent(p, n) => (p, n).hash(state),
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
+            V::FontFeatureSettings(v) => v.hash(state),
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
@@ -2264,7 +2591,7 @@ impl std::hash::Hash for PropertyValue {
             V::Gradients(l) => l.len().hash(state),
             V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
             V::Filters(l) => l.len().hash(state),
-            V::GlassEffect(g) => discriminant(g).hash(state),
+            V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
             V::Cursor(c) => discriminant(c).hash(state),
             V::TransitionProps(p) => p.0.hash(state),
@@ -2286,6 +2613,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextOverflow(m) => m.hash(state),
             V::PointerEvents(p) => p.as_ref().map(discriminant).hash(state),
             V::DecorationStyle(s) => s.hash(state),
+            V::FontSmoothing(s) => s.hash(state),
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
@@ -2632,10 +2960,20 @@ impl Len {
             StyleValue::Str("auto") => Ok(Len::Auto),
             StyleValue::Str(s) => s
                 .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
+                .and_then(css::number)
                 .map(|p| Len::Pct(p / 100.0))
                 .ok_or(StyleError::InvalidValue),
             StyleValue::Null => Ok(Len::Auto),
+        }
+    }
+
+    /// A size: CSS takes none below zero, and the layout cannot take one
+    /// that is not a number or is endless (a negative maximum or width
+    /// shrank the box to nothing instead of leaving it unbounded).
+    fn size(self) -> Result<Len, StyleError> {
+        match self {
+            Len::Px(v) | Len::Pct(v) if !v.is_finite() || v < 0.0 => Err(StyleError::InvalidValue),
+            len => Ok(len),
         }
     }
 
@@ -2670,7 +3008,7 @@ fn dimension(value: StyleValue<'_>) -> Result<Dimension, StyleError> {
         StyleValue::Str("min-content") => Dimension::min_content(),
         StyleValue::Str("max-content") => Dimension::max_content(),
         StyleValue::Str("fit-content") => Dimension::fit_content(),
-        value => Len::parse(value)?.dim(),
+        value => Len::parse(value)?.size()?.dim(),
     })
 }
 
@@ -2713,7 +3051,7 @@ fn defers_current_color(key: StyleKey) -> bool {
 
 /// The color properties `currentColor` fills, by bit of
 /// `Pending::current_colors` ([`current_bits`]).
-const CURRENT_KEYS: [StyleKey; 10] = [
+const CURRENT_KEYS: [StyleKey; 11] = [
     StyleKey::BorderTopColor,
     StyleKey::BorderRightColor,
     StyleKey::BorderBottomColor,
@@ -2724,6 +3062,7 @@ const CURRENT_KEYS: [StyleKey; 10] = [
     StyleKey::BackgroundColor,
     StyleKey::TextDecorationColor,
     StyleKey::CaretColor,
+    StyleKey::TintColor,
 ];
 
 /// The bits of [`CURRENT_KEYS`] color property `key` sets (`borderColor`:
@@ -2743,7 +3082,7 @@ fn current_bits(key: StyleKey) -> Option<u16> {
 fn min_len(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
     match v {
         StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
+        v => Ok(Len::parse(v)?.size()?.lpa()),
     }
 }
 
@@ -2939,7 +3278,11 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
                 .strip_prefix("cubic-bezier(")
                 .and_then(|a| a.strip_suffix(')'))
                 .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
+            let n: Vec<f32> = args
+                .split(',')
+                .map(css::number)
+                .collect::<Option<_>>()
+                .ok_or(StyleError::InvalidValue)?;
             let [a, b, c, d] = n.as_slice() else {
                 return Err(StyleError::InvalidValue);
             };
@@ -2981,7 +3324,7 @@ pub(crate) fn spring_of(
 
 /// `transitionProperty`: CSS property names, mapped to the groups that
 /// transition natively.
-fn transition_properties(s: &str) -> Option<TransitionProps> {
+pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
     let mut bits = 0;
     for name in s.split(',').map(str::trim) {
         bits |= match name {
@@ -3243,9 +3586,15 @@ impl StyleKey {
                 };
                 PropertyValue::Flex(of(grow), of(shrink), basis)
             }
-            K::FlexGrow | K::FlexShrink | K::ZIndex => {
-                PropertyValue::Number(of(number(value, 0.0)?))
+            K::FlexGrow | K::FlexShrink => {
+                // Negative factors are no CSS, as in the `flex` shorthand.
+                let factor = number(value, 0.0)?;
+                if factor.is_nan() || factor < 0.0 {
+                    return Err(StyleError::InvalidValue);
+                }
+                PropertyValue::Number(of(factor))
             }
+            K::ZIndex => PropertyValue::Number(of(number(value, 0.0)?)),
             K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
             K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
             K::JustifyContent | K::AlignContent => {
@@ -3257,12 +3606,15 @@ impl StyleKey {
                 v => align_items(v)?,
             }),
             K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
-            K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
-            }
+            K::MaxWidth | K::MaxHeight => PropertyValue::Lpa(Len::parse(value)?.size()?.lpa()),
+            K::Top | K::Right | K::Bottom | K::Left => PropertyValue::Lpa(Len::parse(value)?.lpa()),
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
-                v => opt_number(v)?.map(of),
+                v => match opt_number(v)? {
+                    Some(r) if r.is_finite() && r > 0.0 => Some(of(r)),
+                    Some(_) => return Err(StyleError::InvalidValue),
+                    None => None,
+                },
             }),
             K::Margin
             | K::MarginHorizontal
@@ -3290,9 +3642,17 @@ impl StyleKey {
             | K::BorderRightWidth
             | K::BorderBottomWidth
             | K::BorderLeftWidth => PropertyValue::Points(px(number(value, 0.0)?.max(0.0))),
-            K::VerticalAlign => PropertyValue::VerticalAlign(match keyword(value)? {
-                None => VerticalAlign::Baseline,
-                Some(k) => VerticalAlign::parse(k).ok_or(StyleError::InvalidValue)?,
+            K::VerticalAlign => PropertyValue::VerticalAlign(match value {
+                StyleValue::Null => VerticalAlign::Baseline,
+                StyleValue::Number(n) if n.is_finite() => VerticalAlign::Length(px(n)),
+                StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+                StyleValue::Str(s) => match VerticalAlign::parse(s) {
+                    Some(align) => align,
+                    None => match css::length_or_percent(s).ok_or(StyleError::InvalidValue)? {
+                        DefiniteLength::Absolute(a) => VerticalAlign::Length(a.to_points(REM_SIZE)),
+                        DefiniteLength::Fraction(f) => VerticalAlign::Percent(f),
+                    },
+                },
             }),
             K::Direction => PropertyValue::OptBool(match keyword(value)? {
                 None | Some("inherit") => None,
@@ -3371,6 +3731,11 @@ impl StyleKey {
                 Some("cover") => Some(crate::ResizeMode::Cover),
                 Some("none") => Some(crate::ResizeMode::Center),
                 Some("scale-down") => Some(crate::ResizeMode::ScaleDown),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::ImageRendering => PropertyValue::Bool(match keyword(value)? {
+                None | Some("auto") => false,
+                Some("pixelated") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::ObjectPosition => PropertyValue::ObjectPosition(match keyword(value)? {
@@ -3469,6 +3834,10 @@ impl StyleKey {
                 Some("ltr") => Some(false),
                 Some("rtl") => Some(true),
                 Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::FontFeatureSettings => PropertyValue::FontFeatureSettings(match keyword(value)? {
+                None => None,
+                Some(s) => Some(FontFeatureSettings::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::FontVariant => PropertyValue::FontVariant(match keyword(value)? {
                 None => None,
@@ -3580,9 +3949,10 @@ impl StyleKey {
                     .map(|f| (f, true))
                     .collect(),
             }),
+            K::GlassContainerSpacing => PropertyValue::Points(px(number(value, 0.0)?.max(0.0))),
             K::GlassEffect => PropertyValue::GlassEffect(match keyword(value)? {
-                None => GlassEffect::None,
-                Some(s) => GlassEffect::parse(s).ok_or(StyleError::InvalidValue)?,
+                None => crate::Glass::default(),
+                Some(s) => crate::Glass::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
             K::MixBlendMode => PropertyValue::BlendMode(match keyword(value)? {
                 None => BlendMode::Normal,
@@ -3629,6 +3999,12 @@ impl StyleKey {
                 Some("dotted") => Some(DecorationStyle::Dotted),
                 Some("dashed") => Some(DecorationStyle::Dashed),
                 Some("wavy") => Some(DecorationStyle::Wavy),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::FontSmoothing => PropertyValue::FontSmoothing(match keyword(value)? {
+                None => None,
+                Some("auto") => Some(FontSmoothing::Auto),
+                Some("antialiased") => Some(FontSmoothing::Antialiased),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::TextDecorationThickness => PropertyValue::OptPoints(match value {
@@ -3941,6 +4317,7 @@ impl Style {
             StyleKey::BorderEndColor => self.logical.border_color[1] = Some(color),
             StyleKey::TextDecorationColor => self.text.decoration_color = Some(color),
             StyleKey::CaretColor => self.text.caret_color = Some(color),
+            StyleKey::TintColor => self.view.tint_color = Some(color),
             _ => debug_assert!(false, "set_color({key:?})"),
         }
     }
@@ -4148,6 +4525,13 @@ impl Style {
             (K::ObjectFit, V::ObjectFit(v)) => self.pending.object_fit = *v,
             (K::ObjectPosition, V::ObjectPosition(v)) => self.view.object_position = *v,
             (K::BackfaceVisibility, V::Bool(v)) => self.view.backface_hidden = *v,
+            (K::ImageRendering, V::Bool(v)) => {
+                self.view.image_rendering = if *v {
+                    ImageRendering::Pixelated
+                } else {
+                    ImageRendering::Auto
+                }
+            }
             (K::Transform, V::Transform(steps)) => {
                 self.set_transform(TransformProperty::Transform, steps)?
             }
@@ -4202,6 +4586,9 @@ impl Style {
             (K::UserSelect, V::OptBool(v)) => self.pending.user_select = *v,
             (K::PointerEvents, V::PointerEvents(v)) => self.pending.pointer_events = *v,
             (K::FontVariant, V::FontVariant(v)) => self.text.font_variant = *v,
+            (K::FontFeatureSettings, V::FontFeatureSettings(v)) => {
+                self.text.font_feature_settings = *v
+            }
             (K::TextShadow, V::TextShadow(v)) => {
                 self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
                 let widest = v.map(|(s, _)| s);
@@ -4256,7 +4643,11 @@ impl Style {
                 let list = list.iter().map(|(f, _)| *f).collect();
                 self.edit_effects(|e| e.backdrop_filters = list);
             }
-            (K::GlassEffect, V::GlassEffect(v)) => self.view.glass_effect = *v,
+            (K::GlassContainerSpacing, V::Points(v)) => self.view.glass_container_spacing = *v,
+            (K::GlassEffect, V::GlassEffect(v)) => {
+                self.view.glass_effect = v.effect;
+                self.view.glass_interactive = v.interactive;
+            }
             (K::MixBlendMode, V::BlendMode(v)) => self.view.blend_mode = *v,
             (K::OutlineWidth, V::Points(width)) => {
                 self.pending.outline_width = *width;
@@ -4337,6 +4728,7 @@ impl Style {
                 }
             }
             (K::TextDecorationStyle, V::DecorationStyle(v)) => self.text.decoration_style = *v,
+            (K::FontSmoothing, V::FontSmoothing(v)) => self.text.font_smoothing = *v,
             (K::TextDecorationThickness, V::OptPoints(v)) => self.text.decoration_thickness = *v,
             (K::TextUnderlineOffset, V::OptPoints(v)) => self.text.underline_offset = *v,
 
@@ -4368,6 +4760,48 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_align_takes_baseline_shifts() {
+        use super::{StyleKey, StyleValue, VerticalAlign};
+        use crate::geometry::{percentage, px};
+        let parse = |v: StyleValue<'_>| match StyleKey::VerticalAlign.parse_value(v) {
+            Ok(super::PropertyValue::VerticalAlign(a)) => Some(a),
+            _ => None,
+        };
+        assert_eq!(parse(StyleValue::Str("super")), Some(VerticalAlign::Super));
+        assert_eq!(parse(StyleValue::Str("sub")), Some(VerticalAlign::Sub));
+        assert_eq!(
+            parse(StyleValue::Number(-3.0)),
+            Some(VerticalAlign::Length(px(-3.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("0.25rem")),
+            Some(VerticalAlign::Length(px(4.0)))
+        );
+        assert_eq!(
+            parse(StyleValue::Str("-20%")),
+            Some(VerticalAlign::Percent(percentage(-0.2)))
+        );
+        // `top` and `bottom` (the line box's) and other words are refused.
+        assert_eq!(parse(StyleValue::Str("top")), None);
+        assert_eq!(parse(StyleValue::Str("up")), None);
+        assert_eq!(parse(StyleValue::Number(f32::NAN)), None);
+
+        // Super and sub are of the parent's font size, in whole points; a
+        // percentage of the line height; the font's edges shift nothing.
+        let (font, line) = (px(16.0), px(20.0));
+        let shift = |a: VerticalAlign| a.baseline_shift(font, line);
+        assert_eq!(shift(VerticalAlign::Super), Some(px(6.0)));
+        assert_eq!(shift(VerticalAlign::Sub), Some(px(-4.0)));
+        assert_eq!(
+            shift(VerticalAlign::Percent(percentage(0.5))),
+            Some(px(10.0))
+        );
+        assert_eq!(shift(VerticalAlign::Length(px(-2.0))), Some(px(-2.0)));
+        assert_eq!(shift(VerticalAlign::Baseline), Some(px(0.0)));
+        assert_eq!(shift(VerticalAlign::Middle), None);
+    }
+
     #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
@@ -4588,6 +5022,15 @@ mod tests {
             ratio(StyleValue::Str("1 / 0")),
             Err(StyleError::InvalidValue)
         );
+        // A number is held to the same rule as a string: a ratio is positive
+        // and finite, or layout divides by it.
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                ratio(StyleValue::Number(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
         let mut s = Style::default();
         s.set("fontVariant", StyleValue::Str("tabular-nums small-caps"))
             .unwrap();
@@ -4806,6 +5249,41 @@ mod tests {
         assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(0.0));
     }
 
+    /// A negative or endless size is no CSS: the box took it as 0 (a
+    /// negative `maxWidth`, `width`) or grew without end (`minWidth`
+    /// of infinity) rather than ignore the declaration.
+    #[test]
+    fn sizes_below_zero_or_not_finite_are_rejected() {
+        let mut s = Style::default();
+        let keys = [
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "maxWidth",
+            "maxHeight",
+            "flexBasis",
+        ];
+        for key in keys {
+            for v in [
+                StyleValue::Number(-10.0),
+                StyleValue::Number(f32::NAN),
+                StyleValue::Number(f32::INFINITY),
+                StyleValue::Str("-10%"),
+                StyleValue::Str("NaN%"),
+                StyleValue::Str("inf%"),
+            ] {
+                assert_eq!(s.set(key, v), Err(StyleError::InvalidValue), "{key} {v:?}");
+            }
+            // Zero, however it is written, is no size below zero.
+            s.set(key, StyleValue::Number(-0.0)).unwrap();
+            s.set(key, StyleValue::Str("0%")).unwrap();
+        }
+        // Insets and margins reach outside the box.
+        s.set("top", StyleValue::Number(-10.0)).unwrap();
+        s.set("marginLeft", StyleValue::Number(-10.0)).unwrap();
+    }
+
     #[test]
     fn auto_minimum_sizes_are_css_automatic_minimums() {
         let mut s = Style::default();
@@ -4871,6 +5349,132 @@ mod tests {
     }
 
     #[test]
+    fn explicit_font_features_override_variants() {
+        let settings =
+            FontFeatureSettings::parse("'tnum' on, \"liga\" off, 'ss01' 3, 'tnum' 0").unwrap();
+        let variant = FontVariant::parse("small-caps tabular-nums").unwrap();
+        assert_eq!(
+            FontFeatureSettings::new(&[(*b"ss01", 3), (*b"tnum", 1), (*b"liga", 0), (*b"tnum", 0)]),
+            Some(settings)
+        );
+        assert_eq!(settings.get(*b"tnum"), Some(0));
+        assert_eq!(settings.get(*b"smcp"), None);
+        assert_eq!(
+            settings.effective(variant).collect::<Vec<_>>(),
+            [(*b"smcp", 1), (*b"liga", 0), (*b"ss01", 3), (*b"tnum", 0)]
+        );
+        assert_eq!(FontFeatureSettings::parse(settings.css()), Some(settings));
+        assert_eq!(
+            FontFeatureSettings::parse("normal")
+                .unwrap()
+                .effective(variant)
+                .count(),
+            2
+        );
+        for invalid in [
+            "",
+            "liga",
+            "'abc'",
+            "'abcde'",
+            "'éabc'",
+            "'liga' -1",
+            "'liga' 4294967296",
+            "'liga',",
+            "normal, 'liga'",
+            "'liga' 1 2",
+        ] {
+            assert!(FontFeatureSettings::parse(invalid).is_none(), "{invalid}");
+        }
+        let base = crate::ResolvedTextStyle::default();
+        let changed = base.inherit(&TextStyle {
+            font_feature_settings: Some(settings),
+            ..Default::default()
+        });
+        assert_eq!(
+            changed.inherit(&TextStyle::default()).font_feature_settings,
+            settings
+        );
+        assert_eq!(
+            changed
+                .inherit(&TextStyle {
+                    font_feature_settings: Some(Default::default()),
+                    ..Default::default()
+                })
+                .font_feature_settings,
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn feature_syntax_and_capacity() {
+        let parse = FontFeatureSettings::parse;
+        assert_eq!(parse(r#"'\6c iga' OFF"#), parse("'liga' 0"));
+        assert_eq!(parse("'liga' ON"), parse("'liga'"));
+        assert_eq!(parse(" NoRmAl "), FontFeatureSettings::new(&[]));
+        assert_eq!(
+            parse("'a_b1' +2"),
+            FontFeatureSettings::new(&[(*b"a_b1", 2)])
+        );
+        assert_ne!(parse("'liga'"), parse("'LIGA'"));
+        let escaped = parse(r#"'\73 s01' 2147483647"#).unwrap();
+        assert_eq!(parse(escaped.css()), Some(escaped));
+        assert_eq!(parse(" \t\r\n\x0c'liga'\t off"), parse("'liga' 0"));
+        assert_eq!(parse("'li\\\r\nga\\\n' off"), parse("'liga' 0"));
+        for invalid in [
+            r#""a\"\\b" 2"#,
+            "'a b1'",
+            "'a,b1'",
+            "'liga' 2147483648",
+            "\u{a0}normal",
+            "'liga'\u{a0}0",
+            "'liga' 0,\u{b}'ss01'",
+            "'li\nga'",
+            "'liga' /* CSS comment */ off",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid:?}");
+        }
+        assert!(FontFeatureSettings::new(&[(*b"a b1", 1)]).is_none());
+        assert!(FontFeatureSettings::new(&[(*b"liga", i32::MAX as u32 + 1)]).is_none());
+        assert!(std::ptr::eq(
+            FontFeatureSettings::default().css(),
+            FontFeatureSettings::default().css()
+        ));
+        let eight = (0..8)
+            .map(|i| format!("'ss{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse(&eight).is_some());
+        assert!(parse(&format!("{eight}, 'ss00' 0")).is_some());
+        let nine = parse(&format!("{eight}, 'ss08'")).unwrap();
+        assert_eq!(nine.effective(FontVariant::default()).count(), 9);
+        let equivalent = parse(nine.css()).unwrap();
+        assert_eq!(nine, equivalent);
+        assert!(std::ptr::eq(nine.css(), equivalent.css()));
+        let mut many = (0..102)
+            .map(|i| (format!("{i:04}").as_bytes().try_into().unwrap(), 1))
+            .collect::<Vec<_>>();
+        many[0].1 = 1_000_000;
+        let boundary = FontFeatureSettings::new(&many).unwrap();
+        assert_eq!(boundary.css().len(), 1024);
+        assert_eq!(parse(boundary.css()), Some(boundary));
+        many[0].1 = 10_000_000;
+        assert!(FontFeatureSettings::new(&many).is_none());
+        many.push((*b"0000", 1_000_000));
+        assert_eq!(FontFeatureSettings::new(&many), Some(boundary));
+        many[0].1 = 1;
+        many[102] = (*b"0102", 1);
+        assert!(FontFeatureSettings::new(&many).is_none());
+        let compact = (0..103)
+            .map(|i| format!("'{i:04}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(compact.len() < 1024);
+        assert!(parse(&compact).is_none());
+        assert!(parse(&format!("{}normal", " ".repeat(1024))).is_none());
+        assert_eq!(std::mem::size_of::<FontFeatureSettings>(), 4);
+    }
+
+    #[test]
     fn font_variants() {
         let v = FontVariant::parse("small-caps tabular-nums").unwrap();
         assert_eq!(v.tags().collect::<Vec<_>>(), ["smcp", "tnum"]);
@@ -4922,6 +5526,25 @@ mod tests {
         // Negative factors (React Native's `flex: -1`) are no CSS.
         for v in [n(-1.0), t("-1"), t("1 -1"), t("1 2 3 4"), t("nope")] {
             assert_eq!(flex(v), Err(StyleError::InvalidValue), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn flex_factors_are_not_negative() {
+        // As the `flex` shorthand's: a negative factor is no CSS, and the
+        // style keeps what it had.
+        for key in ["flexGrow", "flexShrink"] {
+            let mut s = Style::default();
+            s.set(key, StyleValue::Number(2.0)).unwrap();
+            for v in [-1.0, f32::NAN] {
+                assert_eq!(
+                    s.set(key, StyleValue::Number(v)),
+                    Err(StyleError::InvalidValue),
+                    "{key} {v}"
+                );
+            }
+            assert_eq!(s.layout.flex_grow + s.layout.flex_shrink, 2.0, "{key}");
+            s.set(key, StyleValue::Number(0.0)).unwrap();
         }
     }
 
@@ -5239,6 +5862,15 @@ mod tests {
         .unwrap();
         let t = s.view.transition.unwrap();
         assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+        for bad in [
+            "cubic-bezier(0.4, 0, , 0.2, 1)",
+            "cubic-bezier(0.4, 0, 0.2, 1,)",
+            "cubic-bezier(0.4, oops, 0, 0.2, 1)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
     }
 
     #[test]
@@ -5351,9 +5983,14 @@ mod tests {
         assert_eq!(s.text.color, None);
         // Where nothing fills it in, it is no color: rejected, never black.
         assert_eq!(
-            s.set("tintColor", StyleValue::Str("currentColor")),
+            s.set("glassTintColor", StyleValue::Str("currentColor")),
             Err(StyleError::InvalidValue)
         );
+        // A template image's tint follows the text color, like an
+        // inline SVG's `fill: currentColor` (#5077).
+        s.set("tintColor", StyleValue::Str("currentColor")).unwrap();
+        s.apply_current_color(text);
+        assert_eq!(s.view.tint_color, Some(text));
         assert_eq!(crate::css::box_shadows("0 2px 4px currentColor"), None);
     }
 
@@ -5474,8 +6111,43 @@ mod tests {
             s.set("textShadow", StyleValue::Str("inset 0 1px red")),
             Err(StyleError::InvalidValue)
         );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px 2px 0px red")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px -2px red")),
+            Err(StyleError::InvalidValue)
+        );
         s.set("textShadow", StyleValue::Str("none")).unwrap();
         assert_eq!(s.text.shadow_radius, None);
+    }
+
+    #[test]
+    fn filters_reject_negative_arguments_and_invalid_drop_shadow() {
+        let mut s = Style::default();
+        for key in ["filter", "backdropFilter"] {
+            for bad in [
+                "blur(-4px)",
+                "brightness(-1)",
+                "contrast(-0.5)",
+                "grayscale(-0.5)",
+                "invert(-10%)",
+                "opacity(-0.2)",
+                "saturate(-2)",
+                "sepia(-1)",
+                "drop-shadow(inset 2px 2px 4px red)",
+                "drop-shadow(2px 2px 4px 0px red)",
+                "drop-shadow(2px 2px -4px red)",
+            ] {
+                assert_eq!(
+                    s.set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+            s.set(key, StyleValue::Str("hue-rotate(-90deg)")).unwrap();
+        }
     }
 
     #[test]
@@ -5696,6 +6368,64 @@ mod tests {
     }
 
     #[test]
+    fn glass_effect_interactive_parses_and_resets() {
+        let mut s = Style::default();
+        assert!(!s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("regular interactive"))
+            .unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::Regular);
+        assert!(s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("clear  interactive"))
+            .unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::Clear);
+        assert!(s.view.glass_interactive);
+        // The plain material, `none` and null all turn it off.
+        s.set("glassEffect", StyleValue::Str("clear")).unwrap();
+        assert!(!s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("regular interactive"))
+            .unwrap();
+        s.set("glassEffect", StyleValue::Null).unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::None);
+        assert!(!s.view.glass_interactive);
+        for bad in [
+            "none interactive",
+            "interactive",
+            "interactive regular",
+            "regular interactive interactive",
+            "regular pressed",
+        ] {
+            assert_eq!(
+                s.set("glassEffect", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_rendering_parses() {
+        let mut s = Style::default();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        assert!(s.view.image_rendering.is_pixelated());
+        s.set("imageRendering", StyleValue::Str("auto")).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        s.set("imageRendering", StyleValue::Str("pixelated"))
+            .unwrap();
+        s.set("imageRendering", StyleValue::Null).unwrap();
+        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        // CSS values NSH does not draw are rejected, not reinterpreted.
+        for bad in ["crisp-edges", "smooth", "high-quality", "optimizeSpeed"] {
+            assert_eq!(
+                s.set("imageRendering", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_bad_values() {
         let mut s = Style::default();
         assert_eq!(
@@ -5708,5 +6438,19 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+
+    #[test]
+    fn percentages_must_be_finite() {
+        // Rust's float parser reads `inf` and `NaN`; CSS has no such numbers.
+        for bad in ["NaN%", "inf%", "-inf%", "infinity%", "1e40%"] {
+            for key in ["width", "maxHeight", "left", "marginTop", "padding", "gap"] {
+                assert_eq!(
+                    Style::default().set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+        }
     }
 }

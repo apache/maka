@@ -425,8 +425,10 @@ text is in the font a decoration's `fontFamily` / `fontSize` sets around it (a d
 unless `labelClass` sets another. While
 the editor has the focus and a caret or a selection touches the range (inside it or at either end), the range's text
 shows instead, so the caret moves through it and edits it as any text; when the caret leaves, the label comes back.
-The text stays the document's: copying, undo, search and screen readers read it. A label shows on a range on one line
-that is not empty; a range overlapping an earlier labeled one shows its text.
+The text stays the document's: copying, undo, search and screen readers read it. On an empty range (`start == end`),
+the label is inserted inline without hiding any text (parameter hints, end-of-line diagnostics) and stays shown when
+the caret touches it. A non-empty range must lie on one line; one overlapping an earlier replacing label shows its
+text, and an empty-range label inside an active replacing label is skipped while that label hides its text.
 
 ```tsx
 <Editor
@@ -770,7 +772,9 @@ const scrolled = signal(false);
 `ref={editor}` gives the editor's methods (`EditorRef`), for the app's buttons, menus and keys. Methods that return a
 value (`value()`, `selections()`, `replaceAll()`, `canUndo()`, `caretBounds()`, `folds()`, ...) return a `Promise` of it in JS, so `await`
 them: `const text = await editor.value()`. A method given a line past the text (`fold`, `scrollToLine`, `goToLine`,
-...) changes nothing and logs a warning naming the method and the line.
+...) changes nothing and logs a warning naming the method and the line. `scrollToLine`, `revealPosition` and `goToLine`
+called before the editor is first laid out (from an effect on the ref as it mounts) scroll once it has a size; the
+last one called wins, and `setScrollOffset` drops a waiting one.
 
 | Method | Description |
 |---|---|

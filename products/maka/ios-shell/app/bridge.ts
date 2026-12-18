@@ -17,17 +17,20 @@
  * under the License.
  */
 
+import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentRoomReaction,
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { host, signal, untracked } from 'nsh';
+import { effect, host, lifecycle, network, signal, untracked } from 'nsh';
 import { tr } from './locale';
 
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
+  pairingId?: string;
+  serverBinding?: string | null;
   rootId: string;
   hostName: string;
   platform?: HostPlatform | null;
@@ -38,7 +41,11 @@ export interface SavedHostItem {
   relays?: { url: string; quicPort: number | null }[];
 }
 
+export type DictationBasis =
+  ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
+
 export interface ActiveHostInfo {
+  dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
   epoch: string;
@@ -69,17 +76,24 @@ export type HostConnectionState =
   | { status: 'offline'; autoReconnect?: boolean }
   | { status: 'connecting' }
   | { status: 'connected'; connection: ActiveHostInfo }
-  | { status: 'error'; error: string; autoReconnect?: boolean };
+  | {
+      status: 'error';
+      error: string;
+      autoReconnect?: boolean;
+      serverConnectFailure?: string | null;
+    };
 
 export interface HostStateSnapshot {
   revision: number;
   devicePeerId: string;
-  serverConfigured?: boolean;
+  server: {
+    origin: string;
+    generation: number;
+    sync: 'loading' | 'ready' | 'unavailable' | 'accessDenied';
+  } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
   pendingPairUri?: string;
-  disconnectReason?: string;
-  disconnectedRootId?: string;
 }
 
 export interface InvalidName {
@@ -109,6 +123,8 @@ interface SubscriptionHandle {
   generation: number;
 }
 
+type SubscriptionSetup = SubscriptionHandle | { interrupted: string };
+
 interface SubscriptionItemPayload {
   rootId: string;
   subscriptionId: string;
@@ -120,11 +136,13 @@ interface SubscriptionEndedPayload {
   rootId: string;
   subscriptionId: string;
   generation: number;
-  error?: string;
+  interrupted: boolean;
+  error: string | null;
 }
 
 import type {
   AgentModelChoice,
+  AgentSessionPage,
   AgentGoalChange,
   AgentGoalRead,
   AgentGoalResult,
@@ -180,6 +198,17 @@ export type {
 } from '../../../../packages/plugin-sdk/src/generated/methods';
 
 /* ---- Low-level nsh/host transport ---- */
+
+export function takeSessionHead() {
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
+}
 
 export function bootstrap(): Promise<BootstrapSnapshot> {
   return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
@@ -251,6 +280,14 @@ export function networkChange(): Promise<unknown> {
   return host.call('ios.networkChange', {});
 }
 
+export function setDictation(rootId: string, generation: number, basis: DictationBasis | null) {
+  return host.call(
+    'ios.setDictation',
+    { rootId, generation, basis },
+    { timeout: 0 },
+  ) as Promise<HostStateSnapshot>;
+}
+
 export function renameHost(rootId: string, hostName: string): Promise<NameEditOutcome> {
   return host.call('ios.renameHost', { rootId, hostName }) as Promise<NameEditOutcome>;
 }
@@ -281,6 +318,37 @@ export async function hostQuery<T = unknown>(
     value: T;
   };
   return res.value;
+}
+
+type AttachmentRange = ServiceMethods['agent']['readFileRange'];
+
+export async function attachmentRange(
+  rootId: string,
+  generation: number,
+  input: AttachmentRange['input'],
+) {
+  const page = await hostQuery<AttachmentRange['output']>(
+    'agent',
+    'readFileRange',
+    input,
+    rootId,
+    generation,
+  );
+  if (
+    page.kind !== 'ready' ||
+    page.offset !== input.offset ||
+    !Number.isSafeInteger(page.bytesRead) ||
+    page.bytesRead <= 0 ||
+    page.bytesRead > input.limit ||
+    !Number.isSafeInteger(page.totalBytes) ||
+    page.offset + page.bytesRead > page.totalBytes ||
+    page.eof !== (page.offset + page.bytesRead === page.totalBytes) ||
+    page.dataBase64.length !== Math.ceil(page.bytesRead / 3) * 4 ||
+    (input.expectedVersion && page.version !== input.expectedVersion)
+  ) {
+    throw new Error('Invalid attachment range');
+  }
+  return page;
 }
 
 export interface MutationProgress {
@@ -402,7 +470,7 @@ function subscribe(
   input: Record<string, unknown>,
   rootId: string,
   connectionGeneration: number,
-): Promise<SubscriptionHandle> {
+): Promise<SubscriptionSetup> {
   // The native handshake has its own deadline. Keep the reply alive so a
   // stopped watch can still unsubscribe if setup succeeds after it stops.
   return host.call(
@@ -416,7 +484,7 @@ function subscribe(
       input,
     },
     { timeout: 0 },
-  ) as Promise<SubscriptionHandle>;
+  ) as Promise<SubscriptionSetup>;
 }
 
 function unsubscribe(handle: SubscriptionHandle): Promise<{ cancelled: boolean }> {
@@ -466,8 +534,21 @@ const dispatchSubscription = (payload: unknown) => {
 host.on('ios.subscriptionItem', dispatchSubscription);
 host.on('ios.subscriptionEnded', dispatchSubscription);
 
-// IDs are unique per watch attempt. The native reply precedes stream startup,
-// but the event and promise can reach JS in different turns.
+export interface HostWatch {
+  (): void;
+  retry(): void;
+  setAvailable(available: boolean): void;
+}
+
+export function onWatchAvailability(sync: (available: boolean) => void, active?: () => boolean) {
+  effect(() => {
+    const available = lifecycle() === 'active' && network().online && (!active || active());
+    untracked(() => sync(available));
+  });
+}
+
+// One ID per owner. Each open has a distinct native generation; its events
+// and the promise resolving the handle can reach JS in different turns.
 export function watchHost<T>(
   rootId: string,
   connectionGeneration: number,
@@ -477,54 +558,91 @@ export function watchHost<T>(
   onItem: (item: T) => void,
   onError: (cause: unknown) => void,
   onOpen?: () => void,
-): () => void {
-  let handle: SubscriptionHandle | undefined;
-  let stopped = false;
+  endpoint: 'agent' | 'computer' = 'agent',
+  onEnd?: () => void,
+): HostWatch {
+  let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
+  // A wake and the old stream's EOF can arrive in either order. Spend at
+  // most one reopen per wake, even when each new stream immediately ends.
+  let recovery: 'armed' | ReturnType<typeof setTimeout> | undefined;
+  const disarm = () => {
+    if (recovery !== undefined && recovery !== 'armed') clearTimeout(recovery);
+    recovery = undefined;
+  };
   const early: SubscriptionEvent[] = [];
-  const current = () => !stopped && connection(rootId)?.generation === connectionGeneration;
-  const detach = () => {
-    stopped = true;
+  const current = () => connection(rootId)?.generation === connectionGeneration;
+  const detach = (reason: 'interrupted' | 'ended' | 'stopped') => {
+    state = reason;
+    if (reason !== 'interrupted') disarm();
+    else if (recovery === 'armed') {
+      recovery = setTimeout(() => {
+        recovery = undefined;
+        if (current() && state === 'interrupted') open();
+      }, 1000);
+    }
     early.length = 0;
     subscriptionRoutes.delete(subscriptionId);
   };
   const receive = (event: SubscriptionEvent) => {
     if (!current() || event.rootId !== rootId || event.subscriptionId !== subscriptionId) return;
-    if (!handle) {
+    if (state === 'opening') {
       early.push(event);
       return;
     }
-    if (event.generation !== handle.generation) return;
+    if (typeof state === 'string' || event.generation !== state.generation) return;
     if ('item' in event) onItem(event.item as T);
     else {
-      detach();
-      onError(event.error ?? 'Host subscription ended');
+      detach(event.interrupted ? 'interrupted' : 'ended');
+      if (!event.interrupted && event.error === null && onEnd) onEnd();
+      else onError(event.error ?? 'Host subscription ended');
     }
   };
-  subscriptionRoutes.set(subscriptionId, receive);
   const cancel = (opened: SubscriptionHandle) =>
     void unsubscribe(opened).catch((cause) => console.warn('Could not stop Host watch', cause));
-  void subscribe(subscriptionId, 'agent', method, input, rootId, connectionGeneration).then(
-    (opened) => {
-      if (!current()) {
-        detach();
-        cancel(opened);
-        return;
-      }
-      handle = opened;
-      onOpen?.();
-      for (const event of early.splice(0)) receive(event);
-    },
-    (cause) => {
-      const report = current();
-      detach();
-      if (report) onError(cause);
-    },
-  );
-  return () => {
-    if (stopped) return;
-    detach();
-    if (handle) cancel(handle);
+  const open = () => {
+    disarm();
+    state = 'opening';
+    subscriptionRoutes.set(subscriptionId, receive);
+    void subscribe(subscriptionId, endpoint, method, input, rootId, connectionGeneration).then(
+      (opened) => {
+        if (state === 'stopped' || !current()) {
+          detach('stopped');
+          if ('generation' in opened) cancel(opened);
+          return;
+        }
+        if ('interrupted' in opened) {
+          detach('interrupted');
+          onError(opened.interrupted);
+          return;
+        }
+        state = opened;
+        onOpen?.();
+        for (const event of early.splice(0)) receive(event);
+      },
+      (cause) => {
+        if (state === 'stopped') return;
+        detach('ended');
+        if (current()) onError(cause);
+      },
+    );
   };
+  const stop = () => {
+    const handle = state;
+    detach('stopped');
+    if (typeof handle !== 'string') cancel(handle);
+  };
+  open();
+  return Object.assign(stop, {
+    retry() {
+      if ((state === 'ended' || state === 'interrupted') && current()) open();
+    },
+    setAvailable(available: boolean) {
+      disarm();
+      if (!available || state === 'stopped' || state === 'ended' || !current()) return;
+      if (state === 'interrupted') open();
+      else recovery = 'armed';
+    },
+  });
 }
 
 /* ---- Typed Agent Host RPC helpers ---- */
@@ -572,10 +690,13 @@ export const goalHost = {
 
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
-) => host.call('ios.enrollServer', input);
-export const refreshServer = () =>
-  host.call('ios.refreshServer', {}, { timeout: 0 }) as Promise<HostStateSnapshot>;
-export const readMirror = (input: import('../../../../plugins/shared/makaServer').MirrorRequest) =>
-  host.call('ios.readMirror', input, { timeout: 0 }) as Promise<
+) => host.call('ios.enrollServer', input, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const refreshServer = (generation: number) =>
+  host.call('ios.refreshServer', { generation }, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const readMirror = (
+  generation: number,
+  request: import('../../../../plugins/shared/makaServer').MirrorRequest,
+) =>
+  host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;

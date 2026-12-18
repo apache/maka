@@ -28,6 +28,7 @@
 pub mod bootstrap;
 pub mod distro;
 pub mod paths;
+pub mod ssh;
 
 use serde::{Deserialize, Serialize};
 use std::{future::poll_fn, io, task::Poll};

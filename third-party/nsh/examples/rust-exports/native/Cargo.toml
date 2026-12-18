@@ -12,6 +12,9 @@ workspace = true
 [dependencies]
 nsh-core.workspace = true
 nsh-base.workspace = true
+# The GPU renderer (`pulse.rs`).
+nsh-gpu.workspace = true
+serde_json.workspace = true
 
 # Each desktop's backend, for the native component the crate registers there
 # (`meter.rs`); on its platform only, without the backend's default features.

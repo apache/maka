@@ -331,6 +331,13 @@ impl Owner {
                     .ok_or("agent_checkpoint_execution_required")?
                     .clone();
                 let grant = execution.grant();
+                if input
+                    .tools
+                    .iter()
+                    .any(|name| !owner.tools.contains(name) && !owner.tool_providers.contains(name))
+                {
+                    owner.tool_providers.wait_initial_ready().await;
+                }
                 if input.tools.iter().any(|name| {
                     (!owner.tools.contains(name) && !owner.tool_providers.contains(name))
                         || grant
@@ -402,6 +409,8 @@ impl Owner {
                     labels: vec![],
                     workspace: candidate.reference(),
                     permissions: input.permissions,
+                    host_capabilities: Default::default(),
+                    host_capability_ceiling: Some(Default::default()),
                     native_access_before_external: None,
                     boundary_revision: 0,
                 };

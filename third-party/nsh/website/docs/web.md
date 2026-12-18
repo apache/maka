@@ -40,10 +40,10 @@ requestAnimationFrame ──────────────┘             
 Published apps behave as desktop apps in desktop browsers and as phone apps in phone browsers:
 
 - **Wheels and touchpads** scroll the innermost scroll view along their axis that can still move (a vertical wheel scrolls a horizontal list when nothing vertical can), and stay on it until the scroll ends; where the browser would scroll that same view it does, with its own smooth wheel and the touchpad's momentum, so a mouse feels as on any page; paging and snapping views move one page per scroll. Ctrl + wheel and touchpad pinches pinch views with native pinch values instead of zooming the page. Dragging with the mouse does not scroll, as on the desktop platforms: mouse drags go to pans, the responder system and text selection. Scroll views report `onScrollDragStart` / `onScrollDragEnd`, `onMomentumStart` / `End` and `onScrollEnd` as on the desktop platforms.
-- **Keyboard**: Tab and Shift+Tab move between pressables and inputs (the app's `focus-visible:` styles show the keyboard focus); Return presses the focused pressable, Space presses it when released; arrows, Page Up / Page Down, Space, Home and End scroll the scroll view around the focus or under the mouse; Escape leaves a field, closes the dialog, then goes back. `keymap` shortcuts work in the browser, matched on the spot (`mod` is Command in Safari and Chrome on a Mac, Control elsewhere).
-- **Going back**: Escape, Alt+Left (Cmd+[ on a Mac) and the mouse's back button close the newest dialog or pop the innermost shown stack (a stack in a tab that is not selected keeps its pages), as the Android back button does; `popOnBack` and `onBackPress` work as there. When the app is the whole page, every page pushed on a shown stack and every open dialog is a browser history entry, so the browser's back button goes back in the app. `nsh.json` `web.history` decides it for the packaged page and the dev server's: `false` keeps the browser's history to the page's own entries, `true` adds the app's in an iframe too.
+- **Keyboard**: Tab and Shift+Tab move between pressables and inputs (the app's `focus-visible:` styles show the keyboard focus); Return presses the focused pressable, Space presses it when released; arrows, Page Up / Page Down, Space, Home and End scroll the scroll view around the focus or under the mouse; Escape in a field of a dialog closes the dialog, in any other field leaves it; else Escape closes the dialog, then goes back. `keymap` shortcuts work in the browser, matched on the spot (`mod` is Command in Safari and Chrome on a Mac, Control elsewhere).
+- **Going back**: Escape, Alt+Left (Cmd+[ or Cmd+Left on a Mac) and the mouse's back button close the newest dialog or pop the innermost shown stack (a stack in a tab that is not selected keeps its pages), as the Android back button does; `popOnBack` and `onBackPress` work as there. When the app is the whole page, every page pushed on a shown stack and every open dialog is a browser history entry, so the browser's back button goes back in the app. `nsh.json` `web.history` decides it for the packaged page and the dev server's: `false` keeps the browser's history to the page's own entries, `true` adds the app's in an iframe too.
 - **Addresses**: when the app is the whole page, [`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) sets the address of the current history entry, resolved against the page's address (or the site's `web.base`), and `UrlScheme.url()` reads it. The browser's back button goes back in the app: the stack's pages go back and the address becomes the entry's. An address the user types (a `#fragment`) is an entry of the app's at the pages shown, and a back or forward to an entry of the same pages tells the app the entry's address with [`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange). `setUrl(url, { history: "push" })` makes such an entry for an address of the app's own, a tab or a filter.
-- **Touch**: only scroll views pan; the page itself never scrolls, zooms or pulls to refresh under the app, and taps have no delay. In an iframe, swipes the app does not take scroll the embedding page. Drags on views with native pans, pinches and the responder system are the app's.
+- **Touch**: only scroll views pan; the page itself never scrolls, zooms or pulls to refresh under the app, and taps have no delay. In an iframe, or in a player a page makes with `embedded: true` ([Embed it in a page](#embed-it-in-a-page)), swipes the app does not take scroll the embedding page. Drags on views with native pans, pinches and the responder system are the app's.
 - **Accessibility**: `role`, `accessibilityLabel`, `accessibilityHint`, `accessibilityDescription`, `accessibilityState`, `accessibilityValue`, `accessibilityLiveRegion` and `accessibilityElementsHidden` become ARIA; `announce` speaks through a live region and `setAccessibilityFocus` moves the focus there (an input's into its field), or, while the user types in a field, reads the view out and leaves the focus in the field. Views under a dialog or alert are inert.
 - **Selection and menus**: in desktop browsers text is selectable by default, as on a web page, except inside interactive elements (views with press or touch handlers: buttons, pressable rows, tabs) and text with `userSelect: "none"` or `select-none`; dragging the mouse over it selects it, Ctrl/Cmd+C copies it line by line and Ctrl/Cmd+A selects all of the text the selection is in. In phone and tablet browsers only text with `userSelect: "text"` is selectable, as in native apps. A right click opens the browser's context menu by default. A view can show its own menu with `onContextMenu`.
 
@@ -319,6 +319,35 @@ TSX edits are applied in place (hot updates). Phones on the same network open th
 address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
 
+### Your own API server
+
+The page comes from the dev server, so a relative `fetch("/api/…")` reaches the dev server, which answers `404`. A
+published app usually reaches its API at the site's own origin, with relative URLs and the cookies the browser sends
+there (see [Networking](#networking)). To develop the same way, put a reverse proxy in front of the dev server that sends
+the API's paths to your backend and everything else to the dev server, start the dev server on a fixed port, and open the
+proxy's address instead of the dev server's. With [Caddy](https://caddyserver.com):
+
+```sh
+nsh run App.tsx --target web --port 8790
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+```
+http://127.0.0.1:8080 {
+	reverse_proxy /api/* 127.0.0.1:3000   # your backend
+	reverse_proxy 127.0.0.1:8790          # the dev server
+}
+```
+
+Any reverse proxy works if it keeps the request's `Host` header and passes WebSocket upgrades through to the dev server:
+the dev server only answers requests for an IP address or `localhost`, and takes its live-update WebSocket only from
+pages whose `Origin` matches the `Host`. Caddy does both by default. The cookies your backend sets, `HttpOnly` ones
+included, then belong to the proxy's origin and go with the app's later requests to it.
+
+`nsh test --target web` opens the dev server's page directly, so tests do not pass through such a proxy: answer the
+app's API requests with `open`'s [`network` routes](./testing-and-trace.md#stubbing-the-network) instead. A relative URL
+resolves against the dev server's page there, so a route matches it with `*`: `"GET */api/items"`.
+
 ## Build the website's player
 
 ```sh
@@ -345,6 +374,10 @@ Serve the directory with any static server (it needs the `application/wasm` MIME
 
 The [Playground](/playground) edits and runs an app in the browser: the page compiles the TSX with NSH's own JSX compiler (built into `nsh-playground.wasm`, without rolldown) and runs it on the browser's JavaScript engine on every pause in typing. Every demo on this site has an **Edit in Playground** link, and **Share** puts the code in the link itself, so nothing is stored on a server.
 
+The link carries the source code. Values from the running preview stay in that preview. For example, a counter written to start at zero starts at zero for the reader, even if you clicked it before sharing.
+
+Opening a share link shows its code ahead of any draft in that browser. The draft stays available from the plain Playground URL until you edit the shared code.
+
 A playground app is one module: it imports NSH's modules (`nsh` and `nsh/*`) but no other files or packages. `console.log` output and errors appear below the phone.
 
 The compiler is also a Rust function, `nsh_bundler::compile_module(name, source, ui_sets)`, available without the crate's `bundle` feature.
@@ -368,6 +401,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // history: false,        // pages and dialogs as browser history entries; by default only when the app is the page, not in an iframe
   // dialogs: "viewport",   // Dialog, Sheet and AlertDialog over the whole browser window; by default over the container
   // overlays: "viewport",  // popovers, menus, tooltips and other anchored overlays over the whole browser window; by default inside the container
+  // embedded: true,        // swipes the app does not take scroll the page; by default only in an iframe
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -389,6 +423,8 @@ without the app being asked, and its `quit` listeners still run as the page goes
 Dialogs and alerts cover the container. With `dialogs: "viewport"` they cover the whole browser window, as a page's own modal dialogs do, while the app keeps the container as its window: a `Dialog` lays out at the window's size and safe area and slides in from its bottom edge, its backdrop covers the whole page, and the mouse wheel over it leaves the page in place. The dialog shows in the browser's top layer (Chrome 114, Safari 17, Firefox 125 and later), so it is above the rest of the page wherever the container is; in earlier browsers it covers the container.
 
 Popovers, menus, tooltips, a `Select`'s or a `Combobox`'s list, an editor's suggestions and every other overlay placed against an anchor (`<Overlay anchor>`) show inside the container. A page that gives the app a small part of its layout, such as a post composer 250 pixels high whose topic picker is 360 pixels high, sets `overlays: "viewport"`: they then show over the whole browser window, where the container would cut them off. They are placed and flipped by the window's edges and safe area rather than the container's, stay next to their anchor as the page scrolls or moves the container, and a press anywhere on the page outside them closes them as a press in the app does. Presses, the keyboard focus and Escape on them work as before, and dialogs over the window stay above them, so a page that sets `overlays: "viewport"` sets `dialogs: "viewport"` too. They show in the browser's top layer (Chrome 114, Safari 17, Firefox 125 and later); in earlier browsers they stay inside the container. Overlays without an anchor, such as a `fixed` view or a sheet's backdrop, stay in the container.
+
+When the app is the whole page, only its scroll views pan. The page under it never scrolls, zooms or pulls to refresh. A page that shows the app in one part of itself, such as a card in an article, sets `embedded: true`. A player in an iframe is embedded by default. In an embedded player, a swipe over a button or another view that does not scroll scrolls the page, and the page keeps its own overscroll. Presses and the app's own scroll views work as before. With `embedded: false`, a player in an iframe keeps every swipe to itself. `embedded` leaves `history` as it is, so a page that embeds the app in part of itself usually sets `history: false` too.
 
 
 `Sheet` follows the same presentation setting as `Dialog` and `AlertDialog`. In a same-origin iframe,
@@ -492,6 +528,7 @@ The page reports the rest of the environment, and keeps it current:
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | the `AccentColor` system color in light and dark, `null` where the browser has none |
 | `safeArea()` | `env(safe-area-inset-*)` where it overlaps the container (`viewport-fit=cover` pages on phones) |
 | `keyboardFrame()` | how much of the container the on-screen keyboard covers (`visualViewport`) |
 
@@ -509,8 +546,8 @@ The page reports the rest of the environment, and keeps it current:
 
 ## Split bundles
 
-A TSX web app does not need to download all of its code before the first screen shows (a Rust app is one `nsh.wasm`,
-which the browser compiles while it downloads). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
+A web app does not need to download all of its code before the first screen shows. A Rust app splits along its
+components ([Rust apps](#rust-apps)). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
 
 ```sh
 nsh build --release --split -o site/app
@@ -534,6 +571,33 @@ The [gallery](/gallery) loads each demo this way: `lazy` (in `examples/gallery/u
 ```tsx
 const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 ```
+
+### Rust apps
+
+A Rust app (`nsh.json` `"root"`) loads a screen on demand by making its component by name: `ComponentElement::<C>::by_name(props)`
+in place of `c()`. On the web the component's code, and the code only it uses, is a module of its own that is
+downloaded the first time the component is made; until then it shows nothing, and it then appears with the props and
+handlers it was given. What it shares with the first screen stays in `nsh.wasm`. On the other platforms `by_name`
+makes the component as `c()` does.
+
+This works for the components of `nsh/base` (`RichEditor`, the pickers) and for those of the app's own UI set that
+its `#[native_module]` function registers in a statement of their own ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)).
+A component the app also makes by type stays in `nsh.wasm`. A screen of the app's own is usually the larger part, as
+it brings what it makes by type with it:
+
+```rust
+#[native_module("tasks/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+    registry.register::<TaskNotes>(); // a statement of its own
+}
+
+// On the task page: the notes, and the rich text editor they show, download
+// the first time a task opens.
+view().child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
+```
+
+`nsh package --target web -v` lists the parts it loads on demand and those it keeps in `nsh.wasm`.
 
 ## Search engines
 
@@ -562,7 +626,9 @@ reads as a document:
 
 A press on a link is the app's `onOpen`, so the app navigates as it always does; a crawler follows the `href`, a
 click with a modifier key or the middle button opens it in a new tab, and a right click shows the browser's menu for
-links (open in a new tab, copy the link) unless the app shows its own with `onContextMenu`.
+links (open in a new tab, copy the link) unless the link listens with `onContextMenu` itself or is inside a
+`ContextMenu`'s trigger, which shows its menu for everything in the trigger, as on the other platforms. A view or page
+that listens with `onContextMenu` around a link leaves the link's menu to the browser.
 
 ### Titles and descriptions
 
@@ -609,7 +675,7 @@ The browser decides these, and the web backend follows it:
 - **Videos with sound that start on their own**: `Video` is a `<video>` with every prop and event, but browsers only start a video with sound after a user gesture (muted videos play).
 - **Native components**: the page registers them by name with `player.registerComponent` ([Registering on the web](./native-components.md#registering-on-the-web-javascript)); a name it does not register leaves its view empty, with a warning in the console.
 - **Platform services**: reading the clipboard (`Clipboard.readText`, also `hasText`) needs a secure context (HTTPS) and may ask the user. Images do not report `onProgress`.
-- **Text shaping details**: line breaking is a subset of UAX #14 (spaces, CJK, hyphens, and the line start and end rules of CJK punctuation: closing marks such as `。`, `，` and `」` stay off the start of a line, opening marks such as `（` and `「` off its end), with no hyphenation and no bidirectional reordering beyond the paragraph direction.
+- **Text shaping details**: line breaking is a subset of UAX #14 (spaces, CJK, hyphens, and the line start and end rules of CJK punctuation: closing marks such as `。`, `，` and `」` stay off the start of a line, opening marks such as `（` and `「` off its end), with no hyphenation. Unicode bidirectional (UAX #9) levels are resolved for the paragraph, so an override or isolate keeps its direction across a wrap, and each laid-out line's runs follow that visual order; hit testing uses the same positions.
 
 The player and the dev server run apps with development settings; published apps run as releases. Both run a TSX app's code on the browser's JavaScript engine, in a realm of the app's own.
 

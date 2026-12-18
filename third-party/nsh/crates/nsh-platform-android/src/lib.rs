@@ -26,7 +26,9 @@ mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
+mod gpu;
 mod host;
+mod image_cache;
 mod java;
 mod keymap;
 mod logger;
@@ -36,6 +38,7 @@ pub mod notifications;
 mod package;
 pub mod permissions;
 pub mod picker;
+mod pixels;
 mod presenting;
 pub mod proxy;
 pub mod receiver;

@@ -1,12 +1,14 @@
 //! A static site served as a CDN would serve it: what `nsh package
 //! --target web --run` opens in a browser.
 
+use crate::range::no_delay;
+use axum::serve::ListenerExt;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Redirect, Response},
 };
 
@@ -16,6 +18,9 @@ use axum::{
 /// on every load, so a new release shows on the next one. A file's
 /// precompressed copy (`<file>.br`, `<file>.gz`, which `nsh package`
 /// writes) is sent in its place when the browser accepts its encoding. A
+/// request for one range of a file's bytes (`Range`, as browsers play
+/// video) gets those bytes of the file itself, never of a precompressed
+/// copy; files are read from disk as they are sent (`crate::range`). A
 /// browser loading one of the app's own paths (`/sports/football`) gets
 /// `index.html`, as a host's rewrite rule for single-page apps gives it.
 pub struct SiteServer {
@@ -69,7 +74,7 @@ impl SiteServer {
         let addr = listener.local_addr()?;
         let app = Router::new().fallback(file).with_state(site);
         runtime.spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
+            if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
                 log::error!("site server stopped: {err}");
             }
         });
@@ -122,43 +127,43 @@ async fn file(
         "no-cache"
     };
     let content_type = nsh_core::platform::content_type(&file.to_string_lossy());
-    let accepted = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    for encoding in ["br", "gzip"] {
-        if !accepts(accepted, encoding) {
-            continue;
-        }
-        let ext = if encoding == "br" { "br" } else { "gz" };
-        let mut copy = file.clone().into_os_string();
-        copy.push(".");
-        copy.push(ext);
-        if let Ok(bytes) = tokio::fs::read(&copy).await {
-            return (
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (header::CACHE_CONTROL, cache),
-                    (header::CONTENT_ENCODING, encoding),
-                    (header::VARY, "Accept-Encoding"),
-                ],
-                bytes,
-            )
-                .into_response();
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    // A range counts bytes of the file itself: a precompressed copy's are
+    // other bytes, so it answers only requests for the whole file.
+    if range.is_none() {
+        let accepted = headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        for encoding in ["br", "gzip"] {
+            if !accepts(accepted, encoding) {
+                continue;
+            }
+            let ext = if encoding == "br" { "br" } else { "gz" };
+            let mut copy = file.clone().into_os_string();
+            copy.push(".");
+            copy.push(ext);
+            if let Ok(bytes) = tokio::fs::read(&copy).await {
+                return (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, cache),
+                        (header::CONTENT_ENCODING, encoding),
+                        (header::VARY, "Accept-Encoding"),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
         }
     }
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, cache),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    let mut response = HeaderMap::new();
+    response.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    crate::range::file_response(&file, range, response)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// Whether an `Accept-Encoding` value accepts `encoding` (named, with a
@@ -250,5 +255,53 @@ mod tests {
     fn escapes_are_decoded() {
         assert_eq!(super::percent_decode("a%20b%E4%B8%AD.png"), "a b中.png");
         assert_eq!(super::percent_decode("100%"), "100%");
+    }
+
+    /// Files go out as a header write and then body chunks; without
+    /// `TCP_NODELAY` Nagle holds the last small segment until the client's
+    /// delayed ACK (~40 ms on Linux), once per response (#5236).
+    #[test]
+    fn keep_alive_responses_do_not_wait_for_delayed_acks() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("nsh-site-nodelay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a multiple of the stream's chunk size, so a short tail is left.
+        std::fs::write(dir.join("font.ttf"), vec![7u8; 100_003]).unwrap();
+        let server = super::SiteServer::start("127.0.0.1:0".parse().unwrap(), dir.clone()).unwrap();
+        let stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let started = std::time::Instant::now();
+        let requests = 10;
+        for _ in 0..requests {
+            writer
+                .write_all(b"GET /font.ttf HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(len, 100_003);
+        }
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("{requests} keep-alive responses in {elapsed:?}");
+        // 10 × ~40 ms stalls is ~400 ms; without them it is a few ms.
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "{elapsed:?}"
+        );
     }
 }

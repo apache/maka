@@ -46,7 +46,9 @@ export function installation(
       description,
       result,
       confirmation: 'preapproved',
-      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes'].includes(service),
+      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes', 'computer'].includes(
+        service,
+      ),
     });
   add(
     'files',
@@ -102,16 +104,16 @@ export function installation(
   );
   add(
     'computer',
-    'evaluate',
-    'cua_repl',
-    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or let app = await cua.getApp("Notes") (or { windowId: row.id } from cua.listWindows()); discovery and selection methods emit state and API docs automatically (call await cua.rewriteDocumentation() to reprint docs if needed), and observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process (prefer let over const so bindings can be reassigned); no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
+    'desktop',
+    'Desktop',
+    'Observe and control a host window or screen. Pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add(
     'computer',
-    'reset',
-    'cua_reset',
-    'Reset this session’s Computer Use REPL and bindings after admitted actions settle. Does not close user applications. Bind targets again afterward.',
+    'browser',
+    'Browser',
+    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass target from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');
@@ -249,12 +251,12 @@ export function installation(
     [
       'sessionCreate',
       'SessionCreate',
-      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
+      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Format task titles as "Short label: details" (e.g. "Queue fix: cancel stale messages") so sidebar rows and task pills stay scannable. Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. Use a source-tagged ModelList selection as backend when a specific model, executor, or input modality is needed; omit backend to inherit your model (or the role\'s backend). To apply an Agent Role from your available roles list, pass role: "<slug>" without backend (report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
     ],
     [
       'sessionSend',
       'SessionSend',
-      'Send a message to an Agent conversation (a worker you created or an existing conversation when requested) or post to a Room. For Room posts, replyTo threads your reply, inline [@Name](maka://session/<id>) tokens or mentions wake listed Agent sessions (with automatic Room context, co-mentions, and hop-limit safety), and attachments may reference uploads in the Room or your own Session. Delivery defaults to "steer" (injected cleanly at the next step boundary so long-running teammates stay responsive); pass "queue" to wait until their active turn finishes. For Agent workers, state the objective, context, constraints, and expected deliverable (workers do not share your chat history unless forked); onComplete defaults to "notify_caller" when messaging a worker, waking you automatically with an inline <worker_result> summary (end your turn to wait asynchronously; if you read the finished tail with SessionRead first, the pending completion notice is retracted automatically).',
+      'Send a message to an Agent conversation (a worker you created or an existing conversation when requested) or post to a Room. Omit backend to keep the target session\'s preference (including role-created workers), or pass a source-tagged ModelList selection when a specific model or executor is needed. For Room posts, replyTo threads your reply, inline [@Name](maka://session/<id>) tokens or mentions wake listed Agent sessions (with automatic Room context, co-mentions, and hop-limit safety), and attachments may reference uploads in the Room or your own Session. Delivery defaults to "steer" (injected cleanly at the next step boundary so long-running teammates stay responsive); pass "queue" to wait until their active turn finishes. For Agent workers, state the objective, context, constraints, and expected deliverable (workers do not share your chat history unless forked); onComplete defaults to "notify_caller" when messaging a worker, waking you automatically with its last message and produced artifacts (maka://session/<worker>/attachments/<id>) in an inline <worker_result> summary — never claim a worker is done before seeing its result (end your turn to wait asynchronously; if you read the finished tail with SessionRead first, the pending completion notice is retracted automatically).',
     ],
     [
       'respond',

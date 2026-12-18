@@ -590,6 +590,18 @@ fn bundled_files_load_whatever_fs_read_roots_are_declared() {
     };
     let read = |uri: &str| read_now(&context.resolve(uri).unwrap(), &context);
     assert_eq!(&*read("asset:/logo.png").unwrap(), b"logo");
+    let photo = data.join("photo.png");
+    std::fs::write(&photo, b"photo").unwrap();
+    assert_eq!(&*read(photo.to_str().unwrap()).unwrap(), b"photo");
+    std::fs::File::create(&photo)
+        .unwrap()
+        .set_len(MAX_BYTES + 1)
+        .unwrap();
+    assert!(
+        read(photo.to_str().unwrap())
+            .unwrap_err()
+            .contains(&format!("larger than {MAX_BYTES} bytes"))
+    );
     // Out of the bundle by `..`: an `fs.read` read, outside the roots.
     assert!(read("asset:/../outside.png").is_err());
     let outside = root.join("outside.png");
@@ -826,7 +838,7 @@ fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
             "bytes released before any worker is free"
         );
         assert!(
-            lock(&loader.decodes).is_empty(),
+            lock(&loader.decodes).queue.is_empty(),
             "no cancelled queue entries accumulate"
         );
     }
@@ -843,7 +855,7 @@ fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
     dropped_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("re-entrant decode cancellation must not deadlock");
-    assert!(lock(&loader.decodes).is_empty());
+    assert!(lock(&loader.decodes).queue.is_empty());
     for release in releases {
         release.send(()).unwrap();
     }
@@ -878,7 +890,7 @@ fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
     // decode workers are occupied.
     gate.open("asset:/handoff-cancel", Ok(png(64, 64)));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while lock(&loader.decodes).is_empty() {
+    while lock(&loader.decodes).queue.is_empty() {
         assert!(Instant::now() < deadline, "decode job was never queued");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -887,7 +899,7 @@ fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
     // decode must be removed immediately and never run once workers free up.
     drop(ticket);
     assert!(
-        lock(&loader.decodes).is_empty(),
+        lock(&loader.decodes).queue.is_empty(),
         "cancelled Images::load left its decode queued"
     );
 
@@ -977,11 +989,22 @@ fn ureq_downloads_end_at_a_refused_redirect() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // One request: the granted URL's.
+            // One request: the granted URL's. The headers past the request
+            // line are drained too: closing with them unread turns the
+            // close into a reset on Windows (the client then fails with
+            // 10054 before it reads the reply), rather than a graceful FIN.
             let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            reader.read_line(&mut line).unwrap();
             requested.lock().unwrap().push(line.trim().to_owned());
+            let mut drained = String::new();
+            loop {
+                drained.clear();
+                if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                    break;
+                }
+            }
             let reply = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/private/b.png\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1046,12 +1069,23 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // The URL, where it redirects to, then the URL again.
+            // The URL, where it redirects to, then the URL again. The
+            // headers past the request line are drained before the close
+            // (see the first server), which on Windows keeps the close a
+            // graceful FIN instead of a reset the client fails on.
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
+                reader.read_line(&mut line).unwrap();
                 let line = line.trim().to_owned();
+                let mut drained = String::new();
+                loop {
+                    drained.clear();
+                    if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                        break;
+                    }
+                }
                 let reply: &[u8] = if line.starts_with("GET /public/") {
                     b"HTTP/1.1 302 Found\r\nLocation: /cdn/b.png\r\n\
                       Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1112,4 +1146,43 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
         disk.lookup(&url, &wide.access),
         crate::image::Lookup::Miss
     ));
+}
+
+#[test]
+fn in_memory_images_start_no_read_threads_and_decodes_start_threads_on_demand() {
+    let loader = own_loader();
+    let (tx, rx) = mpsc::channel();
+    let memory = Location::Memory("rgba:1".into(), ImageData::new(vec![0_u8; 4]));
+    loader
+        .read(
+            memory,
+            &Context::default(),
+            Priority::Normal,
+            None,
+            Box::new(move |r| tx.send(r.is_ok()).unwrap()),
+        )
+        .detach();
+    assert!(next(&rx));
+    assert!(loader.reads_started.get().is_none());
+
+    // Decodes one after another keep to one thread.
+    for _ in 0..8 {
+        let (tx, rx) = mpsc::channel();
+        loader
+            .decode(Priority::Normal, move || tx.send(()).unwrap())
+            .detach();
+        next(&rx);
+        // Let the thread count itself idle again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&loader.decodes).idle == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(lock(&loader.decodes).threads, 1);
+
+    // Decodes at once grow to the limit and no further.
+    let releases = occupy_decoders(loader);
+    assert_eq!(lock(&loader.decodes).threads, decoders());
+    drop(releases);
+    assert!(loader.reads_started.get().is_none());
 }

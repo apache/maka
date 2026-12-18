@@ -30,6 +30,7 @@ maka-agent-ports.workspace = true
 maka-capabilities.workspace = true
 maka-providers.workspace = true
 uuid.workspace = true
+h2 = "0.4.20"
 hyper = { version = "1.13.0", default-features = false }
 futures-util.workspace = true
 tokio-tungstenite.workspace = true

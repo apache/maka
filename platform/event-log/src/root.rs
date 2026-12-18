@@ -73,11 +73,17 @@ struct Marker {
 type MountedIdentity = (u64, u64);
 
 /// Owns the durable root lease. It cannot be cloned or fabricated.
+static NEXT_ROOT_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct RootOwner {
+    instance_id: u64,
+    configuration_connection: std::sync::Arc<crate::connection::SharedConnectionSlot>,
+    configuration_change_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     configuration_policy_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     runtime_policy_revision: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     capability_changes: tokio::sync::watch::Sender<()>,
     control_changes: tokio::sync::watch::Sender<()>,
+    invalidated: std::sync::atomic::AtomicBool,
     pub(crate) operation_live: std::sync::Arc<crate::applications::operations::LiveOperations>,
     canonical_path: PathBuf,
     marker: Marker,
@@ -98,6 +104,21 @@ pub struct RootOwner {
     control_identity: MountedIdentity,
     lock_path: PathBuf,
     durable_lease: File,
+}
+
+/// Exclusive guard for an existing root lock file using the same OS locking
+/// protocol as `RootOwner::open` (OFD lock on Linux, `File::try_lock` elsewhere).
+/// Dropping the guard releases the lock without unlinking the file.
+pub struct RootLeaseGuard(#[allow(dead_code)] File);
+
+/// Try to exclusively lock an existing root coordination lock file without creating
+/// or repairing it. Returns `Ok(None)` when another live `RootOwner` holds the lock.
+pub fn try_acquire_existing_root_lease(lock_path: &Path) -> io::Result<Option<RootLeaseGuard>> {
+    match lock::acquire_existing(lock_path) {
+        Ok(file) => Ok(Some(RootLeaseGuard(file))),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A verified location, not a writer lease. Every mutation still needs RootOwner.
@@ -188,6 +209,18 @@ impl RootOwner {
         self.runtime_policy_revision.clone()
     }
 
+    /// Shares the single physical configuration SQLite writer across ConfigurationStore handles on this Root.
+    pub fn configuration_connection_slot(
+        &self,
+    ) -> std::sync::Arc<crate::connection::SharedConnectionSlot> {
+        self.configuration_connection.clone()
+    }
+
+    /// Monotonic configuration mutation counter shared across ConfigurationStore handles on this Root.
+    pub fn configuration_change_revision(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.configuration_change_revision.clone()
+    }
+
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.capability_changes.subscribe()
@@ -273,10 +306,14 @@ impl RootOwner {
         let (marker_file, marker_identity, marker_bytes) =
             open_verified_marker(&marker_path, &marker)?;
         Ok(Self {
+            instance_id: NEXT_ROOT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            configuration_connection: Default::default(),
+            configuration_change_revision: Default::default(),
             configuration_policy_gate: Default::default(),
             runtime_policy_revision: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
             capability_changes: tokio::sync::watch::channel(()).0,
             control_changes: tokio::sync::watch::channel(()).0,
+            invalidated: std::sync::atomic::AtomicBool::new(false),
             operation_live: std::sync::Arc::new(
                 crate::applications::operations::LiveOperations::default(),
             ),
@@ -308,11 +345,18 @@ impl RootOwner {
     pub fn root_id(&self) -> &str {
         &self.marker.root_id
     }
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
     pub fn control_directory(&self) -> &Path {
         &self.control_directory
     }
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Call before root mutations. Detect path rebinding, marker replacement and lease unlinking.
@@ -326,7 +370,15 @@ impl RootOwner {
             self.validate_leases()
         })();
         if result.is_err() {
-            self.control_changes.send_replace(());
+            if !self
+                .invalidated
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.control_changes.send_replace(());
+            }
+        } else {
+            self.invalidated
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         result
     }

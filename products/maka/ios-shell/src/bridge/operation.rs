@@ -288,7 +288,7 @@ impl Bridge {
         let observer = progress.as_ref();
         let prepared = AtomicBool::new(false);
         let observed = &prepared;
-        let result = self.fleet.call_remote_idempotent(
+        let mutation = self.fleet.call_remote_idempotent(
             &calls,
             op_id,
             scope,
@@ -329,8 +329,8 @@ impl Bridge {
                 },
                 deadline,
             ),
-        ).await;
-        let result = match result {
+        );
+        let result = match Box::pin(mutation).await {
             Err(
                 RemoteClientError::OperationInProgress(_)
                 | RemoteClientError::OperationNeedsReconciliation(_),
@@ -511,7 +511,7 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
         operation,
         (
             "settings",
-            "saveCredential" | "saveUsageCredential" | "updateNetwork"
+            "saveCredential" | "saveUsageCredential" | "updateNetwork" | "channelSave"
         ) | ("web", "saveKey")
     ) && !rpc.input.is_object()
     {
@@ -519,11 +519,16 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
     }
     let required = match operation {
         ("settings", "saveCredential" | "saveUsageCredential") | ("web", "saveKey") => true,
-        ("settings", "updateNetwork") => {
+        ("settings", "updateNetwork" | "channelSave") => {
+            let label = if rpc.method == "channelSave" {
+                "channel"
+            } else {
+                "network"
+            };
             match rpc.input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
                 Some("keep" | "delete") => false,
-                _ => return Err("settings network credential action is invalid".into()),
+                _ => return Err(format!("settings {label} credential action is invalid")),
             }
         }
         _ => false,

@@ -138,6 +138,31 @@ list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
+**Branch on the kind of a row inside the row.** When rows come in kinds (a chat's messages, notes and cards), a cell reused for an item of another kind must change its view. Branch on a `computed` of the kind in TSX, or with `when` in Rust: the branch is made again only when the kind changes, and an item of the same kind updates in place, because the branch reads the item where it uses it.
+
+```tsx tabs
+// Wrong: the view is chosen once; after scrolling, a card can show as a message.
+{(line) => (line().kind === "card" ? <CardLine line={line} /> : <MessageLine line={line} />)}
+// (written as `const kind = line().kind` at the top of the row, it is the same bug)
+
+// Right: made again when the kind changes, kept for items of the same kind.
+{(line) => {
+  const kind = computed(() => line().kind);
+  return <View>{kind() === "card" ? <CardLine line={line} /> : <MessageLine line={line} />}</View>;
+}}
+```
+
+```rust tabs
+// `when` makes a branch again only when its condition flips: when the kind
+// changes, not for items of the same kind.
+list(move || lines.with(Vec::len), move |at| {
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
+})
+```
+
+In TSX, a ternary that reads `line().kind` without `computed` also shows the right view, but makes the branch again for every new item, even of the same kind, which costs while scrolling. Written any of these ways, the first screen looks right; the wrong view shows only once cells are reused, after a scroll.
+
 Rows can have different heights. Until a row has been measured, the list assumes the estimated item size (default 50 points); pass a value close to your typical row so the scroll indicator and jumps to far items are accurate from the start.
 
 ## Changing the data
@@ -182,6 +207,7 @@ A list takes every scrolling prop of the scroll view that makes sense for a list
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | Scrolls to this item before the first frame. |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | Opens at the end before the first frame and follows it while rows measure. Short content stays at the top. In TSX this takes precedence over `initialScrollIndex`; in Rust the last initial-scroll builder wins. |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | The end is near (see below). |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | The laid-out content size changed (in points, after visible rows finish measuring; at most once per commit, without requiring a scroll). |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | How close to the end, in viewports, `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | The start is near, after a scroll (see below). |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | How close to the start, in viewports, `onLoadMoreAtStart` fires. |
@@ -318,7 +344,7 @@ view().flex_1().overflow_hidden().child(
 
 ## Chat: inverted lists
 
-`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up.
+`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up, also while a message below them grows (an answer streaming into the newest one).
 
 ```tsx tabs
 import { List, mount, signal, Text, View } from "nsh";
@@ -503,7 +529,7 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 A list in reading order (oldest first) can follow its end too: with `.follow_end(px(40.0))` in Rust or `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}` in TSX, while the user is at the end (or within 40 points of it), the list stays at the end as the content grows: a reply streaming into the last item, a new message appended, the keyboard shrinking the list. Scrolled further up, the visible content stays where it is and the new content grows below it. Items inserted above the visible ones never move them, with or without the option.
 
-With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, still follow at once. Dragging the list away stops the following as without it.
+With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, and the step a width or height change of the list itself makes (its rows reflow, as when a sidebar next to it opens), still follow at once. Dragging the list away stops the following as without it.
 
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
@@ -730,6 +756,7 @@ Once the newest message is in, stop loading: new messages then arrive at the sta
 
 | `viewabilityConfig` | Rust | Description |
 |---|---|---|
+| `viewportInset` | `Viewability { viewport_inset, .. }` | Points obscured by overlays along the scroll axis (default zero). Only the uncovered viewport counts for visibility and coverage; layout and scrolling are unchanged. |
 | `itemVisibleThreshold` | `Viewability { item_visible_threshold, .. }` | How much of an item must be visible, from 0 to 1. |
 | `viewAreaCoverageThreshold` | `Viewability { view_area_coverage_threshold, .. }` | How much of the viewport an item must cover, from 0 to 1. |
 | `minimumViewTime` | `.minimum_view_time(Duration)` | Milliseconds an item must stay viewable before it is reported. |

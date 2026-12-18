@@ -41,7 +41,7 @@ pub(super) struct StepPromptPrefix {
     pub baseline: Option<ContentRef>,
     pub covered_through: u64,
     pub target_digest: String,
-    pub allows_image_input: bool,
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
     pub language: maka_agent_facts::language::Language,
     pub system: Option<maka_agent_facts::execution::SystemPrompt>,
     pub previous_checkpoint_id: Option<String>,
@@ -148,59 +148,132 @@ impl StepPromptPrefix {
     }
 }
 
-/// The last prompt prefix of each finished Run, kept so the next Run of the same
-/// session can extend it instead of replaying the session from its start. Entries
-/// are charged to the shared resident pool and dropped when it evicts them.
-#[derive(Default)]
-pub(in crate::owner) struct PromptHandoffs(Mutex<Vec<PromptHandoff>>);
-
-struct PromptHandoff {
-    owner: maka_agent_facts::durable::RunOwner,
+#[derive(PartialEq, Eq, Hash)]
+struct HandoffKey {
+    deployment: uuid::Uuid,
+    namespace: Vec<uuid::Uuid>,
     session: String,
-    prefix: maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>,
 }
 
-// A hand-off only has to live until its session's next message. With 64 sessions
-// running at once, at most 63 other Runs finish in between.
-const HANDOFF_LIMIT: usize = 64;
+impl HandoffKey {
+    fn new(owner: &maka_agent_facts::durable::RunOwner, session: &str) -> Self {
+        let maka_agent_facts::durable::RunOwner {
+            deployment,
+            namespace,
+        } = owner;
+        Self {
+            deployment: *deployment,
+            namespace: namespace.0.clone(),
+            session: session.to_owned(),
+        }
+    }
+}
+
+pub(super) struct RunHandoff {
+    pub prompt: Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>,
+    pub wire: Option<
+        maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::WirePrefixHandoff>,
+    >,
+}
+
+const HANDOFF_SWEEP_MIN_PUTS: usize = 64;
+
+struct PromptHandoffMap {
+    entries: std::collections::HashMap<HandoffKey, RunHandoff>,
+    puts_until_sweep: usize,
+}
+
+impl Default for PromptHandoffMap {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            puts_until_sweep: HANDOFF_SWEEP_MIN_PUTS,
+        }
+    }
+}
+
+/// The last prompt and wire prefixes of each finished Run, kept so the next Run
+/// of the same session can extend them instead of replaying or re-encoding from
+/// the start. Entries are charged to the shared resident pool and evicted by it.
+#[derive(Default)]
+pub(in crate::owner) struct PromptHandoffs(Mutex<PromptHandoffMap>);
 
 impl PromptHandoffs {
     pub(super) fn put(
         &self,
-        prefix: maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>,
+        mut prompt: Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>,
+        mut wire: Option<
+            maka_capabilities::model_preparation::ResidentCache<
+                super::wire_prefix::WirePrefixHandoff,
+            >,
+        >,
     ) {
-        let Some((owner, session)) = prefix.read(|prefix| {
-            (
-                prefix.source.cut.owner.clone(),
-                prefix.source.cut.session.clone(),
-            )
-        }) else {
+        let prompt_key = prompt.as_ref().and_then(|prefix| {
+            prefix.read(|prefix| {
+                HandoffKey::new(&prefix.source.cut.owner, &prefix.source.cut.session)
+            })
+        });
+        if prompt_key.is_none() {
+            prompt = None;
+        }
+        let wire_key = wire
+            .as_ref()
+            .and_then(|wire| wire.read(|wire| HandoffKey::new(wire.owner(), wire.session())));
+        if wire_key.is_none() {
+            wire = None;
+        }
+        debug_assert!(prompt_key.is_none() || wire_key.is_none() || prompt_key == wire_key);
+        let Some(key) = prompt_key.or(wire_key) else {
             return;
         };
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|entry| {
-            entry.prefix.is_retained() && (entry.owner != owner || entry.session != session)
-        });
-        if entries.len() >= HANDOFF_LIMIT {
-            entries.remove(0);
+        let replaced;
+        let mut stale_prompts = Vec::new();
+        let mut stale_wires = Vec::new();
+        {
+            let mut state = self.0.lock().unwrap();
+            replaced = state.entries.insert(key, RunHandoff { prompt, wire });
+            state.puts_until_sweep = state.puts_until_sweep.saturating_sub(1);
+            if state.puts_until_sweep == 0 {
+                state.entries.retain(|_, entry| {
+                    if entry.prompt.as_ref().is_some_and(|p| !p.is_retained()) {
+                        stale_prompts.extend(entry.prompt.take());
+                    }
+                    if entry.wire.as_ref().is_some_and(|w| !w.is_retained()) {
+                        stale_wires.extend(entry.wire.take());
+                    }
+                    entry.prompt.is_some() || entry.wire.is_some()
+                });
+                if state.entries.capacity() > 256
+                    && state.entries.len() * 4 < state.entries.capacity()
+                {
+                    let target = state.entries.len() * 2;
+                    state.entries.shrink_to(target);
+                }
+                state.puts_until_sweep = state.entries.len().max(HANDOFF_SWEEP_MIN_PUTS);
+            }
         }
-        entries.push(PromptHandoff {
-            owner,
-            session,
-            prefix,
-        });
+        drop(replaced);
+        drop(stale_prompts);
+        drop(stale_wires);
     }
 
     pub(super) fn take(
         &self,
         owner: &maka_agent_facts::durable::RunOwner,
         session: &str,
-    ) -> Option<(StepPromptPrefix, tokio::sync::OwnedSemaphorePermit)> {
-        let mut entries = self.0.lock().unwrap();
-        let index = entries
-            .iter()
-            .position(|entry| &entry.owner == owner && entry.session == session)?;
-        entries.remove(index).prefix.take()
+    ) -> Option<RunHandoff> {
+        let key = HandoffKey::new(owner, session);
+        self.0.lock().unwrap().entries.remove(&key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.0.lock().unwrap().entries.capacity()
     }
 }
 
@@ -215,6 +288,13 @@ pub(in crate::owner) struct ReplayCache {
     pub(super) wire: Mutex<
         Option<
             maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::StepWirePrefix>,
+        >,
+    >,
+    pub(super) inherited_wire: Mutex<
+        Option<
+            maka_capabilities::model_preparation::ResidentCache<
+                super::wire_prefix::WirePrefixHandoff,
+            >,
         >,
     >,
     pub(super) prompt_prefix:
@@ -253,6 +333,8 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub last_prompt_covered_through: Option<u64>,
     pub fast_launch_hits: usize,
     pub inherited_hits: usize,
+    pub inherited_wire_hits: usize,
+    pub inherited_wire_reused_messages: usize,
 }
 
 #[cfg(test)]
@@ -279,7 +361,7 @@ pub(super) fn peek_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
 }
 
 #[cfg(test)]
-pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+pub(in crate::owner) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
     session_prefix_stats_store()
         .lock()
         .unwrap()
@@ -487,7 +569,8 @@ const fn tree_entry_bytes<K, V>() -> usize {
 
 #[derive(Default)]
 struct ToolOutputs {
-    entries: BTreeMap<(FactId, bool), Arc<ReplayedTool>>,
+    entries:
+        BTreeMap<(FactId, maka_agent_facts::configuration::InputModalities), Arc<ReplayedTool>>,
     entries_bytes: usize,
 }
 
@@ -520,7 +603,10 @@ impl ReplayedTool {
         };
         let mut size = size_of::<Self>()
             + 2 * size_of::<usize>()
-            + tree_entry_bytes::<(FactId, bool), Arc<Self>>()
+            + tree_entry_bytes::<
+                (FactId, maka_agent_facts::configuration::InputModalities),
+                Arc<Self>,
+            >()
             + content.capacity() * size_of::<ToolResult>()
             + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?;
         for result in content {
@@ -697,7 +783,7 @@ impl ReplayCache {
     pub(super) async fn tool_result(
         &self,
         resources: &maka_model::ModelPreparationResources,
-        key: Option<(FactId, bool)>,
+        key: Option<(FactId, maka_agent_facts::configuration::InputModalities)>,
         project: impl Future<Output = Result<Option<ReplayedTool>, RunError>>,
     ) -> Result<Option<Arc<ReplayedTool>>, RunError> {
         let cached = key.and_then(|key| {

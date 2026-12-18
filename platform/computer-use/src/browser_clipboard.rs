@@ -158,16 +158,6 @@ impl Item {
 pub struct Items(Vec<Item>);
 
 impl Items {
-    #[cfg(feature = "native-desktop")]
-    pub(crate) fn text(text: String) -> Self {
-        Self(vec![Item {
-            entries: vec![Entry {
-                mime_type: "text/plain".into(),
-                payload: Payload::Text { text },
-            }],
-            presentation_style: Some(PresentationStyle::Unspecified),
-        }])
-    }
     pub fn new(items: Vec<Item>) -> Result<Self, ValidationError> {
         if items.is_empty() {
             return Err(ValidationError::Items);
@@ -240,15 +230,13 @@ pub(crate) struct Store {
 
 #[cfg(feature = "native-desktop")]
 impl Store {
-    pub(crate) async fn access<R>(&self, operation: impl FnOnce(&mut Vec<Item>) -> R) -> R {
-        operation(&mut *self.items.lock().await)
-    }
     pub(crate) fn try_access(&self) -> Option<tokio::sync::MutexGuard<'_, Vec<Item>>> {
         self.items.try_lock().ok()
     }
     pub(crate) async fn wait_available(&self) {
         drop(self.items.lock().await);
     }
+    #[allow(dead_code)]
     pub async fn clear(&self) {
         self.items.lock().await.clear();
     }

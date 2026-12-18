@@ -82,15 +82,7 @@ pub fn mutation_paths(name: &str, input: Value, cwd: &Path) -> Result<Vec<PathBu
     let authority = Authority::new(cwd, ReadScope::Unrestricted)?;
     paths
         .into_iter()
-        .map(|path| {
-            if path
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-            {
-                return Err(failed("Write does not support parent (..) path components"));
-            }
-            authority.write_display_path(&path).map(PathBuf::from)
-        })
+        .map(|path| authority.write_display_path(&path).map(PathBuf::from))
         .collect()
 }
 

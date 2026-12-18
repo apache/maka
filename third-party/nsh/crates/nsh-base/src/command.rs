@@ -1176,7 +1176,7 @@ fn row(p: Palette, parts: Parts, at: Position) -> AnyElement {
             .app_class(parts.separator_class)
             .inline_style(parts.separator_style)
             .into_element(),
-        _ => item_row(p, entry, parts, at),
+        _ => item_row(p, entry, parts),
     })
 }
 
@@ -1197,7 +1197,13 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
                 return dynamic(move || {
                     let render = parts.render_group.get()?;
                     let (heading, first) = group.get()?;
-                    Some(render.render(format!("group:{first}"), CommandGroup { heading }))
+                    // In the header's box, as a child of its own: it fills and
+                    // shrinks to the header (a view's default is `shrink-0`).
+                    Some(
+                        render
+                            .render(format!("group:{first}"), CommandGroup { heading })
+                            .flex_auto(),
+                    )
                 });
             }
             text(move || group.get().map(|(heading, _)| heading).unwrap_or_default()).into_element()
@@ -1206,7 +1212,7 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
 }
 
 /// An item's row: the app's `renderItem`, else its label.
-fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts, at: Position) -> AnyElement {
+fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
     let index = computed(move || match entry.get() {
         Some(Row::Item(i)) => Some(i),
         _ => None,
@@ -1220,13 +1226,12 @@ fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts, at: Position) ->
     let highlighted = computed(move || index.get().is_some_and(|i| p.is_highlighted(i)));
     let label = move || item.with(|i| i.as_ref().map(|i| i.label.clone()).unwrap_or_default());
     let me = element_ref();
-    p.active_row.follow(me, move || {
-        index.get().filter(|_| at.is_bound() && highlighted.get())
-    });
+    p.active_row
+        .follow(me, move || index.get().filter(|_| highlighted.get()));
     // A key moved the highlight here: the screen reader's focus follows.
     effect(move || {
         let Some(i) = index.get() else { return };
-        if at.is_bound() && p.a11y.get() == Some(i) {
+        if p.a11y.get() == Some(i) {
             untracked(|| {
                 me.set_accessibility_focus();
                 p.a11y.set(None);
@@ -1290,7 +1295,13 @@ fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts, at: Position) ->
                 return dynamic(move || {
                     let render = parts.render_item.get()?;
                     let entry = item.get()?;
-                    Some(render.render(format!("item:{}", entry.id), entry))
+                    // In the row's content box: it fills the row and shrinks to
+                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
+                    Some(
+                        render
+                            .render(format!("item:{}", entry.id), entry)
+                            .flex_auto(),
+                    )
                 });
             }
             text(label).into_element()

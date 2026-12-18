@@ -16,14 +16,13 @@ const zh = lang === 'zh-CN';
 const t = zh
   ? { building: '开发中', commercial: '商业产品', visit: '官网', source: '源码', published: '发布于', starsUpdated: 'Stars 更新于' }
   : { building: 'In development', commercial: 'Commercial', visit: 'Website', source: 'Source', published: 'Published', starsUpdated: 'Stars updated' };
-const href = app.hasReadme ? url(`${zh ? 'zh-CN/' : ''}apps/${app.id}`) : (app.website ?? app.source)!;
-const external = !app.hasReadme;
+const href = url(`${zh ? 'zh-CN/' : ''}apps/${app.id}`);
 const date = app.publishedAt?.slice(0, 10).replaceAll('-', '/');
 const stars = app.stars === null ? null : new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(app.stars);
 ---
 
 <article class="app-card" data-app={app.id}>
-  <a class="app-card__shot" href={href} target={external ? '_blank' : undefined} rel={external ? 'noopener noreferrer' : undefined} aria-label={app.name}>
+  <a class:list={['app-card__shot', { 'app-card__shot--tall': app.tall.includes(app.previews[0]) }]} href={href} aria-label={app.name}>
     <img src={url(`apps/${app.id}/${app.previews[0]}`)} alt={app.name} loading="lazy" decoding="async" />
   </a>
   <div class="app-card__body">

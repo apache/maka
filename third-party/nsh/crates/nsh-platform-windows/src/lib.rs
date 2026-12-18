@@ -44,6 +44,7 @@ mod fps;
 mod geom;
 mod gfx;
 mod global_shortcut;
+mod gpu_view;
 mod image;
 mod input;
 mod keyboard;
@@ -56,6 +57,7 @@ mod navigation;
 mod notifications;
 mod picker;
 mod popup;
+mod popup_menu;
 mod presence;
 mod presenting;
 mod quit_request;
@@ -107,5 +109,6 @@ pub use crate::{
         Wheel,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
+    system::system_locale_settings,
     text::DWriteTextEngine,
 };

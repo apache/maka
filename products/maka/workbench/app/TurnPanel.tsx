@@ -19,7 +19,8 @@
 
 import { formatDuration } from './duration';
 import { executorUsageSummary } from './TurnUsage';
-import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
+import { LOADER_TOKENS } from './agentLoader';
+import { AgentLoader, FadingText, ThinkingPeek, type AgentLoaderState } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
 import {
@@ -42,9 +43,10 @@ import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
 import {
-  groupLatestIsThought,
+  canonicalCallForTool,
   groupLatestToolPresentation,
   groupThought,
+  resolveActiveGroupTitle,
   turnOutcome,
   turnThought,
 } from './processGroups';
@@ -64,7 +66,7 @@ import {
 import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImage';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
-import { toolActivitySummary, type ToolActivity } from './toolActivity';
+import { runningToolActivityTitle, type RunningToolCall, type ToolActivity } from './toolActivity';
 import { viewRuntimeContext } from './plugins/viewContext';
 import {
   activityIcon,
@@ -163,10 +165,6 @@ function liveStepRow(value: Row | undefined): boolean {
   return value !== undefined && value.position === undefined;
 }
 
-function latestWork(group: ProcessGroup, row: (id: string) => Row | undefined) {
-  return liveStepRow(row(group.rowIds.at(-1) ?? '')) ? undefined : groupWork(group, row);
-}
-
 function stepKind(value: Row | undefined): StepKind | undefined {
   if (value?.tool) return { kind: 'tool', presentation: value.tool.call?.presentation ?? null };
   if (value?.field === 'thinking') return { kind: 'thought' };
@@ -188,45 +186,21 @@ function activityCountLabel({
     .join(' · ');
 }
 
-const thinkingMark = () => <ThinkingMark />;
+export { canonicalCallForTool };
 
-export function canonicalCallForTool(
-  tool: ToolActivity,
-  groups: readonly ProcessGroup[],
-  row: (id: string) => Row | undefined,
-) {
-  for (let g = groups.length - 1; g >= 0; g -= 1) {
-    const rowIds = groups[g].rowIds;
-    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
-      const candidate = row(rowIds[i])?.tool;
-      if (candidate?.toolUseId === tool.toolUseId && candidate.call) return candidate.call;
-    }
-  }
-  return undefined;
-}
-
-type CanonicalCall =
-  | (NonNullable<Parameters<typeof activityTitle>[0]> & {
-      dispatched?: boolean;
-    })
-  | null
-  | undefined;
+type CanonicalCall = RunningToolCall | null | undefined;
 
 function runningToolTitle(
   tool: ToolActivity,
   call: CanonicalCall,
   plugins?: ToolRendererLookup | null,
 ): string {
-  const phase =
-    tool.phase === 'preparing' && !call?.dispatched ? tr('Preparing tool') : tr('Running tool');
-  const title = tool.title
-    ? displayText(tool.title)
-    : call?.presentation
-      ? activityTitle(call, plugins)
-      : tool.source === 'native'
-        ? ''
-        : undefined;
-  return toolActivitySummary(tool, phase, title);
+  return runningToolActivityTitle(tool, call, {
+    preparing: tr('Preparing tool'),
+    running: tr('Running tool'),
+    displayText,
+    activityTitle: (value) => activityTitle(value, plugins),
+  });
 }
 
 /** What a turn at work is doing: its wait, its tool, or its thinking. */
@@ -254,6 +228,9 @@ export function TurnSummary(props: {
   doing?: () => string | null;
   /** The turn at work waits for the user: its header says so even with its work open. */
   waiting?: () => boolean;
+  /** Live interruption or transport fallback notice, shown whether work is open or folded. */
+  recovery?: () => string | null;
+  loaderState?: () => AgentLoaderState;
   toggle(open: boolean): void;
   /** Folded work keeps its images in reach; open work shows them on each tool. */
   images?: {
@@ -280,10 +257,54 @@ export function TurnSummary(props: {
     const turn = props.turn();
     return !running() && turn.finalOutputIds.length === 0 ? turn.timing?.executorUsage : null;
   };
-  // On the desktop the row of a turn at work is where the Maka mark is: one
-  // row that stays in its place from the moment the message is sent, whatever
-  // the groups under it do.
-  const marked = computed(() => platform.idiom !== 'terminal' && running());
+  const liveLoaderState = computed<AgentLoaderState>(() => {
+    if (props.loaderState) return props.loaderState();
+    return props.waiting?.() ? 'waiting' : 'thinking';
+  });
+  const marked = signal(platform.idiom !== 'terminal' && untracked(running));
+  const loaderState = signal<AgentLoaderState>(untracked(liveLoaderState));
+  let clearTerminalTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTerminal = () => {
+    if (clearTerminalTimer !== null) {
+      clearTimeout(clearTerminalTimer);
+      clearTerminalTimer = null;
+    }
+  };
+  const onMarkSettled = () => {
+    if (untracked(running)) return;
+    clearTerminal();
+    clearTerminalTimer = setTimeout(() => {
+      clearTerminalTimer = null;
+      if (!untracked(running)) marked.set(false);
+    }, LOADER_TOKENS.terminalHoldMs);
+  };
+  cleanup(clearTerminal);
+  let prevRunning = untracked(running);
+  effect(() => {
+    if (platform.idiom === 'terminal') {
+      clearTerminal();
+      marked.set(false);
+      prevRunning = running();
+      return;
+    }
+    const nowRunning = running();
+    if (nowRunning) {
+      clearTerminal();
+      loaderState.set(liveLoaderState());
+      marked.set(true);
+    } else if (prevRunning) {
+      const outcome = turnOutcome(props.turn());
+      clearTerminal();
+      if (outcome === 'aborted') {
+        marked.set(false);
+      } else {
+        loaderState.set(outcome === 'failed' ? 'error' : 'done');
+        marked.set(true);
+      }
+    }
+    prevRunning = nowRunning;
+  });
+  const renderTurnMark = () => <AgentLoader state={loaderState} onSettled={onMarkSettled} />;
   const activeTitle = computed(() =>
     props.waiting?.()
       ? tr('Waiting for your response')
@@ -292,6 +313,8 @@ export function TurnSummary(props: {
         : tr('Working…'),
   );
   const stableDoing = stableActivityTitle(activeTitle, () => marked() && !props.expanded(), 600);
+  const displayTitle = () =>
+    props.waiting?.() ? tr('Waiting for your response') : (props.recovery?.() ?? stableDoing());
   const elapsedLabel = () => {
     const time = elapsed(props.turn(), clock());
     return time !== null && time >= 1000 ? formatDuration(time) : null;
@@ -304,6 +327,9 @@ export function TurnSummary(props: {
         return time !== null && time >= 1000
           ? `${tr('Waiting for your response')} · ${formatDuration(time)}`
           : tr('Waiting for your response');
+      const recovery = props.recovery?.();
+      if (recovery)
+        return time !== null && time >= 1000 ? `${recovery} · ${formatDuration(time)}` : recovery;
       return time !== null && time >= 1000
         ? tr('Working for {duration}', { duration: formatDuration(time) })
         : tr('Working…');
@@ -341,14 +367,14 @@ export function TurnSummary(props: {
   const choose = (action: { turnKey: string; open: boolean }) => {
     if (props.turn().turnKey === action.turnKey && props.canFold()) props.toggle(action.open);
   };
-  // The turn's rows fold into this one when it ends: what follows glides up.
-  let wasMarked = untracked(marked);
+  const liveDesktop = computed(() => platform.idiom !== 'terminal' && running());
+  let wasLive = untracked(liveDesktop);
   effect(() => {
-    if (wasMarked && !marked()) animateDisclosure();
-    wasMarked = marked();
+    if (wasLive && !liveDesktop()) animateDisclosure();
+    wasLive = liveDesktop();
   });
   const peek = computed(() =>
-    marked() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
+    liveDesktop() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
   );
   const peeked = computed(() => peek() !== null);
   return (
@@ -365,7 +391,7 @@ export function TurnSummary(props: {
         open={props.expanded()}
         foldable={props.canFold()}
         reserveChevron={false}
-        mark={marked() ? thinkingMark : undefined}
+        mark={marked() ? renderTurnMark : undefined}
         terminalInset={controlStyle().paddingHorizontal}
         onPress={inputAction(choose, {
           turnKey: props.turn().turnKey,
@@ -384,13 +410,19 @@ export function TurnSummary(props: {
         }
       >
         <If
-          when={marked()}
+          when={platform.idiom !== 'terminal' && running()}
           else={
             <Text
               style={[
                 {
                   ...disclosureTitleStyle,
-                  color: running() ? C.secondary : C.muted,
+                  color:
+                    turnOutcome(props.turn()) === 'failed'
+                      ? C.danger
+                      : running()
+                        ? C.secondary
+                        : C.muted,
+                  fontVariant: ['tabular-nums'],
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
@@ -400,16 +432,24 @@ export function TurnSummary(props: {
           }
         >
           <View
+            role="status"
             style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
           >
             <FadingText
-              text={stableDoing()}
+              text={displayTitle()}
               style={captionTextStyle}
               color={C.secondary}
-              shimmer={!props.waiting?.()}
+              shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
             />
             <If when={elapsedLabel() !== null}>
-              <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: C.muted,
+                  flexShrink: 0,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {`· ${elapsedLabel()!}`}
               </Text>
             </If>
@@ -1063,30 +1103,23 @@ function GroupHeader(props: TurnPanelProps) {
       : tr('Process'));
   const desiredTitle = computed(() => {
     if (!active()) return counts();
-    const activity = props.activity();
-    if (activity.kind === 'waiting_for_user') return tr('Waiting for your response');
-    if (activity.kind === 'retrying') return tr('Waiting to retry');
-    const tool = props.toolActivity();
-    if (tool)
-      return runningToolTitle(
-        tool,
-        canonicalCallForTool(tool, [props.group()], props.row),
-        plugins,
-      );
-    if (
-      activity.kind === 'thinking' &&
-      activity.rowId &&
-      props.group().rowIds.includes(activity.rowId)
-    )
-      // On the desktop the thought itself passes under the header while it is
-      // folded, and under its own step while the steps are open.
-      return desktop
-        ? tr('Analyzing the request')
-        : `${tr('Analyzing the request')}${activity.detail ? ` · ${activity.detail}` : ''}`;
-    if (groupLatestIsThought(props.group(), props.row)) return tr('Analyzing the request');
-    const work = latestWork(props.group(), props.row);
-    const latest = work ? work.lastCall : props.row(props.group().rowIds.at(-1) ?? '')?.tool?.call;
-    return latest ? activityTitle(latest, plugins) : tr('Working…');
+    return resolveActiveGroupTitle({
+      group: props.group(),
+      activity: props.activity(),
+      tool: props.toolActivity(),
+      row: props.row,
+      desktop,
+      labels: {
+        waitingForUser: tr('Waiting for your response'),
+        waitingToRetry: tr('Waiting to retry'),
+        analyzing: tr('Analyzing the request'),
+        working: tr('Working…'),
+        preparing: tr('Preparing tool'),
+        running: tr('Running tool'),
+        displayText,
+        activityTitle: (value) => activityTitle(value, plugins),
+      },
+    });
   });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.
@@ -1164,7 +1197,15 @@ function GroupHeader(props: TurnPanelProps) {
       })}
     >
       <If when={active()}>
-        <LoadingIndicator label={stableTitle()} />
+        <AgentLoader
+          size={16}
+          state={() => {
+            const live = props.activity();
+            if (live.kind === 'waiting_for_user') return 'waiting';
+            if (live.kind === 'retrying') return 'thinking';
+            return props.toolActivity() ? 'working' : 'thinking';
+          }}
+        />
       </If>
       <Text
         style={[
@@ -1175,7 +1216,7 @@ function GroupHeader(props: TurnPanelProps) {
         {active() ? stableTitle() : desiredTitle()}
       </Text>
       <If when={active()}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
           {duration(props.turn(), clock())}
         </Text>
       </If>

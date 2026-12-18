@@ -21,7 +21,6 @@ mod decisions;
 mod publication;
 pub(super) mod update;
 use super::{HostError, Input, launch, load_product};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_event_log::{
     EventLog,
     applications::{LoadedDeployment, PreparedApplication, launch::Launch},
@@ -77,11 +76,20 @@ pub(crate) async fn select_committed_host(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenHostTimings {
+    pub open_store: std::time::Duration,
+    pub catalog: std::time::Duration,
+    pub prepare: std::time::Duration,
+    pub host_open: std::time::Duration,
+}
+
 /// Product resources retain their Root until public I/O has been cancelled
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
     pub host: Arc<Host>,
     pub store: Arc<RootStore>,
+    pub startup_timings: OpenHostTimings,
     catalog: maka_product_native::catalog::RuntimeCatalog,
     _configuration_owner: Option<Arc<RootOwner>>,
 }
@@ -95,9 +103,28 @@ impl ProductHost {
         Self {
             host,
             store,
+            startup_timings: OpenHostTimings::default(),
             catalog,
             _configuration_owner: None,
         }
+    }
+    pub(crate) fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: std::time::Duration,
+        publish_registration: std::time::Duration,
+        total: std::time::Duration,
+    ) {
+        self.host.log_startup(
+            mode,
+            root_open,
+            self.startup_timings.open_store,
+            self.startup_timings.catalog,
+            self.startup_timings.prepare,
+            self.startup_timings.host_open,
+            publish_registration,
+            total,
+        );
     }
     pub(crate) async fn stop_execution(&mut self) -> Result<(), HostError> {
         if let Err(error) = self.catalog.shutdown().await {
@@ -182,58 +209,85 @@ pub(crate) async fn open_host(
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
     raise_open_file_limit();
+    let open_store_started = tokio::time::Instant::now();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
             .await?,
     );
-    let catalog = async {
-        let configuration = maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
-        let catalog = match catalog_transport {
-            Some(transport) => {
-                maka_product_native::catalog::RuntimeCatalog::with_transport(
-                    configuration,
-                    transport,
-                )
-                .await?
-            }
-            None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
-        };
-        Ok::<_, HostError>(catalog)
-    }
-    .await;
-    let mut catalog = match catalog {
+    let open_store_elapsed = open_store_started.elapsed();
+    let catalog_fut = async {
+        let started = tokio::time::Instant::now();
+        let opened = async {
+            let configuration =
+                maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
+            let catalog = match catalog_transport {
+                Some(transport) => {
+                    maka_product_native::catalog::RuntimeCatalog::with_transport(
+                        configuration,
+                        transport,
+                    )
+                    .await?
+                }
+                None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
+            };
+            Ok::<_, HostError>(catalog)
+        }
+        .await;
+        (opened, started.elapsed())
+    };
+    let prepare_fut = async {
+        let started = tokio::time::Instant::now();
+        let prepared = prepare(&store).await;
+        (prepared, started.elapsed())
+    };
+    let ((catalog_res, catalog_elapsed), (prepare_res, prepare_elapsed)) =
+        tokio::join!(catalog_fut, prepare_fut);
+    let mut catalog = match catalog_res {
         Ok(catalog) => catalog,
         Err(error) => {
             store.drain().await;
             return Err(error);
         }
     };
+    let host_open_started = tokio::time::Instant::now();
     let result = async {
-        let (loaded, selection) = prepare(&store).await?;
+        let (loaded, selection) = prepare_res?;
         let data = store.data_writer()?;
         let state =
             maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
-        Ok(Host::open_loaded_with_options(
-            store.clone(),
-            loaded,
-            crate::application::serve::native(
-                catalog.catalog(),
-                state,
-                std::env::current_exe()?,
-                router,
-            )?,
-            Some(maka_host_js::factory(Default::default())),
-            selection,
-            Options {
-                request_permission: Some(maka_computer_use::system_permission::request),
-                ..options
-            },
+        Ok::<_, HostError>(
+            Host::open_loaded_with_options(
+                store.clone(),
+                loaded,
+                crate::application::serve::native(
+                    catalog.catalog(),
+                    state,
+                    std::env::current_exe()?,
+                    router,
+                )?,
+                Some(maka_host_js::factory(Default::default())),
+                selection,
+                Options {
+                    request_permission: Some(maka_computer_use::system_permission::request),
+                    ..options
+                },
+            )
+            .await?,
         )
-        .await?)
     }
     .await;
+    let host_open_elapsed = host_open_started.elapsed();
     match result {
-        Ok(host) => Ok(ProductHost::admitted(host, store, catalog)),
+        Ok(host) => {
+            let mut product = ProductHost::admitted(host, store, catalog);
+            product.startup_timings = OpenHostTimings {
+                open_store: open_store_elapsed,
+                catalog: catalog_elapsed,
+                prepare: prepare_elapsed,
+                host_open: host_open_elapsed,
+            };
+            Ok(product)
+        }
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;
@@ -326,12 +380,12 @@ pub(crate) async fn open_activation_host(
 
 async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     // A fresh Host is already authored from the current bundle.
-    if store.application_launch().await?.is_none() {
-        return prepare_saved(store).await;
-    }
+    let Some(record) = store.application_launch().await? else {
+        return initialize(store).await;
+    };
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, _) = prepare_saved(store).await?;
+    let (loaded, _) = resume(store, record).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -358,20 +412,16 @@ async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), Hos
 pub(crate) async fn prepare_saved(
     store: &RootStore,
 ) -> Result<(LoadedDeployment, Selection), HostError> {
-    if store.application_launch().await?.is_none() {
-        let (deployment, selection, prepared) = begin(store).await?;
-        let loaded = store
-            .commit_prepared_application(deployment, 0, prepared)
-            .await?;
-        store
-            .complete_application_launch(deployment, serde_json::to_value(&selection)?)
-            .await?;
-        return Ok((loaded, selection));
+    match store.application_launch().await? {
+        Some(record) => resume(store, record).await,
+        None => initialize(store).await,
     }
-    let record = store
-        .application_launch()
-        .await?
-        .ok_or("public Host selection missing")?;
+}
+
+async fn resume(
+    store: &RootStore,
+    record: Launch,
+) -> Result<(LoadedDeployment, Selection), HostError> {
     // A terminal launcher cannot accidentally reinterpret this Root as its Host.
     let mut selection: Selection = serde_json::from_value(record.configuration.clone())?;
     if let Some(pending) = record.pending {
@@ -411,7 +461,7 @@ pub(crate) async fn prepare_saved(
         .ok_or("public Host source missing")?;
     Ok((loaded, selection))
 }
-async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplication), HostError> {
+async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     let (packages, source) = tokio::task::spawn_blocking(load_product).await??;
     let release = super::bundle_fingerprint()?;
     let home = crate::serve::home_directory()?;
@@ -440,42 +490,38 @@ async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplicatio
         packages.into_values().chain([baseline]).collect(),
     )?;
     let deployment = sources.deployment;
+    let selection = initial_selection(sources.endpoints, prepared.plan())?;
+    let loaded = store
+        .initialize_application_launch(deployment, prepared, serde_json::to_value(&selection)?)
+        .await?;
+    Ok((loaded, selection))
+}
+
+pub(super) fn initial_selection(
+    endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
+    plan: &maka_plugin_core::plan::Plan,
+) -> Result<Selection, HostError> {
     // These product endpoints publish every method of their selected service.
     // Explicit generic Host selections leave this ownership set empty.
     let product_methods = publication::PRODUCT_METHOD_ENDPOINTS
         .iter()
         .copied()
-        .filter(|name| sources.endpoints.contains_key(*name))
+        .filter(|name| endpoints.contains_key(*name))
         .map(str::to_owned)
         .collect();
     let selection = Selection::PublicHost {
-        endpoints: sources.endpoints,
+        endpoints,
         product_methods,
     };
-    let preparation = Preparation {
-        expected_revision: 0,
-        input: prepared.input().clone(),
-        packages: prepared
-            .packages()
-            .iter()
-            .map(|package| {
-                package
-                    .files()
-                    .iter()
-                    .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
-                    .collect()
-            })
-            .collect(),
-    };
-    launch_changes(prepared.plan(), &serde_json::to_value(&selection)?)?;
-    store
-        .begin_application_launch(Launch {
-            deployment,
-            configuration: serde_json::to_value(&selection)?,
-            pending: Some(serde_json::to_vec(&preparation)?),
-        })
-        .await?;
-    Ok((deployment, selection, prepared))
+    let changes = launch_changes(plan, &serde_json::to_value(&selection)?)?;
+    if !changes.is_empty() {
+        return Err(format!(
+            "bundled product publication diverges from service contracts: {}",
+            changes.join("; ")
+        )
+        .into());
+    }
+    Ok(selection)
 }
 
 pub(super) fn launch_changes(

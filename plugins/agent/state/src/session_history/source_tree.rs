@@ -16,10 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+pub use super::executor_cache::ExecutorScanCache;
 use super::*;
 mod address;
 mod data_source;
 pub(in crate::session_history) use data_source::CompactionDuration;
+pub(in crate::session_history) use queries::ProjectedToolAt;
 mod queries;
 use crate::store::invalid;
 use address::coordinate;
@@ -27,9 +29,12 @@ pub(in crate::session_history) use address::{location, qualify};
 use maka_agent_facts::{
     history::{HistoryOrder, HistoryRowAddress},
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
+    tool_call::ToolStageResolution,
 };
 pub(crate) use queries::TRANSCRIPT_CELL_SQL;
-use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
+#[cfg(test)]
+pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
+use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
 
@@ -107,10 +112,37 @@ impl SourceTree {
     pub fn is_live_only(&self) -> bool {
         self.live_only
     }
-    pub fn sources(&self) -> impl Iterator<Item = (&[RunId], &HistoryDataSource)> {
+    pub fn sources(&self) -> impl DoubleEndedIterator<Item = (&[RunId], &HistoryDataSource)> {
         self.segments
             .iter()
             .map(|segment| (segment.path.as_slice(), &segment.source))
+    }
+    pub async fn has_run_tool_update(
+        &self,
+        run: RunId,
+        after: u64,
+        through: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(HistoryDataSource::Live { history, cut }) = self
+            .segments
+            .iter()
+            .find(|segment| segment.path.is_empty())
+            .map(|segment| &segment.source)
+        else {
+            return Ok(false);
+        };
+        let bound = through.min(cut.through_sequence);
+        if after >= bound {
+            return Ok(false);
+        }
+        history
+            .query_hot(HasRunToolUpdate(
+                history.namespace.clone(),
+                run,
+                after,
+                bound,
+            ))
+            .await
     }
     pub async fn imported_tool_result(
         &self,
@@ -180,8 +212,7 @@ impl SourceTree {
         )
         .await?;
         history
-            .data
-            .query(BuildTree(HistoryDataSource::Live {
+            .query_hot(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
                 cut: cut.clone(),
             }))
@@ -249,7 +280,7 @@ impl SourceTree {
     pub(in crate::session_history) async fn validate_address(
         &self,
         address: &HistoryRowAddress,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<(usize, QualifiedRow), StoreError> {
         address.validate().map_err(invalid)?;
         let (path, snapshot, coordinate) = location(address);
         let index = self.section(path, snapshot)?;
@@ -274,11 +305,15 @@ impl SourceTree {
                 "history address does not match the original source fact or part",
             ));
         }
-        Ok(index)
+        Ok((index, qualified))
     }
-    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
-        let section = &self.segments[self.validate_address(address).await?];
-        match address {
+    pub async fn item_with_order(
+        &self,
+        address: &HistoryRowAddress,
+    ) -> Result<(SourceItem, HistoryOrder), StoreError> {
+        let (index, qualified) = self.validate_address(address).await?;
+        let section = &self.segments[index];
+        let item = match address {
             HistoryRowAddress::Live { sequence, fact, .. } => {
                 let HistoryDataSource::Live { history, cut } = &section.source else {
                     return Err(invalid("history source kind mismatch"));
@@ -292,7 +327,7 @@ impl SourceTree {
                         "position metadata disagrees with the original canonical fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Snapshot { sequence, fact, .. } => {
                 let HistoryDataSource::Snapshot(source) = &section.source else {
@@ -307,7 +342,7 @@ impl SourceTree {
                         "position metadata disagrees with the original snapshot fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Imported {
                 message_ordinal,
@@ -323,13 +358,17 @@ impl SourceTree {
                         "imported position is outside its actual original message parts",
                     ));
                 }
-                Ok(SourceItem::Imported {
+                SourceItem::Imported {
                     message,
                     message_ordinal: *message_ordinal,
                     part_ordinal: *part_ordinal,
-                })
+                }
             }
-        }
+        };
+        Ok((item, qualified.order))
+    }
+    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
+        Ok(self.item_with_order(address).await?.0)
     }
     pub async fn tool_positions(
         &self,
@@ -341,9 +380,9 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (start, mut bound) = if let Some(address) = &after {
-            let (path, snapshot, position) = location(address);
-            self.validate_address(address).await?;
-            (self.section(path, snapshot)?, Some(position))
+            let (_, _, position) = location(address);
+            let (index, _) = self.validate_address(address).await?;
+            (index, Some(position))
         } else {
             (0, None)
         };
@@ -354,6 +393,7 @@ impl SourceTree {
                 .tool_positions(
                     tool_use_id,
                     bound,
+                    false,
                     section.after_admission,
                     limit - rows.len() as u32,
                 )
@@ -368,6 +408,83 @@ impl SourceTree {
         }
         Ok(rows)
     }
+    pub async fn resolve_tools_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        ids: Vec<String>,
+        cache: &mut ExecutorScanCache,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<
+        std::collections::BTreeMap<String, ToolStageResolution<(HistoryRowAddress, HistoryOrder)>>,
+        StoreError,
+    > {
+        let section = &self.segments[self.section(path, snapshot)?];
+        tool_stages::check_cancelled(stop)?;
+        let scope = section.source.scan_scope();
+        let output = section
+            .source
+            .resolve_tools(tool_stages::Request {
+                ids,
+                admission: section.after_admission,
+                stop: stop.clone(),
+                runs: cache.scope_runs(&scope),
+            })
+            .await?;
+        for (run, pair) in output.loaded {
+            cache.insert(scope.clone(), run, pair);
+        }
+        output
+            .resolutions
+            .into_iter()
+            .map(|(id, resolution)| {
+                let ordered = |row: SnapshotPosition| -> Result<_, StoreError> {
+                    let row = qualify(section, &row)?;
+                    Ok((row.address, row.order))
+                };
+                let resolution = match resolution {
+                    ToolStageResolution::Collision => ToolStageResolution::Collision,
+                    ToolStageResolution::Resolved { call, winner } => {
+                        ToolStageResolution::Resolved {
+                            call: call.map(ordered).transpose()?,
+                            winner: winner.map(ordered).transpose()?,
+                        }
+                    }
+                };
+                Ok((id, resolution))
+            })
+            .collect()
+    }
+
+    pub async fn tool_positions_before_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        id: &str,
+        before: Option<(u64, u64)>,
+        limit: u32,
+    ) -> Result<Vec<QualifiedRow>, StoreError> {
+        let section = &self.segments[self.section(path, snapshot)?];
+        section
+            .source
+            .tool_positions(id, before, true, section.after_admission, limit)
+            .await?
+            .iter()
+            .map(|row| qualify(section, row))
+            .collect()
+    }
+    pub async fn canonical_items_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        if sequences.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let section = &self.segments[self.section(path, snapshot)?];
+        section.source.canonical_items(sequences).await
+    }
     pub async fn event_position(
         &self,
         sequence: u64,
@@ -380,8 +497,7 @@ impl SourceTree {
         let rows = match &section.source {
             HistoryDataSource::Live { history, cut } => {
                 if !history
-                    .data
-                    .query(queries::EventExists(
+                    .query_hot(queries::EventExists(
                         history.namespace.clone(),
                         cut.clone(),
                         sequence,
@@ -498,10 +614,8 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (mut section, mut bound) = if let Some(address) = &anchor {
-            address.validate().map_err(invalid)?;
-            let (path, snapshot, coordinate) = location(address);
-            let index = self.section(path, snapshot)?;
-            self.validate_address(address).await?;
+            let (_, _, coordinate) = location(address);
+            let (index, _) = self.validate_address(address).await?;
             (
                 index,
                 match filter.run() {

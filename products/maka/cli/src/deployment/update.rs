@@ -17,14 +17,14 @@
  * under the License.
  */
 
-use super::{Deployment, Mode, RootId, activation, directory, package, store, updates};
+use super::{Deployment, Mode, RootId, activation, directory, package, policy, store, updates};
 use crate::host_client::RetirementResult;
 use crate::host_client::{HostClient, LiveHost};
 use clap::Args;
 use maka_event_log::root::{self, FileLease, RootNamespaces, RootOwner};
 use maka_host_runtime::HostError;
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -132,9 +132,13 @@ impl Expected {
             return Err("Host deployment is not installed".into());
         }
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
-        if let Some(revision) = self.expected_policy_revision {
-            super::policy::require_revision(&directory, revision).await?;
-        }
+        let request = match self.expected_policy_revision {
+            Some(revision) => {
+                let record = super::policy::require_revision(&directory, revision).await?;
+                record.intent.is_some().then_some(record)
+            }
+            None => None,
+        };
         // Do not create a deployment database through update/reconcile.
         let store::Installation::Installed(current) =
             store::read_for_update(&directory, &lease).await?
@@ -156,6 +160,9 @@ impl Expected {
             return Err("deployment revision changed".into());
         }
         let target = if let Some(settings) = settings {
+            if request.is_some() && pending.is_some() {
+                return Err("another update must be reconciled first".into());
+            }
             let mut target = current.clone();
             target.mode = settings.mode.unwrap_or(current.mode);
             target.websocket = settings.websocket.unwrap_or(current.websocket);
@@ -190,8 +197,16 @@ impl Expected {
                 target.config_revision += 1;
                 target.validate(&root, &directory)?;
                 let target = updates::Pending { deployment: target };
-                updates::prepare(&directory, lease.clone(), current.clone(), target.clone())
+                if request.is_none() {
+                    updates::prepare(
+                        &directory,
+                        lease.clone(),
+                        current.clone(),
+                        target.clone(),
+                        None,
+                    )
                     .await?;
+                }
                 Some(target)
             }
         } else {
@@ -203,12 +218,37 @@ impl Expected {
             let Some(owner) = retire(&current, self.expected_policy_revision.is_some()).await?
             else {
                 lease.validate()?;
+                if let Some(record) = &request
+                    && let Some(super::policy::Intent::Requested { update, when_idle }) =
+                        &record.intent
+                {
+                    if !when_idle {
+                        return Err("Host has active tasks; request an idle update instead".into());
+                    }
+                    let mut waiting = record.clone();
+                    waiting.intent = Some(super::policy::Intent::Waiting {
+                        version: update.version.clone(),
+                        sha256: target.sha256.clone(),
+                    });
+                    super::policy::write(&directory, lease.clone(), &current, record, &waiting)
+                        .await?;
+                }
                 return Ok(Outcome::ActiveTasks {
                     deployment: current,
                     target: target.clone(),
                 });
             };
             let owner = Arc::new(owner);
+            if let Some(record) = request {
+                updates::prepare(
+                    &directory,
+                    lease.clone(),
+                    current.clone(),
+                    pending.clone(),
+                    Some(record.revision),
+                )
+                .await?;
+            }
             if current.mode == Mode::Supervised && target.mode == Mode::OnDemand {
                 // Remove the old login/restart trigger while Root is held.
                 // If removal or COMMIT fails, pending remains and Active can
@@ -229,13 +269,44 @@ impl Expected {
         }
         // The executor is already held. Calling the public activate command here
         // would acquire it twice. A Ready failure never restores older code.
-        crate::operation::check()?;
-        crate::operation::progress(crate::operation::Phase::Activate, None, None);
-        let (client, host) = activation::connect_or_launch(&deployment, lease.clone()).await?;
-        lease.validate()?;
-        drop(client);
+        let result = async {
+            crate::operation::check()?;
+            crate::operation::progress(crate::operation::Phase::Activate, None, None);
+            let (_client, host) = activation::connect_or_launch(&deployment, lease.clone()).await?;
+            lease.validate()?;
+            Ok(host)
+        }
+        .await;
+        let host = activation_result(
+            &directory,
+            lease,
+            &deployment,
+            self.expected_policy_revision,
+            result,
+        )
+        .await?;
         Ok(Outcome::Ready { deployment, host })
     }
+}
+
+pub(super) async fn activation_result(
+    directory: &Path,
+    lease: Arc<FileLease>,
+    deployment: &Deployment,
+    revision: Option<u64>,
+    result: Result<LiveHost, HostError>,
+) -> Result<LiveHost, HostError> {
+    if let (Some(revision), Err(error)) = (revision, &result) {
+        let previous = policy::read(directory).await?;
+        if previous.revision == revision {
+            let mut failed = previous.clone();
+            failed.last_error = Some(error.to_string().chars().take(2048).collect());
+            policy::write(directory, lease, deployment, &previous, &failed)
+                .await
+                .map_err(|save| format!("{error}; failed to record activation error: {save}"))?;
+        }
+    }
+    result
 }
 
 /// Reopening observes the existing intent; it never prepares a second update.

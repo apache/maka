@@ -353,11 +353,8 @@ impl Native for WindowsNative {
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        match self.in_target(move |s| crate::file_drop::drop_uris(s, x, y, uris)) {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
-            None => Err(self.gone()),
-        }
+        self.in_target(move |s| crate::file_drop::drop_uris(s, x, y, uris))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
@@ -403,8 +400,10 @@ impl Native for WindowsNative {
     }
 
     fn focused(&self) -> Option<NodeId> {
-        self.in_focused(|s| crate::text_input::focused(s).map(|view| view.id()))
-            .flatten()
+        self.in_focused(|s| {
+            crate::text_input::focused_in(s, s.input_root().id()).map(|view| view.id())
+        })
+        .flatten()
     }
 
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
@@ -413,6 +412,12 @@ impl Native for WindowsNative {
         // says.
         let content = content.clone();
         self.in_focused(move |s| crate::text_input::paste_focused(s, content))
+            .unwrap_or_else(|| Err(self.gone()))
+    }
+
+    fn compose(&self, text: &str) -> Result<(), String> {
+        let text = text.to_owned();
+        self.in_focused(move |s| crate::text_input::compose_focused(s, &text))
             .unwrap_or_else(|| Err(self.gone()))
     }
 
@@ -475,7 +480,7 @@ impl Native for WindowsNative {
         // the navigation does. In a focused field it only leaves it, so
         // then once more.
         self.in_focused(|s| {
-            if crate::text_input::focused(s).is_some() {
+            if crate::text_input::focused_in(s, s.input_root().id()).is_some() {
                 synth::press(s, VK_ESCAPE, Modifiers::default());
             }
             synth::press(s, VK_ESCAPE, Modifiers::default());

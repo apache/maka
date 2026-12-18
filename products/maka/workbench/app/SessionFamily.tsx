@@ -33,7 +33,7 @@ import { ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
@@ -305,7 +305,12 @@ function FamilyPopover(props: {
                                   </If>
                                 }
                               >
-                                <LoadingIndicator size={12} label={tr('Working')} />
+                                <AgentLoader
+                                  state={() => 'working'}
+                                  size={13}
+                                  surface={() => C.card}
+                                  nudgeY={0}
+                                />
                               </If>
                             </View>
                             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -476,6 +481,9 @@ function FamilyPopover(props: {
  */
 export function SessionFamilyTrigger(props: {
   children(): readonly AgentSession[];
+  activeChildren?: () => readonly AgentSession[];
+  totalCount?: () => number | null;
+  onOpenChange?: (open: boolean) => void;
   workspacePath(): string;
   openSession(id: string): void;
   onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
@@ -484,9 +492,22 @@ export function SessionFamilyTrigger(props: {
   visible?: () => boolean;
 }) {
   const open = signal(false);
-  const stats = () => familySummary(props.children());
+  const setOpen = (next: boolean) => {
+    open.set(next);
+    props.onOpenChange?.(next);
+  };
+  const stats = () => {
+    const activeSource = props.activeChildren ? props.activeChildren() : props.children();
+    const base = familySummary(activeSource);
+    const total = Math.max(props.totalCount?.() ?? 0, base.total, props.children().length);
+    return { total, waiting: base.waiting, working: base.working };
+  };
+  const popoverItems = () => {
+    const full = props.children();
+    return full.length > 0 ? full : (props.activeChildren?.() ?? full);
+  };
   effect(() => {
-    if (stats().total === 0 && open()) open.set(false);
+    if (stats().total === 0 && open()) setOpen(false);
   });
   const triggerAccessibilityLabel = () => {
     const summary = stats();
@@ -505,9 +526,9 @@ export function SessionFamilyTrigger(props: {
     <If when={stats().total > 0}>
       <FamilyPopover
         open={open}
-        onOpenChange={(next) => open.set(next)}
+        onOpenChange={setOpen}
         align="end"
-        items={props.children}
+        items={popoverItems}
         parentWorkspacePath={props.workspacePath}
         openSession={props.openSession}
         onSessionAction={props.onSessionAction}
@@ -547,7 +568,7 @@ export function SessionFamilyTrigger(props: {
             </If>
             <If when={stats().working > 0}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                <LoadingIndicator size={12} label={tr('Working')} />
+                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('{count} running', { count: stats().working })}
                 </Text>
@@ -577,6 +598,7 @@ export function SessionFamilyBreadcrumb(props: {
   title(): string;
   parent(): FamilyParent;
   siblings(): readonly AgentSession[];
+  onOpenChange?: (open: boolean) => void;
   openSession(id: string): void;
   onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
   canOpenBeside?: (session: AgentSession) => boolean;
@@ -584,6 +606,10 @@ export function SessionFamilyBreadcrumb(props: {
   visible?: () => boolean;
 }) {
   const open = signal(false);
+  const setOpen = (next: boolean) => {
+    open.set(next);
+    props.onOpenChange?.(next);
+  };
 
   return (
     <View
@@ -655,7 +681,7 @@ export function SessionFamilyBreadcrumb(props: {
       <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 2 }}>/</Text>
       <FamilyPopover
         open={open}
-        onOpenChange={(next) => open.set(next)}
+        onOpenChange={setOpen}
         align="start"
         shrink
         parent={props.parent}

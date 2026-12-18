@@ -18,6 +18,7 @@
  */
 
 use crate::tail::Tail;
+use maka_plugin_core::shell_result::ShellStatus;
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitStatus};
 
@@ -54,16 +55,16 @@ impl Captured {
         #[cfg(windows)]
         let cwd = dunce::simplified(&cwd);
         let (status, code, failure) = match self.outcome {
-            Outcome::Exited(exit) if exit.success() => ("completed", Some(0), None),
-            Outcome::Exited(exit) => ("failed", exit.code(), Some(failure(exit))),
+            Outcome::Exited(exit) if exit.success() => (ShellStatus::Completed, Some(0), None),
+            Outcome::Exited(exit) => (ShellStatus::Failed, exit.code(), Some(failure(exit))),
             Outcome::Interrupted {
                 reason: Termination::Timeout,
                 ..
-            } => ("timed_out", Some(124), None),
+            } => (ShellStatus::TimedOut, Some(124), None),
             Outcome::Interrupted {
                 reason: Termination::Cancelled,
                 ..
-            } => ("cancelled", Some(130), None),
+            } => (ShellStatus::Cancelled, Some(130), None),
         };
         let mut result = json!({"kind":"terminal","cwd":cwd,"cmd":command,"status":status,
         "durationMs":self.duration_ms,

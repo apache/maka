@@ -20,6 +20,7 @@
 import {
   batch,
   cleanup,
+  computed,
   effect,
   keymap,
   Overlay,
@@ -68,9 +69,9 @@ import {
 import { createAttachmentDraft } from './attachmentDraft';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
-import { DraftAttachments } from './Attachments';
+import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import { isObservationCancelled } from './text';
@@ -107,6 +108,7 @@ import {
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomPreviewText,
+  formatRoomQuote,
   replaceInlineRoleMention,
   roomAuthorSession,
   roomMemberId,
@@ -131,6 +133,7 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  hasUnsavedDraft(): boolean;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
 };
@@ -162,6 +165,7 @@ export function RoomComposer(props: {
   /** Shows the message being sent in the timeline until the Host has posted it. */
   sending?(message: AgentRoomMessage | null): void;
   preview(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const host = useHost();
@@ -188,6 +192,7 @@ export function RoomComposer(props: {
   const dismissedAt = signal<number | null>(null);
   const historyCursor = signal<PromptHistoryCursor | null>(null);
   const editor = signal<ComposerEditor | null>(null);
+  const editorFocused = signal(false);
   const searchField = signal<InputRef | null>(null);
   const searchFocused = signal(false);
   const composerCard = signal<ViewRef | null>(null);
@@ -335,22 +340,14 @@ export function RoomComposer(props: {
   };
 
   const formatRoomPromptBlock = (action: RoomComposerPromptAction): string => {
-    const parts: string[] = [];
-    for (const quote of action.quotes ?? []) {
-      const header = quote.label ? `> **${quote.label}**\n` : '';
-      const quoted = quote.text
-        .split(/\r?\n/)
-        .map((line) => `> ${line}`)
-        .join('\n');
-      const block = quote.note ? `${header}${quoted}\n\n${quote.note}` : `${header}${quoted}`;
-      parts.push(block);
-    }
+    const parts = action.quotes?.map(formatRoomQuote) ?? [];
     if (action.text?.trim()) parts.push(action.text.trim());
     return parts.join('\n\n');
   };
 
   const handle: RoomComposerHandle = {
     flush,
+    hasUnsavedDraft: () => dirty || saving !== null,
     reply(message) {
       if (!ready()) return;
       replyTo.set(message.id);
@@ -574,7 +571,7 @@ export function RoomComposer(props: {
         ).reply,
       );
       pendingRoleSessions.delete(slug);
-      rememberUsedRole(slug);
+      rememberUsedRole(slug, host.rootId);
       nextText = replaceInlineRoleMention(nextText, slug, spawned.id, spawned.title);
       commitDraft();
     }
@@ -713,8 +710,13 @@ export function RoomComposer(props: {
     if (dismissedAt() !== null && dismissedAt() === token.start) return null;
     return token;
   };
-  const pickerOpen = () => choosing() || typedMention() !== null;
-  const pickerQuery = () => (choosing() ? query() : (typedMention()?.query ?? ''));
+  const pickerMode = computed<'inline' | 'search' | null>((previous) => {
+    if (choosing()) return 'search';
+    // A pointer press on a suggestion can blur the editor before onPress selects it.
+    return typedMention() && (editorFocused() || previous === 'inline') ? 'inline' : null;
+  });
+  const pickerOpen = () => pickerMode() !== null;
+  const pickerQuery = computed(() => (choosing() ? query() : (typedMention()?.query ?? '')));
 
   effect(() => {
     const raw = rawTypedMention();
@@ -732,11 +734,19 @@ export function RoomComposer(props: {
     });
   };
 
+  const cancelPicker = () => {
+    const restoreFocus = choosing();
+    dismissPicker();
+    if (restoreFocus) editor()?.focus();
+  };
+
   effect(() => {
     const opened = pickerOpen();
     const needle = pickerQuery();
     const generation = ++searchGeneration;
     choice.set(0);
+    // Sessions are filtered by the Host, unlike local members and roles.
+    choices.set([]);
     if (!opened) {
       searching.set(false);
       pickerScrollY = 0;
@@ -774,6 +784,7 @@ export function RoomComposer(props: {
         .map((item) => item.trim().toLowerCase())
         .filter(Boolean),
     });
+  const capturePickerEnter = computed(() => searching() || visibleChoices().length > 0);
 
   effect(() => {
     const len = visibleChoices().length;
@@ -781,7 +792,7 @@ export function RoomComposer(props: {
     else if (choice() >= len) choice.set(len - 1);
   });
 
-  const moveChoice = (delta: number) => {
+  const moveChoice = (delta: -1 | 1) => {
     const list = visibleChoices();
     if (list.length === 0) return;
     const next = Math.max(0, Math.min(choice() + delta, list.length - 1));
@@ -895,7 +906,7 @@ export function RoomComposer(props: {
 
   effect(() => {
     const node = editor();
-    if (!node || !pickerOpen()) return;
+    if (!node || pickerMode() !== 'inline') return;
     const cleanups = [
       node.bindKey('down', () => moveChoice(1)),
       node.bindKey('up', () => moveChoice(-1)),
@@ -903,7 +914,7 @@ export function RoomComposer(props: {
         const item = visibleChoices()[choice()];
         if (item) void selectChoice(item);
       }),
-      ...(visibleChoices().length > 0
+      ...(capturePickerEnter()
         ? [
             node.bindKey('enter', () => {
               const item = visibleChoices()[choice()];
@@ -930,7 +941,7 @@ export function RoomComposer(props: {
         },
         { when: 'always' },
       ),
-      keymap.bind('escape', () => dismissPicker(), { when: 'always' }),
+      keymap.bind('escape', cancelPicker, { when: 'always' }),
     ];
     return () => {
       for (const stop of cleanups) stop();
@@ -1040,7 +1051,7 @@ export function RoomComposer(props: {
           offset={8}
           margin={16}
           onPressOutside={() => dismissPicker()}
-          onCancel={() => dismissPicker()}
+          onCancel={cancelPicker}
           accessibilityLabel={tr('Mention a session')}
           style={{
             ...floatingStyle(),
@@ -1464,9 +1475,13 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <DraftAttachments draft={projection} preview={props.preview} />
+          <DraftAttachments
+            draft={projection}
+            preview={props.preview}
+            openAttachment={props.openAttachment}
+          />
 
-          <SkillInput
+          <RichInput
             ref={(node) => editor.set(node)}
             testID="room-message-input"
             accessibilityLabel={tr('Message room')}
@@ -1487,13 +1502,20 @@ export function RoomComposer(props: {
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;
               if (candidate) void selectChoice(candidate);
-              else void send();
+              else if (!pickerOpen() || !searching()) void send();
             }}
             onEscape={() => dismissPicker()}
             onPaste={(event) => paste.paste(pasteOwner, event)}
             onFileDrop={(event) => paste.drop(pasteOwner, event)}
-            onFocus={() => paste.focus(pasteOwner)}
-            onBlur={() => paste.blur(pasteOwner)}
+            onFocus={() => {
+              if (choosing()) dismissPicker();
+              editorFocused.set(true);
+              paste.focus(pasteOwner);
+            }}
+            onBlur={() => {
+              editorFocused.set(false);
+              paste.blur(pasteOwner);
+            }}
           />
 
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -1571,7 +1593,7 @@ export function RoomComposer(props: {
                 height: 34,
                 alignItems: 'center',
                 justifyContent: 'center',
-                borderRadius: 17,
+                borderRadius: radius(PILL),
                 backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
               hoverStyle={actionHoverStyle()}

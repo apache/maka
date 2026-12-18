@@ -33,7 +33,8 @@ use std::{
 
 use gtk4::{gio, glib, prelude::*};
 use nsh_core::web_resource::{WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme};
-use webkit6::{LoadEvent, URISchemeRequest, URISchemeResponse, WebView, prelude::*, soup};
+
+use super::webkit::{LoadEvent, MessageHeaders, URISchemeRequest, URISchemeResponse, WebView};
 
 /// The schemes one web view serves.
 struct Served {
@@ -118,7 +119,7 @@ pub(super) fn serve(web: &WebView, schemes: &[WebUrlScheme]) -> Option<SchemeSer
             }
         })),
     };
-    let Some(context) = WebViewExt::context(web) else {
+    let Some(context) = web.context() else {
         log::warn!(target: "js", "web view: no web context to serve URL schemes in");
         return Some(server);
     };
@@ -140,10 +141,8 @@ pub(super) fn serve(web: &WebView, schemes: &[WebUrlScheme]) -> Option<SchemeSer
 
 /// A page asked for a URL of a registered scheme.
 fn start(request: &URISchemeRequest) {
-    let url = request.uri().map(|u| u.to_string()).unwrap_or_default();
-    let method = request
-        .http_method()
-        .map_or_else(|| "GET".to_owned(), |m| m.to_string());
+    let url = request.uri().unwrap_or_default();
+    let method = request.http_method().unwrap_or_else(|| "GET".to_owned());
     let scheme = request
         .scheme()
         .map(|s| s.to_ascii_lowercase())
@@ -199,8 +198,8 @@ fn finish(id: u64, answer: Option<WebResource>) {
     let response = URISchemeResponse::new(&stream, length as i64);
     // WebKit's MIME type, and the header a page's script reads.
     response.set_content_type(&mime_type);
-    response.set_status(200, None);
-    let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
+    response.set_status(200);
+    let headers = MessageHeaders::new_response();
     headers.append("Content-Type", &mime_type);
     headers.append("Content-Length", &length.to_string());
     headers.append("Access-Control-Allow-Origin", "*");
@@ -210,6 +209,6 @@ fn finish(id: u64, answer: Option<WebResource>) {
 
 /// Fails `request` as a missing resource.
 fn fail(request: &URISchemeRequest) {
-    let mut error = glib::Error::new(gio::IOErrorEnum::NotFound, "the app does not serve it");
-    request.finish_error(&mut error);
+    let error = glib::Error::new(gio::IOErrorEnum::NotFound, "the app does not serve it");
+    request.finish_error(&error);
 }

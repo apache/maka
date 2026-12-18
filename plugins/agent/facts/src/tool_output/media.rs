@@ -56,6 +56,14 @@ enum ToolSuccessValue {
         mime_type: String,
         detail: Option<super::ImageDetail>,
     },
+    Audio {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
+    Video {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
     Content {
         output: ToolOutput,
         parts: Vec<ToolContent>,
@@ -67,6 +75,8 @@ enum ToolSuccessValue {
 pub enum ToolContent {
     Text(String),
     Image(ImageOutput),
+    Audio(super::AudioOutput),
+    Video(super::VideoOutput),
     Media {
         content: crate::capability::ContentBlock,
         detail: Option<super::ImageDetail>,
@@ -143,7 +153,9 @@ impl ToolSuccess {
             ToolSuccessValue::Output(output)
             | ToolSuccessValue::Projected { output, .. }
             | ToolSuccessValue::Content { output, .. } => output,
-            ToolSuccessValue::Image { .. } => return self,
+            ToolSuccessValue::Image { .. }
+            | ToolSuccessValue::Audio { .. }
+            | ToolSuccessValue::Video { .. } => return self,
         };
         self.operation_binding_confirmed =
             matches!(output, ToolOutput::Operation(reply) if &reply.reference == reference);
@@ -159,8 +171,10 @@ impl ToolSuccess {
             ToolSuccessValue::Output(output)
             | ToolSuccessValue::Projected { output, .. }
             | ToolSuccessValue::Content { output, .. } => output,
-            ToolSuccessValue::Image { .. } => {
-                return Err("image tool output requires a durable conversation Run".into());
+            ToolSuccessValue::Image { .. }
+            | ToolSuccessValue::Audio { .. }
+            | ToolSuccessValue::Video { .. } => {
+                return Err("media tool output requires a durable conversation Run".into());
             }
         };
         match output {
@@ -173,6 +187,12 @@ impl ToolSuccess {
             }
             ToolOutput::Image(image) => {
                 serde_json::to_value(image).map_err(|error| error.to_string())
+            }
+            ToolOutput::Audio(audio) => {
+                serde_json::to_value(audio).map_err(|error| error.to_string())
+            }
+            ToolOutput::Video(video) => {
+                serde_json::to_value(video).map_err(|error| error.to_string())
             }
             ToolOutput::Text(text) => Ok(Value::String(text)),
             ToolOutput::Model(model) => {
@@ -198,6 +218,22 @@ impl ToolSuccess {
         .into())
     }
 
+    pub fn audio(bytes: Vec<u8>, mime_type: String) -> Result<Self, &'static str> {
+        let mime_type = crate::attachment::normalize_media_mime(&mime_type);
+        if !super::audio::valid_mime(&mime_type) {
+            return Err("unsafe tool audio MIME");
+        }
+        Ok(ToolSuccessValue::Audio { bytes, mime_type }.into())
+    }
+
+    pub fn video(bytes: Vec<u8>, mime_type: String) -> Result<Self, &'static str> {
+        let mime_type = crate::attachment::normalize_media_mime(&mime_type);
+        if !super::audio::valid_video_mime(&mime_type) {
+            return Err("unsafe tool video MIME");
+        }
+        Ok(ToolSuccessValue::Video { bytes, mime_type }.into())
+    }
+
     pub fn into_durable(
         self,
         id: &str,
@@ -217,6 +253,12 @@ impl ToolSuccess {
                         }
                         ToolContent::Image(image) => {
                             projection.push(super::ProjectionPart::Artifact { image })
+                        }
+                        ToolContent::Audio(audio) => {
+                            projection.push(super::ProjectionPart::Audio { audio })
+                        }
+                        ToolContent::Video(video) => {
+                            projection.push(super::ProjectionPart::Video { video })
                         }
                         ToolContent::Media { content, detail } => {
                             let result = crate::capability::CallResult {
@@ -301,6 +343,28 @@ impl ToolSuccess {
                     image_artifact(bytes, &mime_type, id, 0, time, execution)?;
                 image.detail = detail;
                 (ToolOutput::Image(image), Some(artifact))
+            }
+            ToolSuccessValue::Audio { bytes, mime_type } => {
+                let (reference, artifact) =
+                    media_artifact(bytes, &mime_type, id, 0, time, execution)?;
+                (
+                    ToolOutput::Audio(super::AudioOutput {
+                        mime_type,
+                        reference,
+                    }),
+                    Some(artifact),
+                )
+            }
+            ToolSuccessValue::Video { bytes, mime_type } => {
+                let (reference, artifact) =
+                    media_artifact(bytes, &mime_type, id, 0, time, execution)?;
+                (
+                    ToolOutput::Video(super::VideoOutput {
+                        mime_type,
+                        reference,
+                    }),
+                    Some(artifact),
+                )
             }
         };
         let (projection, mut artifacts) = freeze(&output, id, time, execution);
@@ -395,7 +459,13 @@ pub(super) fn media_artifact(
         session_id: execution.session_id.clone(),
         relative_path: id.clone(),
     };
-    let image = mime.starts_with("image/");
+    let kind = ArtifactKind::from_mime(mime);
+    let label = match kind {
+        ArtifactKind::Image => "image",
+        ArtifactKind::Audio => "audio",
+        ArtifactKind::Video => "video",
+        _ => "media",
+    };
     let artifact = Artifact {
         id,
         session_id: execution.session_id.clone(),
@@ -406,15 +476,8 @@ pub(super) fn media_artifact(
                 .as_millis(),
         )
         .map_err(|_| "invalid media capture time")?,
-        name: format!(
-            "tool-result-{}-{part}",
-            if image { "image" } else { "audio" }
-        ),
-        kind: if image {
-            ArtifactKind::Image
-        } else {
-            ArtifactKind::File
-        },
+        name: format!("tool-result-{label}-{part}"),
+        kind,
         size_bytes: bytes.len() as u64,
         mime_type: Some(mime.into()),
         source: ArtifactSource::ToolResultProjection,

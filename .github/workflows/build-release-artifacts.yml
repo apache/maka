@@ -32,8 +32,8 @@ on:
         description: Exact commit SHA to check out and build
         required: true
         type: string
-      environment:
-        description: GitHub environment supplying signing secrets and updater public key
+      update_public_key:
+        description: Ed25519 updater public key embedded into built binaries
         required: true
         type: string
       pack_npm:
@@ -116,7 +116,6 @@ jobs:
 
   build:
     runs-on: ${{ matrix.runner }}
-    environment: ${{ inputs.environment }}
     timeout-minutes: 300
     strategy:
       fail-fast: false
@@ -129,7 +128,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MAKA_UPDATE_REPO: ${{ github.repository }}
-      MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
+      MAKA_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -142,20 +141,14 @@ jobs:
           version: ${{ inputs.version }}
           target: ${{ matrix.target }}
           pack_npm: ${{ inputs.pack_npm }}
-          csc_link: ${{ secrets.CSC_LINK }}
-          csc_key_password: ${{ secrets.CSC_KEY_PASSWORD }}
-          apple_api_key: ${{ secrets.APPLE_API_KEY }}
-          apple_api_key_id: ${{ secrets.APPLE_API_KEY_ID }}
-          apple_api_issuer: ${{ secrets.APPLE_API_ISSUER }}
 
   build-linux-x64:
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
     timeout-minutes: 300
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MAKA_UPDATE_REPO: ${{ github.repository }}
-      MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
+      MAKA_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -175,12 +168,11 @@ jobs:
       !cancelled() &&
       (needs.v8-linux-arm64.result == 'success' || needs.v8-linux-arm64.result == 'skipped')
     runs-on: ubuntu-26.04-arm
-    environment: ${{ inputs.environment }}
     timeout-minutes: 180
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MAKA_UPDATE_REPO: ${{ github.repository }}
-      MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
+      MAKA_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -197,6 +189,8 @@ jobs:
           save_v8_cache: "false"
 
   compat-gate:
+    env:
+      MAKA_BUILD_VERSION: ${{ inputs.version }}
     needs: [build-linux-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -206,6 +200,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: ./.github/actions/ci-setup
@@ -258,10 +253,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAKA_BIN: ${{ steps.extract-bin.outputs.bin }}
+          TARGET_COMMIT: ${{ inputs.commit }}
         run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/rust/compat-capsule.mjs verify-release \
             --bin "$MAKA_BIN" \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            --target-commit "$TARGET_COMMIT"
 
       - name: Upload verified candidate time capsule
         uses: actions/upload-artifact@v7

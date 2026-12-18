@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, signal, Text, View } from 'nsh';
 import { host } from 'nsh';
 import { keymap } from 'nsh';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -98,9 +98,7 @@ export function createTerminalInterrupt(options: {
       }, 1000);
     }
   };
-  if (platform.idiom === 'terminal' || keymap.label('mod+c') !== keymap.label('ctrl+c')) {
-    keymap.bind('ctrl+c', interrupt, { when: 'always' });
-  }
+  keymap.bind('ctrl+c', interrupt, { when: 'always' });
   host.on('terminal.activity', reset);
   cleanup(() => {
     alive = false;

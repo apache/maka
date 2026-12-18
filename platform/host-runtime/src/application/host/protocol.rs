@@ -126,6 +126,7 @@ pub struct Opening {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Connect,
+    ConnectInternal,
     ConnectUi {
         owner: Uuid,
         source: DeploymentRef,
@@ -195,9 +196,18 @@ pub enum Request {
     UpdateBuiltinServer(super::remote_access::BuiltinServerConfig),
     BuiltinServerInvite(super::remote_access::BuiltinServerInviteRequest),
     PreparePeerPairing(super::PeerPairingOptions),
+    ListPeerPairings,
     ListPeerAccess,
+    HostUpdate {
+        request: super::update::Request,
+    },
     RevokePeerAccess {
         peer_id: String,
+    },
+    SetServerDeviceAccess {
+        roster_id: Uuid,
+        peer_id: String,
+        allowed: bool,
     },
     PeerPairingInfo,
     RedeemPeerPairing {
@@ -207,6 +217,16 @@ pub enum Request {
     // Older Hosts must reject this name rather than dispatch unchecked finalization.
     FinalizeAccessForRoot {
         expected_root_id: String,
+    },
+    /// Trusted current-account owner only; binds a co-located Host peer tunnel (e.g. Windows <-> WSL).
+    AttachLocalPeer {
+        root_id: String,
+        name: String,
+        initiator: bool,
+    },
+    /// Authenticated peer Root opens a bidirectional channel registered by a native plugin.
+    OpenRootStream {
+        channel: String,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -235,6 +255,8 @@ pub enum Response {
     PeerAccessRevoked,
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
+    ServerDeviceAccessSet(Result<()>),
+    HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
@@ -248,6 +270,8 @@ pub enum Response {
     PeerPairingInfo(Option<maka_remote_pairing::HostPlatform>),
     PeerPairingReceipt(Result<super::PeerPairingReceipt>),
     Finalized(Result<()>),
+    LocalPeerAttached,
+    RootStream(Result<String>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -267,6 +291,8 @@ pub enum SessionControl {
 #[serde(deny_unknown_fields)]
 pub struct Connected {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_supported: bool,
     pub epoch: Uuid,
     pub session: Uuid,
     pub source: DeploymentRef,

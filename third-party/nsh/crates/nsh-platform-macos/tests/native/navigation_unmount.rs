@@ -169,6 +169,110 @@ fn mount_and_push(
     follow(app)
 }
 
+/// A JS navigator taken away a second after it mounts. A page's node is
+/// held by its own handlers, so the page is freed by the cycle collection
+/// after the stack was deleted: its views are deleted in a later batch than
+/// the stack's.
+#[cfg(feature = "js")]
+const JS_NAVIGATOR: &str = r##"
+import { component, element, insert, prop } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+const shown = signal(true);
+function Page() {
+    const text = element("text");
+    insert(text, "Home");
+    return text;
+}
+function Navigator() {
+    const host = element("view");
+    prop(host, "testID", "navigator-host");
+    prop(host, "style", { flex: 1 });
+    insert(host, component(NavStack, {
+        testID: "navigator",
+        style: { flex: 1 },
+        state: createNavStack(["home"]),
+        children: () => component(NavPage, {
+            testID: "home-page",
+            get children() { return component(Page, {}); },
+        }),
+    }));
+    return host;
+}
+function App() {
+    const root = element("view");
+    prop(root, "style", { flex: 1 });
+    insert(root, () => (shown() ? component(Navigator, {}) : null));
+    setTimeout(() => shown.set(false), 1000);
+    return root;
+}
+mount(() => component(App, {}));
+"##;
+
+/// The views of [`JS_NAVIGATOR`] the check follows, by test id.
+#[cfg(feature = "js")]
+const JS_FOLLOWED: [&str; 3] = ["navigator-host", "navigator", "home-page"];
+
+/// Runs [`JS_NAVIGATOR`] and waits for its views to be freed once it takes
+/// the navigator away.
+#[cfg(feature = "js")]
+fn js_unmount_and_expect_freed(mtm: MainThreadMarker) {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(320.0, 240.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let app = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (320, 240),
+            ..Default::default()
+        },
+    );
+    window.setContentView(Some(&app.view()));
+    app.load(platform::Bundle::source(JS_NAVIGATOR.to_owned()).into());
+    window.orderFront(None);
+    until("the JS navigator mounted", || {
+        find(&app.view(), "home-page").is_some()
+    });
+    let followed: Vec<(&str, Weak<NSView>)> = autoreleasepool(|_| {
+        let root = app.view();
+        JS_FOLLOWED
+            .iter()
+            .map(|id| {
+                let view = find(&root, id).unwrap_or_else(|| panic!("{id} is mounted"));
+                (*id, Weak::from_retained(&view))
+            })
+            .collect()
+    });
+    until("the JS navigator left the window", || {
+        find(&app.view(), "navigator-host").is_none()
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive: Vec<&str> = followed
+            .iter()
+            .filter(|(_, weak)| autoreleasepool(|_| weak.load().is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "a JS navigator's pages, deleted after its stack, are never freed: {alive:?}"
+        );
+        pump(0.01);
+    }
+    app.stop();
+    window.close();
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().unwrap();
     NSApplication::sharedApplication(mtm).finishLaunching();
@@ -208,5 +312,8 @@ pub(super) fn run() {
 
     app.stop();
     window.close();
+
+    #[cfg(feature = "js")]
+    js_unmount_and_expect_freed(mtm);
     println!("navigation_unmount: a deleted navigator's stack and pages are freed");
 }

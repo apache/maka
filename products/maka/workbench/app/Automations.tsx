@@ -82,6 +82,7 @@ import {
 import { useHost } from './host';
 import { Icon, type IconName } from './Icon';
 import { LoadingIndicator } from './Loading';
+import { appUpdater } from './appUpdater';
 import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
@@ -114,7 +115,7 @@ import {
   selectedRowStyle,
   stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  headerControlStyle,
   type BrowserHeader,
 } from './ui';
 
@@ -125,6 +126,7 @@ export type AutomationsProps = {
   sessionFilter(): string | null;
   clearSessionFilter(): void;
   browserHeader(): BrowserHeader;
+  titleSlot?(): JSX.Element | undefined;
   commands(): void;
   openConversation(id: string): void;
   registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
@@ -2069,7 +2071,7 @@ function AutomationDetailPane(props: {
                 label={tr('Delete')}
                 icon="trash"
                 tone="danger"
-                disabled={props.pending() || Boolean(summary().pendingFire)}
+                disabled={props.pending()}
                 onPress={() => confirmDelete.set(true)}
               />
             </View>
@@ -2545,7 +2547,7 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
         tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }), 'bottom')}
         onPress={props.open}
         style={{
-          ...toolbarControlStyle(),
+          ...headerControlStyle(),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 4,
@@ -2597,7 +2599,7 @@ export function Automations(props: AutomationsProps) {
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
 
   const sessions = signal<AgentSession[]>([]);
-  const nextSession = signal<{ cursor: string; revision: string } | null>(null);
+  const nextSession = signal<string | null>(null);
   const loadingSessions = signal(false);
   const sessionAutoLoadPaused = signal(false);
   const sessionLoadError = createText();
@@ -2610,7 +2612,6 @@ export function Automations(props: AutomationsProps) {
   let scriptTestReq = 0;
   let activeScriptTestKey = '';
   let sessionsCatalogLoaded = false;
-  let staleSessionRetried = false;
   let listLoadGen = 0;
   let hasCompleteSnapshot = false;
   let pendingContinuation: {
@@ -2804,50 +2805,34 @@ export function Automations(props: AutomationsProps) {
     });
   });
 
-  const loadSessions = async (after: { cursor: string; revision: string } | null) => {
+  const loadSessions = async (afterCursor: string | null) => {
     if (loadingSessions()) return;
     loadingSessions.set(true);
     sessionLoadError.set('');
-    let restartFromStart = false;
     try {
       const result = await host.query('agent', 'list', {
         filter: 'all',
-        position: after ? { kind: 'after', ...after } : { kind: 'start' },
+        position: afterCursor ? { kind: 'after', cursor: afterCursor } : { kind: 'start' },
       });
       if (!alive) return;
-      if (after === null) sessionsCatalogLoaded = true;
-      // Only reset the auto-restart budget once the entire pagination chain finishes
-      // (or the user explicitly retries); resetting on intermediate pages lets a 3+-page
-      // search loop forever when a later page keeps returning agent_catalog_changed.
-      if (!result.after) staleSessionRetried = false;
+      if (afterCursor === null) sessionsCatalogLoaded = true;
       sessionAutoLoadPaused.set(false);
-      sessions.set([
+      const before = sessions().length;
+      const merged = [
         ...new Map([...sessions(), ...result.sessions].map((row) => [row.id, row])).values(),
-      ]);
-      nextSession.set(result.after ? { cursor: result.after, revision: result.revision } : null);
+      ];
+      sessions.set(merged);
+      nextSession.set(
+        result.after && result.after !== afterCursor && merged.length > before
+          ? result.after
+          : null,
+      );
     } catch (reason) {
       if (!alive) return;
-      const raw = reason instanceof Error ? reason.message : String(reason);
-      if (after !== null && raw.includes('agent_catalog_changed')) {
-        // Invalidate the expired cursor chain so search effects never replay it.
-        nextSession.set(null);
-        sessionsCatalogLoaded = false;
-        if (!staleSessionRetried) {
-          staleSessionRetried = true;
-          restartFromStart = true;
-        } else {
-          sessionAutoLoadPaused.set(true);
-          sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
-        }
-      } else {
-        sessionAutoLoadPaused.set(true);
-        sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
-      }
+      sessionAutoLoadPaused.set(true);
+      sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
     } finally {
       if (alive) loadingSessions.set(false);
-    }
-    if (alive && restartFromStart) {
-      void loadSessions(null);
     }
   };
 
@@ -3201,6 +3186,7 @@ export function Automations(props: AutomationsProps) {
     >
       <Header
         title={tr('Automations')}
+        titleSlot={props.titleSlot?.()}
         commands={props.commands}
         browser={props.browserHeader()}
         actions={
@@ -3368,7 +3354,7 @@ export function Automations(props: AutomationsProps) {
               </If>
             </View>
 
-            <If when={listError()}>
+            <If when={!appUpdater.isInstalling() && Boolean(listError())}>
               <Text
                 style={{
                   ...captionTextStyle,
@@ -3381,7 +3367,7 @@ export function Automations(props: AutomationsProps) {
               </Text>
             </If>
 
-            <If when={!listError() && listLoadMoreError()}>
+            <If when={!appUpdater.isInstalling() && !listError() && Boolean(listLoadMoreError())}>
               <View
                 style={{
                   flexDirection: 'row',
@@ -3620,7 +3606,6 @@ export function Automations(props: AutomationsProps) {
                     if (cursor) void loadSessions(cursor);
                   }}
                   retrySessions={() => {
-                    staleSessionRetried = false;
                     sessionAutoLoadPaused.set(false);
                     sessionLoadError.set('');
                     void loadSessions(nextSession());

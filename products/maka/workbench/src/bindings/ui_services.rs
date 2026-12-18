@@ -81,6 +81,14 @@ impl UiScope {
         if metadata.definition_basis != definition_basis {
             return Err("UI service scope belongs to a retired binding generation".into());
         }
+        if let Some(desktop) = owner.desktop_owner.as_ref() {
+            let authorized = desktop
+                .upgrade()
+                .is_some_and(|desktop| desktop.plugins.authorizes_remote_ui(&metadata.package));
+            if !authorized {
+                return Err("UI plugin is no longer enabled on this computer".into());
+            }
+        }
         let mut routes = BTreeMap::new();
         let mut imports = BTreeMap::new();
         for (name, count) in &metadata.imports {
