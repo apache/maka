@@ -3951,9 +3951,9 @@ pub(crate) fn context_menu(
                 Some(MenuRole::Paste),
                 "",
                 editable
-                    && (crate::system::clipboard_has_text()
-                        || (view.state().events.contains(EventKind::Paste)
-                            && crate::system::clipboard_has_image())),
+                    && crate::system::clipboard_has_paste_payload(
+                        view.state().events.contains(EventKind::Paste),
+                    ),
                 paste_action,
             ),
             item(
