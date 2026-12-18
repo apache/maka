@@ -49,7 +49,7 @@ export type MessageSelection = {
   /** Discard any active or pending selection once a command consumes it. */
   clear(): void;
   /** Bind a button so mouse-down captures the passage and keeps the toolbar mounted until release. */
-  bindPress(run: (passage: string | null) => void): SelectionPressHandlers;
+  bindPress(run: (passage: string | null, pageBounds?: Bounds) => void): SelectionPressHandlers;
 };
 
 type FloatingTarget = { text: string; pageBounds: Bounds };
@@ -207,9 +207,11 @@ export function createMessageSelection(
     bindPress(run) {
       const token = Symbol('press');
       let captured: string | null | undefined;
+      let capturedBounds: Bounds | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | null = null;
       const reset = () => {
         captured = undefined;
+        capturedBounds = undefined;
         if (releaseTimer !== null) {
           clearTimeout(releaseTimer);
           releaseTimer = null;
@@ -230,6 +232,7 @@ export function createMessageSelection(
             floatingPhase = 'pressHeld';
             pressOwner = token;
           }
+          capturedBounds = live()?.pageBounds ?? floatingTarget()?.pageBounds;
           captured = captureForPress();
         },
         onPressUp() {
@@ -237,6 +240,7 @@ export function createMessageSelection(
           releaseTimer = setTimeout(() => {
             releaseTimer = null;
             captured = undefined;
+            capturedBounds = undefined;
             if (pressOwner === token) {
               pressOwner = null;
               if (floatingPhase === 'pressHeld') syncFloatingFromLive();
@@ -245,8 +249,12 @@ export function createMessageSelection(
         },
         onPress() {
           const selected = captured !== undefined ? captured : captureForPress();
+          const bounds =
+            captured !== undefined
+              ? capturedBounds
+              : (live()?.pageBounds ?? floatingTarget()?.pageBounds);
           reset();
-          run(selected);
+          run(selected, bounds);
         },
       };
     },

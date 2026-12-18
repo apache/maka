@@ -293,7 +293,7 @@ export function MessageRow({
   /** Quotes a selected passage and focuses its inline comment editor. */
   commentMessage?(quote: QuoteRef): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
-  askSelection?(row: Row, passage: string): boolean | void;
+  askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
   /** Whether a side question can currently be started from this assistant reply. */
   canAskSelection?(row: Row): boolean;
   /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
@@ -1264,7 +1264,7 @@ export function MessageRow({
                 }
                 onAsk={
                   askSelection && row().role === 'assistant' && canAskSelection?.(row()) !== false
-                    ? (passage) => askSelection(row(), passage)
+                    ? (passage, anchorTop) => askSelection(row(), passage, anchorTop)
                     : undefined
                 }
               />

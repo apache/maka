@@ -31,6 +31,7 @@ import {
   platform,
   windowSize,
   type JSX,
+  type ViewRef,
 } from 'nsh';
 import {
   ContextMenu as BaseContextMenu,
@@ -42,14 +43,23 @@ import {
 } from 'nsh/base';
 import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
+import { dialogTop, ownTitleBar, PANEL_INSET, topChromeBar } from './chrome';
 import {
-  dialogTop,
-  inlineTitleBar,
-  ownTitleBar,
-  PANEL_INSET,
-  topChromeBar,
-  windowDrag,
-} from './chrome';
+  BROWSER_MAX,
+  BROWSER_MIN,
+  canDockBrowserWidth,
+  canDockPreviewWidth,
+  CENTER_MIN,
+  computeFloatingSideCardFrame,
+  DEFAULT_SIDEBAR_WIDTH,
+  MOBILE_BREAKPOINT,
+  PREVIEW_MIN,
+  SIDE_CARD_EDGE_INSET,
+  SIDE_CARD_WIDTH,
+  SIDE_CARD_Z_INDEX,
+  sidePaneRoomWidth,
+  WORKBENCH_CELL,
+} from './sideCardLayout';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
 import {
   createHoldRegistry,
@@ -57,57 +67,30 @@ import {
   supportsSidebarHoverPeek,
 } from './sidebarHoverCore';
 
-const CELL = 8;
-const CENTER_DOCK_WIDTH = 72 * CELL;
-const CENTER_MIN = 48 * CELL;
-const BROWSER_MIN = 24 * CELL;
-const BROWSER_MAX = 40 * CELL;
-const PREVIEW_MIN = 40 * CELL;
-export const DEFAULT_SIDEBAR_WIDTH = 32 * CELL;
-export const MOBILE_BREAKPOINT = 768;
+const CELL = WORKBENCH_CELL;
+export { DEFAULT_SIDEBAR_WIDTH, MOBILE_BREAKPOINT, SIDE_CARD_WIDTH };
 export const isCompactViewport = () => windowSize().width < MOBILE_BREAKPOINT;
-/** A side question's card: it takes this much of the selected conversation's panel. */
-export const SIDE_CARD_WIDTH = 47 * CELL;
 const GAP = platform.idiom === 'terminal' ? CELL : 0;
 const inset = () => (platform.idiom === 'terminal' || isCompactViewport() ? 0 : PANEL_INSET);
 const available = () => windowSize().width - 2 * inset();
-/** Clamped on narrow windows so the card never crowds out the conversation beside it. */
+/** Clamped on narrow windows so the floating card fits comfortably inside the viewport. */
 export const sideCardWidth = () =>
   Math.max(0, Math.min(SIDE_CARD_WIDTH, Math.floor(available() * 0.48)));
 
-export const canDockBrowser = (withPreview = false, cardWidth = 0) =>
-  available() >=
-  CENTER_DOCK_WIDTH +
-    cardWidth +
-    BROWSER_MIN +
-    GAP +
-    (withPreview && canDockPreview(cardWidth) ? PREVIEW_MIN + GAP : 0);
+export const canDockBrowser = (withPreview = false) =>
+  canDockBrowserWidth(available(), withPreview, GAP);
 export const isBrowserDocked = (options: {
   expanded: boolean;
   previewShown?: boolean;
   previewFullscreen?: boolean;
-  cardWidth?: number;
 }) => {
   const fullscreen = options.previewFullscreen ?? false;
-  return (
-    options.expanded &&
-    canDockBrowser(
-      Boolean(options.previewShown) && !fullscreen,
-      fullscreen ? 0 : (options.cardWidth ?? 0),
-    )
-  );
+  return options.expanded && canDockBrowser(Boolean(options.previewShown) && !fullscreen);
 };
-export const canDockPreview = (cardWidth = 0) =>
-  available() >= CENTER_DOCK_WIDTH + cardWidth + PREVIEW_MIN + GAP;
+export const canDockPreview = () => canDockPreviewWidth(available(), GAP);
 /** Side conversations that fit beside the selected one at the panels' minimum widths. */
-export const sidePaneRoom = (browser: boolean, preview: boolean, cardWidth = 0) =>
-  Math.max(
-    0,
-    Math.floor(
-      (available() - cardWidth - (browser ? BROWSER_MIN : 0) - (preview ? PREVIEW_MIN : 0)) /
-        CENTER_MIN,
-    ) - 1,
-  );
+export const sidePaneRoom = (browser: boolean, preview: boolean) =>
+  sidePaneRoomWidth(available(), browser, preview);
 
 export function sidePaneVisible(index: number, slots: number, preferred: number) {
   if (index < 0) return false;
@@ -119,13 +102,12 @@ export function createPreviewDialog(props: {
   shown(): boolean;
   suppressed(): boolean;
   focused(): boolean;
-  cardWidth?(): number;
   close(): void;
 }) {
   const open = signal(false);
-  let wasDocked = canDockPreview(props.cardWidth?.() ?? 0);
+  let wasDocked = canDockPreview();
   effect(() => {
-    const docked = canDockPreview(props.cardWidth?.() ?? 0);
+    const docked = canDockPreview();
     if (!props.shown() || docked || props.suppressed()) open.set(false);
     else if (!wasDocked || props.focused()) open.set(true);
     else {
@@ -300,27 +282,24 @@ export function Workbench(props: {
   preferredSide?(): number;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
-  /** A side question's card, in the selected conversation's panel at its right.
+  /** A side chat card floating along the selected conversation's right edge.
    * A stable object, so what it renders is mounted once. */
-  card?(): { render(): JSX.Element } | null;
+  card?(): { render(): JSX.Element; anchorTop?: number | null } | null;
   children: JSX.Element;
 }) {
   const preferredPreviewWidth = signal(platform.idiom === 'terminal' ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
   const card = () => props.card?.() ?? null;
-  const cardWidth = () => (!fullscreen() && card() ? sideCardWidth() : 0);
-  const preview = () => props.previewShown() && canDockPreview(cardWidth());
+  const preview = () => props.previewShown() && canDockPreview();
   const browser = () =>
     isBrowserDocked({
       expanded: props.expanded(),
       previewShown: props.previewShown(),
       previewFullscreen: fullscreen(),
-      cardWidth: cardWidth(),
     });
-  const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
+  const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview()));
   const preferredSide = () => (preview() ? (props.preferredSide?.() ?? -1) : -1);
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
-  const cardAtRight = () => !preview() && visibleSideCount() === 0;
   const focused = signal(false);
   effect(() => {
     if (!focused() || hasOpenModalSurface()) return;
@@ -330,49 +309,76 @@ export function Workbench(props: {
   });
   const centerMin = () =>
     isCompactViewport() ? Math.min(CENTER_MIN, Math.max(0, available())) : CENTER_MIN;
-  const compactCard = () => isCompactViewport() && card() !== null;
-  const dockedCardWidth = () => (compactCard() ? 0 : cardWidth());
   const mobileDrawer = () => isCompactViewport() && props.expanded() && !browser() && !fullscreen();
+  const paneHeight = signal(0);
+  const paneTop = signal(0);
+  let paneRef: ViewRef | undefined;
+  const measurePaneTop = () => {
+    void paneRef
+      ?.measure()
+      .then((measured) => {
+        if (measured) paneTop.set(measured.pagePosition.y);
+      })
+      .catch(() => {});
+  };
   const panes = () => (
     <>
       <ResizablePanel
         visible={!fullscreen() && (room() > 0 || preferredSide() < 0)}
-        minSize={centerMin() + dockedCardWidth()}
+        minSize={centerMin()}
         style={{ minHeight: 0 }}
       >
-        <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: 'row' }}>
+        <View
+          ref={(node) => {
+            paneRef = node;
+          }}
+          onLayout={({ bounds }) => {
+            paneHeight.set(bounds.size.height);
+            measurePaneTop();
+          }}
+          style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}
+        >
           <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
           <Each of={card() ? [card()!] : []} key={(shown) => shown}>
-            {(shown) => (
-              <View
-                style={
-                  isCompactViewport()
-                    ? {
-                        position: 'absolute',
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                        left: 0,
-                        backgroundColor: C.panel,
-                        padding: 12,
-                      }
-                    : {
-                        width: sideCardWidth(),
-                        minHeight: 0,
-                        paddingRight: 12,
-                        paddingBottom: 12,
-                      }
-                }
-              >
-                <If when={!isCompactViewport()}>
-                  <View
-                    desktop={cardAtRight() && inlineTitleBar ? windowDrag : undefined}
-                    style={{ height: 12, flexShrink: 0 }}
-                  />
-                </If>
-                {shown().render()}
-              </View>
-            )}
+            {(shown) => {
+              const frame = () =>
+                computeFloatingSideCardFrame({
+                  containerHeight: paneHeight(),
+                  containerTop: paneTop(),
+                  anchorTop: shown().anchorTop,
+                });
+              return (
+                <View
+                  style={
+                    isCompactViewport()
+                      ? {
+                          position: 'absolute',
+                          top: 0,
+                          right: 0,
+                          bottom: 0,
+                          left: 0,
+                          zIndex: SIDE_CARD_Z_INDEX,
+                          backgroundColor: C.panel,
+                          padding: SIDE_CARD_EDGE_INSET,
+                        }
+                      : [
+                          {
+                            position: 'absolute',
+                            top: frame().top,
+                            right: SIDE_CARD_EDGE_INSET,
+                            bottom: frame().bottom,
+                            width: sideCardWidth(),
+                            minHeight: 0,
+                            zIndex: SIDE_CARD_Z_INDEX,
+                          },
+                          { pointerEvents: 'box-none' },
+                        ]
+                  }
+                >
+                  {shown().render()}
+                </View>
+              );
+            }}
           </Each>
         </View>
       </ResizablePanel>
@@ -404,9 +410,7 @@ export function Workbench(props: {
   const panesMin = () =>
     (fullscreen()
       ? Math.min(PREVIEW_MIN, Math.max(0, available()))
-      : centerMin() * (1 + visibleSideCount()) +
-        dockedCardWidth() +
-        (preview() ? PREVIEW_MIN : 0)) +
+      : centerMin() * (1 + visibleSideCount()) + (preview() ? PREVIEW_MIN : 0)) +
     inset() * (browser() ? 1 : 2);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);

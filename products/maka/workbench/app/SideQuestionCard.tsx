@@ -53,6 +53,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  floatingElevation,
   IconButton,
   layered,
   lineWidth,
@@ -88,6 +89,7 @@ export function SideCardFrame(props: { children: JSX.Element }) {
         // Beside the conversation, in the tone of what stands beside it (the
         // sidebar's); what is said inside steps back up to the panel's.
         backgroundColor: C.chrome,
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
         opacity: shown,
         transform: [

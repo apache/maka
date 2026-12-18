@@ -106,7 +106,6 @@ import {
   canDockPreview,
   isBrowserDocked,
   isCompactViewport,
-  sideCardWidth,
   sidePaneRoom,
   sidePaneVisible,
 } from './Workbench';
@@ -1128,17 +1127,17 @@ function App(
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
     parent: string | null;
+    /** Optional vertical page coordinate (px) where the side chat was triggered. */
+    anchorTop?: number;
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
-  const sideCardBudget = () =>
-    workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
   const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
-    canDockPreview(sideCardBudget()) &&
+    canDockPreview() &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
@@ -1151,17 +1150,15 @@ function App(
       workspaceMode() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
     focused: () => preview()?.focused() ?? false,
-    cardWidth: sideCardBudget,
     close: closePreview,
   });
   const sideRoom = () =>
     sidePaneRoom(
-      sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget()),
-      previewShown() && canDockPreview(sideCardBudget()),
-      sideCardBudget(),
+      sidebarExpanded() && canDockBrowser(previewShown()),
+      previewShown() && canDockPreview(),
     );
   const preferredSide = () => {
-    if (!previewShown() || !canDockPreview(sideCardBudget())) return -1;
+    if (!previewShown() || !canDockPreview()) return -1;
     const id = preview()?.selectionConversation?.()?.sessionId;
     return id ? sides().findIndex((pane) => pane.id() === id) : -1;
   };
@@ -1297,6 +1294,7 @@ function App(
       if (!closed || !alive || blocked()) return;
       const card: SideCard = {
         parent: selected(),
+        anchorTop: request.anchorTop,
         pane: signal<SidePane | null>(null),
         // The card stays as its question becomes a conversation.
         render: () => (
@@ -1432,7 +1430,7 @@ function App(
           sides.set(sides().filter((side) => side !== pane));
         } else {
           const room = sideRoom();
-          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false, sideCardBudget()) === 0)
+          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false) === 0)
             sidebarExpanded.set(false);
           const destination = Math.min(index, Math.max(0, room - 1));
           if (id !== original || index !== destination) {
@@ -2148,14 +2146,13 @@ function App(
       expanded: sidebarExpanded(),
       previewShown: previewShown(),
       previewFullscreen: previewFullscreen(),
-      cardWidth: sideCardBudget(),
     });
   const whatsNewMobileDrawerOpen = () =>
     !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
-      canDockBrowser(previewShown(), sideCardBudget()) &&
+      canDockBrowser(previewShown()) &&
       conversationPaneVisible() &&
       !blocked(),
   );
@@ -2347,15 +2344,9 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () =>
-      canDockBrowser(
-        previewShown() && !previewFullscreen(),
-        previewFullscreen() ? 0 : sideCardBudget(),
-      ),
+    sidebarDocked: () => canDockBrowser(previewShown() && !previewFullscreen()),
     previewDocked: () =>
-      sideCardBudget() > 0 ||
-      (previewShown() && canDockPreview(sideCardBudget())) ||
-      Math.min(sideRoom(), sides().length) > 0,
+      (previewShown() && canDockPreview()) || Math.min(sideRoom(), sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
@@ -2575,7 +2566,7 @@ function App(
       previewDocked: () => {
         const index = sides().indexOf(pane);
         return (
-          (previewShown() && canDockPreview(sideCardBudget())) ||
+          (previewShown() && canDockPreview()) ||
           (index >= 0 && index + 1 < Math.min(sideRoom(), sides().length))
         );
       },
