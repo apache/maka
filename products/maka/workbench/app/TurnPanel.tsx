@@ -1203,6 +1203,7 @@ function GroupHeader(props: TurnPanelProps & { header: GroupHeaderModel }) {
         open={props.state.open()}
         foldable={foldable()}
         icon={icon()}
+        iconOffsetY={icon() === 'conversation' ? 2 : undefined}
         leading="blank"
         onPress={inputAction(choose, {
           sessionId: props.sessionId,

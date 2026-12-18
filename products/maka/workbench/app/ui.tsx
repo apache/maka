@@ -1032,6 +1032,8 @@ export function Disclosure(props: {
   reserveChevron?: boolean;
   /** On the desktop, what the row is, in place of the chevron. */
   icon?: Parameters<typeof Icon>[0]['name'];
+  /** Optional desktop-only vertical optical nudge inside the 16×16 leading icon slot. */
+  iconOffsetY?: number;
   /**
    * On the desktop, when there is no mark or icon: `'blank'` keeps the icon's
    * 16 pt place empty instead of a chevron; `'none'` omits the leading slot.
@@ -1101,7 +1103,15 @@ export function Disclosure(props: {
           >
             <If when={leading() === 'mark'}>{props.mark?.()}</If>
             <If when={leading() === 'icon'}>
-              <Icon name={props.icon!} color={C.secondary} />
+              <View
+                style={
+                  platform.idiom !== 'terminal' && !isTouchIdiom() && props.iconOffsetY
+                    ? { transform: [{ translateY: props.iconOffsetY }] }
+                    : undefined
+                }
+              >
+                <Icon name={props.icon!} color={C.secondary} />
+              </View>
             </If>
             <If when={leading() === 'chevron'}>
               <DisclosureChevron open={props.open} />
