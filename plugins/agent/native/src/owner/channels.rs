@@ -2663,6 +2663,8 @@ mod tests {
         steering_seen: AtomicUsize,
         steered_reply: AtomicUsize,
         leaked_interactive_commands: AtomicUsize,
+        recorded_requests: std::sync::Mutex<Vec<Vec<(NormalizedRole, String)>>>,
+        recorded_tools: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl Script {
@@ -2811,11 +2813,29 @@ mod tests {
 
     async fn respond(script: &Script, request: &NormalizedRequest) -> TurnPlan {
         let n = script.calls.fetch_add(1, Ordering::SeqCst);
+        script.recorded_requests.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|m| (m.role.clone(), m.text.clone()))
+                .collect(),
+        );
+        script
+            .recorded_tools
+            .lock()
+            .unwrap()
+            .push(request.tools.iter().map(|t| t.name.clone()).collect());
         let latest = request
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == NormalizedRole::User)
+            .find(|message| {
+                message.role == NormalizedRole::User
+                    && !message
+                        .text
+                        .trim_start()
+                        .starts_with(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
+            })
             .map_or("", |message| message.text.as_str());
         let last = request.messages.last();
         if latest.contains("desktop steering")
@@ -2867,6 +2887,9 @@ mod tests {
                     "ask-held-done",
                     &[&format!("active question answer: {answer}")],
                 );
+            }
+            if id.starts_with("dc-") {
+                return tool_call(format!("sleep-dc-{n}"), "sleep", json!({}));
             }
             if id.starts_with("settings-upd-") {
                 return send_user(n, "settings-upd-done", &["desktop settings handled"]);
@@ -3031,6 +3054,34 @@ mod tests {
                     json!({ "title": format!("worker {title}") }),
                 );
             }
+        }
+        if latest.contains("send single action card") {
+            return tool_call(
+                format!("send-single-action-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("single-action-{n}"),
+                    "messages": [{
+                        "choices": {
+                            "id": "manual_dns",
+                            "prompt": "Point DNS A record to 10.0.0.1",
+                            "mode": "single",
+                            "allowOther": false,
+                            "options": [{ "id": "done", "label": "Done" }]
+                        }
+                    }]
+                }),
+            );
+        }
+        if latest.contains("dismiss dns via tool") {
+            return tool_call(
+                format!("dc-dismiss-dns-{n}"),
+                "DismissChoice",
+                json!({ "id": "manual_dns", "reason": "Handled automatically" }),
+            );
+        }
+        if latest.contains("check quiet open tail") {
+            return tool_call(format!("sleep-quiet-{n}"), "sleep", json!({}));
         }
         if latest.contains("send inline choice single") {
             return tool_call(
@@ -7833,5 +7884,165 @@ mod tests {
             !backoff.is_cooling_down(&account_id),
             "removing account must prune its panic backoff entry"
         );
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_action_queue_ephemeral_tail_dismiss_and_continue_run() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        // Turn 1: empty openChoices injects 0 tokens; Bot holds DismissChoice and sends 1-option card.
+        let s1 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send single action card", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, s1["messageId"].as_str().unwrap()).await;
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            let tools = script.recorded_tools.lock().unwrap();
+            assert!(tools[0].iter().any(|t| t == "DismissChoice"));
+            assert!(
+                !reqs[0]
+                    .iter()
+                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX))
+            );
+        }
+
+        // Manual continueRun while an open choice card exists must skip ephemeral tail on the
+        // replay-claim admission step and succeed cleanly.
+        let observed = gateway_query(&services, "observe", json!({ "sessionId": bot })).await;
+        let source_run = observed["latestRunId"].as_str().expect("latestRunId");
+        let execution = gateway_query(
+            &services,
+            "execution",
+            json!({ "sessionId": bot, "runId": source_run }),
+        )
+        .await;
+        let continued = gateway_mutate(
+            &services,
+            "continueRun",
+            json!({
+                "sessionId": bot,
+                "sourceRunId": source_run,
+                "sourceHighWater": execution["execution"]["highWater"],
+                "model": h.backend,
+                "thinkingLevel": null
+            }),
+        )
+        .await;
+        assert_eq!(continued["kind"], "started", "{continued}");
+        let cont_run_id = continued["execution"]["runId"]
+            .as_str()
+            .expect("continued runId");
+        let mut cont_done = false;
+        for _ in 0..100 {
+            let ex = gateway_query(
+                &services,
+                "execution",
+                json!({ "sessionId": bot, "runId": cont_run_id }),
+            )
+            .await;
+            let state = ex["execution"]["state"]["kind"].as_str().unwrap_or("");
+            if !matches!(state, "admitted" | "running" | "waiting") {
+                assert_eq!(state, "completed", "{ex}");
+                cont_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(cont_done, "continueRun did not complete in time");
+
+        // Turn 2: non-empty openChoices injects ephemeral tail on Initial step, closes via
+        // DismissChoice, and preserves wire_prefix reuse on ToolContinuation.
+        let _ = crate::owner::driver_model::take_session_prefix_stats(&bot);
+        let req_before_s2 = script.recorded_requests.lock().unwrap().len();
+        let s2 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "dismiss dns via tool", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_run_completed(&services, &bot, s2["messageId"].as_str().unwrap()).await;
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            let init_tail = reqs[req_before_s2].last().expect("turn 2 tail");
+            assert_eq!(init_tail.0, NormalizedRole::User);
+            assert!(
+                init_tail
+                    .1
+                    .contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX)
+                    && init_tail.1.contains("id=manual_dns seq=1"),
+                "{init_tail:?}"
+            );
+            assert!(
+                !reqs[req_before_s2 + 1]
+                    .iter()
+                    .any(|(_, t)| t.contains(crate::owner::bot::OPEN_CHOICES_TRANSIENT_PREFIX))
+            );
+        }
+        let prefix_stats = crate::owner::driver_model::take_session_prefix_stats(&bot);
+        assert!(
+            prefix_stats.wire_hits >= 1 && prefix_stats.wire_misses == 0,
+            "ephemeral open_choices tail must hit wire_prefix without misses: {prefix_stats:?}"
+        );
+
+        // Turn 3: publish a fresh card with reused id, then dismiss via user RPC without waking Bot.
+        let s3 = gateway_mutate(
+            &services,
+            "send",
+            json!({ "sessionId": bot, "message": "send single action card", "backend": h.backend }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 1).await;
+        wait_bot_run_completed(&services, &bot, s3["messageId"].as_str().unwrap()).await;
+
+        let calls_before_rpc = script.calls.load(Ordering::SeqCst);
+        let dismissed = gateway_mutate(
+            &services,
+            "dismissBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 2,
+                "choiceId": "manual_dns",
+                "reason": "Handled manually"
+            }),
+        )
+        .await;
+        assert_eq!(dismissed["kind"], "dismissed", "{dismissed}");
+        assert_eq!(dismissed["resolution"]["dismissedBy"], "user");
+        assert_eq!(script.calls.load(Ordering::SeqCst), calls_before_rpc);
+
+        // Answering a dismissed card returns already_resolved with dismissedBy set (never wakes Bot).
+        let late_resp = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 2,
+                "choiceId": "manual_dns",
+                "selectedOptionIds": ["done"]
+            }),
+        )
+        .await;
+        assert_eq!(late_resp["kind"], "already_resolved", "{late_resp}");
+        assert_eq!(late_resp["resolution"]["dismissedBy"], "user");
+        assert_eq!(script.calls.load(Ordering::SeqCst), calls_before_rpc);
+
+        let outbox = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await;
+        assert!(outbox["openChoices"].as_array().map_or(true, Vec::is_empty));
+
+        retire(&host).await;
+        h.finish(mock).await;
     }
 }
