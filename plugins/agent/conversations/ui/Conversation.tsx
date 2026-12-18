@@ -716,6 +716,11 @@ export function Conversation(props: ConversationProps) {
   // Held messages wait for the user's next message; they do not keep the Session busy.
   const runnableQueued = () => queued()?.entries.some((entry) => entry.kind !== 'held') ?? false;
   const title = signal<string | null>(null);
+  const displayTitle = () =>
+    props.botSession?.() === sessionId &&
+    (!title() || title() === 'Bot' || title() === 'Maka Bot' || title() === 'Baka')
+      ? tr('Baka')
+      : title();
   const parentSessionId = signal<string | null>(
     props.knownSession?.(sessionId)?.parentSessionId ?? null,
   );
@@ -1395,7 +1400,7 @@ export function Conversation(props: ConversationProps) {
     const ref = quoteBotMessage(
       message,
       sessionId,
-      message.discovery ? tr('Proactive discovery') : (title() ?? tr('New conversation')),
+      message.discovery ? tr('Proactive discovery') : (displayTitle() ?? tr('New conversation')),
       text,
       Date.now(),
     );
@@ -6803,14 +6808,14 @@ export function Conversation(props: ConversationProps) {
     resolveMessages: async (selectedIds, stillAlive) => {
       const chosen = collectSelectedConversationItems(selectedIds);
       if (chosen.length === 0) return null;
-      const conversationTitle = title() ?? undefined;
+      const conversationTitle = displayTitle() ?? undefined;
       const resolved: ExportMessage[] = [];
       for (const item of chosen) {
         if (!stillAlive()) return null;
         if (item.kind === 'bot') {
           resolved.push(
             exportMessageFromBotMessage(item.message, {
-              botLabel: 'Maka',
+              botLabel: tr('Baka'),
               conversationTitle,
             }),
           );
@@ -6828,7 +6833,7 @@ export function Conversation(props: ConversationProps) {
       }
       return resolved;
     },
-    conversationTitle: () => title() ?? undefined,
+    conversationTitle: () => displayTitle() ?? undefined,
   });
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
@@ -7912,7 +7917,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <BotReply
                 highlighted={() => highlightedAnchor() === initial.key}
-                conversationTitle={() => title() ?? undefined}
+                conversationTitle={() => displayTitle() ?? undefined}
                 multiSelect={batchExport.selection}
                 bindToc={tocRow?.bindTextView}
                 metrics={
@@ -8076,7 +8081,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
-              conversationTitle={() => title() ?? undefined}
+              conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}
               compactChat={props.compact}
@@ -8192,7 +8197,7 @@ export function Conversation(props: ConversationProps) {
                 <FinalActions
                   compact={props.compact}
                   exporter={exporter}
-                  conversationTitle={() => title() ?? undefined}
+                  conversationTitle={() => displayTitle() ?? undefined}
                   row={row}
                   ownerKey={ownerKey}
                   sessionId={sessionId}
@@ -8375,13 +8380,19 @@ export function Conversation(props: ConversationProps) {
       }}
     >
       <Header
-        title={title() === null ? tr('New conversation') : title() || tr('Untitled conversation')}
+        title={
+          displayTitle() === null
+            ? tr('New conversation')
+            : displayTitle() || tr('Untitled conversation')
+        }
         titleSlot={
           hasFamilyParent() ? (
             <SessionFamilyBreadcrumb
               sessionId={sessionId}
               title={() =>
-                title() === null ? tr('New conversation') : title() || tr('Untitled conversation')
+                displayTitle() === null
+                  ? tr('New conversation')
+                  : displayTitle() || tr('Untitled conversation')
               }
               parent={() => familyParent()!}
               siblings={familySiblings}

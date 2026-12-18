@@ -42,7 +42,8 @@ import {
 } from '../../../../products/maka/workbench/app/roleSettingsState';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
-const botKeywords = () => localizedKeywords(['baka', 'bot', 'Baka'], 'launcher.keywords.bot');
+const botKeywords = () =>
+  localizedKeywords(['baka', 'bot', 'Baka', 'Maka Bot'], 'launcher.keywords.bot');
 const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
 
 function watchUnread(
@@ -383,7 +384,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     fallbacks: (): readonly QuickFallback[] => [
       {
         id: 'ask-maka',
-        title: tr('Ask Maka'),
+        title: tr('Ask Baka'),
         placement: 'row',
         run: (text) => void askBot(text),
       },
@@ -399,7 +400,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
             detail: trimmed ? undefined : unread()?.preview,
             icon: 'baka',
             source: '',
-            action: trimmed ? tr('Ask Maka') : tr('Open'),
+            action: trimmed ? tr('Ask Baka') : tr('Open'),
             match: 0,
             run: () => void askBot(trimmed),
           },
